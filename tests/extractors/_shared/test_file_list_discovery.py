@@ -8,9 +8,11 @@ import pytest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from tests.fixtures.file_list_discovery import QueryRecorder
+from core.evidence_fs import MountedFS
+from tests.fixtures.file_list_discovery import EWF_PATHS, PartitionFS, QueryRecorder, mock_callbacks
 from extractors._shared.file_list_discovery import (
     MAX_PATTERNS_PER_QUERY,
+    NO_EWF_PATHS_REASON,
     FileListMatch,
     FileListDiscoveryResult,
     discover_from_file_list,
@@ -18,6 +20,10 @@ from extractors._shared.file_list_discovery import (
     check_file_list_available,
     get_partition_stats,
     get_ewf_paths_from_evidence_fs,
+    get_open_partition_index,
+    is_on_open_filesystem,
+    record_skipped_partition,
+    unreadable_partition_reason,
 )
 
 
@@ -613,6 +619,150 @@ class TestGetEwfPathsFromEvidenceFs:
 
         result = get_ewf_paths_from_evidence_fs(mock_fs)
         assert result is None
+
+
+# ============================================================================
+# Tests: Which file list rows can be read from which filesystem (#79)
+# ============================================================================
+
+@pytest.fixture
+def directory_fs(tmp_path):
+    """Directory evidence: one filesystem, no partition index, no EWF paths."""
+    return MountedFS(tmp_path)
+
+
+@pytest.fixture
+def ewf_fs(tmp_path):
+    """Stand-in for partition 2 of an EWF image."""
+    return PartitionFS(tmp_path, 2, EWF_PATHS)
+
+
+class TestGetOpenPartitionIndex:
+    """Tests for get_open_partition_index function."""
+
+    def test_directory_evidence_is_zero(self, directory_fs):
+        assert get_open_partition_index(directory_fs) == 0
+
+    def test_filesystem_with_partition_index(self, ewf_fs):
+        assert get_open_partition_index(ewf_fs) == 2
+
+    @pytest.mark.parametrize("value", [None, "2", True, MagicMock()])
+    def test_value_that_is_not_a_number_is_zero(self, value):
+        fs = MagicMock()
+        fs.partition_index = value
+
+        assert get_open_partition_index(fs) == 0
+
+
+class TestIsOnOpenFilesystem:
+    """Tests for is_on_open_filesystem function."""
+
+    @pytest.mark.parametrize("partition_index", [None, 0, -1])
+    def test_directory_evidence_rows_without_a_number(self, directory_fs, partition_index):
+        assert is_on_open_filesystem(directory_fs, partition_index) is True
+
+    @pytest.mark.parametrize("partition_index", [1, 2, 7])
+    def test_directory_evidence_numbered_rows(self, directory_fs, partition_index):
+        assert is_on_open_filesystem(directory_fs, partition_index) is False
+
+    def test_own_index_of_a_filesystem_without_ewf_paths(self, tmp_path):
+        fs = PartitionFS(tmp_path, 1, None)
+
+        assert is_on_open_filesystem(fs, 1) is True
+        assert is_on_open_filesystem(fs, 0) is True
+        assert is_on_open_filesystem(fs, -1) is True
+        assert is_on_open_filesystem(fs, 2) is False
+
+    def test_ewf_image_matches_only_the_open_partition(self, ewf_fs):
+        assert is_on_open_filesystem(ewf_fs, 2) is True
+        assert is_on_open_filesystem(ewf_fs, None) is True
+        # Rows without a number are not matched to the open partition of an image
+        assert is_on_open_filesystem(ewf_fs, 0) is False
+        assert is_on_open_filesystem(ewf_fs, -1) is False
+        assert is_on_open_filesystem(ewf_fs, 1) is False
+
+
+class TestUnreadablePartitionReason:
+    """Tests for unreadable_partition_reason function."""
+
+    @pytest.mark.parametrize("partition_index", [None, 0, -1])
+    def test_directory_evidence_reads_rows_without_a_number(self, directory_fs, partition_index):
+        assert unreadable_partition_reason(directory_fs, partition_index) is None
+
+    @pytest.mark.parametrize("partition_index", [1, 2])
+    def test_directory_evidence_cannot_read_a_numbered_partition(self, directory_fs, partition_index):
+        assert unreadable_partition_reason(directory_fs, partition_index) == NO_EWF_PATHS_REASON
+
+    def test_single_partition_number_is_not_matched_to_the_directory(self, directory_fs):
+        """Also when every row has the same number, the directory is not taken for that partition."""
+        assert unreadable_partition_reason(directory_fs, 1) is not None
+
+    @pytest.mark.parametrize("partition_index", [None, -1, 0, 1, 2, 3])
+    def test_ewf_image_gives_no_reason(self, ewf_fs, partition_index):
+        """On an image the caller opens the partition and handles a failure."""
+        assert unreadable_partition_reason(ewf_fs, partition_index) is None
+
+
+class TestRecordSkippedPartition:
+    """Tests for record_skipped_partition function."""
+
+    def test_note_skipped_files_status_and_log(self):
+        manifest = {"status": "ok", "notes": ["earlier note"], "files": []}
+        callbacks = mock_callbacks()
+
+        note = record_skipped_partition(
+            manifest, callbacks, 2, ["Users/a/History", "Users/b/History"],
+            NO_EWF_PATHS_REASON, "history database",
+        )
+
+        assert note == (
+            "Skipped 2 history database(s) on partition 2: "
+            "the evidence has no EWF paths, so the partition cannot be opened"
+        )
+        assert manifest["notes"] == ["earlier note", note]
+        assert manifest["skipped_files"] == [
+            {"logical_path": "Users/a/History", "partition_index": 2, "reason": NO_EWF_PATHS_REASON},
+            {"logical_path": "Users/b/History", "partition_index": 2, "reason": NO_EWF_PATHS_REASON},
+        ]
+        assert manifest["status"] == "partial"
+        assert manifest["files"] == []
+        callbacks.on_log.assert_called_once_with(note, "warning")
+
+    def test_several_partitions_add_up(self):
+        manifest = {"status": "ok", "notes": []}
+        callbacks = mock_callbacks()
+
+        record_skipped_partition(manifest, callbacks, 1, ["a"], "reason one")
+        record_skipped_partition(manifest, callbacks, 2, ["b"], "reason two")
+
+        assert len(manifest["notes"]) == 2
+        assert [entry["partition_index"] for entry in manifest["skipped_files"]] == [1, 2]
+        assert manifest["notes"][0] == "Skipped 1 file(s) on partition 1: reason one"
+
+    @pytest.mark.parametrize("status", ["cancelled", "error", "partial", "skipped"])
+    def test_status_other_than_ok_is_kept(self, status):
+        manifest = {"status": status, "notes": []}
+
+        record_skipped_partition(manifest, mock_callbacks(), 2, ["a"], "reason")
+
+        assert manifest["status"] == status
+
+    def test_skipped_partition_is_not_listed_as_scanned(self):
+        manifest = {"status": "ok", "notes": [], "partitions_scanned": [0, 1, 2]}
+
+        record_skipped_partition(manifest, mock_callbacks(), 2, ["a"], "reason")
+
+        assert manifest["partitions_scanned"] == [0, 1]
+
+    def test_manifest_without_notes_or_status(self):
+        manifest = {}
+
+        record_skipped_partition(manifest, mock_callbacks(), 2, ["a"], "reason")
+
+        assert manifest["notes"] == ["Skipped 1 file(s) on partition 2: reason"]
+        assert len(manifest["skipped_files"]) == 1
+        assert "status" not in manifest
+        assert "partitions_scanned" not in manifest
 
 
 # ============================================================================

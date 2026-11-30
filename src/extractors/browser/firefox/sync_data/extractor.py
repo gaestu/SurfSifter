@@ -50,6 +50,8 @@ from ...._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
@@ -234,10 +236,24 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
-                # Get partition-specific filesystem
+                # Evidence without EWF paths is one filesystem: files that the
+                # file list gives for another partition are not read (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    if files:
+                        record_skipped_partition(
+                            manifest_data, callbacks, partition_index,
+                            [f["logical_path"] for f in files],
+                            skip_reason, "sync data file",
+                        )
+                        file_index += len(files)
+                    continue
+
+                # Get partition-specific filesystem. Without EWF paths the
+                # remaining files are on the open filesystem.
                 with open_partition_for_extraction(
                     ewf_paths if ewf_paths else evidence_fs,
-                    partition_index
+                    partition_index if ewf_paths else None,
                 ) as partition_fs:
                     if partition_fs is None:
                         LOGGER.warning("Cannot open partition %s", partition_index)

@@ -42,7 +42,7 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
 from core.logging import get_logger
 
@@ -57,6 +57,11 @@ __all__ = [
     "open_partition_for_extraction",
     "glob_to_sql_like",
     "get_ewf_paths_from_evidence_fs",
+    "get_open_partition_index",
+    "is_on_open_filesystem",
+    "unreadable_partition_reason",
+    "record_skipped_partition",
+    "NO_EWF_PATHS_REASON",
 ]
 
 # Under the application logger, so that a failed query reaches processing.log
@@ -69,6 +74,10 @@ LOGGER = get_logger("extractors._shared.file_list_discovery")
 # room for the extension and partition filters. Selections of up to 850
 # patterns stay one query.
 MAX_PATTERNS_PER_QUERY = 850
+
+# Why the files of a numbered partition are not copied from evidence that is
+# not an EWF image (directory evidence)
+NO_EWF_PATHS_REASON = "the evidence has no EWF paths, so the partition cannot be opened"
 
 
 class FileListQueryError(RuntimeError):
@@ -573,6 +582,125 @@ def get_ewf_paths_from_evidence_fs(evidence_fs) -> Optional[List[Path]]:
             return [source]
 
     return None
+
+
+def get_open_partition_index(evidence_fs) -> int:
+    """
+    Partition index of the open evidence filesystem.
+
+    Directory evidence (``MountedFS``) is one filesystem without a partition
+    number; it gives 0.
+    """
+    index = getattr(evidence_fs, "partition_index", 0)
+    if isinstance(index, bool) or not isinstance(index, int):
+        return 0
+    return index
+
+
+def is_on_open_filesystem(evidence_fs, partition_index: Optional[int]) -> bool:
+    """
+    Return True if the file list rows of ``partition_index`` are files of the
+    open evidence filesystem itself.
+
+    That holds for:
+
+    - ``None``: the files were found by a search of the open filesystem, not
+      through the file list;
+    - the open filesystem's own partition index;
+    - on evidence without EWF paths (directory evidence), rows without a
+      partition number (-1, and 0 for rows from older versions). Such evidence
+      is one filesystem, and a file list imported without a partition column
+      describes it.
+
+    On an EWF image a row without a partition number is not matched to the
+    open partition here; the extractors open it as before.
+    """
+    if partition_index is None:
+        return True
+    if partition_index == get_open_partition_index(evidence_fs):
+        return True
+    if get_ewf_paths_from_evidence_fs(evidence_fs) is None:
+        return partition_index <= 0
+    return False
+
+
+def unreadable_partition_reason(evidence_fs, partition_index: Optional[int]) -> Optional[str]:
+    """
+    Return why the files that the file list gives for ``partition_index``
+    cannot be read, or None if they can.
+
+    Evidence without EWF paths is one filesystem, and no other partition of it
+    can be opened. Rows with another partition number must then be skipped
+    (see ``record_skipped_partition``). Their paths must never be read from
+    the open filesystem: a file with the same path there would be copied and
+    recorded for a partition it was not read from.
+
+    On an EWF image this returns None: the partition is opened by the caller,
+    which handles a failure to open it.
+    """
+    if is_on_open_filesystem(evidence_fs, partition_index):
+        return None
+    if get_ewf_paths_from_evidence_fs(evidence_fs) is None:
+        return NO_EWF_PATHS_REASON
+    return None
+
+
+def record_skipped_partition(
+    manifest_data: Dict[str, Any],
+    callbacks,
+    partition_index: Optional[int],
+    paths: Sequence[str],
+    reason: str,
+    artifact: str = "file",
+) -> str:
+    """
+    Record that the files found on a partition were not copied.
+
+    Writes a warning to the run log and adds to the manifest:
+
+    - a note with the number of files, the partition and the reason;
+    - one ``skipped_files`` entry per path;
+    - status ``partial``, if the status was ``ok``.
+
+    The partition is taken out of the manifest's ``partitions_scanned`` list,
+    if it has one: extractors fill that list from discovery, before they know
+    which partitions can be read.
+
+    Args:
+        manifest_data: Manifest of the run
+        callbacks: Extractor callbacks (``on_log``)
+        partition_index: Partition the file list gives for the files
+        paths: Paths of the files that were not copied
+        reason: Why they were not copied
+        artifact: What the files are, for the note (e.g. "cookie database")
+
+    Returns:
+        The note
+    """
+    note = (
+        f"Skipped {len(paths)} {artifact}(s) on partition {partition_index}: {reason}"
+    )
+    callbacks.on_log(note, "warning")
+    LOGGER.warning(note)
+
+    manifest_data.setdefault("notes", []).append(note)
+    skipped_files = manifest_data.setdefault("skipped_files", [])
+    for path in paths:
+        skipped_files.append({
+            "logical_path": path,
+            "partition_index": partition_index,
+            "reason": reason,
+        })
+    if manifest_data.get("status") == "ok":
+        manifest_data["status"] = "partial"
+
+    partitions_scanned = manifest_data.get("partitions_scanned")
+    if isinstance(partitions_scanned, list) and partition_index in partitions_scanned:
+        manifest_data["partitions_scanned"] = [
+            listed for listed in partitions_scanned if listed != partition_index
+        ]
+
+    return note
 
 
 @contextmanager

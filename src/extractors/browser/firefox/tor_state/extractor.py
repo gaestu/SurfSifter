@@ -44,6 +44,8 @@ from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     check_file_list_available,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ._patterns import (
@@ -227,11 +229,27 @@ class FirefoxTorStateExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_tor_files), "Copying Tor state files")
 
+            # Evidence without EWF paths is one filesystem: files that the
+            # file list gives for another partition are not read (#79)
+            skipped_partitions = set()
+            for partition_idx, files in files_by_partition.items():
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
+                if skip_reason and files:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [f["logical_path"] for f in files],
+                        skip_reason, "Tor state file",
+                    )
+                    skipped_partitions.add(partition_idx)
+
             for i, file_info in enumerate(all_tor_files):
                 if callbacks.is_cancelled():
                     manifest_data["status"] = "cancelled"
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
+
+                if file_info.get("partition_index") in skipped_partitions:
+                    continue
 
                 try:
                     callbacks.on_progress(i + 1, len(all_tor_files), f"Copying {file_info['file_type']}")

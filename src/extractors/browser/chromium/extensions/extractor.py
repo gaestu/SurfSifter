@@ -53,6 +53,8 @@ from ...._shared.file_list_discovery import (
     glob_to_sql_like,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS
 from .._patterns import get_artifact_patterns
@@ -223,9 +225,12 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
         partitions: List[Optional[int]] = [None]
         embedded_roots_all = []
+        # File list paths that select each partition, for the skip record
+        paths_by_partition: Dict[Optional[int], List[str]] = {}
         if evidence_conn is not None:
             partitions = self._discover_relevant_partitions(
-                evidence_conn, evidence_id, browsers_to_search
+                evidence_conn, evidence_id, browsers_to_search,
+                paths_by_partition=paths_by_partition,
             )
             if not partitions:
                 partitions = [None]
@@ -233,10 +238,27 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
         preferences_data = {"extensions": {}, "files_parsed": []}
         extensions: List[Dict[str, Any]] = []
+        skipped_a_partition = False
+        searched_open_filesystem = False
 
         for partition_index in partitions:
+            # A partition that cannot be opened is not searched (#79)
+            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+            if skip_reason:
+                record_skipped_partition(
+                    manifest_data, callbacks, partition_index,
+                    paths_by_partition.get(partition_index, []),
+                    skip_reason, "extension file",
+                )
+                skipped_a_partition = True
+                continue
+            if not ewf_paths:
+                searched_open_filesystem = True
+
+            # Evidence without EWF paths is read from the open filesystem
             with open_partition_for_extraction(
-                ewf_paths if ewf_paths else evidence_fs, partition_index
+                ewf_paths if ewf_paths else evidence_fs,
+                partition_index if ewf_paths else None,
             ) as partition_fs:
                 if partition_fs is None:
                     continue
@@ -271,6 +293,18 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     ext["partition_index"] = partition_index
                 extensions.extend(partition_extensions)
 
+        if skipped_a_partition and searched_open_filesystem:
+            # The file list only selects the filesystems to search. The search
+            # itself covers the whole open filesystem, so it can find a file
+            # at a path that the file list gives for a skipped partition. Such
+            # a file is on the open filesystem and is recorded for it.
+            note = (
+                "The open filesystem was searched as a whole. Extensions found on it are "
+                "recorded for it, also at paths that the file list gives for a skipped partition."
+            )
+            callbacks.on_log(note, "warning")
+            manifest_data["notes"].append(note)
+
         manifest_data["preferences_files"] = list(preferences_data.get("files_parsed", []))
 
         # Phase 3: Merge Preferences data with manifest data
@@ -302,7 +336,9 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         extensions = unique_extensions
 
         if not extensions:
-            manifest_data["status"] = "skipped"
+            # A run that skipped a partition stays partial (#79)
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Chromium browser extensions found")
             LOGGER.info("No Chromium browser extensions found")
         else:
@@ -319,7 +355,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     # Copy manifest and calculate hashes
                     ext_partition_index = ext_info.get("partition_index")
                     with open_partition_for_extraction(
-                        ewf_paths if ewf_paths else evidence_fs, ext_partition_index
+                        ewf_paths if ewf_paths else evidence_fs,
+                        ext_partition_index if ewf_paths else None,
                     ) as ext_fs:
                         if ext_fs is None:
                             raise RuntimeError(f"Cannot open partition {ext_partition_index}")
@@ -671,8 +708,14 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
+        paths_by_partition: Optional[Dict[Optional[int], List[str]]] = None,
     ) -> List[Optional[int]]:
-        """Find partitions containing extension manifests or Preferences files."""
+        """
+        Find partitions containing extension manifests or Preferences files.
+
+        If ``paths_by_partition`` is given, the file list paths found on each
+        partition are added to it.
+        """
         available, _ = check_file_list_available(evidence_conn, evidence_id)
         if not available:
             return [None]
@@ -700,6 +743,11 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 path_patterns=sorted(path_patterns) if path_patterns else None,
             )
             partitions.update(result.matches_by_partition.keys())
+            if paths_by_partition is not None:
+                for partition, matches in result.matches_by_partition.items():
+                    paths_by_partition.setdefault(partition, []).extend(
+                        match.file_path for match in matches
+                    )
 
         return sorted(partitions) if partitions else [None]
 

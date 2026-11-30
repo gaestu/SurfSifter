@@ -47,6 +47,8 @@ from ...._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
     open_partition_for_extraction,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
@@ -244,11 +246,33 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
             # Get EWF paths for multi-partition extraction
             ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
+            # Files of a partition that cannot be opened are not copied (#79).
+            # One record per partition.
+            skipped_by_partition: Dict[int, List[str]] = {}
+            skip_reasons: Dict[int, str] = {}
+            for file_info in ts_files:
+                skip_reason = unreadable_partition_reason(
+                    evidence_fs, file_info.get("partition_index")
+                )
+                if skip_reason:
+                    skipped_by_partition.setdefault(
+                        file_info["partition_index"], []
+                    ).append(file_info["logical_path"])
+                    skip_reasons[file_info["partition_index"]] = skip_reason
+            for skipped_partition, skipped_paths in skipped_by_partition.items():
+                record_skipped_partition(
+                    manifest_data, callbacks, skipped_partition, skipped_paths,
+                    skip_reasons[skipped_partition], "TransportSecurity file",
+                )
+
             for i, file_info in enumerate(ts_files):
                 if callbacks.is_cancelled():
                     manifest_data["status"] = "cancelled"
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
+
+                if file_info.get("partition_index") in skipped_by_partition:
+                    continue
 
                 try:
                     callbacks.on_progress(
@@ -257,10 +281,11 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
 
                     partition_idx = file_info.get("partition_index")
 
-                    # Open appropriate partition for extraction
+                    # Open appropriate partition for extraction; evidence
+                    # without EWF paths is read from the open filesystem
                     with open_partition_for_extraction(
-                        ewf_paths if partition_idx is not None else evidence_fs,
-                        partition_idx,
+                        ewf_paths if ewf_paths and partition_idx is not None else evidence_fs,
+                        partition_idx if ewf_paths else None,
                     ) as fs:
                         extracted_file = self._extract_file(fs, file_info, output_dir, callbacks)
 

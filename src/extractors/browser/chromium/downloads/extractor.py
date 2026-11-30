@@ -49,6 +49,8 @@ from ...._shared.file_list_discovery import (
     check_file_list_available,
     get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._patterns import (
     CHROMIUM_BROWSERS,
@@ -289,6 +291,17 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
 
+                # Files of a partition that cannot be opened are not copied (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        skip_reason, "History database",
+                    )
+                    file_index += len(partition_files)
+                    continue
+
                 # Determine which filesystem to use
                 current_partition = getattr(evidence_fs, 'partition_index', 0)
 
@@ -382,7 +395,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         )
 
         callbacks.on_step("Extraction complete")
-        return manifest_data["status"] == "ok"
+        return manifest_data["status"] in ("ok", "partial")
 
     def run_ingestion(
         self,

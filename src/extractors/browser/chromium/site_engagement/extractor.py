@@ -39,6 +39,8 @@ from ...._shared.file_list_discovery import (
     check_file_list_available,
     glob_to_sql_like,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from ...._shared.timestamps import webkit_to_datetime
 from ...._shared.extraction_warnings import ExtractionWarningCollector
@@ -217,6 +219,17 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
 
             file_index = 0
             for partition_index, files in files_by_partition.items():
+                # Files of a partition that cannot be opened are not copied (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in files],
+                        skip_reason, "Preferences file",
+                    )
+                    file_index += len(files)
+                    continue
+
                 # Determine which filesystem to use
                 if partition_index is None or partition_index == current_partition or ewf_paths is None:
                     # Use existing filesystem handle

@@ -25,6 +25,8 @@ from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._discovery import discover_safari_files, discover_safari_files_fallback
 from .._patterns import get_patterns, extract_user_from_path, get_browser_display_name
@@ -209,6 +211,16 @@ class SafariHistoryExtractor(BaseExtractor):
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
 
+                # Files of a partition that cannot be opened are not copied (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [file_data["logical_path"] for file_data in partition_files],
+                        skip_reason, "history database",
+                    )
+                    continue
+
                 if ewf_paths is not None and partition_idx != current_partition:
                     ctx = open_partition_for_extraction(ewf_paths, partition_idx)
                 else:
@@ -234,7 +246,11 @@ class SafariHistoryExtractor(BaseExtractor):
                                 collector.report_failed(evidence_id, self.metadata.name, files=1)
 
             if collector:
-                status = "success" if manifest_data["files"] else "partial"
+                status = (
+                    "success"
+                    if manifest_data["files"] and manifest_data["status"] != "partial"
+                    else "partial"
+                )
                 collector.finish_run(evidence_id, self.metadata.name, status=status)
 
         # Write manifest

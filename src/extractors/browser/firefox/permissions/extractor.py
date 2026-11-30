@@ -40,6 +40,8 @@ from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
     check_file_list_available,
     FileListDiscoveryResult,
 )
@@ -268,6 +270,19 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             # Process each partition
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
+
+                # Evidence without EWF paths is one filesystem: files that the
+                # file list gives for another partition are not read (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    if partition_files:
+                        record_skipped_partition(
+                            manifest_data, callbacks, partition_index,
+                            [f["logical_path"] for f in partition_files],
+                            skip_reason, "permission file",
+                        )
+                        file_index += len(partition_files)
+                    continue
 
                 # Determine which filesystem to use
                 current_partition = getattr(evidence_fs, 'partition_index', 0)

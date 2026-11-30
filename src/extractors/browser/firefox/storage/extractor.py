@@ -43,6 +43,10 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_list_discovery import (
+    unreadable_partition_reason,
+    record_skipped_partition,
+)
 from .._patterns import FIREFOX_BROWSERS
 from .widget import FirefoxStorageWidget
 from ._discovery import (
@@ -217,11 +221,27 @@ class FirefoxStorageExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_locations), "Copying storage data")
 
+            # Evidence without EWF paths is one filesystem: files that the
+            # file list gives for another partition are not read (#79)
+            skipped_partitions = set()
+            for partition_idx, locations in files_by_partition.items():
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
+                if skip_reason and locations:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [loc["logical_path"] for loc in locations],
+                        skip_reason, "storage file",
+                    )
+                    skipped_partitions.add(partition_idx)
+
             for i, loc in enumerate(all_locations):
                 if callbacks.is_cancelled():
                     manifest_data["status"] = "cancelled"
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
+
+                if loc.get("partition_index") in skipped_partitions:
+                    continue
 
                 try:
                     callbacks.on_progress(

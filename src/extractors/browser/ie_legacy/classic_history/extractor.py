@@ -43,6 +43,8 @@ from ...._shared.file_list_discovery import (
     check_file_list_available,
     get_ewf_paths_from_evidence_fs,
     open_partition_for_extraction,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._patterns import (
     get_all_patterns,
@@ -242,6 +244,17 @@ class IEClassicHistoryExtractor(BaseExtractor):
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
                 current_partition = getattr(evidence_fs, 'partition_index', 0)
+
+                # Files of a partition that cannot be opened are not copied (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        skip_reason, "History.IE5 file",
+                    )
+                    file_index += len(partition_files)
+                    continue
 
                 fs_ctx = (
                     open_partition_for_extraction(evidence_fs, None)

@@ -19,6 +19,8 @@ from ...._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
     open_partition_for_extraction,
+    record_skipped_partition,
+    unreadable_partition_reason,
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -181,9 +183,23 @@ class FirefoxConfigExtractor(BaseExtractor):
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
+                # Evidence without EWF paths is one filesystem: files that the
+                # file list gives for another partition are not read (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    if files:
+                        record_skipped_partition(
+                            manifest_data, callbacks, partition_index,
+                            [f["logical_path"] for f in files],
+                            skip_reason, "config file",
+                        )
+                        file_index += len(files)
+                    continue
+
+                # Without EWF paths the remaining files are on the open filesystem
                 with open_partition_for_extraction(
                     ewf_paths if ewf_paths else evidence_fs,
-                    partition_index,
+                    partition_index if ewf_paths else None,
                 ) as partition_fs:
                     if partition_fs is None:
                         LOGGER.warning("Cannot open partition %s", partition_index)

@@ -48,6 +48,8 @@ from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS
 from .widget import ChromiumStorageWidget
@@ -230,6 +232,17 @@ class ChromiumStorageExtractor(BaseExtractor):
 
             location_idx = 0
             for partition_idx, locations in storage_by_partition.items():
+                # Storage of a partition that cannot be opened is not copied (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [loc["logical_path"] for loc in locations],
+                        skip_reason, "storage location",
+                    )
+                    location_idx += len(locations)
+                    continue
+
                 # Open partition filesystem for this set of locations
                 try:
                     if ewf_paths and len(storage_by_partition) > 1:

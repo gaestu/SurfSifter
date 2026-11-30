@@ -47,6 +47,8 @@ from ...._shared.file_list_discovery import (
     check_file_list_available,
     glob_to_sql_like,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._patterns import (
     CHROMIUM_BROWSERS,
@@ -251,6 +253,17 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
         file_index = 0
         for partition_index, files in files_by_partition.items():
+            # Files of a partition that cannot be opened are not copied (#79)
+            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+            if skip_reason:
+                record_skipped_partition(
+                    manifest_data, callbacks, partition_index,
+                    [source_path for source_path, _browser in files],
+                    skip_reason, "cookie database",
+                )
+                file_index += len(files)
+                continue
+
             # Determine which filesystem to use
             if partition_index is None or partition_index == current_partition or ewf_paths is None:
                 # Use existing filesystem handle
@@ -323,7 +336,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
         )
 
         callbacks.on_step("Extraction complete")
-        return manifest_data["status"] == "ok"
+        return manifest_data["status"] in ("ok", "partial")
 
     def run_ingestion(
         self,

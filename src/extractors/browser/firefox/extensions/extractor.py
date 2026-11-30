@@ -68,6 +68,9 @@ from ...._shared.file_list_discovery import (
     check_file_list_available,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    is_on_open_filesystem,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 
 # Import local modules
@@ -285,13 +288,24 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 if not json_files and not xpi_files:
                     continue
 
+                # Evidence without EWF paths is one filesystem: files that the
+                # file list gives for another partition are not read (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in json_files + xpi_files],
+                        skip_reason, "extension file",
+                    )
+                    progress += len(json_files) + len(xpi_files)
+                    continue
+
                 callbacks.on_log(
                     f"Processing partition {partition_index}: {len(json_files)} JSON, {len(xpi_files)} XPI"
                 )
 
                 # Determine how to access this partition
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-                if partition_index == current_partition:
+                if is_on_open_filesystem(evidence_fs, partition_index):
                     fs_to_use = evidence_fs
                     need_close = False
                 elif ewf_paths:

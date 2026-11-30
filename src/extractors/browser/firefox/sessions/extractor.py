@@ -56,6 +56,8 @@ from ...._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     check_file_list_available,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._patterns import FIREFOX_BROWSERS, get_artifact_patterns
 from ._parsers import (
@@ -227,6 +229,19 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
             file_idx = 0
             for partition_idx, files in files_by_partition.items():
+                # Evidence without EWF paths is one filesystem: files that the
+                # file list gives for another partition are not read (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
+                if skip_reason:
+                    if files:
+                        record_skipped_partition(
+                            manifest_data, callbacks, partition_idx,
+                            [f["logical_path"] for f in files],
+                            skip_reason, "session file",
+                        )
+                        file_idx += len(files)
+                    continue
+
                 # Use appropriate filesystem for this partition
                 if len(files_by_partition) > 1 and ewf_paths:
                     # Multi-partition: open specific partition

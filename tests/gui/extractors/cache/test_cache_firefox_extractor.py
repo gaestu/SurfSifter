@@ -563,19 +563,33 @@ class TestCanRunIngestion:
         assert reason == ""
 
     def test_can_run_ingestion_nonstandard_status(self, extractor, tmp_path):
-        """Returns False for any non-'ok' status, including non-standard values."""
+        """Returns False for a status other than 'ok' and 'partial', including non-standard values."""
         output_dir = tmp_path / "output"
         run_dir = output_dir / "run1"
         run_dir.mkdir(parents=True)
 
         # Non-standard status (e.g., typo or future status)
-        manifest = {"status": "partial", "run_id": "run1", "files": []}
+        manifest = {"status": "in_progress", "run_id": "run1", "files": []}
         (run_dir / "manifest.json").write_text(json.dumps(manifest))
 
         can_run, reason = extractor.can_run_ingestion(output_dir)
 
         assert can_run is False
-        assert "partial" in reason  # Should mention the actual status
+        assert "in_progress" in reason  # Should mention the actual status
+
+    def test_can_run_ingestion_partial_status(self, extractor, tmp_path):
+        """A partial run (#79: skipped partitions) still has copied files to ingest."""
+        output_dir = tmp_path / "output"
+        run_dir = output_dir / "run1"
+        run_dir.mkdir(parents=True)
+
+        manifest = {"status": "partial", "run_id": "run1", "files": []}
+        (run_dir / "manifest.json").write_text(json.dumps(manifest))
+
+        can_run, reason = extractor.can_run_ingestion(output_dir)
+
+        assert can_run is True
+        assert reason == ""
 
 
 # =============================================================================

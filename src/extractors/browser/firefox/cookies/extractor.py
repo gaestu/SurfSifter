@@ -40,6 +40,8 @@ from ...._shared.file_list_discovery import (
     discover_from_file_list,
     check_file_list_available,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -281,6 +283,19 @@ class FirefoxCookiesExtractor(BaseExtractor):
             file_index = 0
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
+
+                # Evidence without EWF paths is one filesystem: files that the
+                # file list gives for another partition are not read (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    if partition_files:
+                        record_skipped_partition(
+                            manifest_data, callbacks, partition_index,
+                            [f["logical_path"] for f in partition_files],
+                            skip_reason, "cookie database",
+                        )
+                        file_index += len(partition_files)
+                    continue
 
                 # Determine which filesystem to use
                 if partition_index == current_partition or ewf_paths is None:

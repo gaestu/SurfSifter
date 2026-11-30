@@ -52,6 +52,7 @@ from ...._shared.file_list_discovery import (
     check_file_list_available,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    NO_EWF_PATHS_REASON,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
@@ -706,7 +707,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 self._skip_partition(
                     partition_index,
                     partition_files,
-                    "the evidence has no EWF paths, so the partition cannot be opened",
+                    NO_EWF_PATHS_REASON,
                     manifest_data,
                     callbacks,
                 )

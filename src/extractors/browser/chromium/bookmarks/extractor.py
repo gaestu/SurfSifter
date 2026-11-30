@@ -44,6 +44,8 @@ from ...._shared.file_list_discovery import (
     glob_to_sql_like,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
@@ -235,8 +237,21 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         # Extract each file
         file_index = 0
         for partition_index, partition_files in files_by_partition.items():
+            # Files of a partition that cannot be opened are not copied (#79)
+            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+            if skip_reason:
+                record_skipped_partition(
+                    manifest_data, callbacks, partition_index,
+                    [source_path for source_path, _browser in partition_files],
+                    skip_reason, "bookmark file",
+                )
+                file_index += len(partition_files)
+                continue
+
+            # Evidence without EWF paths is read from the open filesystem
             with open_partition_for_extraction(
-                ewf_paths if ewf_paths else evidence_fs, partition_index
+                ewf_paths if ewf_paths else evidence_fs,
+                partition_index if ewf_paths else None,
             ) as partition_fs:
                 if partition_fs is None:
                     manifest_data["notes"].append(f"Failed to open partition {partition_index}")
@@ -289,7 +304,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         )
 
         callbacks.on_step("Extraction complete")
-        return manifest_data["status"] == "ok"
+        return manifest_data["status"] in ("ok", "partial")
 
     def run_ingestion(
         self,

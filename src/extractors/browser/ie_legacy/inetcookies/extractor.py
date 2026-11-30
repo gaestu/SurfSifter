@@ -44,6 +44,8 @@ from ...._shared.file_list_discovery import (
     check_file_list_available,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._patterns import (
     get_all_patterns,
@@ -262,14 +264,18 @@ class IEINetCookiesExtractor(BaseExtractor):
         file_index = 0
 
         for partition_index in sorted(files_by_partition.keys()):
-            # If we cannot open other partitions, skip them and record a note
-            if ewf_paths is None and partition_index != current_partition:
-                msg = (
-                    f"EWF paths unavailable; skipping partition {partition_index} "
-                    "for INetCookies extraction"
+            # Files of a partition that cannot be opened are not copied (#79)
+            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+            if skip_reason:
+                record_skipped_partition(
+                    manifest_data, callbacks, partition_index,
+                    [
+                        file_info.get("logical_path", "")
+                        for file_info in files_by_partition[partition_index]
+                    ],
+                    skip_reason, "cookie file",
                 )
-                callbacks.on_log(msg, "warning")
-                manifest_data["notes"].append(msg)
+                file_index += len(files_by_partition[partition_index])
                 continue
 
             fs_ctx = (

@@ -135,9 +135,10 @@ class CacheIngestionHandler:
                 evidence_id, evidence_label, self.extractor_name, run_id
             )
 
-        # Check manifest status
+        # Check manifest status. "partial" is a finished run in which the files
+        # of an unreadable partition were skipped; the copied files are ingested.
         status = manifest.get("status", "ok")
-        if status != "ok":
+        if status not in ("ok", "partial"):
             error_msg = f"Extraction status is '{status}', not 'ok'. Re-run extraction."
             callbacks.on_log(error_msg, level="error")
             stats["errors"].append(error_msg)

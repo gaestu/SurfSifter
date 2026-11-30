@@ -65,6 +65,8 @@ from ...._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     check_file_list_available,
     glob_to_sql_like,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -305,6 +307,17 @@ class ChromiumSessionsExtractor(BaseExtractor):
             # Process each partition
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
+
+                # Files of a partition that cannot be opened are not copied (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        skip_reason, "session file",
+                    )
+                    file_index += len(partition_files)
+                    continue
 
                 # Determine which filesystem to use
                 current_partition = getattr(evidence_fs, 'partition_index', 0)

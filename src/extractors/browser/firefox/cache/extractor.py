@@ -44,6 +44,10 @@ from PySide6.QtWidgets import (
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_list_discovery import (
+    unreadable_partition_reason,
+    record_skipped_partition,
+)
 
 # New modular imports
 from .parser import parse_cache2_entry, Cache2ParseResult
@@ -108,7 +112,11 @@ class CacheFirefoxExtractor(BaseExtractor):
         return True, ""
 
     def can_run_ingestion(self, output_dir: Path) -> tuple[bool, str]:
-        """Check if ingestion can run (manifest exists with ok status)."""
+        """Check if ingestion can run (manifest exists with ok or partial status).
+
+        ``partial`` is a finished run in which files of a partition that could
+        not be read were skipped; the copied files are complete.
+        """
         manifests = list(output_dir.glob("*/manifest.json"))
         if not manifests:
             return False, "No extraction manifests found. Run extraction first."
@@ -117,7 +125,7 @@ class CacheFirefoxExtractor(BaseExtractor):
         try:
             manifest_data = json.loads(latest_manifest.read_text())
             status = manifest_data.get("status", "ok")
-            if status != "ok":
+            if status not in ("ok", "partial"):
                 return False, f"Extraction status is '{status}', not 'ok'. Re-run extraction."
         except (json.JSONDecodeError, IOError) as e:
             return False, f"Cannot read manifest: {e}"
@@ -337,6 +345,25 @@ class CacheFirefoxExtractor(BaseExtractor):
                         level="info"
                     )
 
+        # Evidence without EWF paths is one filesystem: files that the file
+        # list gives for another partition are not read (#79). The skipped
+        # files are collected here for the final manifest.
+        skip_record: Dict[str, Any] = {"status": "ok"}
+        listed_partitions = sorted(
+            {f.partition_index for f in files_to_extract if f.partition_index is not None}
+        )
+        for partition_index in listed_partitions:
+            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+            if skip_reason:
+                record_skipped_partition(
+                    skip_record, callbacks, partition_index,
+                    [f.path for f in files_to_extract if f.partition_index == partition_index],
+                    skip_reason, "cache file",
+                )
+                files_to_extract = [
+                    f for f in files_to_extract if f.partition_index != partition_index
+                ]
+
         try:
             extracted, errors = strategy.run(files_to_extract, context)
         except Exception as e:
@@ -359,6 +386,8 @@ class CacheFirefoxExtractor(BaseExtractor):
             hash_mode=hash_mode,
             status="ok",
         )
+        # Adds notes, skipped_files and status "partial" if a partition was skipped
+        summary.update(skip_record)
         manifest_path = manifest_writer.finalize(summary)
 
         # Record extracted files to audit table
@@ -375,14 +404,19 @@ class CacheFirefoxExtractor(BaseExtractor):
                 callbacks=callbacks,
             )
 
+        # No rate when no time was measured (e.g. every file was skipped)
+        rate = extracted / duration if duration > 0 else 0.0
         callbacks.on_log(
             f"Extraction complete: {extracted} files in {duration:.1f}s "
-            f"({extracted/duration:.1f} files/sec)"
+            f"({rate:.1f} files/sec)"
         )
 
         # Report stats
         if stats_collector:
-            stats_collector.finish_run(evidence_id, self.metadata.name, status="success")
+            stats_collector.finish_run(
+                evidence_id, self.metadata.name,
+                status="success" if skip_record["status"] == "ok" else "partial",
+            )
 
         return extracted > 0 or errors == 0
 

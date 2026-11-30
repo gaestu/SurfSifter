@@ -69,7 +69,8 @@ class FaviconsIngestionHandler:
         if not run_id:
             stats["errors"].append("Manifest missing run_id")
             return stats
-        if manifest.get("status", "ok") != "ok":
+        # The copied files of a partial run are ingested (#79)
+        if manifest.get("status", "ok") not in ("ok", "partial"):
             stats["errors"].append(f"Extraction status is {manifest.get('status')!r}, cannot ingest")
             return stats
 

@@ -18,6 +18,8 @@ from ...._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
     open_partition_for_extraction,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -195,9 +197,21 @@ class ChromiumConfigExtractor(BaseExtractor):
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
+                # Files of a partition that cannot be opened are not copied (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in files],
+                        skip_reason, "config file",
+                    )
+                    file_index += len(files)
+                    continue
+
+                # Evidence without EWF paths is read from the open filesystem
                 with open_partition_for_extraction(
                     ewf_paths if ewf_paths else evidence_fs,
-                    partition_index,
+                    partition_index if ewf_paths else None,
                 ) as partition_fs:
                     if partition_fs is None:
                         LOGGER.warning("Cannot open partition %s", partition_index)

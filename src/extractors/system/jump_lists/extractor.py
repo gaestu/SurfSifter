@@ -55,6 +55,8 @@ from extractors._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     check_file_list_available,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -363,6 +365,17 @@ class SystemJumpListsExtractor(BaseExtractor):
                 
                 file_idx = 0
                 for partition_idx, partition_files in files_by_partition.items():
+                    # Files of a partition that cannot be opened are not copied (#79)
+                    skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
+                    if skip_reason:
+                        record_skipped_partition(
+                            manifest_data, callbacks, partition_idx,
+                            [file_info["logical_path"] for file_info in partition_files],
+                            skip_reason, "Jump List file",
+                        )
+                        file_idx += len(partition_files)
+                        continue
+
                     # Open partition (or use existing evidence_fs if partition_idx is None)
                     with open_partition_for_extraction(
                         ewf_paths if ewf_paths and partition_idx is not None else evidence_fs,

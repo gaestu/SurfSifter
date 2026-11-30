@@ -54,6 +54,8 @@ from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from ._schemas import (
     KNOWN_FAVICONS_TABLES,
@@ -232,9 +234,25 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                     manifest_data["status"] = "cancelled"
                     break
 
-                # Open partition for extraction
+                # Evidence without EWF paths is one filesystem: files that the
+                # file list gives for another partition are not read (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in file_list],
+                        skip_reason, "favicon database",
+                    )
+                    file_index += len(file_list)
+                    continue
+
+                # Open partition for extraction. Without EWF paths the
+                # remaining files are on the open filesystem.
                 try:
-                    with open_partition_for_extraction(ewf_paths, partition_index) as part_fs:
+                    with open_partition_for_extraction(
+                        ewf_paths if ewf_paths else evidence_fs,
+                        partition_index if ewf_paths else None,
+                    ) as part_fs:
                         for file_info in file_list:
                             if callbacks.is_cancelled():
                                 break

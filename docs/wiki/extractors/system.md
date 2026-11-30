@@ -41,6 +41,7 @@ Source: `src/extractors/system/`
   - When the import changes a path, the path as it was in the CSV is kept in the row's metadata (`path_as_imported`), and the import log says how many paths were changed. A CSV column named `path_as_imported` or `ftk_partition` is stored as `csv:path_as_imported` or `csv:ftk_partition`.
   - Not supported: paths that start with another tool's case or evidence name, such as some EnCase exports (`Case\Evidence\C\Users\...`). Such paths can match an extractor's search but cannot be read. Remove the prefix before importing. Only FTK Imager listings were checked against a real export; EnCase exports were not.
   - Paths imported before this change are not converted. The import does not run again while the evidence already has a file list.
+- CSV import, partition column: a column whose header contains "partition" is stored as the partition of each row if its value is a whole number. On an E01 image, extractors open that partition to read the file. Directory evidence has no partitions: extractors skip every file that has a partition number and record it in `manifest.json` (see Workflow and Behavior → Partitions). For directory evidence, import a CSV without that column.
 
 ### SystemDpapiDecryptExtractor
 - Purpose: Decrypt Windows DPAPI-protected browser secrets (passwords, cookies, credit cards) offline.

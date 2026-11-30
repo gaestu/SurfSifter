@@ -16,6 +16,8 @@ from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -61,7 +63,9 @@ class SafariCacheExtractor(BaseExtractor):
         except Exception as exc:
             return False, f"Failed to read manifest: {exc}"
         status = manifest.get("status", "ok")
-        if status != "ok":
+        # A partial run (#79: files of a partition that cannot be opened were
+        # skipped) still has the files that were copied
+        if status not in ("ok", "partial"):
             return False, f"Extraction status is {status!r} - re-run extraction"
         return True, ""
 
@@ -162,6 +166,19 @@ class SafariCacheExtractor(BaseExtractor):
         manifest_data["multi_partition"] = len(files_by_partition) > 1
         manifest_data["partitions_scanned"] = sorted(files_by_partition.keys())
 
+        # Files of a partition that cannot be opened are not copied (#79).
+        # They are taken out before grouping, because the groups below are
+        # looked up by path only.
+        for part_idx in sorted(files_by_partition):
+            skip_reason = unreadable_partition_reason(evidence_fs, part_idx)
+            if skip_reason:
+                record_skipped_partition(
+                    manifest_data, callbacks, part_idx,
+                    [f["logical_path"] for f in files_by_partition[part_idx]],
+                    skip_reason, "cache file",
+                )
+                del files_by_partition[part_idx]
+
         # Flatten for grouping — cache groups by Cache.db root
         all_discovered = []
         for part_idx, file_list in files_by_partition.items():
@@ -172,8 +189,10 @@ class SafariCacheExtractor(BaseExtractor):
         cache_db_paths = sorted(p for p in discovered_paths if Path(p).name == "Cache.db")
 
         if not cache_db_paths:
-            manifest_data["status"] = "skipped"
-            manifest_data["notes"].append("No Safari Cache.db files found")
+            # After a skip above, the status and the note are already set
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
+                manifest_data["notes"].append("No Safari Cache.db files found")
         else:
             ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
             current_partition = getattr(evidence_fs, "partition_index", 0)

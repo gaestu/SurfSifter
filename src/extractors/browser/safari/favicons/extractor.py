@@ -16,6 +16,8 @@ from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -55,7 +57,9 @@ class SafariFaviconsExtractor(BaseExtractor):
         except Exception as exc:
             return False, f"Failed to read manifest: {exc}"
         status = manifest.get("status", "ok")
-        if status != "ok":
+        # A partial run (#79: files of a partition that cannot be opened were
+        # skipped) still has the files that were copied
+        if status not in ("ok", "partial"):
             return False, f"Extraction status is {status!r} - re-run extraction"
         return True, ""
 
@@ -175,6 +179,16 @@ class SafariFaviconsExtractor(BaseExtractor):
 
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
+
+                # Files of a partition that cannot be opened are not copied (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [file_data["logical_path"] for file_data in partition_files],
+                        skip_reason, "favicon cache file",
+                    )
+                    continue
 
                 if ewf_paths is not None and partition_idx != current_partition:
                     ctx = open_partition_for_extraction(ewf_paths, partition_idx)

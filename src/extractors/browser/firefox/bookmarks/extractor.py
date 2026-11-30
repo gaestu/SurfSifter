@@ -41,6 +41,9 @@ from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    is_on_open_filesystem,
+    unreadable_partition_reason,
+    record_skipped_partition,
     check_file_list_available,
 )
 from extractors._shared.extraction_warnings import (
@@ -339,13 +342,24 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 if not partition_files:
                     continue
 
+                # Evidence without EWF paths is one filesystem: files that the
+                # file list gives for another partition are not read (#79)
+                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                if skip_reason:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in partition_files],
+                        skip_reason, "bookmarks file",
+                    )
+                    file_index += len(partition_files)
+                    continue
+
                 callbacks.on_log(
                     f"Processing partition {partition_index}: {len(partition_files)} files"
                 )
 
                 # Determine how to access this partition
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-                if partition_index == current_partition:
+                if is_on_open_filesystem(evidence_fs, partition_index):
                     # Use existing evidence_fs
                     fs_to_use = evidence_fs
                     need_close = False

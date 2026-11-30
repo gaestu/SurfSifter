@@ -40,6 +40,8 @@ from ...._shared.file_list_discovery import (
     glob_to_sql_like,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._patterns import (
     CHROMIUM_BROWSERS,
@@ -198,6 +200,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             ewf_paths=ewf_paths,
+            manifest_data=manifest_data,
         )
         manifest_data["files"].extend(favicon_dbs)
         favicon_db_count = len(favicon_dbs)
@@ -214,12 +217,15 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             ewf_paths=ewf_paths,
+            manifest_data=manifest_data,
         )
         manifest_data["files"].extend(top_sites_dbs)
         top_sites_db_count = len(top_sites_dbs)
 
         if not favicon_dbs and not top_sites_dbs:
-            manifest_data["status"] = "skipped"
+            # A run that skipped databases of a partition stays partial (#79)
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Chromium favicon or top sites databases found")
             LOGGER.info("No Chromium favicon or top sites databases found")
 
@@ -474,10 +480,17 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         evidence_conn=None,
         evidence_id: Optional[int] = None,
         ewf_paths=None,
+        manifest_data: Optional[Dict[str, Any]] = None,
     ) -> List[Dict]:
-        """Discover and copy databases for a given artifact type."""
+        """
+        Discover and copy databases for a given artifact type.
+
+        Databases of a partition that cannot be opened are not copied; they
+        are recorded in ``manifest_data``.
+        """
         copied_files = []
         copied_paths: set[str] = set()
+        skipped_partition = False
 
         filename_patterns = ["Favicons"] if artifact_type == "favicons" else ["Top Sites"]
 
@@ -504,22 +517,44 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 )
 
                 for partition_index, matches in result.matches_by_partition.items():
+                    # The databases to copy: no journal files, selected browsers only
+                    embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
+                    databases: List[tuple] = []
+                    for match in matches:
+                        path_str = match.file_path
+                        if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
+                            continue
+
+                        browser = detect_browser_from_path(path_str, embedded_roots=embedded_paths)
+                        if browser and browser not in browsers and browser != "chromium_embedded":
+                            continue
+                        databases.append((path_str, browser))
+
+                    # Databases of a partition that cannot be opened are not
+                    # copied (#79)
+                    skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+                    if skip_reason:
+                        if databases:
+                            skipped_partition = True
+                            if manifest_data is not None:
+                                record_skipped_partition(
+                                    manifest_data, callbacks, partition_index,
+                                    [path_str for path_str, _ in databases],
+                                    skip_reason,
+                                    "favicon database" if artifact_type == "favicons" else "top sites database",
+                                )
+                        continue
+
+                    # Evidence without EWF paths is read from the open filesystem
                     with open_partition_for_extraction(
-                        ewf_paths if ewf_paths else evidence_fs, partition_index
+                        ewf_paths if ewf_paths else evidence_fs,
+                        partition_index if ewf_paths else None,
                     ) as partition_fs:
                         if partition_fs is None:
                             continue
 
-                        embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
-                        for match in matches:
-                            path_str = match.file_path
+                        for path_str, browser in databases:
                             if path_str in copied_paths:
-                                continue
-                            if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
-                                continue
-
-                            browser = detect_browser_from_path(path_str, embedded_roots=embedded_paths)
-                            if browser and browser not in browsers and browser != "chromium_embedded":
                                 continue
 
                             file_info = self._copy_database(
@@ -539,7 +574,9 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                                     "info",
                                 )
 
-                if copied_files:
+                # After a skip the open filesystem is not searched: the search
+                # would copy the skipped paths from it.
+                if copied_files or skipped_partition:
                     return copied_files
 
         for browser in browsers:

@@ -48,6 +48,8 @@ from ...._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     check_file_list_available,
+    unreadable_partition_reason,
+    record_skipped_partition,
 )
 from .._embedded_discovery import (
     discover_embedded_roots,
@@ -274,6 +276,21 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
         copied = 0
 
+        # Files of a partition that cannot be opened are not copied (#79).
+        # One record per partition.
+        skipped_by_partition: Dict[int, List[str]] = {}
+        skip_reasons: Dict[int, str] = {}
+        for match in all_matches:
+            skip_reason = unreadable_partition_reason(evidence_fs, match.partition_index)
+            if skip_reason:
+                skipped_by_partition.setdefault(match.partition_index, []).append(match.file_path)
+                skip_reasons[match.partition_index] = skip_reason
+        for skipped_partition, skipped_paths in skipped_by_partition.items():
+            record_skipped_partition(
+                manifest, callbacks, skipped_partition, skipped_paths,
+                skip_reasons[skipped_partition], "debug.log file",
+            )
+
         for idx, match in enumerate(all_matches):
             if callbacks.is_cancelled():
                 manifest["status"] = "cancelled"
@@ -283,6 +300,9 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             callbacks.on_progress(idx + 1, len(all_matches), f"Copying {match.file_path}")
 
             partition_index = match.partition_index
+            if partition_index in skipped_by_partition:
+                continue
+
             try:
                 with open_partition_for_extraction(
                     ewf_paths if ewf_paths else evidence_fs,
