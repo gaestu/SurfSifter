@@ -68,14 +68,14 @@ sudo apt-get install libewf-dev libtsk-dev build-essential python3-dev \
 ```
 
 ### SleuthKit (required for the file list)
-- The file list is generated with SleuthKit `fls` and `mmls`. There is no other source for it, and most browser extractors need the file list.
-- Release builds bundle the binaries. The installer script installs the `sleuthkit` package and reports `sleuthkit:fls`, `sleuthkit:mmls` and `sleuthkit:icat` in its summary.
+- The file list is generated with SleuthKit `fls`. There is no other source for it, and most browser extractors need the file list. `mmls` is no longer used: the partitions are detected with pytsk3.
+- Release builds bundle the binaries. The installer script installs the `sleuthkit` package and reports `sleuthkit:fls`, `sleuthkit:mmls` and `sleuthkit:icat` in its summary (it still checks `mmls`, which SurfSifter no longer calls).
 - A source checkout has no bundled binaries (`vendor/sleuthkit/<platform>/` is empty in the repository) and takes them from the system `PATH`:
   ```bash
   sudo apt-get install sleuthkit   # Debian/Ubuntu
   sudo dnf install sleuthkit       # Fedora
   ```
-- Check with `command -v fls mmls`. Without `fls`, adding an E01 image shows a warning that no file list was generated, and the **File List** extractor fails with "SleuthKit (fls) is required".
+- Check with `command -v fls icat`. Without `fls`, adding an E01 image shows a warning that no file list was generated, and the **File List** extractor fails with "SleuthKit (fls) is required".
 
 ### Linux distro notes
 - `bulk_extractor` is not available in default Ubuntu 24.04 and Fedora 42 repositories.

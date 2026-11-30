@@ -165,7 +165,7 @@ python -m app.main
 - **Windows Registry** (via regipy: system info, network profiles, startup programs, user activity)
 - **Jump Lists** (AutomaticDestinations, CustomDestinations, Recent Items with browser URL extraction)
 - **Platform fingerprinting** (OS version, computer name, system identifiers)
-- **File list** of every readable partition of an E01 image (generated with SleuthKit `fls`; file name matching against reference lists)
+- **File list** of every partition of an E01 image that `fls` can read (generated with SleuthKit `fls`; file name matching against reference lists)
 
 ### Analysis Tools
 
@@ -206,7 +206,7 @@ wget -qO- https://raw.githubusercontent.com/gaestu/surfsifter/main/scripts/insta
 ```
 The installer handles distro package mapping and tool verification.
 
-**SleuthKit (`fls`, `mmls`) is required for the file list.** Release builds bundle the binaries (`vendor/sleuthkit/`). A source checkout has no bundled binaries and takes them from the system `PATH`:
+**SleuthKit (`fls`) is required for the file list.** Release builds bundle the binaries (`vendor/sleuthkit/`). A source checkout has no bundled binaries and takes them from the system `PATH`:
 ```bash
 sudo apt-get install sleuthkit   # Debian/Ubuntu; Fedora: sudo dnf install sleuthkit
 ```

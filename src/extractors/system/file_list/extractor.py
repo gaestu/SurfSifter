@@ -17,7 +17,9 @@ from ...callbacks import ExtractorCallbacks
 from .sleuthkit_utils import (
     SLEUTHKIT_REQUIRED_DETAILS,
     SLEUTHKIT_REQUIRED_TITLE,
+    first_error_line,
     get_sleuthkit_bin,
+    log_safe,
 )
 from .ui import FileListStatusWidget
 
@@ -40,8 +42,12 @@ class SystemFileListExtractor(BaseExtractor):
 
     - Requires EWF evidence and SleuthKit fls
     - Uses SleuthKitFileListGenerator (writes directly to the database)
-    - Enumerates every readable partition and keeps partition_index/inode
+    - Runs fls on every partition of the image and keeps partition_index/inode
       per row, which the other extractors use to read a file
+    - A partition without entries is named in the run log and in
+      manifest.json, with the reason
+    - The automatic generation when an image is added runs this extractor,
+      so both leave the same records (process_log, run log, manifest.json)
     - Directory evidence has no file list: fls reads a disk image, not a folder
     """
 
@@ -136,8 +142,13 @@ class SystemFileListExtractor(BaseExtractor):
         Generate the file list with SleuthKit fls.
 
         Uses SleuthKitFileListGenerator to enumerate the files of every
-        readable partition and writes them directly to the file_list table.
+        partition and writes them directly to the file_list table.
         Requires PyEwfTskFS evidence and fls (bundled or PATH).
+
+        manifest.json is written for every generation that got as far as
+        the generator: status "ok", "error" or "cancelled". After a
+        cancellation or an error it names every partition, also the ones
+        that were not listed completely.
 
         Args:
             evidence_fs: Evidence filesystem (PyEwfTskFS)
@@ -229,16 +240,29 @@ class SystemFileListExtractor(BaseExtractor):
             callbacks.on_step(f"Partition {part_idx}: {files:,} files")
 
         try:
-            result = generator.generate(progress_callback=progress_cb)
-        except InterruptedError:
+            result = generator.generate(
+                progress_callback=progress_cb,
+                log_callback=callbacks.on_log,
+            )
+        except InterruptedError as exc:
             callbacks.on_log("Generation cancelled by user", "warning")
+            # The rows written so far stay in the file list: record how far
+            # the generation got, so the manifest belongs to this run
+            partial = getattr(exc, "result", None)
+            if partial is not None:
+                self._log_warnings(partial, callbacks)
+                self._write_manifest(output_dir, run_id, partial, "cancelled")
             if collector and evidence_id:
                 collector.complete_run(self.metadata.name, evidence_id, "cancelled")
             if own_conn and evidence_conn:
                 evidence_conn.close()
             return False
 
+        # fls errors and partitions without entries, whatever the outcome
+        self._log_warnings(result, callbacks)
+
         if not result.success:
+            self._write_manifest(output_dir, run_id, result, "error")
             callbacks.on_error("Generation failed", result.error_message or "Unknown error")
             if collector and evidence_id:
                 collector.complete_run(self.metadata.name, evidence_id, "failed")
@@ -246,33 +270,14 @@ class SystemFileListExtractor(BaseExtractor):
                 evidence_conn.close()
             return False
 
-        # Log any fls errors (even on success, there may be warnings)
-        if result.fls_errors:
-            for err in result.fls_errors:
-                callbacks.on_log(
-                    f"fls warning: partition {err['partition']} ({err['pass_type']}) "
-                    f"exit code {err['exit_code']}",
-                    "warning"
-                )
-
+        listed = sum(1 for part in result.partitions if part.get("listed"))
         callbacks.on_log(
-            f"Generated {result.total_files:,} entries from "
-            f"{result.partitions_processed} partition(s) in {result.duration_seconds:.1f}s",
+            f"Added {result.total_files:,} entries in {result.duration_seconds:.1f}s; "
+            f"{listed} of {result.partitions_processed} partition(s) are in the file list",
             "info"
         )
 
-        # Write manifest for status widget
-        output_dir.mkdir(parents=True, exist_ok=True)
-        manifest = {
-            "source": "fls_generation",
-            "run_id": run_id,
-            "total_files": result.total_files,
-            "partitions_processed": result.partitions_processed,
-            "duration_seconds": result.duration_seconds,
-            "partition_stats": result.partition_stats,
-            "fls_errors": result.fls_errors,
-        }
-        (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        self._write_manifest(output_dir, run_id, result, "ok")
 
         # Report completion with file count (fls writes directly to DB, so this is both discovered and ingested)
         if collector and evidence_id:
@@ -287,6 +292,65 @@ class SystemFileListExtractor(BaseExtractor):
             evidence_conn.close()
 
         return True
+
+    def _log_warnings(self, result, callbacks: ExtractorCallbacks) -> None:
+        """
+        Write the fls errors and the partitions without entries to the run log.
+
+        Partition descriptions and fls error text come from the evidence;
+        they are escaped with log_safe() (manifest.json has them unchanged).
+        """
+        for err in result.fls_errors:
+            # First line of the error text of fls, if it wrote one
+            error_line = first_error_line(err.get("stderr"))
+            detail = f": {error_line}" if error_line else ""
+            callbacks.on_log(
+                f"fls warning: partition {err['partition']} ({err['pass_type']}) "
+                f"exit code {err['exit_code']}{detail}",
+                "warning"
+            )
+
+        for part in result.partitions:
+            completed = part.get("completed", True)
+            if part.get("listed") and completed:
+                continue
+            description = log_safe(part.get("description") or "no description", limit=80)
+            if completed:
+                what = "has no entries in the file list"
+            else:
+                what = f"is not listed completely ({part.get('entries', 0):,} entries)"
+            callbacks.on_log(
+                f"Partition {part['index']} ({description}) {what}: "
+                f"{part.get('reason') or 'unknown reason'}",
+                "warning"
+            )
+
+    def _write_manifest(self, output_dir: Path, run_id: str, result, status: str) -> None:
+        """
+        Write manifest.json: what the generation did, per partition.
+
+        Records the fls that ran (path and version), how the partitions were
+        detected, and for every partition its entries, or the reason it has
+        none or was not listed completely. record_count (the rows this run
+        added) is what a batch run puts into the process_log row.
+        """
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "source": "fls_generation",
+            "run_id": run_id,
+            "status": status,
+            "error": result.error_message,
+            "record_count": result.total_files,
+            "total_files": result.total_files,
+            "partitions_processed": result.partitions_processed,
+            "duration_seconds": result.duration_seconds,
+            "partition_stats": result.partition_stats,
+            "fls_errors": result.fls_errors,
+            "tools": result.tools,
+            "partition_detection": result.partition_detection,
+            "partitions": result.partitions,
+        }
+        (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     def run_ingestion(
         self,

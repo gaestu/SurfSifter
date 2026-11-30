@@ -1412,8 +1412,8 @@ class TestNtfsMetadataFilteringDetermination:
         """
         Direct filesystem fallback should enable NTFS filtering.
 
-        This is the key fix: when mmls can't parse partitions (raw NTFS),
-        fls falls back to 'Direct filesystem' which must enable filtering.
+        An image without a partition table (raw NTFS) is detected as
+        'Direct filesystem', which must enable filtering.
         """
         partition = {'index': 0, 'offset': 0, 'description': 'Direct filesystem'}
         description = partition.get('description', '').upper()

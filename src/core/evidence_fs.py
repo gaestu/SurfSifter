@@ -87,6 +87,20 @@ def find_ewf_segments(first_segment: Path) -> List[Path]:
     return segments
 
 
+def pytsk3_sleuthkit_version() -> Optional[str]:
+    """
+    Version of The Sleuth Kit that pytsk3 was built with, or None if unknown.
+
+    list_ewf_partitions() and PyEwfTskFS use this library; an external fls
+    can be another version.
+    """
+    try:
+        import pytsk3  # type: ignore
+        return str(pytsk3.TSK_VERSION_STR)
+    except Exception:
+        return None
+
+
 def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
     """
     List all partitions in an E01 image with metadata.

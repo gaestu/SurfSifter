@@ -13,12 +13,15 @@ Dialogs and workers extracted to separate modules.
 
 from __future__ import annotations
 
+import inspect
 import shutil
-from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal, SIGNAL
 from PySide6.QtWidgets import (
+    QApplication,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -61,6 +64,54 @@ if TYPE_CHECKING:
     from core.audit_logging import AuditLogger, EvidenceLogger
 
 LOGGER = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class UnattendedRunOutcome:
+    """
+    Outcome of ExtractionTab.run_extractor_unattended().
+
+    Attributes:
+        status: "success", "failed" or "cancelled"
+        error: What failed, as plain text for the user (empty unless failed)
+    """
+    status: str
+    error: str = ""
+
+    @property
+    def success(self) -> bool:
+        return self.status == "success"
+
+    @property
+    def cancelled(self) -> bool:
+        return self.status == "cancelled"
+
+
+@dataclass(frozen=True)
+class _PreparedExtraction:
+    """What a run needs before its worker is created (_prepare_extraction)."""
+    evidence_fs: Any
+    output_dir: Path
+    evidence_id: Any
+    evidence_label: Any
+    evidence_source_path: Any
+
+
+class _ExtractionNotPrepared(Exception):
+    """
+    A run cannot start (_prepare_extraction).
+
+    Attributes:
+        kind: "mount" (the evidence could not be opened) or "cannot_run"
+            (the extractor refused)
+        reason: The reason, as plain text
+    """
+
+    def __init__(self, kind: str, reason: str):
+        super().__init__(reason)
+        self.kind = kind
+        self.reason = reason
+
 
 class ExtractionTab(QWidget):
     """
@@ -939,16 +990,186 @@ class ExtractionTab(QWidget):
 
             self.log_message.emit(self.evidence_id, f"Configuration updated for {extractor.metadata.display_name}")
 
+    def _evidence_value(self, key: str):
+        """Value of the current evidence (a dict or an object)."""
+        evidence = self.current_evidence
+        if isinstance(evidence, dict):
+            return evidence.get(key)
+        return getattr(evidence, key, None)
+
+    def _prepare_extraction(self, extractor: BaseExtractor) -> _PreparedExtraction:
+        """
+        Do what every run of one extractor needs before its worker is created:
+        mount the evidence on demand, ask the extractor whether it can run,
+        and create its output folder.
+
+        Shared by a run from this tab and an unattended run. Existing output
+        is left to the caller: one asks the user, the other does not start.
+
+        Raises:
+            _ExtractionNotPrepared: The run cannot start; the caller reports it.
+        """
+        # - evidence_source_path: Path-based extractors (bulk_extractor) - no FS mount needed
+        # - evidence_fs: Filesystem-based extractors (browser_history, cache, etc.) - needs FS
+        run_params = list(inspect.signature(extractor.run_extraction).parameters.keys())
+        needs_filesystem = 'evidence_fs' in run_params
+        LOGGER.info(
+            "Extractor %s run_extraction params: %s, needs_filesystem=%s",
+            extractor.metadata.name, run_params, needs_filesystem,
+        )
+
+        # Mount evidence filesystem on-demand only if extractor needs it
+        evidence_fs = self.evidence_fs
+        if needs_filesystem and evidence_fs is None:
+            LOGGER.info("Evidence filesystem not mounted, mounting on-demand")
+            self.log_message.emit(self.evidence_id, "Mounting evidence filesystem...")
+            evidence_fs, mount_message = self._mount_evidence_filesystem()
+            if mount_message:
+                self.log_message.emit(self.evidence_id, mount_message)
+            if evidence_fs is None:
+                LOGGER.error("Failed to mount evidence filesystem")
+                raise _ExtractionNotPrepared("mount", mount_message)
+            # Store for future use
+            self.evidence_fs = evidence_fs
+            LOGGER.info("Evidence filesystem mounted: %s", type(evidence_fs).__name__)
+            self.log_message.emit(self.evidence_id, f"Evidence filesystem mounted ({type(evidence_fs).__name__})")
+
+        evidence_id = self._evidence_value("id")
+        evidence_label = self._evidence_value("label")
+        evidence_source_path = self._evidence_value("source_path")
+        if evidence_source_path and isinstance(evidence_source_path, str):
+            evidence_source_path = Path(evidence_source_path)
+
+        # Call can_run_extraction with the parameter it expects
+        can_run_params = inspect.signature(extractor.can_run_extraction).parameters
+        if 'evidence_source_path' in can_run_params:
+            LOGGER.info("Checking if %s can run (evidence_source_path=%s)", extractor.metadata.name, evidence_source_path)
+            can_run, reason = extractor.can_run_extraction(evidence_source_path)
+        else:
+            # Default: evidence_fs (for modular extractors)
+            LOGGER.info("Checking if %s can run (evidence_fs=%s)", extractor.metadata.name, evidence_fs)
+            can_run, reason = extractor.can_run_extraction(evidence_fs)
+        if not can_run:
+            LOGGER.warning("Cannot run %s: %s", extractor.metadata.name, reason)
+            raise _ExtractionNotPrepared("cannot_run", reason)
+
+        # Slugify evidence label for filesystem-safe folder name
+        output_dir = extractor.get_output_dir(
+            Path(self.current_case.workspace_dir),
+            slugify_label(evidence_label, evidence_id),
+        )
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        return _PreparedExtraction(
+            evidence_fs=evidence_fs,
+            output_dir=output_dir,
+            evidence_id=evidence_id,
+            evidence_label=evidence_label,
+            evidence_source_path=evidence_source_path,
+        )
+
+    def _create_extraction_worker(
+        self,
+        extractor: BaseExtractor,
+        prepared: _PreparedExtraction,
+        config: Dict[str, Any],
+    ) -> ExtractionWorker:
+        """
+        Create the worker of one extraction, with the evidence logger.
+
+        Shared by a run from this tab and an unattended run, so both write
+        the same process_log row and evidence log.
+        """
+        # Get evidence logger for persistent logging
+        evidence_logger = None
+        if self.audit_logger and self.db_manager:
+            try:
+                # Ensure evidence database exists with migrations (creates process_log table)
+                _ = self.db_manager.get_evidence_conn(prepared.evidence_id, prepared.evidence_label)
+                evidence_db_path = self.db_manager.evidence_db_path(
+                    prepared.evidence_id, prepared.evidence_label
+                )
+                evidence_logger = self.audit_logger.get_evidence_logger(
+                    prepared.evidence_id, evidence_db_path
+                )
+            except Exception as e:
+                LOGGER.warning(f"Could not create evidence logger: {e}")
+
+        return ExtractionWorker(
+            extractor,
+            prepared.evidence_fs,
+            prepared.output_dir,
+            config,
+            db_manager=self.db_manager,
+            evidence_id=prepared.evidence_id,
+            evidence_label=prepared.evidence_label,
+            evidence_source_path=prepared.evidence_source_path,
+            evidence_logger=evidence_logger,
+            parent=self
+        )
+
+    def _start_extraction_worker(
+        self,
+        extractor: BaseExtractor,
+        worker: ExtractionWorker,
+        *,
+        note: str = "",
+    ) -> None:
+        """Register and start the worker of one extraction (signals connected by the caller)."""
+        self._active_workers[extractor.metadata.name] = worker
+
+        self.extraction_started.emit(extractor.metadata.display_name)
+        self.log_message.emit(
+            self.evidence_id, f"Starting extraction: {extractor.metadata.display_name}{note}"
+        )
+
+        # Extractions may write to the evidence DB (process_log, direct
+        # imports); issue #63.
+        self._open_stats_write_scope(worker, close_on_thread_end=True)
+        try:
+            worker.start()
+        except Exception:
+            self._close_stats_write_scopes(worker)
+            if self._active_workers.get(extractor.metadata.name) is worker:
+                self._active_workers.pop(extractor.metadata.name, None)
+            raise
+
+    def _finish_extraction(
+        self,
+        extractor: BaseExtractor,
+        worker: ExtractionWorker,
+        success: bool,
+        message: str,
+    ) -> None:
+        """
+        Clean up after the worker of one extraction and tell the other tabs.
+
+        Shared by a run from this tab and an unattended run.
+        """
+        # Remove worker (a later run of the same extractor may have replaced it)
+        if self._active_workers.get(extractor.metadata.name) is worker:
+            self._active_workers.pop(extractor.metadata.name, None)
+        worker.wait()
+        self._close_stats_write_scopes(worker)
+
+        self.extraction_finished.emit(extractor.metadata.display_name, bool(success), message)
+        self.log_message.emit(self.evidence_id, message)
+
+        # Refresh UI to show updated status
+        self.refresh_status()
+
+        # If this extractor doesn't have a separate ingestion step, it imported data directly
+        # Emit data_changed so other tabs can refresh
+        if success and not extractor.metadata.can_ingest:
+            self.data_changed.emit()
+
     def _run_extraction(self, extractor: BaseExtractor):
         """Run extraction in background worker."""
-        import logging
-        import inspect
-        logger = logging.getLogger(__name__)
-        logger.info(f"_run_extraction called for {extractor.metadata.name}")
+        LOGGER.info(f"_run_extraction called for {extractor.metadata.name}")
 
         # Validation
         if not self.current_case or not self.current_evidence:
-            logger.warning("No case or evidence - showing warning dialog")
+            LOGGER.warning("No case or evidence - showing warning dialog")
             QMessageBox.warning(
                 self,
                 "No Case/Evidence",
@@ -956,82 +1177,27 @@ class ExtractionTab(QWidget):
             )
             return
 
-        # Determine if extractor needs filesystem access by checking run_extraction signature
-        # - evidence_source_path: Path-based extractors (bulk_extractor) - no FS mount needed
-        # - evidence_fs: Filesystem-based extractors (browser_history, cache, etc.) - needs FS
-        run_sig = inspect.signature(extractor.run_extraction)
-        run_params = list(run_sig.parameters.keys())
-        needs_filesystem = 'evidence_fs' in run_params
-
-        logger.info(f"Extractor {extractor.metadata.name} run_extraction params: {run_params}, needs_filesystem={needs_filesystem}")
-
-        # Mount evidence filesystem on-demand only if extractor needs it
-        evidence_fs = self.evidence_fs
-        if needs_filesystem and evidence_fs is None:
-            logger.info("Evidence filesystem not mounted, mounting on-demand")
-            self.log_message.emit(self.evidence_id, "Mounting evidence filesystem...")
-            evidence_fs = self.mount_evidence_filesystem()
-            if evidence_fs is None:
-                logger.error("Failed to mount evidence filesystem")
+        try:
+            prepared = self._prepare_extraction(extractor)
+        except _ExtractionNotPrepared as exc:
+            if exc.kind == "mount":
                 QMessageBox.critical(
                     self,
                     "Mount Failed",
                     "Failed to mount evidence filesystem.\n\nCannot run extraction."
                 )
-                return
-            # Store for future use
-            self.evidence_fs = evidence_fs
-            logger.info(f"Evidence filesystem mounted: {type(evidence_fs).__name__}")
-            self.log_message.emit(self.evidence_id, f"Evidence filesystem mounted ({type(evidence_fs).__name__})")
-
-        # Determine what parameter the extractor's can_run_extraction expects
-        sig = inspect.signature(extractor.can_run_extraction)
-        params = list(sig.parameters.keys())
-
-        # Get evidence source path
-        evidence_source_path = self.current_evidence.get("source_path") if isinstance(self.current_evidence, dict) else getattr(self.current_evidence, "source_path", None)
-        if evidence_source_path and isinstance(evidence_source_path, str):
-            evidence_source_path = Path(evidence_source_path)
-
-        # Call can_run_extraction with appropriate parameter
-        if 'evidence_source_path' in params:
-            logger.info(f"Checking if {extractor.metadata.name} can run (evidence_source_path={evidence_source_path})")
-            can_run, reason = extractor.can_run_extraction(evidence_source_path)
-        else:
-            # Default: evidence_fs (for modular extractors)
-            logger.info(f"Checking if {extractor.metadata.name} can run (evidence_fs={evidence_fs})")
-            can_run, reason = extractor.can_run_extraction(evidence_fs)
-
-        if not can_run:
-            logger.warning(f"Cannot run {extractor.metadata.name}: {reason}")
-            QMessageBox.warning(
-                self,
-                "Cannot Run Extraction",
-                f"{extractor.metadata.display_name} cannot run:\n\n{reason}"
-            )
+            else:
+                QMessageBox.warning(
+                    self,
+                    "Cannot Run Extraction",
+                    f"{extractor.metadata.display_name} cannot run:\n\n{exc.reason}"
+                )
             return
+
+        output_dir = prepared.output_dir
 
         # Get config from extractor instance (saved by Configure dialog)
         config = getattr(extractor, '_config', {})
-
-        # Get output directory
-        # current_evidence is a dict, not an object
-        evidence_id = self.current_evidence.get("id") if isinstance(self.current_evidence, dict) else self.current_evidence.id
-        evidence_label = self.current_evidence.get("label") if isinstance(self.current_evidence, dict) else getattr(self.current_evidence, "label", None)
-        evidence_source_path = self.current_evidence.get("source_path") if isinstance(self.current_evidence, dict) else getattr(self.current_evidence, "source_path", None)
-
-        # Convert source_path to Path if it's a string
-        if evidence_source_path and isinstance(evidence_source_path, str):
-            evidence_source_path = Path(evidence_source_path)
-
-        # Slugify evidence label for filesystem-safe folder name
-        evidence_slug = slugify_label(evidence_label, evidence_id)
-
-        output_dir = extractor.get_output_dir(
-            Path(self.current_case.workspace_dir),
-            evidence_slug
-        )
-        output_dir.mkdir(parents=True, exist_ok=True)
 
         # Check for existing output files
         if output_dir.exists():
@@ -1040,7 +1206,7 @@ class ExtractionTab(QWidget):
             try:
                 has_output = extractor.has_existing_output(output_dir)
             except Exception as e:
-                logger.warning(f"Error checking existing output: {e}")
+                LOGGER.warning(f"Error checking existing output: {e}")
 
             if has_output:
                 # Ask user what to do
@@ -1057,24 +1223,23 @@ class ExtractionTab(QWidget):
                 )
 
                 if reply == QMessageBox.No:
-                    logger.info(f"User cancelled extraction (existing output)")
+                    LOGGER.info("User cancelled extraction (existing output)")
                     return
 
                 # User chose Yes - delete existing output
                 try:
-                    import shutil
-                    logger.info(f"Deleting existing output directory: {output_dir}")
+                    LOGGER.info(f"Deleting existing output directory: {output_dir}")
                     self.log_message.emit(self.evidence_id, f"Deleting existing output: {output_dir.name}")
                     shutil.rmtree(output_dir)
                     output_dir.mkdir(parents=True, exist_ok=True)
-                    self.log_message.emit(self.evidence_id, f"Existing output deleted, starting fresh extraction")
+                    self.log_message.emit(self.evidence_id, "Existing output deleted, starting fresh extraction")
 
                     # Force overwrite mode in config (in case deletion didn't fully work)
                     config = dict(config)  # Make a copy
                     config['output_reuse_policy'] = 'overwrite'
 
                 except Exception as e:
-                    logger.error(f"Failed to delete existing output: {e}")
+                    LOGGER.error(f"Failed to delete existing output: {e}")
                     QMessageBox.critical(
                         self,
                         "Error",
@@ -1093,30 +1258,8 @@ class ExtractionTab(QWidget):
         progress.setMinimumDuration(0)
         progress.show()
 
-        # Get evidence logger for persistent logging
-        evidence_logger = None
-        if self.audit_logger and self.db_manager:
-            try:
-                # Ensure evidence database exists with migrations (creates process_log table)
-                _ = self.db_manager.get_evidence_conn(evidence_id, evidence_label)
-                evidence_db_path = self.db_manager.evidence_db_path(evidence_id, evidence_label)
-                evidence_logger = self.audit_logger.get_evidence_logger(evidence_id, evidence_db_path)
-            except Exception as e:
-                LOGGER.warning(f"Could not create evidence logger: {e}")
-
         # Create worker
-        worker = ExtractionWorker(
-            extractor,
-            evidence_fs,
-            output_dir,
-            config,
-            db_manager=self.db_manager,
-            evidence_id=evidence_id,
-            evidence_label=evidence_label,
-            evidence_source_path=evidence_source_path,
-            evidence_logger=evidence_logger,
-            parent=self
-        )
+        worker = self._create_extraction_worker(extractor, prepared, config)
 
         # Connect signals
         worker.callbacks.progress.connect(
@@ -1139,19 +1282,196 @@ class ExtractionTab(QWidget):
         progress.canceled.connect(worker.cancel)
 
         # Store and start
-        self._active_workers[extractor.metadata.name] = worker
+        self._start_extraction_worker(extractor, worker)
 
-        self.extraction_started.emit(extractor.metadata.display_name)
-        self.log_message.emit(self.evidence_id, f"Starting extraction: {extractor.metadata.display_name}")
+    # ─── Unattended run (issue #104) ──────────────────────────────────
 
-        # Extractions may write to the evidence DB (process_log, direct
-        # imports); issue #63.
-        self._open_stats_write_scope(worker, close_on_thread_end=True)
+    def run_extractor_unattended(
+        self,
+        extractor_name: str,
+        *,
+        progress_title: str,
+        progress_text: str,
+    ) -> UnattendedRunOutcome:
+        """
+        Run the extraction of one extractor without the dialogs of a manual
+        run, and wait for it (GUI thread).
+
+        Used for the automatic file list generation when an image is added.
+        The run is prepared, started and finished by the same methods as a
+        run from this tab (_prepare_extraction, _create_extraction_worker,
+        _start_extraction_worker, _finish_extraction), so it leaves the same
+        records: process_log row, evidence log, statistics run and the
+        extractor's manifest. Nothing is asked or reported in a message box;
+        the caller gets the outcome and decides what to show. Existing output
+        is never deleted: an extractor that reports existing output is not
+        started.
+
+        A progress dialog with Cancel is shown and the UI stays responsive.
+        After Cancel the method returns at once; the worker stops at its next
+        cancellation check and is cleaned up when it ends.
+
+        Args:
+            extractor_name: Registry name of the extractor (metadata.name)
+            progress_title: Window title of the progress dialog
+            progress_text: First line of the progress dialog
+
+        Returns:
+            UnattendedRunOutcome ("success", "failed" with the error, "cancelled")
+        """
+        def failed(error: str) -> UnattendedRunOutcome:
+            LOGGER.warning("Unattended run of %s did not succeed: %s", extractor_name, error)
+            return UnattendedRunOutcome("failed", error)
+
+        def not_started(error: str) -> UnattendedRunOutcome:
+            # No worker ran, so nothing else records this in the case
+            self.log_unattended_run(
+                extractor_name, f"Automatic run not started: {error}", "warning"
+            )
+            return failed(error)
+
+        extractor = self.registry.get(extractor_name)
+        if extractor is None:
+            return not_started(f"The extractor '{extractor_name}' is not available.")
+        if not self.current_case or not self.current_evidence:
+            return not_started("No case or evidence is loaded.")
+        if extractor.metadata.name in self._active_workers:
+            return not_started(f"{extractor.metadata.display_name} is already running.")
+
+        display_name = extractor.metadata.display_name
+
+        progress = QProgressDialog(progress_text, "Cancel", 0, 0, self.window())
+        progress.setWindowTitle(progress_title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+
+        # Shared with the slots below; "waiting" is False once this method
+        # has returned, so a worker that ends later leaves the dialog alone.
+        state: Dict[str, Any] = {
+            "done": False, "success": False, "waiting": True, "cancelled": False,
+            "errors": [], "exception": "",
+        }
+
         try:
-            worker.start()
-        except Exception:
-            self._close_stats_write_scopes(worker)
-            raise
+            try:
+                prepared = self._prepare_extraction(extractor)
+            except _ExtractionNotPrepared as exc:
+                if exc.kind == "mount":
+                    return not_started(
+                        "The evidence could not be opened."
+                        + (f"\n{exc.reason}" if exc.reason else "")
+                    )
+                return not_started(f"{display_name} cannot run: {exc.reason}")
+
+            if extractor.has_existing_output(prepared.output_dir):
+                return not_started(
+                    f"{display_name} has output from an earlier run. "
+                    "Run it from the Extraction tab to replace the output."
+                )
+
+            worker = self._create_extraction_worker(
+                extractor, prepared, getattr(extractor, "_config", {})
+            )
+
+            def on_step(step: str) -> None:
+                if state["waiting"]:
+                    progress.setLabelText(f"{progress_text}\n\n{step}")
+
+            worker.callbacks.step.connect(on_step)
+            worker.callbacks.log_message.connect(
+                lambda msg, level: self.log_message.emit(
+                    self.evidence_id, f"[{extractor.metadata.name}] {msg}"
+                )
+            )
+            worker.callbacks.error.connect(
+                lambda error, details: state["errors"].append((error, details))
+            )
+            worker.error.connect(lambda err: state.__setitem__("exception", err))
+            worker.finished.connect(
+                lambda success: self._on_unattended_run_finished(extractor, worker, success, state)
+            )
+
+            self.log_unattended_run(
+                extractor.metadata.name, "Automatic run started (not started by the user)"
+            )
+            self._start_extraction_worker(extractor, worker, note=" (automatic)")
+
+            # Wait while keeping the UI responsive
+            while not state["done"]:
+                QApplication.processEvents()
+                if state["done"]:
+                    break
+                if progress.wasCanceled():
+                    state["cancelled"] = True
+                    worker.cancel()
+                    self.log_unattended_run(
+                        extractor.metadata.name, "Automatic run cancelled by the user", "warning"
+                    )
+                    return UnattendedRunOutcome("cancelled")
+                if worker.wait(50):
+                    # The thread has ended: deliver its queued signals. If
+                    # it ended without reporting a result, count it as failed.
+                    QApplication.processEvents()
+                    if not state["done"]:
+                        self._on_unattended_run_finished(extractor, worker, False, state)
+
+            if state["success"]:
+                return UnattendedRunOutcome("success")
+
+            error = "\n\n".join(
+                f"{title}\n{details}" if details else title
+                for title, details in state["errors"]
+            )
+            if not error and state["exception"]:
+                error = state["exception"].splitlines()[0]
+            return failed(error or f"{display_name} failed. The log of the evidence has the details.")
+        finally:
+            state["waiting"] = False
+            progress.close()
+
+    def log_unattended_run(self, extractor_name: str, message: str, level: str = "info") -> None:
+        """
+        Write a line about an unattended run to the evidence log and the log panel.
+
+        For what the worker does not record itself: that the run was started
+        automatically, that it was not started (and why), that it was
+        cancelled. Without it, the case would not say why an evidence has no
+        file list.
+        """
+        # One line per note: a reason can have several lines
+        message = " ".join(part.strip() for part in str(message).splitlines() if part.strip())
+        if self.evidence_logger is not None:
+            try:
+                self.evidence_logger.log_message(message, level, extractor_name)
+            except Exception as exc:
+                LOGGER.warning("Could not write to the evidence log: %s", exc)
+        self.log_message.emit(self.evidence_id, f"[{extractor_name}] {message}")
+
+    def _on_unattended_run_finished(
+        self,
+        extractor: BaseExtractor,
+        worker: ExtractionWorker,
+        success: bool,
+        state: Dict[str, Any],
+    ) -> None:
+        """Finish an unattended run once (also one that ends after Cancel)."""
+        if state["done"]:
+            return
+        state["done"] = True
+        state["success"] = bool(success)
+
+        display_name = extractor.metadata.display_name
+        if success:
+            message = f"{display_name} extraction completed successfully."
+        elif state["cancelled"] and not state["errors"] and not state["exception"]:
+            message = f"{display_name} extraction stopped after Cancel."
+        else:
+            # Also a run that failed for another reason before it reached a
+            # cancellation check: the caller has returned "cancelled" by then
+            message = f"{display_name} extraction failed."
+        self._finish_extraction(extractor, worker, bool(success), message)
 
     def _run_ingestion(self, extractor: BaseExtractor):
         """Run ingestion in background worker."""
@@ -1398,16 +1718,13 @@ class ExtractionTab(QWidget):
         """Handle extraction completion."""
         progress.close()
 
-        # Remove worker
-        self._active_workers.pop(extractor.metadata.name, None)
-        worker.wait()
-        self._close_stats_write_scopes(worker)
-
         if success:
             message = f"{extractor.metadata.display_name} extraction completed successfully."
-            self.extraction_finished.emit(extractor.metadata.display_name, True, message)
-            self.log_message.emit(self.evidence_id, message)
+        else:
+            message = f"{extractor.metadata.display_name} extraction failed."
+        self._finish_extraction(extractor, worker, success, message)
 
+        if success:
             QMessageBox.information(
                 self,
                 "Extraction Complete",
@@ -1415,18 +1732,6 @@ class ExtractionTab(QWidget):
                 "Output files have been written. "
                 "Click 'Ingest Results' to load data into the database."
             )
-
-            # Refresh UI to show updated status
-            self.refresh_status()
-
-            # If this extractor doesn't have a separate ingestion step, it imported data directly
-            # Emit data_changed so other tabs can refresh
-            if not extractor.metadata.can_ingest:
-                self.data_changed.emit()
-        else:
-            message = f"{extractor.metadata.display_name} extraction failed."
-            self.extraction_finished.emit(extractor.metadata.display_name, False, message)
-            self.log_message.emit(self.evidence_id, message)
 
     def _on_extraction_error(
         self,
@@ -1812,24 +2117,28 @@ class ExtractionTab(QWidget):
 
         Called by extractors that need filesystem access.
         Uses self.current_evidence to get source_path and partition_index.
+        The outcome is written to the log panel.
 
         Returns:
             EvidenceFS instance (PyEwfTskFS or MountedFS) or None on failure
+        """
+        fs, message = self._mount_evidence_filesystem()
+        if message:
+            self.log_message.emit(self.evidence_id, message)
+        return fs
 
-        Example:
-            # In extractor's extract() method:
-            fs = self.parent_tab.mount_evidence_filesystem()
-            if fs:
-                # Now can scan filesystem
-                for path in fs.iter_paths("Users/*/AppData/Local/Chrome/*/History"):
-                    ...
+    def _mount_evidence_filesystem(self):
+        """
+        Mount the evidence filesystem and say what happened.
+
+        Returns:
+            (EvidenceFS instance or None on failure, message for the log:
+            what was mounted, or why it could not be)
         """
         if self.current_evidence is None:
-            self.log_message.emit(
-                self.evidence_id,
+            return None, (
                 "⚠️ Cannot mount evidence: no evidence context set"
             )
-            return None
 
         from pathlib import Path
         from core.evidence_fs import PyEwfTskFS, MountedFS, find_ewf_segments
@@ -1842,11 +2151,9 @@ class ExtractionTab(QWidget):
 
         source_path_str = get_attr(self.current_evidence, 'source_path', '')
         if not source_path_str:
-            self.log_message.emit(
-                self.evidence_id,
+            return None, (
                 "⚠️ Evidence has no source_path - cannot mount"
             )
-            return None
 
         source_path = Path(source_path_str)
 
@@ -1856,45 +2163,29 @@ class ExtractionTab(QWidget):
         except OSError as e:
             # errno 126 = "Required key not available" (encrypted filesystem)
             if e.errno == 126:
-                self.log_message.emit(
-                    self.evidence_id,
-                    f"❌ Cannot access evidence - file is on encrypted filesystem and key not loaded: {source_path}"
-                )
                 LOGGER.error(
                     "Encrypted filesystem access denied (errno 126): %s. "
                     "Unlock the encrypted directory or mount it with proper credentials.",
                     source_path
                 )
-            else:
-                self.log_message.emit(
-                    self.evidence_id,
-                    f"❌ Cannot access evidence file: {e}"
+                return None, (
+                    f"❌ Cannot access evidence - file is on encrypted filesystem and key not loaded: {source_path}"
                 )
-                LOGGER.error("OSError accessing evidence path %s: %s", source_path, e)
-            return None
+            LOGGER.error("OSError accessing evidence path %s: %s", source_path, e)
+            return None, f"❌ Cannot access evidence file: {e}"
 
         if not exists:
-            self.log_message.emit(
-                self.evidence_id,
-                f"⚠️ Evidence source not found: {source_path}"
-            )
-            return None
+            return None, f"⚠️ Evidence source not found: {source_path}"
 
         # Case 1: Directory - use MountedFS
         if source_path.is_dir():
             try:
                 fs = MountedFS(source_path)
-                self.log_message.emit(
-                    self.evidence_id,
-                    f"✅ Mounted directory: {source_path}"
-                )
-                return fs
+                return fs, f"✅ Mounted directory: {source_path}"
             except Exception as e:
-                self.log_message.emit(
-                    self.evidence_id,
+                return None, (
                     f"❌ Failed to mount directory {source_path}: {e}"
                 )
-                return None
 
         # Case 2: E01 image - use PyEwfTskFS
         if source_path.suffix.lower() in ['.e01', '.e02', '.e03']:
@@ -1902,11 +2193,9 @@ class ExtractionTab(QWidget):
                 # Discover all segments (.E01, .E02, .E03, ...)
                 segments = find_ewf_segments(source_path)
                 if not segments:
-                    self.log_message.emit(
-                        self.evidence_id,
+                    return None, (
                         f"❌ No E01 segments found for {source_path}"
                     )
-                    return None
 
                 # Get partition index if specified (None = auto-detect)
                 partition_index = get_attr(self.current_evidence, 'partition_index')
@@ -1918,28 +2207,22 @@ class ExtractionTab(QWidget):
 
                 # Log success with partition info
                 partition_msg = f" (partition {partition_index})" if partition_index != -1 else " (auto-detected)"
-                self.log_message.emit(
-                    self.evidence_id,
+                return fs, (
                     f"✅ Mounted E01: {source_path.name}{partition_msg} - {fs.fs_type}"
                 )
-                return fs
 
             except Exception as e:
                 import traceback
-                self.log_message.emit(
-                    self.evidence_id,
-                    f"❌ Failed to mount E01 {source_path.name}: {e}"
-                )
                 # Log full traceback for debugging
                 LOGGER.error("E01 mount error details:\n%s", traceback.format_exc())
-                return None
+                return None, (
+                    f"❌ Failed to mount E01 {source_path.name}: {e}"
+                )
 
         # Unknown format
-        self.log_message.emit(
-            self.evidence_id,
+        return None, (
             f"⚠️ Unsupported evidence format: {source_path.suffix}"
         )
-        return None
 
     def _load_evidence_data(self):
         """Load evidence data (kept for compatibility)."""

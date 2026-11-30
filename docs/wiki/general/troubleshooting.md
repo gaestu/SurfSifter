@@ -28,8 +28,12 @@
 - Use the **Tools** tab to verify detection status.
 
 **Symptom:** "SleuthKit (fls) is required" when adding an E01 image or running **File List**.
-- The file list is generated with SleuthKit `fls`. Install SleuthKit (`sudo apt-get install sleuthkit`, Fedora: `sudo dnf install sleuthkit`) and check with `command -v fls mmls`.
+- The file list is generated with SleuthKit `fls`. Install SleuthKit (`sudo apt-get install sleuthkit`, Fedora: `sudo dnf install sleuthkit`) and check with `command -v fls`.
 - Then run **File List** in the Extraction tab. Extractors that ran without a file list must be run again.
+
+**Symptom:** "File list generation failed" after adding an E01 image.
+- The dialog gives the error. "No partition of the image could be listed" means that the file list has no entries and `fls` ended with an error; the text names the partitions and the reason for each. "The evidence could not be opened" means that SurfSifter could not open a file system in the image.
+- The run log of the evidence and `manifest.json` in the File List output folder have the details. Run **File List** in the Extraction tab to try again.
 
 **Symptom:** **File List** cannot run: "No file list is available for directory evidence".
 - `fls` reads a disk image, not a folder, so directory evidence has no file list. Extractors that need the file list find nothing there; the others search the folder. See Workflow and Behavior → Partitions.

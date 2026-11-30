@@ -76,6 +76,21 @@ LOGGER = get_logger("app.main")
 
 _MAX_COORDINATE = 2**20  # far larger than any desktop
 
+FILE_LIST_GENERATION_FAILED_TITLE = "File list generation failed"
+
+
+def _show_plain_warning(parent, title: str, text: str) -> None:
+    """
+    Show a warning whose text is plain text.
+
+    For texts that hold tool output or other data from an evidence: a
+    message box renders text that looks like HTML as rich text otherwise.
+    """
+    box = QMessageBox(QMessageBox.Warning, title, text, QMessageBox.Ok, parent)
+    box.setTextFormat(Qt.PlainText)
+    box.exec()
+
+
 
 class MainWindow(QMainWindow):
     def __init__(self, base_dir: Path) -> None:
@@ -1241,33 +1256,27 @@ class MainWindow(QMainWindow):
 
         return evidence_id
 
-    def _auto_generate_file_list(
-        self,
-        evidence_id: int,
-        evidence_label: str,
-        ewf_segments: List[Path],
-        partition_info: Optional[list] = None,
-    ) -> bool:
+    def _auto_generate_file_list(self, extraction_tab) -> bool:
         """
-        Auto-generate file list from E01 using SleuthKit fls.
+        Generate the file list of an E01 image that was just added.
 
-        This is called after evidence addition if the auto_generate_file_list
-        config is enabled. SleuthKit (fls) is required: when it is missing,
-        the user is told and no file list is generated.
+        Called after evidence addition if the auto_generate_file_list config
+        is enabled. Runs the File List extractor through the evidence's
+        Extraction tab, so the generation leaves the same records as a run
+        from that tab: process_log row, evidence log, statistics run and
+        manifest.json (issue #104).
+
+        SleuthKit (fls) is required: when it is missing, the user is told and
+        no file list is generated. A failed generation is reported in a
+        dialog; a cancelled one is not.
 
         Args:
-            evidence_id: Database ID of the evidence
-            evidence_label: Evidence label for database connection
-            ewf_segments: List of EWF segment paths
-            partition_info: Optional pre-detected partition info from
-                list_ewf_partitions(). Passed to the generator to avoid
-                re-detecting partitions via mmls (which can fail in some
-                threading contexts).
+            extraction_tab: Extraction tab of the evidence (context already
+                set with set_current_case)
 
         Returns:
             True if generation succeeded, False otherwise
         """
-        from PySide6.QtCore import QThread
         from extractors.system.file_list.sleuthkit_utils import (
             SLEUTHKIT_REQUIRED_DETAILS,
             SLEUTHKIT_REQUIRED_TITLE,
@@ -1279,9 +1288,15 @@ class MainWindow(QMainWindow):
         if not fls_path:
             self.logger.warning(
                 "SleuthKit (fls) not found (bundled or PATH) - no file list generated "
-                "for evidence %s. SleuthKit is required for the file list.",
-                evidence_label,
+                "for the evidence that was just added. SleuthKit is required for the file list."
             )
+            # Keep it in the case: the evidence log says why there is no file list
+            if hasattr(extraction_tab, "log_unattended_run"):
+                extraction_tab.log_unattended_run(
+                    "file_list",
+                    "Automatic file list generation not started: SleuthKit (fls) was not found",
+                    "warning",
+                )
             QMessageBox.warning(
                 self,
                 SLEUTHKIT_REQUIRED_TITLE,
@@ -1293,124 +1308,52 @@ class MainWindow(QMainWindow):
             )
             return False
 
-        # Validate database manager is available
-        if not self.db_manager:
-            self.logger.warning("No database manager - skipping auto file list generation")
+        if extraction_tab is None or not hasattr(extraction_tab, "run_extractor_unattended"):
+            self.logger.warning("No Extraction tab - skipping auto file list generation")
             return False
 
-        # Import generator
-        from extractors.system.file_list.sleuthkit_generator import SleuthKitFileListGenerator
+        try:
+            outcome = extraction_tab.run_extractor_unattended(
+                "file_list",
+                progress_title="Auto File List Generation",
+                progress_text=(
+                    "Generating file list from E01...\n"
+                    "This enables fast file discovery for all extractors."
+                ),
+            )
+            success, cancelled, error = outcome.success, outcome.cancelled, outcome.error
+        except Exception as exc:
+            # Report it like a failed generation instead of leaving the
+            # evidence without a file list and without a message.
+            self.logger.exception("File list generation could not be started")
+            success, cancelled, error = False, False, f"{type(exc).__name__}: {exc}"
+            try:
+                extraction_tab.log_unattended_run(
+                    "file_list", f"Automatic run not started: {error}", "warning"
+                )
+            except Exception:
+                self.logger.exception("Could not write to the evidence log")
 
-        # Show progress dialog
-        progress = QProgressDialog(
-            "Generating file list from E01...\nThis enables fast file discovery for all extractors.",
-            "Cancel",
-            0, 0,
-            self
-        )
-        progress.setWindowTitle("Auto File List Generation")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)  # Show immediately
-        progress.show()
-        QApplication.processEvents()
+        if success:
+            self.logger.info("Auto-generated the file list of the added evidence")
+            return True
 
-        # Run generation in thread
-        # IMPORTANT: The DB connection MUST be created inside the worker thread
-        # to avoid cross-thread SQLite access. DatabaseManager caches connections
-        # per (thread_id, db_path), so creating in the main thread and using in
-        # the worker thread causes the same connection to be shared — which leads
-        # to intermittent "database is locked" or corruption errors when
-        # QApplication.processEvents() triggers other DB access on the main thread.
-        class FileListGenerationThread(QThread):
-            def __init__(self, db_manager, evidence_id, evidence_label, ewf_segments, partition_info=None, parent=None):
-                super().__init__(parent)
-                self.db_manager = db_manager
-                self.evidence_id = evidence_id
-                self.evidence_label = evidence_label
-                self.ewf_segments = ewf_segments
-                self.partition_info = partition_info
-                self.result = None
-                self.error = None
-                self._cancelled = False
-
-            def request_cancel(self):
-                self._cancelled = True
-
-            def run(self):
-                evidence_conn = None
-                try:
-                    # Create thread-local DB connection inside the worker thread
-                    evidence_conn = self.db_manager.get_evidence_conn(
-                        self.evidence_id, self.evidence_label
-                    )
-
-                    generator = SleuthKitFileListGenerator(
-                        evidence_conn=evidence_conn,
-                        evidence_id=self.evidence_id,
-                        ewf_paths=self.ewf_segments,
-                        partition_info=self.partition_info,
-                    )
-
-                    if not generator.fls_available:
-                        self.error = RuntimeError("fls not available")
-                        return
-
-                    def progress_cb(files: int, part_idx: int, msg: str):
-                        if self._cancelled:
-                            raise InterruptedError("Cancelled by user")
-
-                    self.result = generator.generate(progress_callback=progress_cb)
-                except InterruptedError:
-                    self.result = None  # Cancelled
-                except Exception as e:
-                    self.error = e
-                finally:
-                    # Close thread-local connection in the same thread that created it
-                    if evidence_conn is not None:
-                        try:
-                            evidence_conn.close()
-                        except Exception:
-                            pass
-
-        gen_thread = FileListGenerationThread(
-            self.db_manager, evidence_id, evidence_label, ewf_segments,
-            partition_info=partition_info, parent=self
-        )
-        gen_thread.start()
-
-        # Wait for thread while keeping UI responsive
-        while gen_thread.isRunning():
-            QApplication.processEvents()
-            if progress.wasCanceled():
-                gen_thread.request_cancel()
-                # Give it a moment to finish cleanly
-                gen_thread.wait(500)
-                break
-            gen_thread.wait(100)
-
-        progress.close()
-
-        # Check results
-        if gen_thread.error:
-            self.logger.warning(f"File list generation failed: {gen_thread.error}")
-            return False
-
-        if gen_thread.result is None:
+        if cancelled:
             self.logger.info("File list generation cancelled by user")
             return False
 
-        result = gen_thread.result
-        if result.success:
-            self.logger.info(
-                "Auto-generated file list: %d entries from %d partition(s) in %.1fs",
-                result.total_files,
-                result.partitions_processed,
-                result.duration_seconds
-            )
-            return True
-        else:
-            self.logger.warning(f"File list generation failed: {result.error_message}")
-            return False
+        self.logger.warning("File list generation failed: %s", error)
+        _show_plain_warning(
+            self,
+            FILE_LIST_GENERATION_FAILED_TITLE,
+            "The file list of the evidence that was just added is missing or incomplete.\n\n"
+            f"{error}\n\n"
+            "Without a file list, extractors do not find files on other "
+            "partitions, and some find nothing or stop with an error. "
+            "Run File List in the Extraction tab to generate it again; "
+            "the log of the evidence has the details of this run.",
+        )
+        return False
 
     def _open_preferences_dialog(self, initial_tab: Optional[str] = None) -> None:
         dialog = PreferencesDialog(
@@ -1600,15 +1543,6 @@ class MainWindow(QMainWindow):
                     if evidence_data and evidence_data.get('partition_info'):
                         self._load_partition_data_into_tab(evidence_tab_widget, evidence_data)
 
-                    # Auto-generate file list if enabled
-                    if self.app_config.extraction.auto_generate_file_list:
-                        self._auto_generate_file_list(
-                            evidence_id=evidence_id,
-                            evidence_label=evidence_label,
-                            ewf_segments=ewf_segments,
-                            partition_info=partitions,
-                        )
-
                     self.logger.info(
                         "Added E01 evidence with %d partition(s). Use Disk tab to select which to scan.",
                         len(partitions) if partitions else 0
@@ -1646,14 +1580,12 @@ class MainWindow(QMainWindow):
                             audit_logger=self.audit_logger
                         )
 
-                    # Auto-generate file list even on partition detection failure
-                    # No partition_info available since detection failed
-                    if self.app_config.extraction.auto_generate_file_list:
-                        self._auto_generate_file_list(
-                            evidence_id=evidence_id,
-                            evidence_label=evidence_label,
-                            ewf_segments=ewf_segments,
-                        )
+                # Auto-generate the file list if enabled, also when the
+                # partition detection above failed (the File List extractor
+                # detects the partitions itself). Outside the try: its
+                # except branch adds the evidence, and must not run twice.
+                if self.app_config.extraction.auto_generate_file_list:
+                    self._auto_generate_file_list(extraction_tab)
             else:
                 # Non-E01 file - add directly
                 evidence_id = self._record_evidence(path)

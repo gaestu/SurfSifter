@@ -11,6 +11,16 @@ else: there is no CSV import, no configuration and no ingestion phase.
 - with ``fls``: the generator runs for the EWF paths and its result reaches
   the manifest and the run log.
 
+Records of a generation (issue #104), the same for a run from the Extraction
+tab and for the automatic generation, which runs this extractor:
+
+- ``manifest.json`` has the status, the ``fls`` that ran, the partition
+  detection and one record per partition;
+- the run log has a warning for every partition without entries, with the
+  reason, and the generator writes to the run log through ``callbacks.on_log``;
+- a failed generation writes ``manifest.json`` with status ``error``; a
+  cancelled one writes none.
+
 No test opens an image or calls ``fls``: the EWF evidence is a ``PyEwfTskFS``
 created without ``__init__``, and the generator is replaced by a stub.
 """
@@ -131,17 +141,20 @@ def generator_stub(monkeypatch):
             duration_seconds=0.0,
         )
 
-        def __init__(self, evidence_conn, evidence_id, ewf_paths, partition_info=None):
+        def __init__(self, evidence_conn, evidence_id, ewf_paths):
             self.evidence_conn = evidence_conn
             self.evidence_id = evidence_id
             self.ewf_paths = ewf_paths
-            self.partition_info = partition_info
             self.fls_available = True
             self.generate_calls = 0
+            self.log_callbacks = []
             type(self).instances.append(self)
 
-        def generate(self, progress_callback=None):
+        def generate(self, progress_callback=None, log_callback=None):
             self.generate_calls += 1
+            self.log_callbacks.append(log_callback)
+            if log_callback is not None:
+                log_callback("Using fls: stub", "info")
             if progress_callback is not None:
                 progress_callback(1, 1, "listing")
             return type(self).result
@@ -462,3 +475,375 @@ def test_generation_without_fls_errors_logs_no_warning(
 
     assert returned is True
     assert callbacks.warnings() == []
+
+
+# ---------------------------------------------------------------------------
+# Records of a generation (issue #104)
+# ---------------------------------------------------------------------------
+
+TOOLS = {"fls": {"path": FLS_PATH, "version": "The Sleuth Kit ver 4.12.1"}}
+DETECTION = {"method": "pytsk3", "sleuthkit_version": "4.14.0"}
+
+
+def partition_record(
+    index, description, entries, reason=None, readable=True, fls_failed=False, completed=True
+):
+    """One record as the generator returns it in ``GenerationResult.partitions``."""
+    return {
+        "index": index,
+        "description": description,
+        "offset": 1048576 * index,
+        "length": 1048576,
+        "block_size": 512,
+        "filesystem_readable": readable,
+        "entries_added": entries,
+        "entries": entries,
+        "listed": entries > 0,
+        "completed": completed,
+        "fls_failed": fls_failed,
+        "reason": reason,
+    }
+
+
+RESERVED_REASON = (
+    "pytsk3 could not open a file system on the partition; "
+    "fls failed (allocated pass: exit code 1: Possible encryption detected)"
+)
+EMPTY_REASON = "fls ran without error and reported no entries"
+
+
+def test_manifest_records_status_tool_detection_and_partitions(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    partitions = [
+        partition_record(1, "EFI system partition", 10),
+        partition_record(2, "Microsoft reserved partition", 0, RESERVED_REASON, readable=False, fls_failed=True),
+        partition_record(3, "Basic data partition", 20),
+    ]
+    fls_errors = [
+        {"partition": 2, "pass_type": "allocated", "exit_code": 1, "stderr": "Possible encryption detected"},
+    ]
+    generator_stub.result = GenerationResult(
+        success=True,
+        total_files=30,
+        partitions_processed=3,
+        duration_seconds=1.5,
+        partition_stats={1: 10, 2: 0, 3: 20},
+        fls_errors=fls_errors,
+        partitions=partitions,
+        tools=TOOLS,
+        partition_detection=DETECTION,
+    )
+    callbacks = RecordingCallbacks()
+    output_dir = tmp_path / "file_list"
+
+    returned = extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, callbacks)
+
+    assert returned is True
+    assert folder_content(output_dir) == ["manifest.json"]
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["source"] == "fls_generation"
+    assert manifest["status"] == "ok"
+    assert manifest["error"] is None
+    assert manifest["run_id"]
+    assert manifest["tools"] == TOOLS
+    assert manifest["partition_detection"] == DETECTION
+    assert manifest["partitions"] == partitions
+    # Kept from before
+    assert manifest["total_files"] == 30
+    assert manifest["partitions_processed"] == 3
+    assert manifest["partition_stats"] == {"1": 10, "2": 0, "3": 20}
+    assert manifest["fls_errors"] == fls_errors
+
+    assert ("info", "Added 30 entries in 1.5s; 2 of 3 partition(s) are in the file list") in callbacks.logs
+
+
+def test_partition_without_entries_is_named_in_the_run_log_with_the_reason(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    generator_stub.result = GenerationResult(
+        success=True,
+        total_files=10,
+        partitions_processed=4,
+        duration_seconds=0.5,
+        partition_stats={1: 10, 2: 0, 3: 0, 4: 0},
+        fls_errors=[
+            {"partition": 2, "pass_type": "allocated", "exit_code": 1, "stderr": "Possible encryption detected"},
+        ],
+        partitions=[
+            partition_record(1, "EFI system partition", 10),
+            partition_record(2, "Microsoft reserved partition", 0, RESERVED_REASON, readable=False, fls_failed=True),
+            partition_record(3, "", 0, EMPTY_REASON),
+            partition_record(4, "Basic data partition", 0, None),
+        ],
+        tools=TOOLS,
+        partition_detection=DETECTION,
+    )
+    callbacks = RecordingCallbacks()
+
+    returned = extractor.run_extraction(
+        fake_ewf_fs(), tmp_path / "file_list", context_config, callbacks
+    )
+
+    assert returned is True
+    assert callbacks.errors == []
+    assert callbacks.warnings() == [
+        "fls warning: partition 2 (allocated) exit code 1: Possible encryption detected",
+        f"Partition 2 (Microsoft reserved partition) has no entries in the file list: {RESERVED_REASON}",
+        f"Partition 3 (no description) has no entries in the file list: {EMPTY_REASON}",
+        "Partition 4 (Basic data partition) has no entries in the file list: unknown reason",
+    ]
+    # The partition with entries is not named
+    assert not [message for message in callbacks.warnings() if message.startswith("Partition 1")]
+
+
+def test_text_from_the_evidence_is_escaped_in_the_run_log_and_kept_in_the_manifest(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    """A partition name is written on the disk: it must not format or forge a log line."""
+    description = "<b>EFI</b>\n[file_list] Partition 9 is fine"
+    stderr = "<i>cannot</i> read\nsecond line"
+    generator_stub.result = GenerationResult(
+        success=True,
+        total_files=10,
+        partitions_processed=2,
+        duration_seconds=0.5,
+        partition_stats={1: 10, 2: 0},
+        fls_errors=[{"partition": 2, "pass_type": "allocated", "exit_code": 1, "stderr": stderr}],
+        partitions=[
+            partition_record(1, "EFI system partition", 10),
+            partition_record(2, description, 0, EMPTY_REASON),
+        ],
+        tools=TOOLS,
+        partition_detection=DETECTION,
+    )
+    callbacks = RecordingCallbacks()
+    output_dir = tmp_path / "file_list"
+
+    returned = extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, callbacks)
+
+    assert returned is True
+    assert callbacks.warnings() == [
+        "fls warning: partition 2 (allocated) exit code 1: \\x3ci\\x3ecannot\\x3c/i\\x3e read",
+        "Partition 2 (\\x3cb\\x3eEFI\\x3c/b\\x3e\\n[file_list] Partition 9 is fine) "
+        f"has no entries in the file list: {EMPTY_REASON}",
+    ]
+    for message in callbacks.warnings():
+        assert "\n" not in message and "<" not in message
+
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["partitions"][1]["description"] == description
+    assert manifest["fls_errors"][0]["stderr"] == stderr
+
+
+def test_generator_writes_to_the_run_log_through_the_callbacks(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    callbacks = RecordingCallbacks()
+
+    extractor.run_extraction(fake_ewf_fs(), tmp_path / "file_list", context_config, callbacks)
+
+    generator = generator_stub.instances[0]
+    assert generator.log_callbacks == [callbacks.on_log]
+    assert ("info", "Using fls: stub") in callbacks.logs
+
+
+def test_failed_generation_writes_the_manifest_and_reports_the_error(
+    extractor, collector, generator_stub, fls_present, context_config, evidence_db, tmp_path
+):
+    error = "No partition of the image could be listed. Partition 1: fls failed (allocated pass: exit code 1)."
+    partitions = [
+        partition_record(1, "Basic data partition", 0, "fls failed (allocated pass: exit code 1)", fls_failed=True),
+    ]
+    fls_errors = [{"partition": 1, "pass_type": "allocated", "exit_code": 1, "stderr": "(no stderr)"}]
+    generator_stub.result = GenerationResult(
+        success=False,
+        total_files=0,
+        partitions_processed=1,
+        duration_seconds=0.2,
+        error_message=error,
+        partition_stats={1: 0},
+        fls_errors=fls_errors,
+        partitions=partitions,
+        tools=TOOLS,
+        partition_detection=DETECTION,
+    )
+    callbacks = RecordingCallbacks()
+    output_dir = tmp_path / "file_list"
+
+    returned = extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, callbacks)
+
+    assert returned is False
+    assert callbacks.errors == [("Generation failed", error)]
+    # The warnings are in the run log of a failed generation too
+    assert callbacks.warnings() == [
+        "fls warning: partition 1 (allocated) exit code 1",
+        "Partition 1 (Basic data partition) has no entries in the file list: "
+        "fls failed (allocated pass: exit code 1)",
+    ]
+
+    assert folder_content(output_dir) == ["manifest.json"]
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["status"] == "error"
+    assert manifest["error"] == error
+    assert manifest["partitions"] == partitions
+    assert manifest["fls_errors"] == fls_errors
+    assert manifest["tools"] == TOOLS
+    assert manifest["partition_detection"] == DETECTION
+    assert manifest["total_files"] == 0
+
+    collector.complete_run.assert_called_once_with(
+        "file_list", context_config["evidence_id"], "failed"
+    )
+    assert file_list_rows(evidence_db) == []
+
+
+def test_failed_generation_without_error_text_reports_unknown_error(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    generator_stub.result = GenerationResult(
+        success=False, total_files=0, partitions_processed=0, duration_seconds=0.0
+    )
+    callbacks = RecordingCallbacks()
+    output_dir = tmp_path / "file_list"
+
+    returned = extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, callbacks)
+
+    assert returned is False
+    assert callbacks.errors == [("Generation failed", "Unknown error")]
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["status"] == "error"
+    assert manifest["error"] is None
+    assert manifest["partitions"] == []
+
+
+def test_failed_generation_replaces_the_manifest_of_an_earlier_run(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    output_dir = tmp_path / "file_list"
+    generator_stub.result = GenerationResult(
+        success=True, total_files=5, partitions_processed=1, duration_seconds=0.1,
+        partitions=[partition_record(1, "NTFS", 5)], tools=TOOLS, partition_detection=DETECTION,
+    )
+    assert extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, RecordingCallbacks())
+    assert json.loads((output_dir / "manifest.json").read_text())["status"] == "ok"
+
+    generator_stub.result = GenerationResult(
+        success=False, total_files=0, partitions_processed=0, duration_seconds=0.1,
+        error_message="Partition detection failed (OSError: unable to open image)",
+        tools=TOOLS, partition_detection=DETECTION,
+    )
+    assert not extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, RecordingCallbacks())
+
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["status"] == "error"
+    assert manifest["error"] == "Partition detection failed (OSError: unable to open image)"
+
+
+def test_cancelled_generation_records_how_far_it_got(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path, monkeypatch
+):
+    """The rows written before Cancel stay, so the manifest must belong to this run."""
+    output_dir = tmp_path / "file_list"
+    output_dir.mkdir()
+    (output_dir / "manifest.json").write_text(
+        json.dumps({"source": "fls_generation", "status": "ok", "run_id": "earlier"})
+    )
+    stopped = "the generation stopped before the partition was listed completely (cancelled by the user)"
+    partial = GenerationResult(
+        success=False,
+        total_files=12,
+        partitions_processed=1,
+        duration_seconds=0.4,
+        error_message="Generation cancelled by user",
+        partition_stats={1: 10, 2: 2},
+        cancelled=True,
+        partitions=[
+            partition_record(1, "EFI system partition", 10),
+            partition_record(2, "Basic data partition", 2, stopped, completed=False),
+            partition_record(3, "Recovery", 0, stopped, completed=False),
+        ],
+        tools=TOOLS,
+        partition_detection=DETECTION,
+    )
+
+    def cancelled(self, progress_callback=None, log_callback=None):
+        raise generator_module.GenerationCancelled("Generation cancelled by user", partial)
+
+    monkeypatch.setattr(generator_stub, "generate", cancelled)
+    callbacks = RecordingCallbacks()
+
+    returned = extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, callbacks)
+
+    assert returned is False
+    assert callbacks.errors == []
+    assert callbacks.warnings() == [
+        "Generation cancelled by user",
+        f"Partition 2 (Basic data partition) is not listed completely (2 entries): {stopped}",
+        f"Partition 3 (Recovery) is not listed completely (0 entries): {stopped}",
+    ]
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["status"] == "cancelled"
+    assert manifest["run_id"] != "earlier"
+    assert manifest["error"] == "Generation cancelled by user"
+    assert manifest["record_count"] == 12
+    assert [part["completed"] for part in manifest["partitions"]] == [True, False, False]
+    assert manifest["tools"] == TOOLS
+    collector.complete_run.assert_called_once_with(
+        "file_list", context_config["evidence_id"], "cancelled"
+    )
+
+
+@pytest.mark.parametrize("earlier_manifest", [False, True], ids=["first_run", "after_a_run"])
+def test_cancellation_without_a_result_writes_no_manifest(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path, monkeypatch,
+    earlier_manifest,
+):
+    output_dir = tmp_path / "file_list"
+    earlier = {"source": "fls_generation", "status": "ok", "run_id": "earlier"}
+    if earlier_manifest:
+        output_dir.mkdir()
+        (output_dir / "manifest.json").write_text(json.dumps(earlier))
+
+    def cancelled(self, progress_callback=None, log_callback=None):
+        raise InterruptedError("Generation cancelled by user")
+
+    monkeypatch.setattr(generator_stub, "generate", cancelled)
+    callbacks = RecordingCallbacks()
+
+    returned = extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, callbacks)
+
+    assert returned is False
+    assert callbacks.errors == []
+    assert callbacks.warnings() == ["Generation cancelled by user"]
+    if earlier_manifest:
+        assert json.loads((output_dir / "manifest.json").read_text()) == earlier
+    else:
+        assert not output_dir.exists()
+    collector.complete_run.assert_called_once_with(
+        "file_list", context_config["evidence_id"], "cancelled"
+    )
+
+
+def test_cancel_request_stops_the_generation_at_the_next_progress_report(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    """The stub reports progress once; a pending Cancel makes that report raise."""
+
+    class CancelledCallbacks(RecordingCallbacks):
+        def is_cancelled(self):
+            return True
+
+    callbacks = CancelledCallbacks()
+    output_dir = tmp_path / "file_list"
+
+    returned = extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, callbacks)
+
+    assert returned is False
+    assert generator_stub.instances[0].generate_calls == 1
+    assert callbacks.errors == []
+    assert callbacks.warnings() == ["Generation cancelled by user"]
+    assert not output_dir.exists()
+    collector.complete_run.assert_called_once_with(
+        "file_list", context_config["evidence_id"], "cancelled"
+    )
