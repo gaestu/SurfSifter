@@ -15,10 +15,12 @@ from unittest.mock import Mock
 
 import pytest
 
+from core.database import get_extractor_statistics_by_name
 from core.database.helpers.extracted_files import get_extracted_files
 from core.database.helpers.extraction_warnings import get_extraction_warnings_by_run
 from core.database.helpers.hsts import get_hsts_entries
 from core.evidence_fs import MountedFS
+from core.statistics_collector import StatisticsCollector
 from extractors._shared.file_list_discovery import FileListDiscoveryResult
 from extractors.browser.firefox.transport_security import FirefoxTransportSecurityExtractor
 from extractors.browser.firefox.transport_security import extractor as extractor_module
@@ -725,6 +727,53 @@ class TestExistingOutput:
         assert len(manifest["files"]) == 1
         assert "cancelled after 1 of 2 file(s)" in manifest["notes"][-1]
         assert extractor.has_existing_output(output_dir) is False
+
+
+class TestStatistics:
+    """Audit -> Statistics after extraction and ingestion (issue #102)."""
+
+    @pytest.fixture
+    def collector(self, case_context):
+        StatisticsCollector.reset()
+        collector = StatisticsCollector.install(db_manager=case_context.manager)
+        yield collector
+        StatisticsCollector.reset()
+
+    def _status(self, case_context):
+        return get_extractor_statistics_by_name(
+            case_context.manager,
+            case_context.evidence_id,
+            case_context.evidence_label,
+            FirefoxTransportSecurityExtractor().metadata.name,
+        )["status"]
+
+    @pytest.mark.parametrize(
+        "readable, after_extraction, after_ingestion",
+        [((HSTS_PATH,), "partial", "partial"), ((HSTS_PATH, ESR_PATH), "success", "success")],
+        ids=["one-file-unreadable", "both-readable"],
+    )
+    def test_ingestion_keeps_the_extraction_outcome(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context, collector,
+        readable, after_extraction, after_ingestion,
+    ):
+        """Two files in the file list; the issue's reproduction when one cannot be read."""
+        for path in (HSTS_PATH, ESR_PATH):
+            add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", 1)
+        for path in readable:
+            write_file(roots[1], path, CONTENT_P1)
+        fs = PartitionFS(roots[1], 1, EWF_PATHS)
+        label = {"evidence_label": case_context.evidence_label}
+
+        _, manifest = run_extraction(
+            extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id, **label
+        )
+        assert manifest["status"] == ("partial" if after_extraction == "partial" else "ok")
+        assert self._status(case_context) == after_extraction
+
+        extractor.run_ingestion(output_dir, evidence_db, case_context.evidence_id, label, callbacks)
+
+        assert self._status(case_context) == after_ingestion
+        assert json.loads((output_dir / "manifest.json").read_text())["status"] == manifest["status"]
 
 
 class TestStateValues:

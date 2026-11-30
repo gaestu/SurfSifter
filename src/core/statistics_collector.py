@@ -22,6 +22,34 @@ from .logging import get_logger
 
 LOGGER = get_logger("core.statistics_collector")
 
+# Run outcomes, grouped for combining the extraction and ingestion outcome
+# of one run (issue #102). Statuses not listed are passed through unchanged.
+SUCCESS_STATUSES = frozenset({"success", "ok", "completed"})
+NOTHING_FOUND_STATUSES = frozenset({"skipped", "no_artifacts"})
+DEGRADED_STATUSES = frozenset({"partial", "cancelled", "error", "failed"})
+
+
+def combine_run_status(extraction_status: Optional[str], ingestion_status: str) -> str:
+    """
+    Combine the outcomes of the two phases of a run into the status shown.
+
+    An ingestion never reports a better outcome than the extraction whose
+    output it ingested:
+
+    - extraction not degraded (or unknown) -> the ingestion's status
+    - extraction degraded, ingestion successful -> ``"partial"``
+      (data was ingested, but the extraction did not get everything)
+    - extraction degraded, ingestion found nothing -> the extraction's status
+    - otherwise (ingestion itself degraded) -> the ingestion's status
+    """
+    if extraction_status not in DEGRADED_STATUSES:
+        return ingestion_status
+    if ingestion_status in SUCCESS_STATUSES:
+        return "partial"
+    if ingestion_status in NOTHING_FOUND_STATUSES:
+        return extraction_status
+    return ingestion_status
+
 
 @dataclass
 class ExtractorRunStats:
@@ -39,6 +67,13 @@ class ExtractorRunStats:
     ingested: Dict[str, int] = field(default_factory=dict)
     failed: Dict[str, int] = field(default_factory=dict)
     skipped: Dict[str, int] = field(default_factory=dict)
+    # Outcome of each phase; ``status`` is the combined outcome shown.
+    # extraction_status: None until the extraction finished (or unknown for
+    # rows written before migration 0007).
+    # ingestion_status: None while the run is an extraction, "running" during
+    # ingestion, then the status the ingestion finished with.
+    extraction_status: Optional[str] = None
+    ingestion_status: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for database storage."""
@@ -54,6 +89,8 @@ class ExtractorRunStats:
             "ingested": json.dumps(self.ingested),
             "failed": json.dumps(self.failed),
             "skipped": json.dumps(self.skipped),
+            "extraction_status": self.extraction_status,
+            "ingestion_status": self.ingestion_status,
         }
 
     @classmethod
@@ -72,6 +109,8 @@ class ExtractorRunStats:
             ingested=json.loads(row["ingested"] or "{}"),
             failed=json.loads(row["failed"] or "{}"),
             skipped=json.loads(row["skipped"] or "{}"),
+            extraction_status=row.get("extraction_status"),
+            ingestion_status=row.get("ingestion_status"),
         )
 
 
@@ -225,13 +264,18 @@ class StatisticsCollector(QObject):
 
         # No existing run anywhere - start fresh (ingestion-only scenario)
         self.start_run(evidence_id, evidence_label, extractor_name, run_id)
+        stats = self._cache[key]
+        stats.ingestion_status = "running"
+        self._persist(stats)
 
     def _continue_existing_run(self, stats: ExtractorRunStats, run_id: str) -> None:
         """
         Continue an existing run, resetting status if it was finished.
 
-        Preserves discovery stats and start time, but resets finished state
-        so UI shows "running" during ingestion phase.
+        Preserves discovery stats, start time and the extraction outcome, but
+        resets finished state so UI shows "running" during ingestion phase.
+        Marks the run as an ingestion so that finish_run() combines its
+        outcome with the extraction's.
         """
         # Update run_id if different
         if stats.run_id != run_id:
@@ -246,6 +290,8 @@ class StatisticsCollector(QObject):
             LOGGER.debug("Reset finished run to running for ingestion: extractor=%s",
                         stats.extractor_name)
 
+        stats.ingestion_status = "running"
+
         self._persist(stats)
         self.stats_updated.emit(stats.evidence_id, stats.extractor_name)
         LOGGER.debug("Continuing existing run: evidence=%d, extractor=%s, run_id=%s",
@@ -257,7 +303,16 @@ class StatisticsCollector(QObject):
         extractor_name: str,
         status: str = "success"
     ) -> None:
-        """Mark a run as finished."""
+        """
+        Mark a run as finished.
+
+        Finishing an extraction (a running run started by start_run()) records
+        ``status`` as the extraction outcome. Finishing an ingestion (after
+        continue_run(), or on a run that already finished) records it as the
+        ingestion outcome; the status shown is then combined with the
+        extraction outcome (see combine_run_status()), so an ingestion cannot
+        turn a partial extraction into ``success``.
+        """
         key = self._cache_key(evidence_id, extractor_name)
         if key not in self._cache:
             LOGGER.warning("finish_run called for unknown run: evidence=%d, extractor=%s",
@@ -266,7 +321,23 @@ class StatisticsCollector(QObject):
 
         stats = self._cache[key]
         stats.finished_at = datetime.now()
-        stats.status = status
+        # A running run without an ingestion is an extraction. A call on a run
+        # that already finished belongs to an ingestion that ended before
+        # continue_run() (e.g. its manifest.json is missing), so it must not
+        # replace the extraction outcome.
+        if stats.ingestion_status is None and stats.status == "running":
+            stats.extraction_status = status
+            stats.status = status
+        else:
+            stats.ingestion_status = status
+            stats.status = combine_run_status(stats.extraction_status, status)
+            if stats.status != status:
+                LOGGER.info(
+                    "Ingestion of %s (evidence %d) finished with %s; extraction ended "
+                    "with %s; status set to %s",
+                    extractor_name, evidence_id, status,
+                    stats.extraction_status, stats.status,
+                )
         if stats.started_at:
             stats.duration_seconds = (stats.finished_at - stats.started_at).total_seconds()
 
@@ -274,7 +345,7 @@ class StatisticsCollector(QObject):
         self._sync_process_log(stats)  # Sync counts to process_log
         self.run_finished.emit(evidence_id, extractor_name)
         LOGGER.debug("Finished run: evidence=%d, extractor=%s, status=%s, duration=%.1fs",
-                     evidence_id, extractor_name, status, stats.duration_seconds or 0)
+                     evidence_id, extractor_name, stats.status, stats.duration_seconds or 0)
 
     def complete_run(
         self,

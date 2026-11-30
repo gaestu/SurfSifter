@@ -1368,16 +1368,23 @@ class ExtractAndIngestWorker(QThread):
                 elapsed_sec = time.time() - start_time
 
                 # Track statistics for reused output from manifest
-                from core.statistics_collector import StatisticsCollector
+                from core.statistics_collector import DEGRADED_STATUSES, StatisticsCollector
                 stats = StatisticsCollector.instance()
                 if stats and run_id:
                     stats.start_run(self.evidence_id, self.evidence_label, meta.name, run_id)
+                    # Reused output keeps the outcome of the extraction that
+                    # wrote it, so a later ingestion cannot show success for a
+                    # partial extraction (issue #102).
+                    reused_status = "ok"
                     # Read manifest to get discovered counts
                     manifest_path = output_dir / "manifest.json"
                     if manifest_path.exists():
                         try:
                             with open(manifest_path) as f:
                                 manifest_data = json.load(f)
+                            manifest_status = manifest_data.get("status")
+                            if manifest_status in DEGRADED_STATUSES:
+                                reused_status = manifest_status
                             # Report discovered items from manifest
                             # Different extractors store different data
                             files = manifest_data.get('files', [])
@@ -1389,7 +1396,7 @@ class ExtractAndIngestWorker(QThread):
                                 stats.report_discovered(self.evidence_id, meta.name, hives=hives)
                         except Exception as e:
                             logger.debug(f"Could not read manifest for stats: {e}")
-                    stats.finish_run(self.evidence_id, meta.name, "ok")
+                    stats.finish_run(self.evidence_id, meta.name, reused_status)
             else:
                 output_dir.mkdir(parents=True, exist_ok=True)
                 success = extractor.run_extraction(**kwargs)

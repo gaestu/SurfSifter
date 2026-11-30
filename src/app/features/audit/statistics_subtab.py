@@ -101,6 +101,16 @@ class StatisticCard(QFrame):
         self._status_label.setStyleSheet(
             f"background-color: {bg}; color: {fg}; padding: 2px 8px; border-radius: 4px;"
         )
+        # The badge shows the combined outcome; the tooltip shows each phase.
+        phases = [
+            f"{label}: {value}"
+            for label, value in (
+                ("Extraction", stats.extraction_status),
+                ("Ingestion", stats.ingestion_status),
+            )
+            if value
+        ]
+        self._status_label.setToolTip("\n".join(phases))
 
         # Runtime
         if stats.duration_seconds is not None:

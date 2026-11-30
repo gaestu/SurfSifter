@@ -447,3 +447,30 @@ class TestAuditTabIntegration:
 
         model.load(outcome_filter="blocked")
         assert model.rowCount() == 1
+
+
+class TestStatisticCardPhases:
+    """The status badge shows the combined outcome, the tooltip each phase (#102)."""
+
+    def _card(self, qtbot, **phases):
+        from app.features.audit.statistics_subtab import StatisticCard
+        from core.statistics_collector import ExtractorRunStats
+
+        card = StatisticCard()
+        qtbot.addWidget(card)
+        card.set_stats(ExtractorRunStats(
+            evidence_id=1, evidence_label="test", extractor_name="chromium_sessions",
+            run_id="r1", status="partial", **phases,
+        ))
+        return card
+
+    def test_tooltip_shows_both_phases(self, qtbot):
+        card = self._card(qtbot, extraction_status="partial", ingestion_status="success")
+
+        assert card._status_label.text() == "PARTIAL"
+        assert card._status_label.toolTip() == "Extraction: partial\nIngestion: success"
+
+    def test_no_tooltip_without_phase_outcomes(self, qtbot):
+        card = self._card(qtbot)
+
+        assert card._status_label.toolTip() == ""

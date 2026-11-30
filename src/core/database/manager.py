@@ -366,6 +366,8 @@ class DatabaseManager:
             _ensure_autofill_enhancement_columns(conn)
             # Ensure DPAPI decrypt columns exist (handles pre-DPAPI upgrade path)
             _ensure_dpapi_decrypt_columns(conn)
+            # Per-phase run outcome in extractor statistics (issue #102)
+            _ensure_extractor_statistics_phase_columns(conn)
             # URL search index objects (issue #62); never raises, so missing
             # FTS5 support cannot block opening the case.
             ensure_url_search_index(conn)
@@ -856,6 +858,28 @@ def _ensure_dpapi_decrypt_columns(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
                 LOGGER.info("Added %s column to %s (DPAPI decrypt upgrade)", col_name, table_name)
                 needs_commit = True
+
+    if needs_commit:
+        conn.commit()
+
+
+def _ensure_extractor_statistics_phase_columns(conn: sqlite3.Connection) -> None:
+    """Ensure extractor_statistics has the per-phase status columns (marker migration 0007)."""
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "extractor_statistics" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(extractor_statistics)")}
+    needs_commit = False
+    for col_name in ("extraction_status", "ingestion_status"):
+        if col_name not in existing:
+            conn.execute(
+                f"ALTER TABLE extractor_statistics ADD COLUMN {col_name} TEXT DEFAULT NULL"
+            )
+            LOGGER.info("Added %s column to extractor_statistics", col_name)
+            needs_commit = True
 
     if needs_commit:
         conn.commit()
