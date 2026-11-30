@@ -325,6 +325,7 @@ def extract_storage_directory(
         normalized_source = source_path.strip("/")
         dest_path.mkdir(parents=True, exist_ok=True)
         file_count = 0
+        failed_count = 0
         total_size = 0
 
         # Collect all file paths
@@ -343,6 +344,7 @@ def extract_storage_directory(
                 "extracted_path": str(dest_name),
                 "partition_index": partition_index,
                 "file_count": 0,
+                "failed_count": 0,
                 "total_size": 0,
             }
 
@@ -360,6 +362,7 @@ def extract_storage_directory(
                     "extracted_path": str(dest_name),
                     "partition_index": partition_index,
                     "file_count": file_count,
+                    "failed_count": failed_count,
                     "total_size": total_size,
                 }
 
@@ -395,6 +398,7 @@ def extract_storage_directory(
                 file_count += 1
                 total_size += file_size
             except Exception as e:
+                failed_count += 1
                 LOGGER.debug("Failed to copy %s: %s", file_path, e)
 
         callbacks.on_log(f"Copied {file_count} files ({total_size:,} bytes)", "info")
@@ -408,6 +412,7 @@ def extract_storage_directory(
             "extracted_path": str(dest_name),
             "partition_index": partition_index,
             "file_count": file_count,
+            "failed_count": failed_count,
             "total_size": total_size,
         }
 

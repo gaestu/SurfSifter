@@ -44,7 +44,9 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from .._patterns import FIREFOX_BROWSERS
@@ -221,44 +223,61 @@ class FirefoxStorageExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_locations), "Copying storage data")
 
-            # Evidence without EWF paths is one filesystem: files that the
-            # file list gives for another partition are not read (#79)
-            skipped_partitions = set()
-            for partition_idx, locations in files_by_partition.items():
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
-                if skip_reason and locations:
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90).
+            location_index = 0
+            cancelled = False
+            for partition_idx in sorted(files_by_partition):
+                locations = files_by_partition[partition_idx]
+                if not locations:
+                    continue
+                if callbacks.is_cancelled():
+                    cancelled = True
+                    break
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as partition_fs:
+                        for loc in locations:
+                            if callbacks.is_cancelled():
+                                cancelled = True
+                                break
+
+                            location_index += 1
+                            try:
+                                callbacks.on_progress(
+                                    location_index, len(all_locations),
+                                    f"Copying {loc['browser']} {loc['storage_type']} (partition {partition_idx})"
+                                )
+
+                                extracted = extract_storage_file(partition_fs, loc, output_dir, callbacks)
+                                manifest_data["storage_locations"].append(extracted)
+                                if extracted.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, loc["logical_path"],
+                                        partition_idx, extracted.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+
+                            except Exception as e:
+                                error_msg = f"Failed to extract {loc['storage_type']} from {loc['browser']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_idx,
                         [loc["logical_path"] for loc in locations],
-                        skip_reason, "storage file",
+                        exc.reason, "storage file",
                     )
-                    skipped_partitions.add(partition_idx)
-
-            for i, loc in enumerate(all_locations):
-                if callbacks.is_cancelled():
-                    manifest_data["status"] = "cancelled"
-                    manifest_data["notes"].append("Extraction cancelled by user")
+                    location_index += len(locations)
+                if cancelled:
                     break
 
-                if loc.get("partition_index") in skipped_partitions:
-                    continue
-
-                try:
-                    callbacks.on_progress(
-                        i + 1, len(all_locations),
-                        f"Copying {loc['browser']} {loc['storage_type']}"
-                    )
-
-                    extracted = extract_storage_file(evidence_fs, loc, output_dir, callbacks)
-                    manifest_data["storage_locations"].append(extracted)
-
-                except Exception as e:
-                    error_msg = f"Failed to extract {loc['storage_type']} from {loc['browser']}: {e}"
-                    LOGGER.error(error_msg, exc_info=True)
-                    manifest_data["notes"].append(error_msg)
-                    manifest_data["status"] = "partial"
-                    if stats:
-                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+            if cancelled:
+                manifest_data["status"] = "cancelled"
+                manifest_data["notes"].append("Extraction cancelled by user")
 
         # Finish statistics tracking
         if stats:

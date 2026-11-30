@@ -53,10 +53,10 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
     check_file_list_available,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from .._patterns import FIREFOX_BROWSERS, get_artifact_patterns
@@ -224,64 +224,61 @@ class FirefoxSessionsExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, total_files, "Copying session files")
 
-            # Get EWF paths for multi-partition extraction
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-
             file_idx = 0
-            for partition_idx, files in files_by_partition.items():
-                # Evidence without EWF paths is one filesystem: files that the
-                # file list gives for another partition are not read (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
-                if skip_reason:
-                    if files:
-                        record_skipped_partition(
-                            manifest_data, callbacks, partition_idx,
-                            [f["logical_path"] for f in files],
-                            skip_reason, "session file",
-                        )
-                        file_idx += len(files)
+            cancelled = False
+            # Every file is read from the partition the file list gives for
+            # it, also when all files are on one other partition. A partition
+            # that cannot be read is skipped (#79, #90).
+            for partition_idx in sorted(files_by_partition):
+                files = files_by_partition[partition_idx]
+                if not files:
                     continue
+                if callbacks.is_cancelled():
+                    cancelled = True
+                    break
 
-                # Use appropriate filesystem for this partition
-                if len(files_by_partition) > 1 and ewf_paths:
-                    # Multi-partition: open specific partition
-                    try:
-                        with open_partition_for_extraction(ewf_paths, partition_idx) as fs_to_use:
-                            for file_info in files:
-                                if callbacks.is_cancelled():
-                                    manifest_data["status"] = "cancelled"
-                                    break
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        for file_info in files:
+                            if callbacks.is_cancelled():
+                                cancelled = True
+                                break
 
-                                file_idx += 1
-                                callbacks.on_progress(file_idx, total_files, f"Copying {file_info['browser']} session (partition {partition_idx})")
+                            file_idx += 1
+                            callbacks.on_progress(
+                                file_idx, total_files,
+                                f"Copying {file_info['browser']} session (partition {partition_idx})",
+                            )
 
+                            try:
                                 extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
                                 manifest_data["files"].append(extracted)
-                    except Exception as e:
-                        error_msg = f"Failed to open partition {partition_idx}: {e}"
-                        LOGGER.error(error_msg, exc_info=True)
-                        manifest_data["notes"].append(error_msg)
-                        manifest_data["status"] = "partial"
-                else:
-                    # Single partition: use existing filesystem
-                    for file_info in files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            break
+                                if extracted.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_idx, extracted.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+                            except Exception as e:
+                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [f["logical_path"] for f in files],
+                        exc.reason, "session file",
+                    )
+                    file_idx += len(files)
+                if cancelled:
+                    break
 
-                        file_idx += 1
-                        callbacks.on_progress(file_idx, total_files, f"Copying {file_info['browser']} session")
-
-                        try:
-                            extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
-                            manifest_data["files"].append(extracted)
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            manifest_data["status"] = "partial"
-                            if stats:
-                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+            if cancelled:
+                manifest_data["status"] = "cancelled"
 
         # Finish statistics tracking
         if stats:

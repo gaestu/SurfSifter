@@ -30,6 +30,7 @@ class PartitionFS(MountedFS):
         self.ewf_paths = ewf_paths
         self.scanned_patterns: list[str] = []
         self.read_paths: list[str] = []
+        self.walked_paths: list[str] = []
         self.closed = False
 
     @property
@@ -47,6 +48,14 @@ class PartitionFS(MountedFS):
     def open_for_read(self, path: str):
         self.read_paths.append(path)
         return super().open_for_read(path)
+
+    def open_for_stream(self, path: str, chunk_size: int = 65536):
+        self.read_paths.append(path)
+        return super().open_for_stream(path, chunk_size)
+
+    def walk_directory(self, dir_path: str):
+        self.walked_paths.append(dir_path)
+        return super().walk_directory(dir_path)
 
     def close(self) -> None:
         self.closed = True

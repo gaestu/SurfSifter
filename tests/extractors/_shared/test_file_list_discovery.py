@@ -22,6 +22,9 @@ from extractors._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     get_open_partition_index,
     is_on_open_filesystem,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
     unreadable_partition_reason,
 )
@@ -763,6 +766,137 @@ class TestRecordSkippedPartition:
         assert len(manifest["skipped_files"]) == 1
         assert "status" not in manifest
         assert "partitions_scanned" not in manifest
+
+
+class TestOpenListedPartition:
+    """Tests for open_listed_partition (#90)."""
+
+    @pytest.fixture
+    def opened(self, monkeypatch, tmp_path):
+        """open_ewf_partition replaced; maps partition index -> opened filesystem."""
+        opened = {}
+
+        def fake_open_ewf_partition(ewf_paths, partition_index=-1):
+            assert ewf_paths == EWF_PATHS
+            fs = PartitionFS(tmp_path, partition_index, ewf_paths)
+            opened[partition_index] = fs
+            return fs
+
+        monkeypatch.setattr("core.evidence_fs.open_ewf_partition", fake_open_ewf_partition)
+        return opened
+
+    @pytest.mark.parametrize("partition_index", [None, 2])
+    def test_files_of_the_open_partition_are_read_from_it(self, ewf_fs, opened, partition_index):
+        with open_listed_partition(ewf_fs, partition_index) as fs:
+            assert fs is ewf_fs
+
+        assert opened == {}
+        assert ewf_fs.closed is False
+
+    def test_other_partition_is_opened_and_closed(self, ewf_fs, opened):
+        with open_listed_partition(ewf_fs, 1) as fs:
+            assert fs is opened[1]
+            assert fs is not ewf_fs
+            assert fs.closed is False
+
+        assert opened[1].closed is True
+        assert ewf_fs.closed is False
+
+    @pytest.mark.parametrize("partition_index", [0, -1])
+    def test_row_without_a_number_on_an_image_is_opened(self, ewf_fs, opened, partition_index):
+        """As before #90: such a row is not matched to the open partition of an image."""
+        with open_listed_partition(ewf_fs, partition_index) as fs:
+            assert fs is opened[partition_index]
+
+    def test_directory_evidence_cannot_open_a_numbered_partition(self, directory_fs, opened):
+        with pytest.raises(PartitionUnavailable) as raised:
+            with open_listed_partition(directory_fs, 2):
+                pytest.fail("the body must not run")
+
+        assert raised.value.partition_index == 2
+        assert raised.value.reason == NO_EWF_PATHS_REASON
+        assert opened == {}
+
+    @pytest.mark.parametrize("partition_index", [None, 0, -1])
+    def test_directory_evidence_reads_rows_without_a_number(self, directory_fs, partition_index):
+        with open_listed_partition(directory_fs, partition_index) as fs:
+            assert fs is directory_fs
+
+    def test_failure_to_open_is_a_reason(self, ewf_fs, monkeypatch):
+        def failing_open(ewf_paths, partition_index=-1):
+            raise RuntimeError("no filesystem")
+
+        monkeypatch.setattr("core.evidence_fs.open_ewf_partition", failing_open)
+
+        with pytest.raises(PartitionUnavailable) as raised:
+            with open_listed_partition(ewf_fs, 1):
+                pytest.fail("the body must not run")
+
+        assert raised.value.partition_index == 1
+        assert raised.value.reason == "the partition could not be opened (RuntimeError: no filesystem)"
+        assert isinstance(raised.value.__cause__, RuntimeError)
+
+    def test_error_in_the_body_is_not_converted_and_closes(self, ewf_fs, opened):
+        with pytest.raises(OSError, match="read failed"):
+            with open_listed_partition(ewf_fs, 1):
+                raise OSError("read failed")
+
+        assert opened[1].closed is True
+
+    def test_other_partition_than_requested_is_not_used(self, ewf_fs, monkeypatch, tmp_path):
+        """PyEwfTskFS falls back to a filesystem at offset 0; its files are not partition 1's."""
+        handles = []
+
+        def open_offset_zero(ewf_paths, partition_index=-1):
+            fs = PartitionFS(tmp_path, 0, ewf_paths)
+            handles.append(fs)
+            return fs
+
+        monkeypatch.setattr("core.evidence_fs.open_ewf_partition", open_offset_zero)
+
+        with pytest.raises(PartitionUnavailable) as raised:
+            with open_listed_partition(ewf_fs, 1):
+                pytest.fail("the body must not run")
+
+        assert raised.value.reason == "opening the partition gave partition 0 instead"
+        assert handles[0].closed is True
+
+    def test_error_when_closing_is_not_raised(self, ewf_fs, monkeypatch, tmp_path):
+        class FailingClose(PartitionFS):
+            def close(self):
+                raise RuntimeError("close failed")
+
+        monkeypatch.setattr(
+            "core.evidence_fs.open_ewf_partition",
+            lambda ewf_paths, partition_index=-1: FailingClose(tmp_path, partition_index, ewf_paths),
+        )
+
+        with open_listed_partition(ewf_fs, 1) as fs:
+            assert fs.partition_index == 1
+
+
+class TestRecordFailedCopy:
+    """Tests for record_failed_copy (#90)."""
+
+    def test_note_status_and_log(self):
+        manifest = {"status": "ok", "notes": ["earlier note"]}
+        callbacks = mock_callbacks()
+
+        note = record_failed_copy(manifest, callbacks, "Users/a/torrc", 2, "read error")
+
+        assert note == "Failed to copy Users/a/torrc (partition 2): read error"
+        assert manifest["notes"] == ["earlier note", note]
+        assert manifest["status"] == "partial"
+        callbacks.on_log.assert_called_once_with(note, "warning")
+
+    @pytest.mark.parametrize("status", ["cancelled", "error", "partial"])
+    def test_status_other_than_ok_is_kept(self, status):
+        manifest = {"status": status}
+
+        record_failed_copy(manifest, mock_callbacks(), "a", 1, "error")
+
+        assert manifest["status"] == status
+        assert len(manifest["notes"]) == 1
 
 
 # ============================================================================

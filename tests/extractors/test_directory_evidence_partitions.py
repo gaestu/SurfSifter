@@ -15,6 +15,11 @@ a real evidence database:
 - both: the row without a number is copied, the numbered one skipped;
 - control with stand-ins for the partitions of an EWF image: the other
   partition is opened and read, as before.
+
+The tests at the end (issue #90) cover the extractors that read another
+partition's files from the open partition of an EWF image: every file is read
+from the partition the file list gives for it, and a partition that cannot be
+opened is skipped.
 """
 from __future__ import annotations
 
@@ -56,12 +61,8 @@ class Case:
     paths: List[str]
     browsers: Optional[List[str]] = None
     # On an EWF image the extractor opens the partition the file list gives.
-    # False for the extractors that read another partition's files from the
-    # open partition (#90) and for Firefox Cache without icat (#92).
+    # False for Firefox Cache without icat (#92).
     opens_other_ewf_partition: bool = True
-    # The same path on two partitions is kept once (Tor State, #90), so only
-    # the first row reaches the partition check.
-    keeps_a_path_once: bool = False
     extra: dict = field(default_factory=dict)
 
 
@@ -71,7 +72,7 @@ CASES = [
     Case("chromium_browser_storage", [
         f"{CHROME}/Local Storage/leveldb/000003.log",
         f"{CHROME}/Local Storage/leveldb/CURRENT",
-    ], ["chrome"], opens_other_ewf_partition=False),
+    ], ["chrome"]),
     Case("chromium_config", [f"{CHROME}/Preferences"], ["chrome"]),
     Case("chromium_cookies", [f"{CHROME}/Network/Cookies"], ["chrome"]),
     Case("chromium_downloads", [f"{CHROME}/History"], ["chrome"]),
@@ -94,24 +95,20 @@ CASES = [
     Case("media_history", [f"{CHROME}/Media History"], ["chrome"]),
     Case("firefox_autofill", [f"{FIREFOX}/formhistory.sqlite"], ["firefox"]),
     Case("firefox_bookmarks", [f"{FIREFOX}/places.sqlite"], ["firefox"]),
-    Case("firefox_browser_storage", [f"{FIREFOX}/webappsstore.sqlite"], ["firefox"],
-         opens_other_ewf_partition=False),
+    Case("firefox_browser_storage", [f"{FIREFOX}/webappsstore.sqlite"], ["firefox"]),
     Case("firefox_config", [f"{FIREFOX}/prefs.js"], ["firefox"]),
     Case("firefox_cookies", [f"{FIREFOX}/cookies.sqlite"], ["firefox"]),
     Case("firefox_downloads", [f"{FIREFOX}/places.sqlite"], ["firefox"]),
     Case("firefox_extensions", [f"{FIREFOX}/extensions.json"], ["firefox"]),
     Case("firefox_favicons", [f"{FIREFOX}/favicons.sqlite"], ["firefox"]),
     Case("firefox_history", [f"{FIREFOX}/places.sqlite"], ["firefox"]),
-    Case("firefox_permissions", [f"{FIREFOX}/permissions.sqlite"], ["firefox"],
-         opens_other_ewf_partition=False),
-    Case("firefox_sessions", [f"{FIREFOX}/sessionstore.jsonlz4"], ["firefox"],
-         opens_other_ewf_partition=False),
+    Case("firefox_permissions", [f"{FIREFOX}/permissions.sqlite"], ["firefox"]),
+    Case("firefox_sessions", [f"{FIREFOX}/sessionstore.jsonlz4"], ["firefox"]),
     Case("firefox_sync_data", [f"{FIREFOX}/signedInUser.json"], ["firefox"]),
     Case("cache_firefox", [
         f"{FIREFOX_LOCAL}/cache2/entries/0123456789ABCDEF0123456789ABCDEF01234567",
     ], ["firefox"], opens_other_ewf_partition=False),
-    Case("tor_state", ["Users/alice/Desktop/Tor Browser/Browser/TorBrowser/Data/Tor/torrc"], ["tor"],
-         opens_other_ewf_partition=False, keeps_a_path_once=True),
+    Case("tor_state", ["Users/alice/Desktop/Tor Browser/Browser/TorBrowser/Data/Tor/torrc"], ["tor"]),
     Case("safari_bookmarks", [f"{SAFARI}/Bookmarks.plist"]),
     Case("safari_cache", ["Users/alice/Library/Caches/com.apple.Safari/Cache.db"]),
     Case("safari_cookies", ["Users/alice/Library/Cookies/Cookies.binarycookies"]),
@@ -197,6 +194,7 @@ class Run:
     returned: object
     manifest: dict
     callbacks: RecordingCallbacks
+    output_dir: Optional[Path] = None
 
     @property
     def copied(self) -> list[dict]:
@@ -260,7 +258,7 @@ def run_extractor(extractor_registry, case_context, evidence_conn, tmp_path):
         # files of that name are copied evidence (an extension's manifest.json).
         manifests = sorted(output_dir.glob("manifest.json")) or sorted(output_dir.glob("*/manifest.json"))
         assert len(manifests) == 1, f"{case.name} wrote {len(manifests)} manifests"
-        return Run(returned, json.loads(manifests[0].read_text()), callbacks)
+        return Run(returned, json.loads(manifests[0].read_text()), callbacks, output_dir)
 
     return _run
 
@@ -318,7 +316,7 @@ def test_numbered_rows_are_not_read_from_directory_evidence(
     assert run.failed == []
     assert directory.read_paths == []
 
-    expected_partitions = {1} if case.keeps_a_path_once else {1, 2}
+    expected_partitions = {1, 2}
     assert {entry["partition_index"] for entry in run.skipped} == expected_partitions
     assert all(entry["reason"] == NO_EWF_PATHS_REASON for entry in run.skipped)
     # A storage location is recorded as the folder that holds the listed files
@@ -364,13 +362,8 @@ def test_numbered_row_is_skipped_next_to_a_row_without_a_number(
 
     assert_copied_from(run, case, "the directory", 0)
     assert run.returned is True
-    if case.keeps_a_path_once:
-        # The row of partition 2 is dropped before the partition check
-        assert run.skipped == []
-        assert run.manifest["status"] == "ok"
-    else:
-        assert {entry["partition_index"] for entry in run.skipped} == {2}
-        assert run.manifest["status"] == "partial"
+    assert {entry["partition_index"] for entry in run.skipped} == {2}
+    assert run.manifest["status"] == "partial"
 
 
 @pytest.mark.parametrize(
@@ -515,3 +508,302 @@ def test_rows_of_the_removed_csv_import_are_kept_and_read_as_before(
 
     assert stored_rows() == rows_before
     assert stored_sources() == [("ftk", None), ("generic", 2)]
+
+
+# ---------------------------------------------------------------------------
+# Other partitions of an EWF image (#90)
+# ---------------------------------------------------------------------------
+
+# Extractors that read another partition's files from the open partition
+# before #90. The control above runs them too; these tests add the cases of
+# the issue.
+OTHER_PARTITION_CASES = [
+    case for case in CASES
+    if case.name in {
+        "tor_state",
+        "firefox_browser_storage",
+        "firefox_permissions",
+        "firefox_sessions",
+        "chromium_browser_storage",
+    }
+]
+OTHER_PARTITION_IDS = [case.name for case in OTHER_PARTITION_CASES]
+
+
+def copied_md5s(run: Run, entry: dict) -> set[str]:
+    """MD5 values of what a manifest entry copied.
+
+    A storage folder (Chromium Browser Storage) has no hash in the manifest;
+    the files copied into its output folder are hashed instead.
+    """
+    if entry.get("md5"):
+        return {entry["md5"]}
+    folder = run.output_dir / entry["extracted_path"]
+    assert folder.is_dir(), f"no hash and no copied folder for {entry}"
+    return {
+        hashlib.md5(path.read_bytes()).hexdigest()
+        for path in folder.rglob("*")
+        if path.is_file()
+    }
+
+
+def assert_read_from(run: Run, case: Case, label: str, partition_index: int) -> None:
+    """Every entry recorded for ``partition_index`` holds that partition's content."""
+    entries = [entry for entry in run.copied if entry["partition_index"] == partition_index]
+    assert entries, f"{case.name} copied nothing for partition {partition_index}"
+    for entry in entries:
+        md5s = copied_md5s(run, entry)
+        assert md5s, f"{case.name} copied no file for {entry}"
+        assert md5s <= md5_values(case, label)
+
+
+class BrokenPartitionFS(PartitionFS):
+    """A partition that opens, but none of its files can be read."""
+
+    def read_file(self, path: str) -> bytes:
+        raise OSError(f"read error at {path}")
+
+    def open_for_read(self, path: str):
+        raise OSError(f"read error at {path}")
+
+    def open_for_stream(self, path: str, chunk_size: int = 65536):
+        raise OSError(f"read error at {path}")
+
+    def walk_directory(self, dir_path: str):
+        raise OSError(f"read error at {dir_path}")
+
+
+@pytest.mark.parametrize(
+    "same_path_on_open_partition", [False, True], ids=["only_on_2", "also_on_1"]
+)
+@pytest.mark.parametrize("case", OTHER_PARTITION_CASES, ids=OTHER_PARTITION_IDS)
+def test_file_listed_only_for_another_partition_is_read_from_it(
+    case, same_path_on_open_partition, case_context, evidence_conn, tmp_path, monkeypatch, run_extractor
+):
+    """All matches on one other partition: that partition is opened and read.
+
+    With the same path also on the open partition (different content, not in
+    the file list), the copy still has partition 2's hash.
+    """
+    roots = make_partition_roots(tmp_path)
+    write_case_files(roots[2], case, "partition 2")
+    if same_path_on_open_partition:
+        write_case_files(roots[1], case, "partition 1")
+    opened = patch_open_ewf_partition(monkeypatch, roots)
+    list_case_files(evidence_conn, case_context.evidence_id, case, 2)
+    open_partition = PartitionFS(roots[1], 1, EWF_PATHS)
+
+    run = run_extractor(case, open_partition)
+
+    assert list(opened) == [2]
+    assert opened[2].closed is True
+    assert open_partition.read_paths == []
+    assert open_partition.walked_paths == []
+    assert_read_from(run, case, "partition 2", 2)
+    assert not run.failed
+    assert run.skipped == []
+    assert run.manifest["status"] == "ok"
+    assert run.returned is True
+
+
+@pytest.mark.parametrize("case", OTHER_PARTITION_CASES, ids=OTHER_PARTITION_IDS)
+def test_same_path_on_two_partitions_is_read_from_each(
+    case, case_context, evidence_conn, tmp_path, monkeypatch, run_extractor
+):
+    """The same path with different content on both partitions, listed for both:
+    each copy has the hash of the partition it is recorded for."""
+    roots = make_partition_roots(tmp_path)
+    write_case_files(roots[1], case, "partition 1")
+    write_case_files(roots[2], case, "partition 2")
+    opened = patch_open_ewf_partition(monkeypatch, roots)
+    list_case_files(evidence_conn, case_context.evidence_id, case, 1)
+    list_case_files(evidence_conn, case_context.evidence_id, case, 2)
+    open_partition = PartitionFS(roots[1], 1, EWF_PATHS)
+
+    run = run_extractor(case, open_partition)
+
+    # Partition 1 is the open one: only partition 2 is opened
+    assert list(opened) == [2]
+    assert {entry["partition_index"] for entry in run.copied} == {1, 2}
+    assert_read_from(run, case, "partition 1", 1)
+    assert_read_from(run, case, "partition 2", 2)
+    assert not run.failed
+    assert run.skipped == []
+    assert run.manifest["status"] == "ok"
+
+
+@pytest.mark.parametrize("case", OTHER_PARTITION_CASES, ids=OTHER_PARTITION_IDS)
+def test_files_on_the_open_partition_are_read_as_before(
+    case, case_context, evidence_conn, tmp_path, monkeypatch, run_extractor
+):
+    roots = make_partition_roots(tmp_path)
+    write_case_files(roots[1], case, "partition 1")
+    write_case_files(roots[2], case, "partition 2")
+    opened = patch_open_ewf_partition(monkeypatch, roots)
+    list_case_files(evidence_conn, case_context.evidence_id, case, 1)
+    open_partition = PartitionFS(roots[1], 1, EWF_PATHS)
+
+    run = run_extractor(case, open_partition)
+
+    assert opened == {}
+    assert_copied_from(run, case, "partition 1", 1)
+    assert run.skipped == []
+    assert run.manifest["status"] == "ok"
+
+
+@pytest.mark.parametrize("case", OTHER_PARTITION_CASES, ids=OTHER_PARTITION_IDS)
+def test_partition_that_cannot_be_opened_is_skipped(
+    case, case_context, evidence_conn, tmp_path, monkeypatch, run_extractor
+):
+    """Nothing is read from the open partition in its place."""
+    roots = make_partition_roots(tmp_path)
+    write_case_files(roots[1], case, "partition 1")
+
+    def failing_open(ewf_paths, partition_index=-1):
+        raise RuntimeError("cannot read the volume")
+
+    monkeypatch.setattr("core.evidence_fs.open_ewf_partition", failing_open)
+    list_case_files(evidence_conn, case_context.evidence_id, case, 2)
+    open_partition = PartitionFS(roots[1], 1, EWF_PATHS)
+
+    run = run_extractor(case, open_partition)
+
+    reason = "the partition could not be opened (RuntimeError: cannot read the volume)"
+    assert run.copied == []
+    assert run.failed == []
+    assert open_partition.read_paths == []
+    assert open_partition.walked_paths == []
+    assert run.skipped
+    assert {entry["partition_index"] for entry in run.skipped} == {2}
+    assert all(entry["reason"] == reason for entry in run.skipped)
+    expected = f"on partition 2: {reason}"
+    assert any(expected in note for note in run.manifest["notes"])
+    assert any(expected in message for message in run.callbacks.warnings())
+    assert 2 not in run.manifest.get("partitions_scanned", [])
+    assert run.manifest["status"] == "partial"
+    assert run.returned is True
+
+
+@pytest.mark.parametrize("case", OTHER_PARTITION_CASES, ids=OTHER_PARTITION_IDS)
+def test_file_that_cannot_be_copied_makes_the_run_partial(
+    case, case_context, evidence_conn, tmp_path, monkeypatch, run_extractor
+):
+    """A run with files that were not copied does not end with ``ok`` and no note."""
+    roots = make_partition_roots(tmp_path)
+    write_case_files(roots[2], case, "partition 2")
+    patch_open_ewf_partition(monkeypatch, roots, fs_class=BrokenPartitionFS)
+    list_case_files(evidence_conn, case_context.evidence_id, case, 2)
+    open_partition = PartitionFS(roots[1], 1, EWF_PATHS)
+
+    run = run_extractor(case, open_partition)
+
+    assert run.copied == []
+    assert run.failed
+    assert all(entry["partition_index"] == 2 for entry in run.failed)
+    assert open_partition.read_paths == []
+    assert any("(partition 2)" in note and "read error" in note for note in run.manifest["notes"])
+    assert run.manifest["status"] == "partial"
+    assert run.returned is True
+
+
+class PartitionWithoutFolderListing(PartitionFS):
+    """A partition on which a folder cannot be listed (walk_directory finds nothing)."""
+
+    def walk_directory(self, dir_path: str):
+        self.walked_paths.append(dir_path)
+        return iter(())
+
+
+class PartitionWithOneUnreadableFile(PartitionFS):
+    """A partition on which the file named CURRENT cannot be read."""
+
+    def open_for_stream(self, path: str, chunk_size: int = 65536):
+        if path.endswith("/CURRENT"):
+            raise OSError("read error at CURRENT")
+        return super().open_for_stream(path, chunk_size)
+
+
+CHROMIUM_STORAGE = next(case for case in CASES if case.name == "chromium_browser_storage")
+
+
+@pytest.mark.parametrize(
+    "fs_class, expected",
+    [
+        (PartitionWithoutFolderListing, "no file was copied from the folder"),
+        (PartitionWithOneUnreadableFile, "1 of 2 files in the folder could not be copied"),
+    ],
+    ids=["nothing_copied", "one_file_failed"],
+)
+def test_chromium_storage_folder_not_fully_copied_makes_the_run_partial(
+    fs_class, expected, case_context, evidence_conn, tmp_path, monkeypatch, run_extractor
+):
+    """A storage folder is a location the file list has files in; copying none
+    or only some of them is not ``ok`` without a note (#90)."""
+    case = CHROMIUM_STORAGE
+    roots = make_partition_roots(tmp_path)
+    write_case_files(roots[2], case, "partition 2")
+    patch_open_ewf_partition(monkeypatch, roots, fs_class=fs_class)
+    list_case_files(evidence_conn, case_context.evidence_id, case, 2)
+
+    run = run_extractor(case, PartitionFS(roots[1], 1, EWF_PATHS))
+
+    (entry,) = run.manifest["storage_locations"]
+    assert entry["partition_index"] == 2
+    assert any(
+        note.endswith(f"(partition 2): {expected}") for note in run.manifest["notes"]
+    ), run.manifest["notes"]
+    assert any(expected in message for message in run.callbacks.warnings())
+    assert run.manifest["status"] == "partial"
+    assert run.returned is True
+
+
+def test_chromium_storage_ingestion_skips_a_location_that_was_not_copied(
+    extractor_registry, case_context, evidence_conn, tmp_path, monkeypatch, run_extractor
+):
+    """A failed location has no folder; the output folder is not parsed in its place."""
+    case = CHROMIUM_STORAGE
+    roots = make_partition_roots(tmp_path)
+    write_case_files(roots[2], case, "partition 2")
+    patch_open_ewf_partition(monkeypatch, roots, fs_class=BrokenPartitionFS)
+    list_case_files(evidence_conn, case_context.evidence_id, case, 2)
+
+    run = run_extractor(case, PartitionFS(roots[1], 1, EWF_PATHS))
+    assert run.failed
+
+    parsed = []
+    module = "extractors.browser.chromium.storage.extractor"
+    monkeypatch.setattr(f"{module}.parse_leveldb_storage", lambda path, *a, **k: parsed.append(path) or [])
+    monkeypatch.setattr(f"{module}.parse_indexeddb_storage", lambda path, *a, **k: parsed.append(path) or [])
+
+    extractor_registry.get(case.name).run_ingestion(
+        run.output_dir, evidence_conn, case_context.evidence_id,
+        {"evidence_label": case_context.evidence_label}, RecordingCallbacks(),
+    )
+
+    assert parsed == []
+
+
+def test_chromium_storage_cancelled_inside_the_last_folder_is_cancelled(
+    case_context, evidence_conn, tmp_path, monkeypatch, run_extractor
+):
+    """A folder copy stopped by a cancel is incomplete; the run must not end ``ok``."""
+    case = CHROMIUM_STORAGE
+    state = {"cancel": False}
+
+    class CancelAfterFirstFile(PartitionFS):
+        def open_for_stream(self, path: str, chunk_size: int = 65536):
+            state["cancel"] = True
+            return super().open_for_stream(path, chunk_size)
+
+    monkeypatch.setattr(RecordingCallbacks, "is_cancelled", lambda self: state["cancel"])
+    roots = make_partition_roots(tmp_path)
+    write_case_files(roots[2], case, "partition 2")
+    patch_open_ewf_partition(monkeypatch, roots, fs_class=CancelAfterFirstFile)
+    list_case_files(evidence_conn, case_context.evidence_id, case, 2)
+
+    run = run_extractor(case, PartitionFS(roots[1], 1, EWF_PATHS))
+
+    (entry,) = run.manifest["storage_locations"]
+    assert entry["copy_status"] == "cancelled"
+    assert entry["file_count"] == 1
+    assert run.manifest["status"] == "cancelled"

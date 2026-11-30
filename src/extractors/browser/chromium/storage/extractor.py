@@ -46,9 +46,9 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS
@@ -227,83 +227,69 @@ class ChromiumStorageExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_locations), "Copying storage data")
 
-            # Get EWF paths for multi-partition extraction
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-
             location_idx = 0
-            for partition_idx, locations in storage_by_partition.items():
-                # Storage of a partition that cannot be opened is not copied (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
-                if skip_reason:
-                    record_skipped_partition(
-                        manifest_data, callbacks, partition_idx,
-                        [loc["logical_path"] for loc in locations],
-                        skip_reason, "storage location",
-                    )
-                    location_idx += len(locations)
+            cancelled = False
+            # Every location is read from the partition the file list gives
+            # for it, also when all locations are on one other partition. A
+            # partition that cannot be read is skipped (#79, #90).
+            for partition_idx in sorted(storage_by_partition):
+                locations = storage_by_partition[partition_idx]
+                if not locations:
                     continue
+                if callbacks.is_cancelled():
+                    cancelled = True
+                    break
 
-                # Open partition filesystem for this set of locations
                 try:
-                    if ewf_paths and len(storage_by_partition) > 1:
-                        # Multi-partition: open specific partition
-                        with open_partition_for_extraction(ewf_paths, partition_idx) as partition_fs:
-                            for loc in locations:
-                                if callbacks.is_cancelled():
-                                    manifest_data["status"] = "cancelled"
-                                    manifest_data["notes"].append("Extraction cancelled by user")
-                                    break
-
-                                location_idx += 1
-                                callbacks.on_progress(
-                                    location_idx, len(all_locations),
-                                    f"Copying {loc['browser']} {loc['storage_type']} (partition {partition_idx})"
-                                )
-
-                                try:
-                                    extracted = extract_storage_directory(
-                                        partition_fs, loc, output_dir, run_id, callbacks
-                                    )
-                                    manifest_data["storage_locations"].append(extracted)
-                                except Exception as e:
-                                    error_msg = f"Failed to extract {loc['storage_type']} from {loc['browser']}: {e}"
-                                    LOGGER.error(error_msg, exc_info=True)
-                                    manifest_data["notes"].append(error_msg)
-                                    if stats:
-                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
-                    else:
-                        # Single partition or fallback: use provided evidence_fs
+                    with open_listed_partition(evidence_fs, partition_idx) as partition_fs:
                         for loc in locations:
                             if callbacks.is_cancelled():
-                                manifest_data["status"] = "cancelled"
-                                manifest_data["notes"].append("Extraction cancelled by user")
+                                cancelled = True
                                 break
 
                             location_idx += 1
                             callbacks.on_progress(
                                 location_idx, len(all_locations),
-                                f"Copying {loc['browser']} {loc['storage_type']}"
+                                f"Copying {loc['browser']} {loc['storage_type']} (partition {partition_idx})"
                             )
 
                             try:
                                 extracted = extract_storage_directory(
-                                    evidence_fs, loc, output_dir, run_id, callbacks
+                                    partition_fs, loc, output_dir, run_id, callbacks
                                 )
                                 manifest_data["storage_locations"].append(extracted)
+                                if extracted.get("copy_status") == "cancelled":
+                                    # Cancelled inside the folder: only part of it was copied
+                                    cancelled = True
+                                    break
+                                copy_error = self._copy_error(extracted)
+                                if copy_error:
+                                    record_failed_copy(
+                                        manifest_data, callbacks, loc["logical_path"],
+                                        partition_idx, copy_error,
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
                             except Exception as e:
                                 error_msg = f"Failed to extract {loc['storage_type']} from {loc['browser']}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
                                 manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
                                 if stats:
                                     stats.report_failed(evidence_id, self.metadata.name, files=1)
-
-                except Exception as e:
-                    error_msg = f"Failed to open partition {partition_idx}: {e}"
-                    LOGGER.error(error_msg, exc_info=True)
-                    manifest_data["notes"].append(error_msg)
-
-                if callbacks.is_cancelled():
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [loc["logical_path"] for loc in locations],
+                        exc.reason, "storage location",
+                    )
+                    location_idx += len(locations)
+                if cancelled:
                     break
+
+            if cancelled:
+                manifest_data["status"] = "cancelled"
+                manifest_data["notes"].append("Extraction cancelled by user")
 
         # Finish statistics
         if stats:
@@ -335,6 +321,31 @@ class ChromiumStorageExtractor(BaseExtractor):
         )
 
         return manifest_data["status"] != "error"
+
+    @staticmethod
+    def _copy_error(extracted: Dict[str, Any]) -> Optional[str]:
+        """
+        Why a storage folder was not, or not completely, copied; None if it was.
+
+        The folder comes from files the file list gives in it, so a folder
+        from which no file was copied could not be read (#90).
+        """
+        copy_status = extracted.get("copy_status")
+        if copy_status == "error":
+            return extracted.get("error_message") or "the copy failed"
+        if copy_status != "ok":
+            # Cancelled: the run ends with status cancelled
+            return None
+        file_count = extracted.get("file_count") or 0
+        failed_count = extracted.get("failed_count") or 0
+        if file_count == 0:
+            return "no file was copied from the folder"
+        if failed_count:
+            return (
+                f"{failed_count} of {file_count + failed_count} files in the folder "
+                "could not be copied"
+            )
+        return None
 
     def run_ingestion(
         self,
@@ -466,7 +477,11 @@ class ChromiumStorageExtractor(BaseExtractor):
             )
 
             try:
-                extracted_path = output_dir / loc.get("extracted_path", "")
+                # A location that was not copied has no folder of its own;
+                # the output folder itself must not be parsed in its place
+                if loc.get("copy_status") == "error" or not loc.get("extracted_path"):
+                    continue
+                extracted_path = output_dir / loc["extracted_path"]
 
                 if not extracted_path.exists():
                     continue

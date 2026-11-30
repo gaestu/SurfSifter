@@ -44,7 +44,9 @@ from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     check_file_list_available,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
@@ -229,37 +231,61 @@ class FirefoxTorStateExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_tor_files), "Copying Tor state files")
 
-            # Evidence without EWF paths is one filesystem: files that the
-            # file list gives for another partition are not read (#79)
-            skipped_partitions = set()
-            for partition_idx, files in files_by_partition.items():
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
-                if skip_reason and files:
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90).
+            file_index = 0
+            cancelled = False
+            for partition_idx in sorted(files_by_partition):
+                files = files_by_partition[partition_idx]
+                if not files:
+                    continue
+                if callbacks.is_cancelled():
+                    cancelled = True
+                    break
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as partition_fs:
+                        for file_info in files:
+                            if callbacks.is_cancelled():
+                                cancelled = True
+                                break
+
+                            file_index += 1
+                            try:
+                                callbacks.on_progress(
+                                    file_index, len(all_tor_files),
+                                    f"Copying {file_info['file_type']} (partition {partition_idx})",
+                                )
+                                extracted_file = self._extract_file(
+                                    partition_fs, file_info, output_dir, callbacks
+                                )
+                                manifest_data["files"].append(extracted_file)
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_idx, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+                            except Exception as e:
+                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_idx,
                         [f["logical_path"] for f in files],
-                        skip_reason, "Tor state file",
+                        exc.reason, "Tor state file",
                     )
-                    skipped_partitions.add(partition_idx)
-
-            for i, file_info in enumerate(all_tor_files):
-                if callbacks.is_cancelled():
-                    manifest_data["status"] = "cancelled"
-                    manifest_data["notes"].append("Extraction cancelled by user")
+                    file_index += len(files)
+                if cancelled:
                     break
 
-                if file_info.get("partition_index") in skipped_partitions:
-                    continue
-
-                try:
-                    callbacks.on_progress(i + 1, len(all_tor_files), f"Copying {file_info['file_type']}")
-                    extracted_file = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
-                    manifest_data["files"].append(extracted_file)
-                except Exception as e:
-                    error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                    LOGGER.error(error_msg, exc_info=True)
-                    manifest_data["notes"].append(error_msg)
-                    manifest_data["status"] = "partial"
+            if cancelled:
+                manifest_data["status"] = "cancelled"
+                manifest_data["notes"].append("Extraction cancelled by user")
 
         callbacks.on_step("Writing manifest")
         manifest_path = output_dir / "manifest.json"
@@ -593,9 +619,11 @@ class FirefoxTorStateExtractor(BaseExtractor):
             for partition_idx, matches in result.matches_by_partition.items():
                 partition_files = []
                 for match in matches:
-                    if match.file_path in seen_paths:
+                    # The same path on another partition is another file (#90)
+                    seen_key = (partition_idx, match.file_path)
+                    if seen_key in seen_paths:
                         continue
-                    seen_paths.add(match.file_path)
+                    seen_paths.add(seen_key)
                     file_type = classify_tor_file(match.file_path)
                     partition_files.append({
                         "logical_path": match.file_path,
@@ -617,9 +645,10 @@ class FirefoxTorStateExtractor(BaseExtractor):
 
             # Merge nested path results (pt_state/*, keys/*)
             for partition_idx, match in all_nested_results:
-                if match.file_path in seen_paths:
+                seen_key = (partition_idx, match.file_path)
+                if seen_key in seen_paths:
                     continue
-                seen_paths.add(match.file_path)
+                seen_paths.add(seen_key)
                 file_type = classify_tor_file(match.file_path)
                 file_info = {
                     "logical_path": match.file_path,

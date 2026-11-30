@@ -27,8 +27,6 @@ This page describes the app's general behavior and forensic workflow assumptions
   - Chromium Extensions searches the whole evidence folder as soon as the file list has one of its files without a partition number. What it finds there is recorded for the folder, also at a path that the file list gives for a skipped partition; a note in `manifest.json` says so.
   - Chromium Cache fails on directory evidence as soon as it finds a cache folder.
 - Known problems with other partitions:
-  - Tor State and Firefox Browser Storage read files found on another partition from the automatically selected partition. Firefox Session Restore and Chromium Browser Storage do the same when the files are on only one other partition. Such a file fails to copy, or the file with the same path on the automatically selected partition is copied and recorded as coming from the other partition.
-  - Firefox Site Permissions fails to copy files from other partitions.
   - Firefox Cache copies files from other partitions only when it can use SleuthKit `icat`. Otherwise it logs how many files it skipped.
 
 ## Audit logging

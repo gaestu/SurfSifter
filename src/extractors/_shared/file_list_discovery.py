@@ -14,7 +14,9 @@ Features:
 Usage:
     from extractors._shared.file_list_discovery import (
         discover_from_file_list,
-        open_partition_for_extraction,
+        open_listed_partition,
+        PartitionUnavailable,
+        record_skipped_partition,
     )
 
     # Discover History files across all partitions
@@ -24,11 +26,18 @@ Usage:
         path_patterns=["%Chrome%", "%Google%Chrome%"],
     )
 
-    # Extract from each partition
-    for partition_idx, matches in result.matches_by_partition.items():
-        with open_partition_for_extraction(ewf_paths, partition_idx) as fs:
-            for match in matches:
-                data = fs.open_for_read(match.file_path).read()
+    # Read every file from the partition the file list gives for it, and
+    # skip a partition that cannot be read (#79, #90)
+    for partition_idx, matches in sorted(result.matches_by_partition.items()):
+        try:
+            with open_listed_partition(evidence_fs, partition_idx) as fs:
+                for match in matches:
+                    data = fs.read_file(match.file_path)
+        except PartitionUnavailable as exc:
+            record_skipped_partition(
+                manifest_data, callbacks, partition_idx,
+                [match.file_path for match in matches], exc.reason,
+            )
 
 See Also:
     - planning/wip/multi_partition_discovery.md for design
@@ -61,6 +70,9 @@ __all__ = [
     "is_on_open_filesystem",
     "unreadable_partition_reason",
     "record_skipped_partition",
+    "record_failed_copy",
+    "open_listed_partition",
+    "PartitionUnavailable",
     "NO_EWF_PATHS_REASON",
 ]
 
@@ -636,7 +648,8 @@ def unreadable_partition_reason(evidence_fs, partition_index: Optional[int]) -> 
     recorded for a partition it was not read from.
 
     On an EWF image this returns None: the partition is opened by the caller,
-    which handles a failure to open it.
+    which handles a failure to open it. ``open_listed_partition`` does both and
+    is what new callers should use.
     """
     if is_on_open_filesystem(evidence_fs, partition_index):
         return None
@@ -703,6 +716,132 @@ def record_skipped_partition(
     return note
 
 
+def record_failed_copy(
+    manifest_data: Dict[str, Any],
+    callbacks,
+    path: str,
+    partition_index: Optional[int],
+    error: Any,
+) -> str:
+    """
+    Record that a file found through the file list could not be copied.
+
+    Writes a warning to the run log, adds a note to the manifest and sets the
+    status to ``partial``, if it was ``ok``. A run with files that were not
+    copied must not end with ``ok`` and no note (#90). The caller keeps the
+    manifest entry of the file (``copy_status: error``) and reports the
+    failure to the statistics.
+
+    Returns:
+        The note
+    """
+    note = f"Failed to copy {path} (partition {partition_index}): {error}"
+    callbacks.on_log(note, "warning")
+    LOGGER.warning(note)
+    manifest_data.setdefault("notes", []).append(note)
+    if manifest_data.get("status") == "ok":
+        manifest_data["status"] = "partial"
+    return note
+
+
+class PartitionUnavailable(Exception):
+    """
+    The files that the file list gives for a partition cannot be read.
+
+    Raised by ``open_listed_partition`` before any file is read. ``reason``
+    is the text for ``record_skipped_partition``.
+    """
+
+    def __init__(self, partition_index: Optional[int], reason: str) -> None:
+        super().__init__(f"partition {partition_index}: {reason}")
+        self.partition_index = partition_index
+        self.reason = reason
+
+
+@contextmanager
+def open_listed_partition(evidence_fs, partition_index: Optional[int]) -> Iterator:
+    """
+    Yield the filesystem to read the files that the file list gives for
+    ``partition_index``.
+
+    - Files of the open filesystem (``is_on_open_filesystem``) are read from
+      ``evidence_fs`` itself.
+    - Files of another partition of an EWF image are read from that
+      partition, opened from the EWF paths and closed on exit.
+
+    Never yields the open filesystem for another partition's files: a file
+    with the same path there would be copied and recorded for a partition it
+    was not read from.
+
+    Raises:
+        PartitionUnavailable: before anything is yielded, if the partition
+            cannot be read: the evidence has no EWF paths
+            (``NO_EWF_PATHS_REASON``), opening the partition failed, or
+            opening it gave another partition than the one requested.
+            Callers skip its files with ``record_skipped_partition``.
+            Exceptions raised inside the ``with`` block are not converted.
+
+    Example:
+        try:
+            with open_listed_partition(evidence_fs, partition_index) as fs:
+                for match in matches:
+                    data = fs.read_file(match.file_path)
+        except PartitionUnavailable as exc:
+            record_skipped_partition(
+                manifest_data, callbacks, partition_index,
+                [m.file_path for m in matches], exc.reason,
+            )
+    """
+    if is_on_open_filesystem(evidence_fs, partition_index):
+        yield evidence_fs
+        return
+
+    reason = unreadable_partition_reason(evidence_fs, partition_index)
+    if reason:
+        raise PartitionUnavailable(partition_index, reason)
+
+    from core.evidence_fs import open_ewf_partition
+
+    ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
+    try:
+        fs = open_ewf_partition(ewf_paths, partition_index=partition_index)
+    except Exception as exc:
+        raise PartitionUnavailable(
+            partition_index,
+            f"the partition could not be opened ({type(exc).__name__}: {exc})",
+        ) from exc
+
+    # PyEwfTskFS falls back to a filesystem at offset 0 when it finds one;
+    # that is not the partition the file list gives for the files.
+    opened_index = getattr(fs, "partition_index", partition_index)
+    if (
+        isinstance(partition_index, int) and partition_index >= 1
+        and isinstance(opened_index, int) and not isinstance(opened_index, bool)
+        and opened_index != partition_index
+    ):
+        _close_partition_handle(fs, partition_index)
+        raise PartitionUnavailable(
+            partition_index,
+            f"opening the partition gave partition {opened_index} instead",
+        )
+
+    LOGGER.debug("Opened partition %s for extraction", partition_index)
+    try:
+        yield fs
+    finally:
+        _close_partition_handle(fs, partition_index)
+
+
+def _close_partition_handle(fs, partition_index: Optional[int]) -> None:
+    """Close a partition handle that was opened for extraction; errors are only logged."""
+    close_method = getattr(fs, "close", None)
+    if callable(close_method):
+        try:
+            close_method()
+        except Exception as exc:
+            LOGGER.debug("Error closing partition %s handle: %s", partition_index, exc)
+
+
 @contextmanager
 def open_partition_for_extraction(
     evidence_fs_or_paths,
@@ -713,6 +852,10 @@ def open_partition_for_extraction(
 
     Handles proper resource cleanup and logging. Use this when you need
     to extract files from a partition different from the main evidence_fs.
+
+    New callers should use ``open_listed_partition``: it reads the open
+    partition's files from the open filesystem, applies the rule for evidence
+    without EWF paths (#79) and reports a partition that cannot be opened.
 
     Args:
         evidence_fs_or_paths: Either an existing evidence_fs object to use directly
@@ -756,13 +899,7 @@ def open_partition_for_extraction(
         yield fs
     finally:
         if fs is not None:
-            try:
-                # PyEwfTskFS may have a close method
-                close_method = getattr(fs, 'close', None)
-                if close_method and callable(close_method):
-                    close_method()
-            except Exception as e:
-                LOGGER.debug("Error closing partition %d handle: %s", partition_index, e)
+            _close_partition_handle(fs, partition_index)
 
 
 def check_file_list_available(
