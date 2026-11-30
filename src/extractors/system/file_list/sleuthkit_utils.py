@@ -10,7 +10,23 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-__all__ = ["get_sleuthkit_bin"]
+__all__ = [
+    "get_sleuthkit_bin",
+    "SLEUTHKIT_REQUIRED_TITLE",
+    "SLEUTHKIT_REQUIRED_DETAILS",
+]
+
+# Shown wherever a file list cannot be generated because fls is missing
+# (File List extractor, automatic generation when evidence is added).
+SLEUTHKIT_REQUIRED_TITLE = "SleuthKit (fls) is required"
+SLEUTHKIT_REQUIRED_DETAILS = (
+    "The file list is generated with SleuthKit fls, and fls was not found "
+    "(bundled binaries or PATH).\n"
+    "Install SleuthKit:\n"
+    "  Linux: apt install sleuthkit\n"
+    "  macOS: brew install sleuthkit\n"
+    "  Windows: download from sleuthkit.org"
+)
 
 
 def _platform_subdir(name: str) -> Tuple[Optional[str], str]:

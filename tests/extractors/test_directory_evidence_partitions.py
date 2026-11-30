@@ -27,7 +27,7 @@ from typing import List, Optional
 import pytest
 
 from core.evidence_fs import MountedFS
-from extractors._shared.file_list_discovery import NO_EWF_PATHS_REASON
+from extractors._shared.file_list_discovery import NO_EWF_PATHS_REASON, discover_from_file_list
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -459,3 +459,59 @@ def test_skipped_partition_is_not_listed_as_scanned(
     run = run_extractor(case, directory)
 
     assert run.manifest["partitions_scanned"] == [0]
+
+
+def test_rows_of_the_removed_csv_import_are_kept_and_read_as_before(
+    case_context, evidence_conn, directory, run_extractor
+):
+    """The CSV import is gone (#103); the rows it wrote into older cases are not.
+
+    Such rows have ``import_source`` 'ftk', 'encase' or 'generic' and a partition
+    number only if the CSV had a partition column. Discovery still returns them,
+    an extractor reads the row without a number from the folder and skips the
+    numbered one, and the run leaves the rows as they were.
+    """
+    case = next(case for case in CASES if case.name == "firefox_cookies")
+    write_case_files(directory.root, case, "the directory")
+    (listed_path,) = case.paths
+    add_to_file_list(evidence_conn, case_context.evidence_id, listed_path, None, import_source="ftk")
+    add_to_file_list(evidence_conn, case_context.evidence_id, listed_path, 2, import_source="generic")
+
+    def stored_rows():
+        return [tuple(row) for row in evidence_conn.execute("SELECT * FROM file_list ORDER BY id")]
+
+    def stored_sources():
+        return [
+            tuple(row)
+            for row in evidence_conn.execute(
+                "SELECT import_source, partition_index FROM file_list ORDER BY id"
+            )
+        ]
+
+    rows_before = stored_rows()
+    assert stored_sources() == [("ftk", None), ("generic", 2)]
+
+    found = discover_from_file_list(
+        evidence_conn, case_context.evidence_id, filename_patterns=["cookies.sqlite"]
+    )
+
+    assert found.error is None
+    assert found.total_matches == 2
+    # A row without a number is reported as 0
+    assert found.partitions_with_matches == [0, 2]
+    assert [match.file_path for match in found.get_all_matches()] == [listed_path, listed_path]
+
+    run = run_extractor(case, directory)
+
+    assert_copied_from(run, case, "the directory", 0)
+    assert [(entry["logical_path"], entry["partition_index"]) for entry in run.skipped] == [
+        (listed_path, 2)
+    ]
+    assert all(entry["reason"] == NO_EWF_PATHS_REASON for entry in run.skipped)
+    assert run.manifest["status"] == "partial"
+    assert run.returned is True
+    expected = f"on partition 2: {NO_EWF_PATHS_REASON}"
+    assert any(expected in message for message in run.callbacks.warnings())
+
+    assert stored_rows() == rows_before
+    assert stored_sources() == [("ftk", None), ("generic", 2)]

@@ -103,7 +103,7 @@ class SleuthKitFileListGenerator:
         ...     print(f"Generated {result.total_files} files")
     """
 
-    BATCH_SIZE = 5000  # Rows per batch insert (larger than CSV importer for speed)
+    BATCH_SIZE = 5000  # Rows per batch insert
 
     def __init__(
         self,

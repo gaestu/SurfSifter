@@ -277,7 +277,7 @@ class ExtractorRegistry:
 
         # Look for extractor class using naming convention
         # bulk_extractor → BulkExtractorExtractor
-        # file_list_importer → FileListImporterExtractor
+        # browser_history → BrowserHistoryExtractor
         class_name = self._module_name_to_class_name(module_name)
 
         extractor_class = getattr(module, class_name, None)
@@ -398,7 +398,6 @@ class ExtractorRegistry:
 
         Examples:
             bulk_extractor → BulkExtractorExtractor
-            file_list_importer → FileListImporterExtractor
             browser_history → BrowserHistoryExtractor
         """
         # Split on underscore, capitalize each part
@@ -462,7 +461,7 @@ class ExtractorRegistry:
 
         Example:
             names = registry.list_names()
-            # ["bulk_extractor", "browser_history", "file_list_importer"]
+            # ["bulk_extractor", "browser_history", "file_list"]
         """
         return list(self._modules.keys())
 

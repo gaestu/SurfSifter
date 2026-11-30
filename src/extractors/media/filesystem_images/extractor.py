@@ -141,8 +141,9 @@ class FilesystemImagesExtractor(BaseExtractor):
         exclude_patterns: List[str],
     ) -> bool:
         # Normalize Windows backslashes to forward slashes for consistent glob matching
-        # This ensures patterns like "Users/*/Pictures/**" match paths from FTK/EnCase CSV
-        # imports which may contain Windows-style paths like "C:\Users\John\Pictures\photo.jpg"
+        # This ensures patterns like "Users/*/Pictures/**" match the rows of a file list
+        # imported from a CSV in an older case (the import was removed), which may
+        # contain Windows-style paths like "C:\Users\John\Pictures\photo.jpg"
         path_lower = path_value.replace("\\", "/").lower()
         if include_patterns:
             if not any(fnmatch(path_lower, pat.lower()) for pat in include_patterns):

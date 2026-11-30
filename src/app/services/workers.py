@@ -1336,7 +1336,7 @@ class ExtractAndIngestWorker(QThread):
 
         evidence_conn = None
         try:
-            # Create evidence_conn once - used in both config and kwargs
+            # Create evidence_conn once - passed to the extractor in config
             # This enables extractors to use file_list index for fast discovery
             if self.db_manager:
                 evidence_conn = self.db_manager.get_evidence_conn(
@@ -1356,9 +1356,6 @@ class ExtractAndIngestWorker(QThread):
                 kwargs['evidence_fs'] = self.evidence_fs
             if 'evidence_source_path' in run_params:
                 kwargs['evidence_source_path'] = self.evidence_source_path
-            if 'evidence_conn' in run_params:
-                # Also pass as direct kwarg for extractors that declare it in signature
-                kwargs['evidence_conn'] = evidence_conn
             if 'evidence_id' in run_params:
                 kwargs['evidence_id'] = self.evidence_id
 
@@ -1683,7 +1680,6 @@ class ExtractAndIngestWorker(QThread):
             'browser_favicons': 'favicons',
             'safari': 'browser_history',
             'cache_simple': 'browser_cache_inventory',
-            'file_list_importer': 'file_list',
             'registry': 'os_indicators',
             'bulk_extractor': 'urls',
             'foremost_carver': 'images',

@@ -27,6 +27,13 @@
 - Ensure the tool is installed and available on your system `PATH`.
 - Use the **Tools** tab to verify detection status.
 
+**Symptom:** "SleuthKit (fls) is required" when adding an E01 image or running **File List**.
+- The file list is generated with SleuthKit `fls`. Install SleuthKit (`sudo apt-get install sleuthkit`, Fedora: `sudo dnf install sleuthkit`) and check with `command -v fls mmls`.
+- Then run **File List** in the Extraction tab. Extractors that ran without a file list must be run again.
+
+**Symptom:** **File List** cannot run: "No file list is available for directory evidence".
+- `fls` reads a disk image, not a folder, so directory evidence has no file list. Extractors that need the file list find nothing there; the others search the folder. See Workflow and Behavior → Partitions.
+
 ## Evidence access problems
 **Symptom:** E01 image fails to open or partitions are missing.
 - Re-check that the image is not corrupted and all segments are present.

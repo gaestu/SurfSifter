@@ -782,11 +782,6 @@ class ExtractionTab(QWidget):
             import_btn.setMaximumWidth(140)
             import_btn.clicked.connect(lambda: self._import_bulk_extractor_data(extractor))
             btn_layout.addWidget(import_btn)
-        elif meta.name in ("file_list", "file_list_importer"):
-            import_btn = QPushButton("📂 Import")
-            import_btn.setMaximumWidth(140)
-            import_btn.clicked.connect(lambda: self._import_file_list(extractor))
-            btn_layout.addWidget(import_btn)
         elif meta.name == "image_carving":
             import_btn = QPushButton("📂 Import Carved")
             import_btn.setMaximumWidth(140)
@@ -801,8 +796,7 @@ class ExtractionTab(QWidget):
             btn_layout.addWidget(run_btn)
 
         # Ingest Results button (if can_ingest)
-        # Skip for file_list/file_list_importer - they write directly to DB during extraction
-        if meta.can_ingest and meta.name not in ("file_list", "file_list_importer"):
+        if meta.can_ingest:
             ingest_btn = QPushButton("📥 Ingest Results")
             ingest_btn.setMaximumWidth(140)
             ingest_btn.clicked.connect(lambda: self._run_ingestion(extractor))
@@ -963,7 +957,6 @@ class ExtractionTab(QWidget):
             return
 
         # Determine if extractor needs filesystem access by checking run_extraction signature
-        # - evidence_conn: Database-based extractors (file_list_importer) - no FS needed
         # - evidence_source_path: Path-based extractors (bulk_extractor) - no FS mount needed
         # - evidence_fs: Filesystem-based extractors (browser_history, cache, etc.) - needs FS
         run_sig = inspect.signature(extractor.run_extraction)
@@ -1688,87 +1681,6 @@ class ExtractionTab(QWidget):
                 self,
                 "Import Failed",
                 f"Failed to import files:\n\n{e}"
-            )
-            self.log_message.emit(self.evidence_id, f"Import failed: {e}")
-
-    def _import_file_list(self, extractor: BaseExtractor):
-        """
-        Import file list CSV for file_list_importer extractor.
-        Prompts for CSV file and copies it to output_dir/file_list.csv.
-        """
-        # Validation
-        if not self.current_case or not self.current_evidence:
-            QMessageBox.warning(
-                self,
-                "No Case/Evidence",
-                "Please load a case and select evidence first."
-            )
-            return
-
-        # Get output directory
-        evidence_id = self.current_evidence.get("id") if isinstance(self.current_evidence, dict) else self.current_evidence.id
-        evidence_label = self.current_evidence.get("label") if isinstance(self.current_evidence, dict) else getattr(self.current_evidence, "label", None)
-
-        # Slugify evidence label for filesystem-safe folder name
-        evidence_slug = slugify_label(evidence_label, evidence_id)
-
-        output_dir = extractor.get_output_dir(
-            Path(self.current_case.workspace_dir),
-            evidence_slug
-        )
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        dest_file = output_dir / "file_list.csv"
-
-        # Check if file already exists
-        if dest_file.exists():
-            reply = QMessageBox.question(
-                self,
-                "File Exists",
-                f"A file list CSV already exists at:\n{dest_file}\n\n"
-                "Do you want to replace it?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-
-        # Open file dialog to select CSV
-        csv_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select File List CSV",
-            str(Path.home()),
-            "CSV Files (*.csv);;All Files (*)"
-        )
-
-        if not csv_path:
-            return  # User cancelled
-
-        try:
-            src_file = Path(csv_path)
-
-            # Copy file
-            shutil.copy2(src_file, dest_file)
-            self.log_message.emit(self.evidence_id, f"Imported: {src_file.name} → file_list.csv")
-
-            # Show success message
-            QMessageBox.information(
-                self,
-                "Import Successful",
-                f"Successfully imported file list CSV:\n\n"
-                f"  • {src_file.name}\n\n"
-                f"Saved as: file_list.csv\n\n"
-                f"You can now click 'Run Extraction' to process the file list."
-            )
-
-            # Refresh UI
-            self.refresh_status()
-
-        except Exception as e:
-            QMessageBox.critical(
-                self,
-                "Import Failed",
-                f"Failed to import CSV file:\n\n{e}"
             )
             self.log_message.emit(self.evidence_id, f"Import failed: {e}")
 

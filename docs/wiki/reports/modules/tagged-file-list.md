@@ -7,7 +7,7 @@ Shows tagged file list entries with optional match and deletion filters.
 - Filter by tags or reference list matches.
 
 ## Inputs
-- File list entries generated during extraction or file list import.
+- File list entries generated with SleuthKit `fls` (automatically when an E01 image is added, or with the File List extractor). In cases from an earlier version, also entries of a file list imported from a CSV.
 - Tags and reference list matches applied to files.
 
 ## Filters and controls

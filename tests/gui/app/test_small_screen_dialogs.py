@@ -856,6 +856,7 @@ def test_wheel_does_not_change_extractor_configuration(qtbot, monkeypatch):
         return QDialog.Rejected
 
     monkeypatch.setattr(QDialog, "exec", fake_exec)
-    for name in ("filesystem_images", "swiftbeaver", "cache_simple", "browser_carver", "file_list"):
+    # File List is not in the list: it has no configuration since #103
+    for name in ("filesystem_images", "swiftbeaver", "cache_simple", "browser_carver"):
         tab._show_config_dialog(ExtractorRegistry().get(name))
-    assert len(wheeled) == 5 and all(wheeled)
+    assert len(wheeled) == 4 and all(wheeled)

@@ -197,7 +197,6 @@ class ExtractionWorker(QThread):
         try:
             # Call extractor's run_extraction with appropriate parameters
             # Different extractors need different parameters:
-            # - evidence_conn: Database-based extractors (file_list_importer)
             # - evidence_source_path: Path-based extractors (bulk_extractor)
             # - evidence_fs: Filesystem-based extractors (browser_history, cache, etc.)
 
@@ -207,33 +206,8 @@ class ExtractionWorker(QThread):
 
             logger.info(f"Extractor {self.extractor.metadata.name} parameters: {params}")
 
-            # Determine extractor type by first parameter
-            if 'evidence_conn' in params:
-                # Database-based extractor (file_list_importer)
-                # Create thread-local database connection
-                if not self.db_manager:
-                    raise ValueError("db_manager required for database-based extractors")
-
-                logger.info(f"Creating thread-local evidence connection for {self.extractor.metadata.name}")
-                evidence_conn = self.db_manager.get_evidence_conn(
-                    self.evidence_id,
-                    self.evidence_label
-                )
-
-                try:
-                    logger.info(f"Calling {self.extractor.metadata.name}.run_extraction with evidence_conn")
-                    success = self.extractor.run_extraction(
-                        evidence_conn,
-                        self.evidence_id,
-                        self.output_dir,
-                        config,
-                        self.callbacks
-                    )
-                finally:
-                    # Close thread-local connection
-                    evidence_conn.close()
-
-            elif 'evidence_source_path' in params:
+            # Determine extractor type by its parameters
+            if 'evidence_source_path' in params:
                 # Path-based extractor (bulk_extractor - works directly with E01 files)
                 logger.info(f"Calling {self.extractor.metadata.name}.run_extraction with evidence_source_path")
                 success = self.extractor.run_extraction(

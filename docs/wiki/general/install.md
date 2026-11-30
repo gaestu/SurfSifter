@@ -67,6 +67,16 @@ sudo apt-get install libewf-dev libtsk-dev build-essential python3-dev \
   libpango-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 shared-mime-info
 ```
 
+### SleuthKit (required for the file list)
+- The file list is generated with SleuthKit `fls` and `mmls`. There is no other source for it, and most browser extractors need the file list.
+- Release builds bundle the binaries. The installer script installs the `sleuthkit` package and reports `sleuthkit:fls`, `sleuthkit:mmls` and `sleuthkit:icat` in its summary.
+- A source checkout has no bundled binaries (`vendor/sleuthkit/<platform>/` is empty in the repository) and takes them from the system `PATH`:
+  ```bash
+  sudo apt-get install sleuthkit   # Debian/Ubuntu
+  sudo dnf install sleuthkit       # Fedora
+  ```
+- Check with `command -v fls mmls`. Without `fls`, adding an E01 image shows a warning that no file list was generated, and the **File List** extractor fails with "SleuthKit (fls) is required".
+
 ### Linux distro notes
 - `bulk_extractor` is not available in default Ubuntu 24.04 and Fedora 42 repositories.
 - On Ubuntu/Debian, `ewfmount` is provided by `ewf-tools`; on Fedora it is `ewftools`.

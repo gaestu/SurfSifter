@@ -816,7 +816,8 @@ class FileListTab(QWidget):
             QMessageBox.information(
                 self,
                 "No File List Data",
-                "No file list entries found. Import a file list CSV first before matching."
+                "No file list entries found. Generate the file list first: run File List "
+                "in the Extraction tab (E01 images only)."
             )
             return
 

@@ -14,6 +14,8 @@ File List Tab - UI for viewing and managing file list entries.
 
 ## Data sources
 - Evidence database file_list table plus tag and match tables.
+- The file list is generated from an E01 image with SleuthKit `fls` (automatically when the image is added, or with the **File List** extractor). It covers every partition that `fls` can read. Directory evidence has no file list.
+- Cases created with an earlier version can contain a file list imported from a CSV (FTK, EnCase). These rows are still shown; a CSV can no longer be imported.
 
 ## Key controls
 - Filters: extension, size, deleted status, matches, tags, search and exclude. All filters combine.
@@ -32,4 +34,5 @@ File List Tab - UI for viewing and managing file list entries.
 
 ## Notes
 - Matching runs in the background; large lists may take time to process.
+- **Match Against Reference Lists** compares file names with the file lists from the settings (wildcards or regular expressions). Hash lists are not offered here: `fls` computes no hashes, so a generated file list has none. Hash lists are used for images (Images tab → Check Known Hashes).
 - Lists can be uploaded over settings - see the docs

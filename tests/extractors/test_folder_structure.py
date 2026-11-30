@@ -89,10 +89,10 @@ class TestSystemFileListFolder:
         from extractors.system.file_list import SystemFileListExtractor
         assert hasattr(SystemFileListExtractor, 'metadata')
 
-    def test_legacy_alias_import(self):
-        """FileListImporterExtractor alias can be imported."""
-        from extractors.system.file_list import FileListImporterExtractor, SystemFileListExtractor
-        assert FileListImporterExtractor is SystemFileListExtractor
+    def test_legacy_importer_alias_removed(self):
+        """The CSV import is gone (#103): no FileListImporterExtractor alias."""
+        import extractors.system.file_list as file_list_pkg
+        assert not hasattr(file_list_pkg, "FileListImporterExtractor")
 
 
 class TestBrowserFolderStillWorks:

@@ -1251,9 +1251,9 @@ class MainWindow(QMainWindow):
         """
         Auto-generate file list from E01 using SleuthKit fls.
 
-        This is called after evidence addition if:
-        - SleuthKit (fls) is available
-        - auto_generate_file_list config is enabled
+        This is called after evidence addition if the auto_generate_file_list
+        config is enabled. SleuthKit (fls) is required: when it is missing,
+        the user is told and no file list is generated.
 
         Args:
             evidence_id: Database ID of the evidence
@@ -1268,14 +1268,28 @@ class MainWindow(QMainWindow):
             True if generation succeeded, False otherwise
         """
         from PySide6.QtCore import QThread
-        from extractors.system.file_list.sleuthkit_utils import get_sleuthkit_bin
+        from extractors.system.file_list.sleuthkit_utils import (
+            SLEUTHKIT_REQUIRED_DETAILS,
+            SLEUTHKIT_REQUIRED_TITLE,
+            get_sleuthkit_bin,
+        )
 
-        # Check if fls is available
+        # fls is required: without it the evidence has no file list
         fls_path = get_sleuthkit_bin("fls")
         if not fls_path:
-            self.logger.info(
-                "SleuthKit (fls) not found (bundled or PATH) - skipping auto file list generation. "
-                "Install SleuthKit or bundle binaries for automatic file list generation."
+            self.logger.warning(
+                "SleuthKit (fls) not found (bundled or PATH) - no file list generated "
+                "for evidence %s. SleuthKit is required for the file list.",
+                evidence_label,
+            )
+            QMessageBox.warning(
+                self,
+                SLEUTHKIT_REQUIRED_TITLE,
+                "No file list was generated for the evidence that was just added.\n\n"
+                f"{SLEUTHKIT_REQUIRED_DETAILS}\n\n"
+                "Without a file list, extractors do not find files on other "
+                "partitions, and some find nothing or stop with an error. "
+                "After installing SleuthKit, run File List in the Extraction tab.",
             )
             return False
 

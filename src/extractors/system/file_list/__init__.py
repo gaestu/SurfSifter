@@ -1,9 +1,7 @@
 """
-File List Extractor - Generate or import file lists.
+File List Extractor - generate the file list of an E01 image.
 
-Dual-path workflow:
-- PATH A: Generate from E01 using SleuthKit fls (recommended)
-- PATH B: Import external CSV from FTK/EnCase exports
+The file list is generated with SleuthKit fls. SleuthKit is required.
 
 Components:
 - SystemFileListExtractor: Main extractor class (registry-discoverable)
@@ -15,12 +13,8 @@ from .extractor import SystemFileListExtractor
 from .sleuthkit_generator import GenerationResult, SleuthKitFileListGenerator
 from .bodyfile_parser import BodyfileEntry, BodyfileParser
 
-# Legacy alias for backwards compatibility
-FileListImporterExtractor = SystemFileListExtractor
-
 __all__ = [
     'SystemFileListExtractor',
-    'FileListImporterExtractor',  # Legacy alias
     'SleuthKitFileListGenerator',
     'GenerationResult',
     'BodyfileEntry',

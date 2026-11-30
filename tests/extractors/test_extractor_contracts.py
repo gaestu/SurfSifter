@@ -45,6 +45,8 @@ CONTRACTS = [
         class_name="SystemFileListExtractor",
         name="file_list",
         category="system",
+        # fls generation writes to the database during extraction (#103)
+        can_ingest=False,
     ),
     ExtractorContract(
         module="extractors.system.registry",

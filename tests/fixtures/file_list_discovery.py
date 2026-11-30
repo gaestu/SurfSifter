@@ -88,17 +88,27 @@ def add_to_file_list(
     path: str,
     partition_index: int,
     inode: Optional[str] = None,
+    import_source: Optional[str] = None,
 ) -> None:
-    """Add one row to the file list of a real evidence database."""
+    """Add one row to the file list of a real evidence database.
+
+    ``import_source`` is what wrote the row: fls generation writes ``fls``, and
+    the CSV import that was removed with #103 wrote ``ftk``, ``encase`` or
+    ``generic``.
+    """
     file_name = path.rsplit("/", 1)[-1]
     extension = "." + file_name.rsplit(".", 1)[-1] if "." in file_name else None
     conn.execute(
         """
         INSERT INTO file_list
-        (evidence_id, file_path, file_name, extension, import_timestamp, partition_index, inode)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        (evidence_id, file_path, file_name, extension, import_source, import_timestamp,
+         partition_index, inode)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (evidence_id, path, file_name, extension, "2026-01-01T00:00:00+00:00", partition_index, inode),
+        (
+            evidence_id, path, file_name, extension, import_source,
+            "2026-01-01T00:00:00+00:00", partition_index, inode,
+        ),
     )
     conn.commit()
 

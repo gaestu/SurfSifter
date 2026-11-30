@@ -1,6 +1,6 @@
 """File list feature - file inventory and filtering.
 
-Provides file list import, filtering, and reference matching.
+Provides file list viewing, filtering, and reference matching.
 """
 
 from .tab import FileListTab
