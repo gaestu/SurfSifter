@@ -56,6 +56,7 @@ from ...._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     open_listed_partition,
     PartitionUnavailable,
+    record_failed_copy,
     record_failed_copies,
     record_skipped_partition,
 )
@@ -83,6 +84,7 @@ from ._schemas import (
     WEB_REQUEST_PERMISSIONS,
 )
 from ._discovery import discover_extensions
+from ._output_names import relative_output_path
 from ._preferences import parse_all_preferences, merge_preferences_data
 from ._scripts import extract_extension_scripts, extract_extension_manifest
 
@@ -248,6 +250,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         extensions: List[Dict[str, Any]] = []
         skipped_a_partition = False
         searched_open_filesystem = False
+        # Names of the copies of this run, so that none overwrites another (#115)
+        used_output_names: set[str] = set()
 
         for partition_index in partitions:
             # A partition that cannot be read is not searched (#79, #90, #111)
@@ -270,7 +274,11 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         callbacks,
                         embedded_roots=partition_embedded_roots,
                         warning_collector=warning_collector,
+                        partition_index=partition_index,
+                        used_output_names=used_output_names,
                     )
+                    # Keys hold the partition, so no partition replaces the
+                    # Preferences data of another (#115)
                     preferences_data["extensions"].update(pref_result.get("extensions", {}))
                     preferences_data["files_parsed"].extend(pref_result.get("files_parsed", []))
 
@@ -320,16 +328,33 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             manifest_data["notes"].append(note)
 
         manifest_data["preferences_files"] = list(preferences_data.get("files_parsed", []))
+        # The Preferences copies are audited like the other copies (#115)
+        for prefs_file in manifest_data["preferences_files"]:
+            manifest_data["files"].append({
+                "path": prefs_file["dest_path"],
+                "local_filename": relative_output_path(prefs_file["dest_path"], output_dir),
+                "source_path": prefs_file["source_path"],
+                "logical_path": prefs_file["source_path"],
+                "partition_index": prefs_file.get("partition_index"),
+                "size_bytes": prefs_file.get("size_bytes"),
+                "md5": prefs_file.get("md5"),
+                "sha256": prefs_file.get("sha256"),
+                "type": "preferences",
+                "artifact_type": "chromium_preferences",
+            })
 
-        # Phase 3: Merge Preferences data with manifest data
+        # Phase 3: Merge Preferences data with manifest data (same partition
+        # and profile folder only, #115)
         callbacks.on_step("Merging extension data")
         extensions = merge_preferences_data(extensions, preferences_data)
 
-        # Deduplicate extensions by (source_path, extension_id, version)
+        # Deduplicate extensions by (partition, source_path, extension_id,
+        # version): the same path on two partitions is two extensions (#115)
         seen_extensions = set()
         unique_extensions = []
         for ext in extensions:
             key = (
+                ext.get("partition_index"),
                 ext.get("source_path", ""),
                 ext.get("extension_id", ""),
                 ext.get("version", ""),
@@ -376,15 +401,19 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     if ext_partition_index in skip_reasons:
                         skipped_extensions[ext_partition_index].append(ext_info.get("source_path"))
                         continue
+                    refused_scripts: List[str] = []
                     try:
                         with open_listed_partition(evidence_fs, ext_partition_index) as ext_fs:
-                            ext_info = extract_extension_manifest(ext_fs, ext_info, output_dir)
+                            ext_info = extract_extension_manifest(
+                                ext_fs, ext_info, output_dir, used_output_names
+                            )
 
                             # Extract script files
                             ext_output_dir = ext_info.pop("_output_dir", None)
                             if ext_output_dir:
                                 extracted_scripts = extract_extension_scripts(
-                                    ext_fs, ext_info, ext_output_dir, callbacks
+                                    ext_fs, ext_info, ext_output_dir, callbacks,
+                                    refused=refused_scripts,
                                 )
                                 ext_info["extracted_scripts"] = extracted_scripts
                     except PartitionUnavailable as exc:
@@ -393,23 +422,64 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         continue
 
                     manifest_data["extensions"].append(ext_info)
+                    # Each file entry names the evidence path and partition of
+                    # the copy, for the extracted files audit (#115)
                     if ext_info.get("file_path"):
                         manifest_data["files"].append({
                             "path": ext_info["file_path"],
+                            "local_filename": relative_output_path(
+                                ext_info["file_path"], output_dir
+                            ),
+                            "source_path": ext_info.get("source_path"),
+                            "logical_path": ext_info.get("source_path"),
+                            "partition_index": ext_partition_index,
+                            "size_bytes": ext_info.get("file_size_bytes"),
                             "md5": ext_info.get("md5"),
                             "sha256": ext_info.get("sha256"),
                             "type": "manifest",
+                            "artifact_type": "extension_manifest",
                         })
 
                     # Add extracted scripts to files list
                     for script in ext_info.get("extracted_scripts", []):
                         manifest_data["files"].append({
                             "path": script["local_path"],
+                            "local_filename": relative_output_path(
+                                script["local_path"], output_dir
+                            ),
+                            "source_path": script.get("source_path"),
+                            "logical_path": script.get("source_path"),
+                            "partition_index": ext_partition_index,
+                            "size_bytes": script.get("size_bytes"),
                             "md5": script.get("md5"),
                             "sha256": script.get("sha256"),
                             "type": script.get("type", "script"),
-                            "source_path": script.get("source_path"),
+                            "artifact_type": "extension_script",
                         })
+
+                    # Scripts whose output path would leave the extension
+                    # folder are not copied (#115)
+                    for refused_path in refused_scripts:
+                        reason = (
+                            "the script path leaves the output folder of the extension"
+                            " or is not a valid path"
+                        )
+                        record_failed_copy(
+                            manifest_data, callbacks, refused_path, ext_partition_index, reason,
+                        )
+                        manifest_data["files"].append({
+                            "source_path": refused_path,
+                            "logical_path": refused_path,
+                            "partition_index": ext_partition_index,
+                            "type": "script",
+                            "artifact_type": "extension_script",
+                            "copy_status": "error",
+                            "error": reason,
+                        })
+                    if stats and refused_scripts:
+                        stats.report_failed(
+                            evidence_id, self.metadata.name, files=len(refused_scripts)
+                        )
 
                 except Exception as e:
                     error_msg = f"Failed to extract {ext_info.get('extension_id', 'unknown')}: {e}"
@@ -546,7 +616,9 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             )
             records.append(record)
 
-        # Deduplicate records by (browser, profile, extension_id, version, source_path)
+        # Deduplicate records by (browser, profile, extension_id, version,
+        # source_path, partition): the same path on two partitions is two
+        # records (#115)
         seen_records = set()
         unique_records = []
         for record in records:
@@ -556,6 +628,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 record.get("extension_id", ""),
                 record.get("version", ""),
                 record.get("source_path", ""),
+                record.get("partition_index"),
             )
             if key not in seen_records:
                 seen_records.add(key)

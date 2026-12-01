@@ -178,6 +178,7 @@ def _parse_extension_manifest(
     extension_id = None
     version = None
     profile = "Default"
+    profile_dir = None
     partition_index = None
 
     # Find extension ID and version from path
@@ -186,6 +187,8 @@ def _parse_extension_manifest(
         if part == "Extensions" and i + 2 < len(path_parts):
             extension_id = path_parts[i + 1]
             version = path_parts[i + 2]
+            # The profile folder holds Extensions/ and Preferences (#115)
+            profile_dir = PATH_SEPARATOR.join(path_parts[:i])
     profile = _extract_profile_from_path_shared(path_str) or "Default"
 
     # Try to extract partition index from path (if available)
@@ -221,6 +224,7 @@ def _parse_extension_manifest(
         # Forensic provenance
         "source_path": path_str,
         "logical_path": path_str,
+        "profile_dir": profile_dir,
         "partition_index": partition_index,
         "enabled": 1,
     }

@@ -8,10 +8,10 @@ Extracted from extractor.py, added schema warning support
 """
 from __future__ import annotations
 
+import hashlib
 import json
-import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_patterns_for_root
 from .._parsers import extract_profile_from_path
@@ -24,6 +24,7 @@ from ._schemas import (
     get_unknown_disable_bits,
 )
 from ...._shared.timestamps import webkit_to_iso
+from ._output_names import claim_name, output_prefix
 from core.logging import get_logger
 
 if TYPE_CHECKING:
@@ -31,6 +32,22 @@ if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.browser.chromium.extensions.preferences")
+
+# Preferences data of one extension in one profile folder on one partition:
+# (partition_index, browser, profile folder, extension id) (#115)
+PreferencesKey = Tuple[Optional[int], str, str, str]
+
+
+def preferences_profile_dir(preferences_path: str) -> str:
+    """Return the profile folder of a Preferences file: the folder it is in."""
+    return preferences_path.rsplit(PATH_SEPARATOR, 1)[0] if PATH_SEPARATOR in preferences_path else ""
+
+
+def preferences_key(
+    partition_index: Optional[int], browser: str, profile_dir: str, extension_id: str,
+) -> PreferencesKey:
+    """Key of the Preferences data of one extension (#115)."""
+    return (partition_index, browser, profile_dir, extension_id)
 
 
 def parse_all_preferences(
@@ -41,26 +58,36 @@ def parse_all_preferences(
     *,
     embedded_roots: Optional[List[str]] = None,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    partition_index: Optional[int] = None,
+    used_output_names: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """
     Parse Preferences files for all browsers to extract extension state.
 
     Args:
-        evidence_fs: Evidence filesystem interface
+        evidence_fs: Evidence filesystem interface (one partition)
         browsers: List of browser keys to search
         output_dir: Output directory for copying Preferences files
         callbacks: Extractor callbacks for progress/logging
         warning_collector: Optional warning collector for schema discovery
+        partition_index: Partition of ``evidence_fs``, recorded in the
+            Preferences data and in each parsed file
+        used_output_names: Output names already used in this run; the names
+            of the Preferences copies are added
 
     Returns:
         Dict with:
-        - extensions: Dict[key, ext_data] where key = browser:profile:extension_id
+        - extensions: Dict[key, ext_data] where key = ``preferences_key()``
+          (partition, browser, profile folder, extension id)
         - files_parsed: List of Preferences files successfully parsed
     """
     result = {
         "extensions": {},
         "files_parsed": [],
     }
+    # The patterns of a browser can give one file twice (with and without a
+    # leading "/"); it is parsed and copied once (#115)
+    seen_paths: Set[Tuple[str, str]] = set()
 
     for browser_key in browsers:
         if browser_key not in CHROMIUM_BROWSERS:
@@ -73,6 +100,9 @@ def parse_all_preferences(
             callbacks,
             embedded_roots=None,
             warning_collector=warning_collector,
+            partition_index=partition_index,
+            used_output_names=used_output_names,
+            seen_paths=seen_paths,
         )
         result["extensions"].update(browser_result.get("extensions", {}))
         result["files_parsed"].extend(browser_result.get("files_parsed", []))
@@ -85,6 +115,9 @@ def parse_all_preferences(
             callbacks,
             embedded_roots=embedded_roots,
             warning_collector=warning_collector,
+            partition_index=partition_index,
+            used_output_names=used_output_names,
+            seen_paths=seen_paths,
         )
         result["extensions"].update(embedded_result.get("extensions", {}))
         result["files_parsed"].extend(embedded_result.get("files_parsed", []))
@@ -105,16 +138,23 @@ def parse_browser_preferences(
     *,
     embedded_roots: Optional[List[str]] = None,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    partition_index: Optional[int] = None,
+    used_output_names: Optional[Set[str]] = None,
+    seen_paths: Optional[Set[Tuple[str, str]]] = None,
 ) -> Dict[str, Any]:
     """
     Parse Preferences files for a specific browser.
 
     Args:
-        evidence_fs: Evidence filesystem interface
+        evidence_fs: Evidence filesystem interface (one partition)
         browser: Browser key
         output_dir: Output directory for copying Preferences files
         callbacks: Extractor callbacks for progress/logging
         warning_collector: Optional warning collector for schema discovery
+        partition_index: Partition of ``evidence_fs``
+        used_output_names: Output names already used in this run
+        seen_paths: (browser, path) of the files already parsed on this
+            partition; a file in it is skipped, a parsed one is added
 
     Returns:
         Dict with extensions and files_parsed lists
@@ -149,6 +189,11 @@ def parse_browser_preferences(
                 if callbacks.is_cancelled():
                     return result
 
+                if seen_paths is not None:
+                    if (browser, path_str) in seen_paths:
+                        continue
+                    seen_paths.add((browser, path_str))
+
                 parsed = _parse_single_preferences_file(
                     evidence_fs,
                     path_str,
@@ -156,6 +201,8 @@ def parse_browser_preferences(
                     output_dir,
                     callbacks,
                     warning_collector=warning_collector,
+                    partition_index=partition_index,
+                    used_output_names=used_output_names,
                 )
 
                 if parsed:
@@ -177,17 +224,21 @@ def _parse_single_preferences_file(
     callbacks: "ExtractorCallbacks",
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    partition_index: Optional[int] = None,
+    used_output_names: Optional[Set[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Parse a single Preferences file.
 
     Args:
-        evidence_fs: Evidence filesystem interface
+        evidence_fs: Evidence filesystem interface (one partition)
         path_str: Path to Preferences file in evidence
         browser: Browser key
         output_dir: Output directory for copying
         callbacks: Extractor callbacks
         warning_collector: Optional warning collector
+        partition_index: Partition of ``evidence_fs``
+        used_output_names: Output names already used in this run
 
     Returns:
         Dict with extensions and file_info, or None on error
@@ -203,6 +254,7 @@ def _parse_single_preferences_file(
 
         # Extract profile from path
         profile = _extract_profile_from_preferences_path(path_str)
+        profile_dir = preferences_profile_dir(path_str)
 
         # Parse extensions.settings section
         ext_settings = prefs.get("extensions", {}).get("settings", {})
@@ -222,7 +274,7 @@ def _parse_single_preferences_file(
                     warning_collector,
                 )
 
-            key = f"{browser}:{profile}:{ext_id}"
+            key = preferences_key(partition_index, browser, profile_dir, ext_id)
 
             # Extract state (0=disabled, 1=enabled)
             state = settings.get("state", 1)
@@ -293,11 +345,16 @@ def _parse_single_preferences_file(
                 "granted_permissions": settings.get("granted_permissions"),
                 "active_permissions": settings.get("active_permissions"),
                 "preferences_path": path_str,
+                "partition_index": partition_index,
             }
 
-        # Copy Preferences file to output
-        safe_profile = re.sub(r'[^a-zA-Z0-9_-]', '_', profile)[:32]
-        pref_filename = f"{browser}_{safe_profile}_Preferences.json"
+        # Copy Preferences file to output; the name holds the partition and
+        # the path, so the copy of another partition or user is kept (#115)
+        pref_filename = claim_name(
+            output_prefix(browser, profile, partition_index, path_str),
+            used_output_names,
+            "_Preferences.json",
+        )
         pref_dest = output_dir / pref_filename
         pref_dest.write_bytes(content)
 
@@ -306,6 +363,10 @@ def _parse_single_preferences_file(
             "dest_path": str(pref_dest),
             "browser": browser,
             "profile": profile,
+            "partition_index": partition_index,
+            "size_bytes": len(content),
+            "md5": hashlib.md5(content).hexdigest(),
+            "sha256": hashlib.sha256(content).hexdigest(),
             "extension_count": len(ext_settings),
         }
 
@@ -392,8 +453,14 @@ def merge_preferences_data(
     - from_webstore
     - granted_permissions
 
+    Preferences data is merged only into an extension of the same browser,
+    profile folder and partition (#115): the same extension at the same path
+    on another partition, or in the profile of another user with the same
+    profile name, keeps its own data.
+
     Args:
-        extensions: List of extension dicts from manifest discovery
+        extensions: List of extension dicts from manifest discovery, with
+            ``profile_dir`` and ``partition_index`` set
         preferences_data: Dict with extensions key from Preferences parsing
 
     Returns:
@@ -402,7 +469,13 @@ def merge_preferences_data(
     pref_extensions = preferences_data.get("extensions", {})
 
     for ext in extensions:
-        key = f"{ext['browser']}:{ext['profile']}:{ext['extension_id']}"
+        # Set by discovery from the manifest path
+        profile_dir = ext.get("profile_dir")
+        if profile_dir is None:
+            continue
+        key = preferences_key(
+            ext.get("partition_index"), ext["browser"], profile_dir, ext["extension_id"]
+        )
 
         if key in pref_extensions:
             pref_data = pref_extensions[key]

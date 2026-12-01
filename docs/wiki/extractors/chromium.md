@@ -84,8 +84,8 @@ Source: `src/extractors/browser/chromium/`
 - Purpose: Extract extension inventory and related script files.
 - Extraction (source): Preferences (extensions.settings) and Extensions/{id}/{version}/manifest.json; copies manifest and referenced JS (background/content/service worker), hashes files.
 - Ingestion (transform + store): Computes permission risk via calculate_risk_level, matches known extensions, and inserts via insert_extensions with runtime state from Preferences.
-- Outputs: Per-extension directories with manifest/scripts, copied Preferences JSON, manifest.json, and extracted_files audit records.
-- Special behavior: Merges Preferences state (enabled, install_time, disable_reasons, install_location); host_permissions inferred for MV2.
+- Outputs: Per-extension directories with manifest/scripts (`<browser>_<profile>_p<partition>_<hash>_<extension id>_<version>`), copied Preferences JSON (`<browser>_<profile>_p<partition>_<hash>_Preferences.json`, once per partition, hashed), manifest.json, and extracted_files audit records with the evidence path and partition of each extension manifest, script and Preferences copy.
+- Special behavior: Merges Preferences state (enabled, install_time, disable_reasons, install_location) only into extensions of the same profile folder on the same partition; the same extension at the same path on two partitions, or under two users with the same profile name, is kept as two extensions, each with its own Preferences data and copies; script paths are read relative to the extension folder (a leading `/` too); a script path that leaves the extension's output folder or is not valid is not copied (failed copy, run `partial`); script paths that give the same output name get numbered names; host_permissions inferred for MV2.
 - Notes: Uses known_extensions reference list and risk classification helpers.
 
 ### ChromiumConfigExtractor

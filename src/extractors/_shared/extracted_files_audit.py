@@ -110,9 +110,11 @@ def record_browser_files(
             else:
                 rel_path = local_filename
 
+            # local_filename can be a path below the output folder; the
+            # file name column holds only its last part (#115)
             record = {
                 "dest_rel_path": rel_path,
-                "dest_filename": local_filename or Path(source_path).name,
+                "dest_filename": Path(local_filename).name if local_filename else Path(source_path).name,
                 "source_path": normalize_evidence_path(source_path),
                 "source_inode": str(file_info.get("inode")) if file_info.get("inode") else None,
                 "partition_index": file_info.get("partition_index"),
@@ -128,11 +130,16 @@ def record_browser_files(
             }
             extracted_records.append(record)
 
-        # Deduplicate by (source_path, dest_filename) within the same run
+        # Deduplicate by (source_path, dest_filename, partition) within the
+        # same run: the same path on two partitions is two files (#115)
         seen_audit = set()
         unique_audit = []
         for rec in extracted_records:
-            key = (rec.get("source_path") or "", rec.get("dest_filename") or "")
+            key = (
+                rec.get("source_path") or "",
+                rec.get("dest_filename") or "",
+                rec.get("partition_index"),
+            )
             if key not in seen_audit:
                 seen_audit.add(key)
                 unique_audit.append(rec)
