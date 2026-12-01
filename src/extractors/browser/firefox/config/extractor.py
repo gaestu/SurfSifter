@@ -14,14 +14,14 @@ from PySide6.QtWidgets import QLabel, QWidget
 
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
-    check_file_list_available,
     discover_from_file_list,
     get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
     open_partition_for_extraction,
     record_skipped_partition,
+    require_file_list,
     unreadable_partition_reason,
 )
 from ....base import BaseExtractor, ExtractorMetadata
@@ -143,36 +143,22 @@ class FirefoxConfigExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [browser for browser in browsers_to_search if browser in self.SUPPORTED_BROWSERS]
 
+        # The file list is the only source for discovery (all partitions)
         callbacks.on_step("Scanning for Firefox config files")
-        if evidence_conn is not None:
-            try:
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_conn,
-                    evidence_id,
-                    browsers_to_search,
-                    callbacks,
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "config files", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            if not files_by_partition:
-                callbacks.on_log(
-                    "No file_list config matches found; falling back to active partition discovery",
-                    "warning",
-                )
-                files_by_partition = {
-                    None: self._discover_config_files(evidence_fs, browsers_to_search, callbacks),
-                }
-                ewf_paths = None
-        else:
-            files_by_partition = {
-                None: self._discover_config_files(evidence_fs, browsers_to_search, callbacks),
-            }
-            ewf_paths = None
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn,
+                evidence_id,
+                browsers_to_search,
+                callbacks,
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "config files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
         total_files = sum(len(files) for files in files_by_partition.values())
         if stats:
@@ -417,48 +403,6 @@ class FirefoxConfigExtractor(BaseExtractor):
 
         return {"records": total_records, "config_records": total_records}
 
-    def _discover_config_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks,
-    ) -> List[Dict[str, Any]]:
-        discovered: List[Dict[str, Any]] = []
-        seen_paths: set[str] = set()
-
-        for browser in browsers:
-            for pattern in get_artifact_patterns(browser, "config"):
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        normalized = str(path_str).replace("\\", "/")
-                        if normalized in seen_paths:
-                            continue
-
-                        file_type = self._classify_file_type(normalized)
-                        if file_type is None:
-                            continue
-
-                        seen_paths.add(normalized)
-                        profile = extract_profile_from_path(normalized)
-                        partition_index = getattr(evidence_fs, "partition_index", 0)
-
-                        discovered.append({
-                            "logical_path": normalized,
-                            "browser": browser,
-                            "profile": profile or "Default",
-                            "file_type": file_type,
-                            "artifact_type": "config",
-                            "partition_index": partition_index,
-                            "fs_type": getattr(evidence_fs, "fs_type", None),
-                            "forensic_path": self._build_forensic_path(partition_index, normalized),
-                            "display_name": FIREFOX_BROWSERS[browser]["display_name"],
-                        })
-                        callbacks.on_log(f"Found {browser} {file_type}: {normalized}", "info")
-                except Exception as exc:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, exc)
-
-        return discovered
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
@@ -466,10 +410,7 @@ class FirefoxConfigExtractor(BaseExtractor):
         browsers: List[str],
         callbacks: ExtractorCallbacks,
     ) -> Dict[Optional[int], List[Dict[str, Any]]]:
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log("file_list not available, using single-partition discovery", "warning")
-            return {}
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
         files_by_partition: Dict[Optional[int], List[Dict[str, Any]]] = {}

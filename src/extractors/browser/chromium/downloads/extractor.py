@@ -45,10 +45,10 @@ from ...._shared.extraction_warnings import (
     track_unknown_values,
 )
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     discover_from_file_list,
-    check_file_list_available,
+    require_file_list,
     get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
     unreadable_partition_reason,
@@ -56,7 +56,6 @@ from ...._shared.file_list_discovery import (
 )
 from .._patterns import (
     CHROMIUM_BROWSERS,
-    get_patterns,
     get_artifact_patterns,
     get_browser_display_name,
     get_all_browsers,
@@ -91,7 +90,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
     Firefox and Safari are handled by separate family extractors.
 
     Dual-phase workflow:
-    - Extraction: Scans filesystem, copies History files to workspace
+    - Extraction: Finds the files through the file list, copies History files to workspace
     - Ingestion: Parses SQLite databases (downloads table), inserts with forensic fields
 
     Features:
@@ -242,33 +241,19 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         # Determine which browsers to search
         browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
 
-        # Scan for History files - use file_list discovery when evidence_conn is available
+        # Find the History files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium History databases")
 
-        files_by_partition: Dict[int, List[Dict]] = {}
-
-        if evidence_conn is not None:
-            # Multi-partition discovery via file_list
-            try:
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_fs, evidence_conn, evidence_id, browsers, callbacks
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "download history databases", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=collector,
-                )
-        else:
-            # Single partition fallback
-            callbacks.on_log(
-                "No evidence_conn provided, using single partition",
-                "warning"
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers, callbacks
             )
-            history_files = self._discover_files(evidence_fs, browsers, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if history_files:
-                files_by_partition[partition_index] = history_files
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "download history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         # Flatten for counting
         all_history_files = []
@@ -563,60 +548,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         except ImportError:
             return None
 
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Scan evidence for Chromium History files (single partition fallback).
-
-        Note: Downloads are in the History database, so we use "downloads"
-        artifact patterns which point to History files.
-
-        Args:
-            evidence_fs: Mounted filesystem
-            browsers: List of browser keys to search
-            callbacks: Progress/log interface
-
-        Returns:
-            List of dicts with browser, profile, logical_path, etc.
-        """
-        found_files = []
-
-        for browser in browsers:
-            if browser not in CHROMIUM_BROWSERS:
-                callbacks.on_log(f"Unknown browser: {browser}", "warning")
-                continue
-
-            # Use "downloads" patterns (which map to History files)
-            patterns = get_patterns(browser, "downloads")
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str)
-                        partition_index = getattr(evidence_fs, 'partition_index', 0)
-
-                        found_files.append({
-                            "logical_path": path_str,
-                            "browser": browser,
-                            "profile": profile,
-                            "artifact_type": "downloads",
-                            "display_name": get_browser_display_name(browser),
-                            "partition_index": partition_index,
-                        })
-
-                        callbacks.on_log(f"Found {browser} History: {path_str}", "info")
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return found_files
-
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
@@ -627,31 +560,23 @@ class ChromiumDownloadsExtractor(BaseExtractor):
 
         This method queries the pre-populated file_list table to find History
         files across all partitions, not just the auto-selected main partition.
-
-        Falls back to single-partition iter_paths() if file_list is empty.
+        The file list is the only source: no filesystem is searched.
 
         Args:
-            evidence_fs: Evidence filesystem
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            # Fallback: use traditional iter_paths on main partition
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
@@ -672,13 +597,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         )
 
         if result.is_empty:
-            callbacks.on_log(
-                "No History files found in file_list, falling back to filesystem scan",
-                "warning"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+            callbacks.on_log("No History files found in file_list", "info")
+            return {}
 
         if result.is_multi_partition:
             callbacks.on_log(

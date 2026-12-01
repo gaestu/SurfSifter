@@ -14,14 +14,19 @@ from core.evidence_fs import MountedFS
 from tests.fixtures.file_list_discovery import EWF_PATHS, PartitionFS, QueryRecorder, mock_callbacks
 from extractors._shared.file_list_discovery import (
     FILE_LIST_ERROR_TITLE,
+    FILE_LIST_REQUIRED_MESSAGE,
+    FILE_LIST_REQUIRED_TITLE,
     MAX_PATTERNS_PER_QUERY,
     NO_EWF_PATHS_REASON,
+    FileListError,
     FileListMatch,
     FileListDiscoveryResult,
+    FileListMissingError,
     FileListQueryError,
     abort_extraction,
     abort_on_file_list_error,
     file_list_error_message,
+    file_list_error_title,
     discover_from_file_list,
     glob_to_sql_like,
     check_file_list_available,
@@ -30,9 +35,11 @@ from extractors._shared.file_list_discovery import (
     get_open_partition_index,
     is_on_open_filesystem,
     open_listed_partition,
+    open_partition_for_extraction,
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
+    require_file_list,
     unreadable_partition_reason,
 )
 
@@ -640,6 +647,94 @@ class TestCheckFileListAvailable:
         assert count > 0
 
 
+class TestRequireFileList:
+    """Tests for require_file_list: the file list is the only source (#91)."""
+
+    def test_returns_the_number_of_rows(self, populated_db):
+        _, count = check_file_list_available(populated_db, 1)
+
+        assert require_file_list(populated_db, 1) == count
+        assert count > 0
+
+    def test_empty_file_list_raises(self, evidence_db):
+        with pytest.raises(FileListMissingError) as raised:
+            require_file_list(evidence_db, 1)
+
+        assert str(raised.value) == FILE_LIST_REQUIRED_MESSAGE
+
+    def test_other_evidence_has_no_file_list(self, populated_db):
+        """Rows of another evidence in the same database do not count."""
+        with pytest.raises(FileListMissingError):
+            require_file_list(populated_db, 999)
+
+    def test_no_connection_raises(self):
+        """A run without a database connection has no file list to search."""
+        with pytest.raises(FileListMissingError) as raised:
+            require_file_list(None, 1)
+
+        assert str(raised.value) == FILE_LIST_REQUIRED_MESSAGE
+
+    def test_database_error_is_not_a_missing_file_list(self, locked_db):
+        """Whether there is a file list is unknown: the query error is kept (#97)."""
+        with pytest.raises(FileListQueryError) as raised:
+            require_file_list(locked_db, 1)
+
+        assert not isinstance(raised.value, FileListMissingError)
+        assert str(raised.value) == "database is locked"
+
+    def test_both_errors_are_caught_as_file_list_error(self, evidence_db, locked_db):
+        """Extractors catch the base class and end the run through one helper."""
+        with pytest.raises(FileListError):
+            require_file_list(evidence_db, 1)
+        with pytest.raises(FileListError):
+            require_file_list(locked_db, 1)
+
+    def test_message_asks_for_the_file_list_extractor(self):
+        assert FILE_LIST_REQUIRED_TITLE == "File list required"
+        assert FILE_LIST_REQUIRED_MESSAGE == (
+            "No file list for this evidence. The extractor finds files through the "
+            "file list and does not search the filesystem. Run the File List extractor first."
+        )
+
+
+class TestOpenPartitionForExtractionWithoutIndex:
+    """Without a partition index the first argument is the filesystem itself (#91)."""
+
+    def test_filesystem_is_yielded(self, tmp_path):
+        fs = MountedFS(tmp_path)
+
+        with open_partition_for_extraction(fs, None) as opened:
+            assert opened is fs
+
+    @pytest.mark.parametrize(
+        "paths",
+        [EWF_PATHS, tuple(EWF_PATHS), EWF_PATHS[0], str(EWF_PATHS[0]), []],
+        ids=["list", "tuple", "path", "str", "empty-list"],
+    )
+    def test_ewf_paths_are_rejected(self, paths):
+        """EWF paths were yielded as the "filesystem", and nothing was read from them."""
+        with pytest.raises(TypeError, match="needs the evidence filesystem"):
+            with open_partition_for_extraction(paths, None):
+                pytest.fail("EWF paths were yielded as a filesystem")
+
+    def test_ewf_paths_with_an_index_open_the_partition(self, tmp_path, monkeypatch):
+        """Unchanged: with an index the paths are opened."""
+        opened = []
+
+        def fake_open_ewf_partition(ewf_paths, partition_index=-1):
+            fs = PartitionFS(tmp_path, partition_index, ewf_paths)
+            opened.append(fs)
+            return fs
+
+        monkeypatch.setattr("core.evidence_fs.open_ewf_partition", fake_open_ewf_partition)
+
+        with open_partition_for_extraction(EWF_PATHS, 2) as fs:
+            assert fs is opened[0]
+            assert fs.partition_index == 2
+
+        assert opened[0].closed is True
+
+
 class TestGetPartitionStats:
     """Tests for get_partition_stats function."""
 
@@ -1030,6 +1125,39 @@ class TestAbortExtraction:
         assert manifest["notes"][-1] == message
         assert json.loads((tmp_path / "manifest.json").read_text())["status"] == "error"
         collector.finish_run.assert_called_once_with(7, "x", status="error")
+
+    def test_missing_file_list_asks_for_the_file_list_extractor(self, tmp_path):
+        """The same title and message for every extractor; the artifact is not named (#91)."""
+        manifest = self._manifest()
+        callbacks = mock_callbacks()
+        collector = MagicMock()
+
+        result = abort_on_file_list_error(
+            FileListMissingError(), "history databases",
+            manifest, tmp_path, callbacks,
+            extractor_name="x", evidence_id=7, collector=collector,
+        )
+
+        assert result is False
+        callbacks.on_error.assert_called_once_with(
+            FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE
+        )
+        assert manifest["notes"] == ["earlier note", FILE_LIST_REQUIRED_MESSAGE]
+        written = json.loads((tmp_path / "manifest.json").read_text())
+        assert written["status"] == "error"
+        assert written["files"] == []
+        collector.finish_run.assert_called_once_with(7, "x", status="error")
+
+    def test_title_and_message_by_kind_of_error(self):
+        """For extractors that write their manifest in their own way."""
+        missing = FileListMissingError()
+        failed = FileListQueryError("database is locked")
+
+        assert file_list_error_title(missing) == FILE_LIST_REQUIRED_TITLE
+        assert file_list_error_message(missing, "cache files") == FILE_LIST_REQUIRED_MESSAGE
+        assert file_list_error_title(failed) == FILE_LIST_ERROR_TITLE
+        assert "database error" not in file_list_error_message(missing, "cache files")
+        assert "database error" in file_list_error_message(failed, "cache files")
 
 
 class TestRecordFailedCopy:

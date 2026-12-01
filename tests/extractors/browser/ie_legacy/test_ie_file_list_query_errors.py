@@ -6,8 +6,9 @@ failed, and the extractors did not look at its error: the run ended with
 file list in ``run_extraction`` (File Cookies) and one that does so in
 ``_discover_files_multi_partition`` (Typed URLs).
 
-A file list without rows for the evidence still ends the run with the
-"run file_list extraction first" error, unchanged.
+A file list without rows for the evidence ends the run with the request to
+run the File List extractor: the same title and message for every extractor
+(issue #91).
 """
 from __future__ import annotations
 
@@ -17,7 +18,11 @@ from unittest.mock import Mock
 import pytest
 
 from core.statistics_collector import StatisticsCollector
-from extractors._shared.file_list_discovery import FILE_LIST_ERROR_TITLE
+from extractors._shared.file_list_discovery import (
+    FILE_LIST_ERROR_TITLE,
+    FILE_LIST_REQUIRED_MESSAGE,
+    FILE_LIST_REQUIRED_TITLE,
+)
 from extractors.browser.ie_legacy.inetcookies import IEINetCookiesExtractor
 from extractors.browser.ie_legacy.typed_urls import IETypedURLsExtractor
 from tests.fixtures.file_list_discovery import (
@@ -32,11 +37,10 @@ from tests.fixtures.file_list_discovery import (
 COOKIE = "Users/alice/AppData/Local/Microsoft/Windows/INetCookies/ABC123.cookie"
 HIVE = "Users/alice/NTUSER.DAT"
 
-# extractor class, a file its discovery finds, artifact text of the error,
-# name in the "file list is empty" message
+# extractor class, a file its discovery finds, artifact text of the error
 CASES = [
-    pytest.param(IEINetCookiesExtractor, COOKIE, "cookie files", "INetCookies", id="ie_inetcookies"),
-    pytest.param(IETypedURLsExtractor, HIVE, "NTUSER.DAT files", "Typed URLs", id="ie_typed_urls"),
+    pytest.param(IEINetCookiesExtractor, COOKIE, "cookie files", id="ie_inetcookies"),
+    pytest.param(IETypedURLsExtractor, HIVE, "NTUSER.DAT files", id="ie_typed_urls"),
 ]
 
 
@@ -65,9 +69,9 @@ def _run(extractor, conn, case_context, tmp_path, path):
     return ok, manifest, callbacks, fs
 
 
-@pytest.mark.parametrize("extractor_class, path, artifact, label", CASES)
+@pytest.mark.parametrize("extractor_class, path, artifact", CASES)
 def test_failed_search_ends_the_run_with_error(
-    extractor_class, path, artifact, label, case_context, evidence_db, tmp_path, collector,
+    extractor_class, path, artifact, case_context, evidence_db, tmp_path, collector,
 ):
     """The check finds a file list, the search then fails: error, not "nothing found"."""
     add_to_file_list(evidence_db, case_context.evidence_id, "/" + path, 1)
@@ -94,23 +98,22 @@ def test_failed_search_ends_the_run_with_error(
     assert fs.read_paths == []
 
 
-@pytest.mark.parametrize("extractor_class, path, artifact, label", CASES)
-def test_empty_file_list_is_still_reported_as_missing(
-    extractor_class, path, artifact, label, case_context, evidence_db, tmp_path, collector,
+@pytest.mark.parametrize("extractor_class, path, artifact", CASES)
+def test_empty_file_list_is_reported_as_missing(
+    extractor_class, path, artifact, case_context, evidence_db, tmp_path, collector,
 ):
-    """No rows for the evidence: the unchanged "run file_list extraction first" error."""
+    """No rows for the evidence: the request to run the File List extractor."""
     extractor = extractor_class()
 
     ok, manifest, callbacks, fs = _run(extractor, evidence_db, case_context, tmp_path, path)
 
-    message = (
-        f"file_list is empty/unavailable for this evidence; cannot run {label} "
-        "extraction without file_list data. Run file_list extraction first."
-    )
     assert ok is False
     assert manifest["status"] == "error"
-    assert manifest["notes"] == [message]
-    callbacks.on_error.assert_called_once_with(message, "")
+    assert manifest["notes"] == [FILE_LIST_REQUIRED_MESSAGE]
+    assert manifest["files"] == []
+    callbacks.on_error.assert_called_once_with(
+        FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE
+    )
     collector.finish_run.assert_called_once_with(
         case_context.evidence_id, extractor.metadata.name, status="error",
     )

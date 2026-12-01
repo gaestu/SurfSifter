@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import plistlib
 from datetime import datetime, timezone
@@ -16,6 +15,7 @@ from extractors.browser.safari._parsers import (
 )
 from extractors.browser.safari.reading_list import SafariReadingListExtractor
 from extractors.extractor_registry import ExtractorRegistry
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 # =============================================================================
@@ -46,11 +46,12 @@ class _FakeEvidenceFS:
         self.fs_type = "APFS"
         self.source_path = "/tmp/evidence.E01"
         self.partition_index = 0
+        self.searched: list[str] = []
 
     def iter_paths(self, pattern: str):
-        for path in self.file_map:
-            if fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(f"/{path}", pattern):
-                yield path
+        # The extractor must not search the filesystem (#91)
+        self.searched.append(pattern)
+        return iter(())
 
     def read_file(self, path: str) -> bytes:
         if path in self.file_map:
@@ -59,6 +60,12 @@ class _FakeEvidenceFS:
         if alt in self.file_map:
             return self.file_map[alt]
         raise FileNotFoundError(path)
+
+
+def _add_files_to_file_list(conn, evidence_id, fs) -> None:
+    """Record the files of the fake filesystem in the file list, as fls does."""
+    for path in fs.file_map:
+        add_to_file_list(conn, evidence_id, "/" + path, 0)
 
 
 def _plist_bytes(payload: object) -> bytes:
@@ -429,19 +436,24 @@ class TestSafariReadingListExtractor:
         output = extractor.get_output_dir(tmp_path, "evidence1")
         assert "safari_reading_list" in str(output)
 
-    def test_extraction_copies_bookmarks_files(self, tmp_path: Path) -> None:
-        """run_extraction discovers and copies Bookmarks.plist files."""
+    def test_extraction_copies_bookmarks_files(
+        self, tmp_path: Path, case_context, evidence_db,
+    ) -> None:
+        """run_extraction copies the Bookmarks.plist files that the file list has."""
         plist_data = _plist_bytes(_make_reading_list_plist())
         fs = _FakeEvidenceFS(
             {
                 "Users/alice/Library/Safari/Bookmarks.plist": plist_data,
             }
         )
+        _add_files_to_file_list(evidence_db, case_context.evidence_id, fs)
 
         extractor = SafariReadingListExtractor()
         output_dir = tmp_path / "out"
-        ok = extractor.run_extraction(fs, output_dir, {"evidence_id": 1}, _Callbacks())
+        config = {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db}
+        ok = extractor.run_extraction(fs, output_dir, config, _Callbacks())
         assert ok is True
+        assert fs.searched == []
 
         manifests = sorted(output_dir.glob("*/manifest.json"))
         assert manifests, "No extraction manifest generated"
@@ -452,13 +464,16 @@ class TestSafariReadingListExtractor:
         assert files[0]["artifact_type"] == "reading_list_plist"
         assert files[0]["profile"] == "alice"
 
-    def test_extraction_no_files_found(self, tmp_path: Path) -> None:
-        """run_extraction with no matching files produces skipped status."""
+    def test_extraction_no_files_found(self, tmp_path: Path, case_context, evidence_db) -> None:
+        """run_extraction with a file list without a match produces skipped status."""
         fs = _FakeEvidenceFS({})
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Data/readme.txt", 0)
         extractor = SafariReadingListExtractor()
         output_dir = tmp_path / "out"
-        ok = extractor.run_extraction(fs, output_dir, {"evidence_id": 1}, _Callbacks())
+        config = {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db}
+        ok = extractor.run_extraction(fs, output_dir, config, _Callbacks())
         assert ok is True  # skipped is not an error
+        assert fs.searched == []
 
         manifests = sorted(output_dir.glob("*/manifest.json"))
         assert manifests

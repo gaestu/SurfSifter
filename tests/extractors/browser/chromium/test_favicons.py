@@ -28,6 +28,7 @@ from extractors.browser.chromium.favicons._parsers import (
     detect_image_extension,
 )
 from extractors.browser.chromium._patterns import CHROMIUM_BROWSERS, CHROMIUM_ARTIFACTS, get_patterns
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 # =============================================================================
@@ -471,17 +472,18 @@ class TestChromiumFaviconsProfileExtraction:
 class TestChromiumFaviconsStatistics:
     """Test StatisticsCollector integration."""
 
-    def test_extraction_starts_statistics_run(self, tmp_path):
+    def test_extraction_starts_statistics_run(self, tmp_path, evidence_db, case_context):
         """Test that extraction starts a statistics run."""
         extractor = ChromiumFaviconsExtractor()
 
         mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
         mock_fs.source_path = "/test/image.E01"
         mock_fs.fs_type = "NTFS"
+        # A file list without a favicon or top sites database: the run finds nothing
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
 
         callbacks = MagicMock()
-        config = {"evidence_id": 1}
+        config = {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db}
         output_dir = tmp_path / "output"
 
         with patch("extractors.browser.chromium.favicons.extractor.StatisticsCollector") as mock_stats_class:
@@ -492,6 +494,11 @@ class TestChromiumFaviconsStatistics:
 
             mock_stats.start_run.assert_called_once()
             mock_stats.finish_run.assert_called_once()
+
+        # The run ended as a run that found nothing, not with an error
+        callbacks.on_error.assert_not_called()
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        assert manifest["status"] == "skipped"
 
 
 # =============================================================================

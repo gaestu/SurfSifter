@@ -1,13 +1,19 @@
-"""Firefox Cache: a database error is not a missing file list (issue #97).
+"""Firefox Cache: a run that cannot use the file list ends with an error.
 
 Firefox Cache ignores the connection of the run config and opens its own
-connection to the evidence database, so the contract test in
-``tests/extractors/test_file_list_query_errors.py`` cannot make its queries
-fail and leaves it out. These tests cover it with a real case and evidence
-database.
+connection to the evidence database, so the contract tests in
+``tests/extractors/test_file_list_query_errors.py`` and
+``tests/extractors/test_file_list_required.py`` cannot give it a connection
+of their own and leave it out. These tests cover it with a real case and
+evidence database.
 
-A run that cannot read the case database, cannot open the evidence database,
-or whose file list query fails, ends with an error. It used to log
+A database error is not a missing file list (issue #97): a run that cannot
+read the case database, cannot open the evidence database, or whose file list
+query fails, ends with an error that names the database error.
+
+The file list is the only source for discovery (issue #91): a run without a
+file list, or without a case and evidence database to open, ends with an
+error and the request to run the File List extractor. It used to log
 "file_list not available" and end with "No Firefox cache files found" and
 success.
 """
@@ -21,13 +27,19 @@ import pytest
 
 from core.database import DatabaseManager
 from core.statistics_collector import StatisticsCollector
-from extractors._shared.file_list_discovery import FILE_LIST_ERROR_TITLE, FileListQueryError
+from extractors._shared.file_list_discovery import (
+    FILE_LIST_ERROR_TITLE,
+    FILE_LIST_REQUIRED_MESSAGE,
+    FILE_LIST_REQUIRED_TITLE,
+    FileListQueryError,
+)
 from extractors.browser.firefox.cache import CacheFirefoxExtractor
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
     add_to_file_list,
     mock_callbacks,
+    write_file,
 )
 
 RUN_ID = "20260101_000000"
@@ -92,9 +104,16 @@ def logged(callbacks) -> list[str]:
 def assert_ended_with_database_error(ok, callbacks, collector, partition, output_dir, sqlite_error) -> None:
     """The run ended with the database error, and not as "no file list" or "nothing found"."""
     message = f"File list discovery for cache files failed (database error): {sqlite_error}"
+    assert_ended_with_error(
+        ok, callbacks, collector, partition, output_dir, FILE_LIST_ERROR_TITLE, message
+    )
+    assert FILE_LIST_REQUIRED_MESSAGE not in logged(callbacks)
 
+
+def assert_ended_with_error(ok, callbacks, collector, partition, output_dir, title, message) -> None:
+    """The run ended with the error, reported once, and read nothing from the evidence."""
     assert ok is False
-    callbacks.on_error.assert_called_once_with(FILE_LIST_ERROR_TITLE, message)
+    callbacks.on_error.assert_called_once_with(title, message)
 
     texts = logged(callbacks)
     assert not [text for text in texts if "file_list not available" in text]
@@ -239,8 +258,56 @@ class TestDatabaseCannotBeOpened:
         )
 
 
-class TestNotADatabaseError:
-    """No match, and no case to open, end as before (#91 decides about these)."""
+class TestFileListRequired:
+    """Without a file list the run ends with an error and searches nothing (#91)."""
+
+    def test_empty_file_list(
+        self, partition, output_dir, case_context, evidence_db, collector, tmp_path
+    ):
+        """The evidence database opens and has no file list rows for the evidence."""
+        # A cache entry on the open partition: a search would find it
+        write_file(tmp_path / "partition1", CACHE_ENTRY.lstrip("/"), b"cache entry")
+        count = evidence_db.execute("SELECT COUNT(*) FROM file_list").fetchone()[0]
+        assert count == 0
+
+        ok, callbacks = run(partition, output_dir, case_config(case_context))
+
+        assert_ended_with_error(
+            ok, callbacks, collector, partition, output_dir,
+            FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE,
+        )
+
+    def test_file_list_of_another_evidence(
+        self, partition, output_dir, case_context, evidence_db, collector, tmp_path
+    ):
+        """Rows of another evidence are not the file list of this one."""
+        write_file(tmp_path / "partition1", CACHE_ENTRY.lstrip("/"), b"cache entry")
+        add_to_file_list(evidence_db, case_context.evidence_id + 1, CACHE_ENTRY, 1, inode="4711")
+
+        ok, callbacks = run(partition, output_dir, case_config(case_context))
+
+        assert_ended_with_error(
+            ok, callbacks, collector, partition, output_dir,
+            FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE,
+        )
+
+    def test_no_case_database(self, partition, tmp_path, collector):
+        """No case and evidence database to open: there is no file list."""
+        write_file(tmp_path / "partition1", CACHE_ENTRY.lstrip("/"), b"cache entry")
+        output_dir = tmp_path / "no_case" / "evidences" / "evid" / "cache_firefox"
+
+        ok, callbacks = run(
+            partition, output_dir, {"evidence_id": 1, "evidence_label": "EVID", "run_id": RUN_ID}
+        )
+
+        assert_ended_with_error(
+            ok, callbacks, collector, partition, output_dir,
+            FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE,
+        )
+
+
+class TestFileListWithoutMatch:
+    """A file list without cache files ends as before: nothing found."""
 
     def assert_nothing_found(self, ok, callbacks, collector, output_dir) -> dict:
         assert ok is True
@@ -266,15 +333,19 @@ class TestNotADatabaseError:
         texts = logged(callbacks)
         assert any("No Firefox cache files found in file_list" in text for text in texts)
         assert not [text for text in texts if "file_list not available" in text]
+        assert FILE_LIST_REQUIRED_MESSAGE not in texts
 
-    def test_no_case_database(self, partition, tmp_path, collector):
-        """No case to open: the message for a missing file list, as before."""
-        output_dir = tmp_path / "no_case" / "evidences" / "evid" / "cache_firefox"
+    def test_cache_file_on_the_open_partition_is_not_searched(
+        self, partition, output_dir, case_context, evidence_db, collector, tmp_path
+    ):
+        """The cache entry is on disk but not in the file list: it is not found."""
+        write_file(tmp_path / "partition1", CACHE_ENTRY.lstrip("/"), b"cache entry")
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
 
-        ok, callbacks = run(
-            partition, output_dir, {"evidence_id": 1, "evidence_label": "EVID", "run_id": RUN_ID}
-        )
+        ok, callbacks = run(partition, output_dir, case_config(case_context))
 
         self.assert_nothing_found(ok, callbacks, collector, output_dir)
-        assert any("file_list not available" in text for text in logged(callbacks))
+        assert partition.scanned_patterns == []
+        assert partition.walked_paths == []
+        assert partition.read_paths == []
 

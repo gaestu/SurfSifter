@@ -10,38 +10,27 @@ helpers is covered without a change here.
 """
 from __future__ import annotations
 
-import inspect
 import json
 import re
-import sqlite3
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from core.statistics_collector import StatisticsCollector
-from tests.conftest import _build_extractor_registry
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
+    OWN_CONNECTION,
+    FileListFailure,
     PartitionFS,
     add_to_file_list,
+    file_list_extractor_names,
+    logged_texts,
     mock_callbacks,
 )
 
 LOCKED = "database is locked"
 MISSING_TABLE = "no such table: file_list"
-
-# What marks a package as a user of the file list helpers: the shared module,
-# the Chromium helper built on it, and the Safari discovery functions.
-_USES_FILE_LIST = re.compile(
-    r"file_list_discovery|_embedded_discovery|discover_safari_files|discover_storage_files"
-)
-
-# Extractors that open their own database connection and ignore the one in
-# the run config. They have their own tests for a database error.
-OWN_CONNECTION = {
-    "cache_firefox": "tests/extractors/browser/firefox/test_cache_file_list_errors.py",
-}
 
 # Extractors known to use the file list helpers. The source scan must find at
 # least these; it may find more.
@@ -81,59 +70,9 @@ _MISSING_FILE_LIST_TEXT = re.compile(
     re.IGNORECASE,
 )
 
-_FILE_LIST_QUERY = re.compile(r"\bFROM\s+file_list\b", re.IGNORECASE)
 _COUNT_QUERY = re.compile(r"\bCOUNT\s*\(", re.IGNORECASE)
 
-
-def _uses_file_list(extractor) -> bool:
-    package_dir = Path(inspect.getfile(type(extractor))).parent
-    return any(
-        _USES_FILE_LIST.search(path.read_text(encoding="utf-8"))
-        for path in package_dir.rglob("*.py")
-    )
-
-
-def _file_list_extractor_names() -> list[str]:
-    return sorted(
-        extractor.metadata.name
-        for extractor in _build_extractor_registry().get_all()
-        if _uses_file_list(extractor)
-    )
-
-
-FILE_LIST_EXTRACTORS = _file_list_extractor_names()
-
-
-class FileListFailure:
-    """Evidence connection on which queries of the file list can fail.
-
-    Records every query of the file list. ``fail`` decides which of them raise
-    ``sqlite3.OperationalError``; all other statements, and everything else a
-    connection offers, go to the real connection.
-    """
-
-    def __init__(self, conn, fail=lambda sql: False, error: str = LOCKED) -> None:
-        self._conn = conn
-        self._fail = fail
-        self._error = error
-        self.file_list_queries: list[str] = []
-
-    def execute(self, sql, params=()):
-        if _FILE_LIST_QUERY.search(sql):
-            self.file_list_queries.append(sql)
-            if self._fail(sql):
-                raise sqlite3.OperationalError(self._error)
-        return self._conn.execute(sql, params)
-
-    def __getattr__(self, name):
-        return getattr(self._conn, name)
-
-    # "with conn:" looks these up on the class, not through __getattr__
-    def __enter__(self):
-        return self._conn.__enter__()
-
-    def __exit__(self, *exc_info):
-        return self._conn.__exit__(*exc_info)
+FILE_LIST_EXTRACTORS = list(file_list_extractor_names())
 
 
 def _every_query_fails(conn, evidence_id):  # noqa: ARG001
@@ -167,14 +106,6 @@ def collector(monkeypatch):
     recorder = Mock()
     monkeypatch.setattr(StatisticsCollector, "_instance", recorder)
     return recorder
-
-
-def _logged_texts(callbacks) -> list[str]:
-    texts = []
-    for method in (callbacks.on_log, callbacks.on_error, callbacks.on_step):
-        for call in method.call_args_list:
-            texts.extend(str(arg) for arg in call.args)
-    return texts
 
 
 def test_known_extractors_are_covered(extractor_registry_names):
@@ -224,7 +155,7 @@ def test_database_error_ends_the_run_with_error(
     assert callbacks.on_error.call_args.args[1] == failure_notes[0]
 
     # It is not reported as a missing file list
-    misleading = [text for text in _logged_texts(callbacks) if _MISSING_FILE_LIST_TEXT.search(text)]
+    misleading = [text for text in logged_texts(callbacks) if _MISSING_FILE_LIST_TEXT.search(text)]
     assert not misleading, misleading
     assert not [note for note in manifest["notes"] if _MISSING_FILE_LIST_TEXT.search(note)]
 

@@ -29,7 +29,7 @@
 
 **Symptom:** "SleuthKit (fls) is required" when adding an E01 image or running **File List**.
 - The file list is generated with SleuthKit `fls`. Install SleuthKit (`sudo apt-get install sleuthkit`, Fedora: `sudo dnf install sleuthkit`) and check with `command -v fls`.
-- Then run **File List** in the Extraction tab. Extractors that ran without a file list must be run again.
+- Then run **File List** in the Extraction tab. Extractors that stopped with "File list required" must be run again; **Run All** does both.
 
 **Symptom:** "File list generation failed" after adding an E01 image.
 - The dialog gives the error. "No partition of the image could be listed" means that the file list has no entries and `fls` ended with an error; the text names the partitions and the reason for each. "The evidence could not be opened" means that SurfSifter could not open a file system in the image.
@@ -40,6 +40,12 @@
 - The run log of the evidence and `manifest.json` in the File List output folder (`incomplete_partitions`, `fls_errors`) have the error text of `fls`. Run **File List** again; if it stays `partial`, treat the files of that partition as not listed.
 - A partition named as not listed (`Partitions: ... not listed: ...`) without a `partial` run is usually one without a file system, such as the Microsoft reserved partition. A BitLocker or damaged partition looks the same, so check such a partition yourself.
 
+**Symptom:** An extractor stops with "File list required": "No file list for this evidence. The extractor finds files through the file list and does not search the filesystem. Run the File List extractor first."
+- The evidence has no file list. The Chromium, Firefox, Tor State, Safari and IE / Edge Legacy extractors find their files only through the file list and do not search the image themselves, so nothing was extracted. **Audit → Statistics** shows the run as `ERROR`, and `manifest.json` of the run has the same text as a note.
+- On an E01 image the file list is generated when the image is added. It is missing when `fls` was not found, when the generation failed or was cancelled, or when `extraction.auto_generate_file_list` is off. Run **File List** in the Extraction tab (the File List row there shows whether the file list has entries), then run the extractor again with **Run Extraction** or **Run All**. Both extract again: the output of a run that ended with an error is not reused. **Run All** runs File List before the other extractors.
+- On directory evidence there is no file list, and **File List** cannot run (see below). These extractors cannot be used on directory evidence.
+- A file list that exists but has no file for the extractor is not an error: the extractor finds nothing and does not search the image instead.
+
 **Symptom:** An extractor stops with "File list discovery failed" and a text such as `File list discovery for history databases failed (database error): database is locked`.
 - The extractor could not read the file list in the evidence database. The text after "(database error)" is the error of SQLite. The file list itself can be complete; the extractor did not search for files, also not on the automatically selected partition.
 - `database is locked`: the evidence database was in use by another task or program and did not become free in time. Wait until other runs on this evidence have finished, then run the extractor again.
@@ -49,7 +55,7 @@
 - Firefox Cache opens the evidence database itself. It reports a database that it cannot open in the same way, with the reason after "(database error)".
 
 **Symptom:** **File List** cannot run: "No file list is available for directory evidence".
-- `fls` reads a disk image, not a folder, so directory evidence has no file list. Extractors that need the file list find nothing there; the others search the folder. See Workflow and Behavior → Partitions.
+- `fls` reads a disk image, not a folder, so directory evidence has no file list. Extractors that need the file list stop there with "File list required" and extract nothing; the others search the folder. See Workflow and Behavior → Partitions.
 
 ## Evidence access problems
 **Symptom:** E01 image fails to open or partitions are missing.

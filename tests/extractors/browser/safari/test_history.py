@@ -34,6 +34,7 @@ from extractors.browser.safari._parsers import (
     SafariVisit,
 )
 from extractors.browser.safari.history import SafariHistoryExtractor
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 # =============================================================================
@@ -348,22 +349,29 @@ class TestSafariHistoryExtractor:
         assert "safari_history" in str(output)
         assert "evidence1" in str(output)
 
-    def test_run_extraction_creates_manifest(self, tmp_path):
-        """run_extraction creates manifest file."""
+    def test_run_extraction_creates_manifest(self, tmp_path, case_context, evidence_db):
+        """run_extraction creates manifest file when the file list has no match."""
         extractor = SafariHistoryExtractor()
         output_dir = tmp_path / "output"
 
-        # Mock filesystem with no files
+        # The evidence has a file list; no row of it matches
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Data/readme.txt", 1)
+
         mock_fs = MagicMock()
-        mock_fs.iter_paths = MagicMock(return_value=[])
 
         callbacks = MagicMock()
-        config = {"evidence_id": 1, "evidence_label": "test"}
+        config = {
+            "evidence_id": case_context.evidence_id,
+            "evidence_label": "test",
+            "evidence_conn": evidence_db,
+        }
 
         result = extractor.run_extraction(mock_fs, output_dir, config, callbacks)
 
         assert result is True
         assert (output_dir / "manifest.json").exists()
+        # The filesystem is not searched in place of the file list
+        mock_fs.iter_paths.assert_not_called()
 
 
 # =============================================================================

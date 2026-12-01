@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import plistlib
 from pathlib import Path
 
 from extractors.browser.safari.extensions import SafariExtensionsExtractor
 from extractors.extractor_registry import ExtractorRegistry
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 class _Callbacks:
@@ -34,11 +34,12 @@ class _FakeEvidenceFS:
         self.fs_type = "APFS"
         self.source_path = "/tmp/evidence.E01"
         self.partition_index = 0
+        self.searched: list[str] = []
 
     def iter_paths(self, pattern):
-        for path in self.file_map:
-            if fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(f"/{path}", pattern):
-                yield path
+        # The extractor must not search the filesystem (#91)
+        self.searched.append(pattern)
+        return iter(())
 
     def read_file(self, path):
         if path in self.file_map:
@@ -47,6 +48,12 @@ class _FakeEvidenceFS:
         if alt in self.file_map:
             return self.file_map[alt]
         raise FileNotFoundError(path)
+
+
+def _add_files_to_file_list(conn, evidence_id, fs) -> None:
+    """Record the files of the fake filesystem in the file list, as fls does."""
+    for path in fs.file_map:
+        add_to_file_list(conn, evidence_id, "/" + path, 0)
 
 
 def _plist_bytes(payload):
@@ -74,8 +81,8 @@ def test_metadata_and_registry_discovery() -> None:
 # =========================================================================
 
 
-def test_extraction_copies_extension_files(tmp_path: Path) -> None:
-    """FakeEvidenceFS with Extensions.plist → manifest written with correct artifact_type."""
+def test_extraction_copies_extension_files(tmp_path: Path, case_context, evidence_db) -> None:
+    """Extensions.plist in the file list → manifest written with correct artifact_type."""
     extensions_plist = _plist_bytes({
         "Installed Extensions": [
             {
@@ -91,13 +98,19 @@ def test_extraction_copies_extension_files(tmp_path: Path) -> None:
     }
 
     evidence_fs = _FakeEvidenceFS(file_map)
+    _add_files_to_file_list(evidence_db, case_context.evidence_id, evidence_fs)
     extractor = SafariExtensionsExtractor()
     output_dir = tmp_path / "safari_extensions"
-    config = {"evidence_id": 1, "evidence_label": "test"}
+    config = {
+        "evidence_id": case_context.evidence_id,
+        "evidence_label": "test",
+        "evidence_conn": evidence_db,
+    }
     callbacks = _Callbacks()
 
     result = extractor.run_extraction(evidence_fs, output_dir, config, callbacks)
     assert result is True
+    assert evidence_fs.searched == []
 
     # Find manifest
     manifests = list(output_dir.glob("*/manifest.json"))
@@ -115,16 +128,22 @@ def test_extraction_copies_extension_files(tmp_path: Path) -> None:
     assert plist_files[0]["sha256"]
 
 
-def test_extraction_no_files(tmp_path: Path) -> None:
-    """Empty evidence → manifest with status skipped."""
+def test_extraction_no_files(tmp_path: Path, case_context, evidence_db) -> None:
+    """A file list without extension files → manifest with status skipped."""
     evidence_fs = _FakeEvidenceFS({})
+    add_to_file_list(evidence_db, case_context.evidence_id, "/Data/readme.txt", 0)
     extractor = SafariExtensionsExtractor()
     output_dir = tmp_path / "safari_extensions"
-    config = {"evidence_id": 1, "evidence_label": "test"}
+    config = {
+        "evidence_id": case_context.evidence_id,
+        "evidence_label": "test",
+        "evidence_conn": evidence_db,
+    }
     callbacks = _Callbacks()
 
     result = extractor.run_extraction(evidence_fs, output_dir, config, callbacks)
     assert result is True  # skipped is not error/cancelled
+    assert evidence_fs.searched == []
 
     manifests = list(output_dir.glob("*/manifest.json"))
     assert len(manifests) == 1

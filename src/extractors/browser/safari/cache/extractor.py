@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QLabel, QWidget
 from core.logging import get_logger
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -23,7 +23,7 @@ from extractors._shared.file_list_discovery import (
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from .._discovery import discover_safari_files, discover_safari_files_fallback
+from .._discovery import discover_safari_files
 from .._patterns import extract_user_from_path, get_patterns
 from .ingestion import CacheIngestionHandler
 
@@ -144,7 +144,7 @@ class SafariCacheExtractor(BaseExtractor):
 
         callbacks.on_step("Discovering Safari cache files")
 
-        # Multi-partition discovery with fallback to filesystem iteration
+        # Discovery through the file list, on all partitions
         evidence_conn = config.get("evidence_conn")
         try:
             files_by_partition = discover_safari_files(
@@ -152,15 +152,11 @@ class SafariCacheExtractor(BaseExtractor):
                 artifact_names=["cache"],
                 callbacks=callbacks,
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "Safari cache files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 manifest_path=run_dir / "manifest.json",
-            )
-        if not files_by_partition:
-            files_by_partition = discover_safari_files_fallback(
-                evidence_fs, artifact_names=["cache"], callbacks=callbacks,
             )
 
         # Apply cache-specific path filtering
@@ -321,7 +317,8 @@ class SafariCacheExtractor(BaseExtractor):
             ):
                 selected.add(item)
 
-        # Ensure companion files are attempted even if glob discovery missed them.
+        # Companion files next to a Cache.db that the file list found are
+        # attempted even without a file list row of their own.
         for name in _CACHE_DB_NAMES:
             candidate = f"{root}/{name}"
             selected.add(candidate)

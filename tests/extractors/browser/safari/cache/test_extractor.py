@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fnmatch
 import sqlite3
 from io import BytesIO
 from pathlib import Path
@@ -9,6 +8,7 @@ from PIL import Image
 
 from extractors.browser.safari.cache import SafariCacheExtractor
 from extractors.extractor_registry import ExtractorRegistry
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 class _Callbacks:
@@ -33,11 +33,12 @@ class _FakeEvidenceFS:
         self.file_map = file_map
         self.fs_type = "HFS+"
         self.source_path = "/tmp/evidence.E01"
+        self.searched: list[str] = []
 
     def iter_paths(self, pattern: str):
-        for path in self.file_map:
-            if fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(f"/{path}", pattern):
-                yield path
+        # The extractor must not search the filesystem (#91)
+        self.searched.append(pattern)
+        return iter(())
 
     def read_file(self, path: str) -> bytes:
         if path in self.file_map:
@@ -46,6 +47,12 @@ class _FakeEvidenceFS:
         if alt in self.file_map:
             return self.file_map[alt]
         raise FileNotFoundError(path)
+
+
+def _add_files_to_file_list(conn, evidence_id, fs) -> None:
+    """Record the files of the fake filesystem in the file list, as fls does."""
+    for path in fs.file_map:
+        add_to_file_list(conn, evidence_id, "/" + path, 0)
 
 
 def _png_bytes() -> bytes:
@@ -124,6 +131,7 @@ def test_full_extraction_ingestion_flow(case_context, tmp_path: Path) -> None:
     output_dir = tmp_path / "out"
     conn = case_context.manager.get_evidence_conn(case_context.evidence_id, case_context.evidence_label)
     try:
+        _add_files_to_file_list(conn, case_context.evidence_id, fs)
         ok = extractor.run_extraction(
             fs,
             output_dir,
@@ -131,6 +139,7 @@ def test_full_extraction_ingestion_flow(case_context, tmp_path: Path) -> None:
             _Callbacks(),
         )
         assert ok is True
+        assert fs.searched == []
 
         stats = extractor.run_ingestion(
             output_dir,
@@ -155,7 +164,7 @@ def _build_webkit_record(url: str) -> bytes:
     return key_len + url_bytes + padding
 
 
-def test_extraction_includes_webkitcache(tmp_path: Path) -> None:
+def test_extraction_includes_webkitcache(tmp_path: Path, case_context, evidence_db) -> None:
     """Extraction should include WebKitCache Records and Blobs."""
     cache_db = _cache_db_bytes(tmp_path)
     record_data = _build_webkit_record("https://example.com/wk.js")
@@ -167,16 +176,19 @@ def test_extraction_includes_webkitcache(tmp_path: Path) -> None:
         "Users/bob/Library/Caches/com.apple.Safari/WebKitCache/Version 12/Blobs/DEF456": _png_bytes(),
     })
 
+    _add_files_to_file_list(evidence_db, case_context.evidence_id, fs)
+
     extractor = SafariCacheExtractor()
     output_dir = tmp_path / "out2"
 
     ok = extractor.run_extraction(
         fs,
         output_dir,
-        {"evidence_id": 1},
+        {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db},
         _Callbacks(),
     )
     assert ok is True
+    assert fs.searched == []
 
     import json
     manifests = list(output_dir.glob("*/manifest.json"))

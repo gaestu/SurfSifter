@@ -21,7 +21,11 @@ from core.database.helpers.extraction_warnings import get_extraction_warnings_by
 from core.database.helpers.hsts import get_hsts_entries
 from core.evidence_fs import MountedFS
 from core.statistics_collector import StatisticsCollector
-from extractors._shared.file_list_discovery import FileListQueryError
+from extractors._shared.file_list_discovery import (
+    FILE_LIST_REQUIRED_MESSAGE,
+    FILE_LIST_REQUIRED_TITLE,
+    FileListQueryError,
+)
 from extractors.browser.firefox.transport_security import FirefoxTransportSecurityExtractor
 from extractors.browser.firefox.transport_security import extractor as extractor_module
 from extractors.browser.firefox.transport_security._parsers import parse_transport_security_file
@@ -47,13 +51,6 @@ TOR_PATH = (
 
 CONTENT_P1 = b"partition-one.example:HSTS\t0\t19000\t1893456000000,1,0\n"
 CONTENT_P2 = b"partition-two.example:HSTS\t0\t19001\t1893456000000,1,1\n"
-
-# What a run without a file list ends with (unchanged by #97)
-FILE_LIST_REQUIRED_MESSAGE = (
-    "No file list for this evidence. Firefox HSTS finds files through the "
-    "file list and does not scan the filesystem. Run the File List extractor first."
-)
-
 
 def locked_file_list(conn):
     """Connection on which the first query, the check of the file list, fails."""
@@ -132,7 +129,8 @@ class TestFileListRequired:
         assert manifest["status"] == "error"
         assert manifest["files"] == []
         assert manifest["notes"] == [FILE_LIST_REQUIRED_MESSAGE]
-        callbacks.on_error.assert_called_once_with("File list required", FILE_LIST_REQUIRED_MESSAGE)
+        # The text every extractor ends with (#91)
+        callbacks.on_error.assert_called_once_with(FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE)
         assert fs.scanned_patterns == []
         assert fs.read_paths == []
 

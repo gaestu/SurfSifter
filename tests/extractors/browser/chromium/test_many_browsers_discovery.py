@@ -341,10 +341,14 @@ class TestSessionsAllBrowsers:
         warnings = [c.args[0] for c in callbacks.on_log.call_args_list if c.args[1:] == ("warning",)]
         assert manifest["notes"][0] in warnings
 
-    def test_no_match_still_searches_the_open_partition(
+    def test_no_match_does_not_search_the_open_partition(
         self, roots, tmp_path, callbacks, evidence_db, case_context
     ):
-        """Unchanged: a file list without a session file falls back to a search."""
+        """A file list without a session file: nothing is found (#91).
+
+        Before, the open partition was searched, and the session file on it
+        was copied.
+        """
         write_file(roots[1], SESSION_PATH, SESSION_CONTENT)
         add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
         fs = PartitionFS(roots[1], 1, EWF_PATHS)
@@ -358,8 +362,12 @@ class TestSessionsAllBrowsers:
 
         manifest = json.loads((output_dir / "manifest.json").read_text())
         assert ok is True
-        assert [f["logical_path"] for f in manifest["files"]] == [SESSION_PATH]
-        assert fs.scanned_patterns != []
+        assert manifest["status"] == "ok"
+        assert manifest["files"] == []
+        assert manifest["notes"] == []
+        callbacks.on_error.assert_not_called()
+        assert fs.scanned_patterns == []
+        assert fs.read_paths == []
 
 
 class TestCacheAllBrowsers:

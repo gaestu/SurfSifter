@@ -59,12 +59,12 @@ from .snss_parser import parse_snss_data, SNSSParseResult
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     discover_from_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
     unreadable_partition_reason,
     record_skipped_partition,
@@ -192,8 +192,8 @@ class ChromiumSessionsExtractor(BaseExtractor):
     ) -> bool:
         """Extract Chromium session files from evidence.
 
-        Supports multi-partition extraction via file_list discovery when available.
-        Falls back to single-partition iter_paths() when file_list is empty.
+        The session files of all partitions are found through the file list,
+        the only source: without a file list the run ends with an error.
         """
         callbacks.on_step("Initializing Chromium sessions extraction")
 
@@ -233,38 +233,24 @@ class ChromiumSessionsExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Discover files - use file_list discovery when evidence_conn is available
-        files_by_partition: Dict[int, List[Dict]] = {}
-
-        if evidence_conn is not None:
-            # Multi-partition discovery via file_list
-            try:
-                files_by_partition, discovery_notes = self._discover_files_multi_partition(
-                    evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
-                )
-            except FileListQueryError as exc:
-                # Not "no match": which session files exist is unknown, so
-                # the open partition is not searched in their place.
-                return abort_on_file_list_error(
-                    exc, "session files", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-            for note in discovery_notes:
-                # Session files there may be missing
-                callbacks.on_log(note, "warning")
-                manifest_data["notes"].append(note)
-                manifest_data["status"] = "partial"
-        else:
-            # Single partition fallback
-            callbacks.on_log(
-                "No evidence_conn provided, using single partition",
-                "warning"
+        # Find the files through the file list, the only source (#91)
+        try:
+            files_by_partition, discovery_notes = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-            session_files = self._discover_session_files(evidence_fs, browsers_to_search, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if session_files:
-                files_by_partition[partition_index] = session_files
+        except FileListError as exc:
+            # No file list, or which session files exist is unknown: no
+            # filesystem is searched in its place.
+            return abort_on_file_list_error(
+                exc, "session files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        for note in discovery_notes:
+            # Session files there may be missing
+            callbacks.on_log(note, "warning")
+            manifest_data["notes"].append(note)
+            manifest_data["status"] = "partial"
 
         # Flatten for counting
         all_session_files = []
@@ -654,47 +640,8 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
         return f"pytsk3:{pytsk_version}"
 
-    def _discover_session_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for Chromium session files (single partition)."""
-        session_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                continue
-
-            patterns = get_artifact_patterns(browser_key, "sessions")
-            display_name = CHROMIUM_BROWSERS[browser_key]["display_name"]
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str) or "Default"
-                        file_type = self._classify_session_file(path_str)
-
-                        session_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": file_type,
-                            "artifact_type": "sessions",
-                            "display_name": display_name,
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} session: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return session_files
-
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
@@ -705,12 +652,10 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
         This method queries the pre-populated file_list table to find session
         files across all partitions, not just the auto-selected main partition.
-
-        Falls back to single-partition iter_paths() if file_list is empty.
+        The file list is the only source: no filesystem is searched.
 
         Args:
-            evidence_fs: Evidence filesystem
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
@@ -721,22 +666,10 @@ class ChromiumSessionsExtractor(BaseExtractor):
             FileListDiscoveryResult.notes)
 
         Raises:
+            FileListMissingError: If the evidence has no file list
             FileListQueryError: If the file_list query failed
         """
-        result_notes: List[str] = []
-
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            # Fallback: use traditional iter_paths on main partition
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_session_files(evidence_fs, browsers, callbacks)
-            return ({partition_index: files} if files else {}), result_notes
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
@@ -764,15 +697,9 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
         result_notes = list(result.notes)
 
-
         if result.is_empty:
-            callbacks.on_log(
-                "No session files found in file_list, falling back to filesystem scan",
-                "warning"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_session_files(evidence_fs, browsers, callbacks)
-            return ({partition_index: files} if files else {}), result_notes
+            callbacks.on_log("No session files found in file_list", "info")
+            return {}, result_notes
 
         if result.is_multi_partition:
             callbacks.on_log(

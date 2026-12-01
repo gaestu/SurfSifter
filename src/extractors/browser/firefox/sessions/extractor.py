@@ -53,15 +53,15 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
+    require_file_list,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
 )
-from .._patterns import FIREFOX_BROWSERS, get_artifact_patterns
+from .._patterns import FIREFOX_BROWSERS
 from ._parsers import (
     decompress_session_file,
     parse_session_data,
@@ -208,12 +208,12 @@ class FirefoxSessionsExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Try multi-partition discovery first, fall back to single partition
+        # Find the session files through the file list (all partitions)
         try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "session files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
@@ -501,7 +501,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
@@ -510,32 +509,23 @@ class FirefoxSessionsExtractor(BaseExtractor):
         """
         Discover Firefox session files across ALL partitions using file_list.
 
-        Falls back to single-partition iter_paths() if file_list is empty.
+        The file list is the only source: no filesystem is searched.
 
         Args:
-            evidence_fs: Evidence filesystem
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        if evidence_conn:
-            available, count = check_file_list_available(evidence_conn, evidence_id)
-        else:
-            available, count = False, 0
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
@@ -575,10 +565,8 @@ class FirefoxSessionsExtractor(BaseExtractor):
         )
 
         if result.is_empty:
-            callbacks.on_log("No matches in file_list, falling back to iter_paths", "info")
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+            callbacks.on_log("No session files found in file_list", "info")
+            return {}
 
         callbacks.on_log(result.get_partition_summary(), "info")
 
@@ -611,46 +599,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
                 callbacks.on_log(f"Found {browser} session: {match.file_path} (partition {partition_idx})", "info")
 
         return files_by_partition
-
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for Firefox session files (single partition fallback)."""
-        session_files = []
-
-        for browser_key in browsers:
-            if browser_key not in FIREFOX_BROWSERS:
-                continue
-
-            patterns = get_artifact_patterns(browser_key, "sessions")
-            display_name = FIREFOX_BROWSERS[browser_key]["display_name"]
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = self._extract_profile_from_path(path_str)
-                        file_type = self._classify_session_file(path_str)
-
-                        session_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": file_type,
-                            "artifact_type": "sessions",
-                            "display_name": display_name,
-                            "partition_index": partition_index,
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} session: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return session_files
 
     def _detect_browser_from_path(self, path: str) -> str:
         """Detect browser type from file path."""

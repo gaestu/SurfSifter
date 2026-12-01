@@ -35,8 +35,8 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    FileListQueryError,
+    require_file_list,
+    FileListError,
     abort_on_file_list_error,
     get_ewf_paths_from_evidence_fs,
     open_partition_for_extraction,
@@ -213,50 +213,21 @@ class IETypedURLsExtractor(BaseExtractor):
         # Scan for NTUSER.DAT files
         callbacks.on_step("Scanning for NTUSER.DAT files")
 
-        if evidence_conn is None:
-            error_msg = (
-                "file_list discovery requires evidence_conn; cannot run Typed URLs "
-                "extraction without file_list data"
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
-
         try:
-            available, count = check_file_list_available(evidence_conn, evidence_id)
-        except FileListQueryError as exc:
+            count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "NTUSER.DAT files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
             )
-        if not available:
-            error_msg = (
-                "file_list is empty/unavailable for this evidence; cannot run Typed URLs "
-                "extraction without file_list data. Run file_list extraction first."
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
         try:
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, callbacks
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "NTUSER.DAT files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,

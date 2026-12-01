@@ -44,8 +44,8 @@ from ...._shared.file_list_discovery import (
     is_on_open_filesystem,
     unreadable_partition_reason,
     record_skipped_partition,
-    check_file_list_available,
-    FileListQueryError,
+    require_file_list,
+    FileListError,
     abort_on_file_list_error,
 )
 from extractors._shared.extraction_warnings import (
@@ -97,7 +97,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
     Supports: Firefox, Firefox ESR, Tor Browser
 
     Dual-phase workflow:
-    - Extraction: Scans filesystem, copies places.sqlite AND bookmarkbackups/*.jsonlz4
+    - Extraction: Finds places.sqlite AND bookmarkbackups/*.jsonlz4 through the file list, copies them
     - Ingestion: Parses SQLite databases and JSON backups, inserts with forensic fields
 
     Features:
@@ -316,7 +316,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_fs, evidence_conn, evidence_id, browsers, callbacks
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "bookmark files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
@@ -797,23 +797,20 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
         Args:
             evidence_fs: Evidence filesystem (for partition info)
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty - cannot discover bookmarks files",
-                "warning"
-            )
-            return {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 

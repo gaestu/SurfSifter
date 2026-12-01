@@ -58,12 +58,13 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     discover_from_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
+    require_file_list,
     unreadable_partition_reason,
     record_skipped_partition,
 )
@@ -213,24 +214,18 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Discover Preferences files (multi-partition aware)
-        if evidence_conn:
-            try:
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_conn, evidence_id, browsers_to_search, callbacks
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "Preferences files", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-        else:
-            files_by_partition = {
-                None: self._discover_preference_files(evidence_fs, browsers_to_search, callbacks)
-            }
-            ewf_paths = None
+        # Find the Preferences files through the file list, the only source (#91)
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers_to_search, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Preferences files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -631,14 +626,19 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         """Discover Preferences files across all partitions using discover_from_file_list.
 
         Uses the shared file_list_discovery utility for consistent multi-partition
-        artifact discovery across all extractors.
+        artifact discovery across all extractors. The file list is the only
+        source: no filesystem is searched.
 
         Returns:
             Dictionary mapping partition_index -> list of file info dicts
 
         Raises:
+            FileListMissingError: If the evidence has no file list
             FileListQueryError: If the file_list query failed
         """
+        count = require_file_list(evidence_conn, evidence_id)
+        callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
+
         files_by_partition: Dict[Optional[int], List[Dict]] = {}
 
         path_patterns = set()
@@ -707,7 +707,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "info"
                     )
 
-        except FileListQueryError:
+        except FileListError:
             # Which Preferences files exist is unknown; the run ends with an error
             raise
         except Exception as e:
@@ -715,44 +715,6 @@ class ChromiumSyncDataExtractor(BaseExtractor):
             callbacks.on_log(f"Multi-partition discovery failed: {e}", "warning")
 
         return files_by_partition
-
-    def _discover_preference_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for Chromium Preferences files (single partition fallback)."""
-        pref_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                continue
-
-            # Use "preferences" pattern which points to Preferences file
-            patterns = get_artifact_patterns(browser_key, "preferences")
-            display_name = CHROMIUM_BROWSERS[browser_key]["display_name"]
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str) or "Default"
-
-                        pref_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "artifact_type": "sync_data",
-                            "display_name": display_name,
-                            "partition_index": None,
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} Preferences: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return pref_files
 
     def _extract_file(
         self,

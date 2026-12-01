@@ -220,6 +220,39 @@ class TestTorState:
         callbacks.on_error.assert_not_called()
         assert partition.scanned_patterns == []
 
+    @pytest.mark.parametrize("failing", ["classify_tor_file", "discover_from_file_list"])
+    def test_unexpected_error_in_discovery_ends_with_error_not_skipped(
+        self, failing, partition, tmp_path, evidence_db, case_context, collector, tor_files,
+        monkeypatch,
+    ):
+        """An error that is not a database error must not end as "no Tor files found" (#91).
+
+        Before, such an error made Tor State search the open partition. That
+        search is gone, so which files exist is unknown and the run ends with
+        an error. ``discover_from_file_list`` fails in the query for the
+        nested paths, ``classify_tor_file`` after both queries found files.
+        """
+        def fail(*args, **kwargs):
+            raise ValueError("unexpected row")
+
+        monkeypatch.setattr(f"extractors.browser.firefox.tor_state.extractor.{failing}", fail)
+        extractor = FirefoxTorStateExtractor()
+        output_dir = tmp_path / "output"
+
+        ok, manifest, callbacks = run(extractor, partition, output_dir, evidence_db, case_context)
+
+        message = "File list discovery for Tor state files failed: unexpected row"
+        assert ok is False
+        assert manifest["status"] == "error"
+        assert manifest["notes"] == [message]
+        assert manifest["files"] == []
+        callbacks.on_error.assert_called_once_with(FILE_LIST_ERROR_TITLE, message)
+        assert partition.scanned_patterns == []
+        assert partition.read_paths == []
+        assert sorted(path.name for path in output_dir.iterdir()) == ["manifest.json"]
+        collector.finish_run.assert_called_once()
+        assert collector.finish_run.call_args.kwargs == {"status": "error"}
+
 
 class TestSecondOfTwoQueries:
     """The first query finds a file, the second query fails: nothing is copied."""

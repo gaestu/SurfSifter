@@ -17,10 +17,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .._discovery import (
-    discover_safari_files,
-    discover_safari_files_fallback,
-)
+from ...._shared.file_list_discovery import require_file_list
+from .._discovery import discover_safari_files
 
 LOGGER = logging.getLogger(__name__)
 
@@ -33,7 +31,6 @@ LOGGER = logging.getLogger(__name__)
 def discover_storage_files(
     evidence_conn: Any,
     evidence_id: int,
-    evidence_fs: Any,
     config: Dict[str, Any],
     callbacks: Any = None,
 ) -> Dict[int, List[Dict[str, Any]]]:
@@ -42,22 +39,24 @@ def discover_storage_files(
 
     Searches for both LocalStorage and IndexedDB artifacts using the
     shared Safari discovery infrastructure with ``file_list`` multi-partition
-    queries, falling back to filesystem walk.
+    queries. The file list is the only source: no filesystem is searched.
 
     Args:
-        evidence_conn: Evidence database connection.
+        evidence_conn: Evidence database connection (None raises
+            ``FileListMissingError``).
         evidence_id: Evidence ID.
-        evidence_fs: Evidence filesystem.
         config: Extraction config (``local_storage``, ``indexeddb`` booleans).
         callbacks: Optional ExtractorCallbacks.
 
     Returns:
         Dict mapping partition_index → list of file-info dicts enriched
-        with ``storage_type`` and ``storage_format`` fields.
+        with ``storage_type`` and ``storage_format`` fields. Empty when the
+        file list has no matches.
 
     Raises:
+        FileListMissingError: If there is no connection or ``file_list`` has
+            no rows for this evidence.
         FileListQueryError: If a ``file_list`` query fails (database error).
-            The filesystem walk is not used in its place.
     """
     include_ls = config.get("local_storage", True)
     include_idb = config.get("indexeddb", True)
@@ -70,6 +69,9 @@ def discover_storage_files(
         artifact_names.extend(["indexeddb", "indexeddb_websitedata"])
 
     if not artifact_names:
+        # Nothing is selected. A run without a file list still ends with an
+        # error, as it does for every other selection.
+        require_file_list(evidence_conn, evidence_id)
         return {}
 
     # Multi-partition discovery via file_list
@@ -79,14 +81,6 @@ def discover_storage_files(
         artifact_names=artifact_names,
         callbacks=callbacks,
     )
-
-    # Fallback to filesystem iteration
-    if not files_by_partition:
-        files_by_partition = discover_safari_files_fallback(
-            evidence_fs,
-            artifact_names=artifact_names,
-            callbacks=callbacks,
-        )
 
     if not files_by_partition:
         return {}

@@ -140,8 +140,8 @@ SAFARI_ARTIFACTS: Dict[str, SafariArtifactInfo] = {
         # - WebKit/NetworkCache/*: modern NetworkProcess cache
         # - fsCachedData/*: legacy iOS-style cached data (rare on desktop)
         #
-        # NOTE: Records are 3 levels deep under Records/ so we need
-        # explicit depth globs (not ** which triggers slow full-walk).
+        # NOTE: Records are 3 levels deep under Records/; the depth is
+        # written out (no ** pattern).
         "patterns": [
             "Cache.db",
             "Cache.db-wal",

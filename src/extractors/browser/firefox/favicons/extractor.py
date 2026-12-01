@@ -45,7 +45,6 @@ from ....callbacks import ExtractorCallbacks
 from .._patterns import (
     FIREFOX_BROWSERS,
     FIREFOX_ARTIFACTS,
-    get_artifact_patterns,
     detect_browser_from_path,
     extract_profile_from_path,
 )
@@ -56,7 +55,8 @@ from ...._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     unreadable_partition_reason,
     record_skipped_partition,
-    FileListQueryError,
+    require_file_list,
+    FileListError,
     abort_on_file_list_error,
 )
 from ._schemas import (
@@ -201,27 +201,17 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for favicon databases")
 
-        # Discover favicon databases using file_list for multi-partition support
+        # Discover favicon databases through the file list (all partitions)
         try:
             files_by_partition = self._discover_via_file_list(
                 evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "favicon databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
             )
-
-        if not files_by_partition:
-            # Fallback to filesystem scan if file_list is empty
-            callbacks.on_log("No files in file_list, falling back to filesystem scan", "warning")
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            legacy_files = self._discover_and_copy_databases_legacy(
-                evidence_fs, output_dir, browsers_to_search, callbacks
-            )
-            if legacy_files:
-                files_by_partition = {partition_index: legacy_files}
 
         # Extract files from each partition
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -458,10 +448,16 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         Discover favicon databases using file_list for multi-partition support.
 
-        Returns dict mapping partition_index -> list of file info dicts.
+        The file list is the only source: no filesystem is searched.
+
+        Returns dict mapping partition_index -> list of file info dicts;
+        empty if the file list has no match.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
         """
-        if evidence_conn is None:
-            return {}
+        require_file_list(evidence_conn, evidence_id)
 
         # Build path patterns for Firefox browsers
         path_patterns = []
@@ -528,74 +524,6 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                 files_by_partition[partition_index] = files_list
 
         return files_by_partition
-
-    def _discover_and_copy_databases_legacy(
-        self,
-        evidence_fs,
-        output_dir: Path,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Legacy discovery method using filesystem iteration.
-
-        Used as fallback when file_list is empty.
-        """
-        copied_files = []
-
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-
-            try:
-                patterns = get_artifact_patterns(browser, "favicons")
-            except ValueError:
-                continue
-
-            if not patterns:
-                continue
-
-            for pattern in patterns:
-                # Skip journal/wal files for separate handling
-                if "-wal" in pattern or "-shm" in pattern:
-                    continue
-
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        # Skip journal/wal files for separate tracking
-                        if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
-                            continue
-
-                        try:
-                            content = evidence_fs.read_file(path_str)
-                            profile = extract_profile_from_path(path_str)
-                            partition_index = getattr(evidence_fs, 'partition_index', 0)
-
-                            file_info = {
-                                "logical_path": path_str,
-                                "browser": browser,
-                                "profile": profile,
-                                "artifact_type": "favicons",
-                                "partition_index": partition_index,
-                                "content": content,  # Pre-read for legacy path
-                            }
-
-                            # Copy directly since we have content
-                            extracted = self._copy_database_from_content(
-                                file_info, content, output_dir, callbacks
-                            )
-                            if extracted:
-                                copied_files.append(extracted)
-                                callbacks.on_log(
-                                    f"Copied {browser} favicons: {path_str}", "info"
-                                )
-                        except Exception as e:
-                            LOGGER.debug("Failed to copy %s: %s", path_str, e)
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return copied_files
 
     # =========================================================================
     # File Copy Methods

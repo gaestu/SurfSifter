@@ -60,13 +60,13 @@ from PySide6.QtWidgets import (
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    FILE_LIST_ERROR_TITLE,
-    FileListQueryError,
-    check_file_list_available,
+    FileListError,
     discover_from_file_list,
     file_list_error_message,
+    file_list_error_title,
     glob_to_sql_like,
     open_partition_for_extraction,
+    require_file_list,
 )
 from ....browser_patterns import get_browser_paths
 from .._patterns import (
@@ -588,40 +588,41 @@ class CacheSimpleExtractor(BaseExtractor):
         callbacks.on_step("Scanning for cache directories")
         evidence_conn = merged_config.get("evidence_conn")
 
-        discovered_embedded_roots = []
-        partition_indices: List[Optional[int]] = [None]
-        if evidence_conn is not None:
-            try:
-                discovered_embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
-                partition_indices = self._discover_cache_partitions(
-                    evidence_conn=evidence_conn,
-                    evidence_id=evidence_id,
-                    browsers=browsers,
-                    include_disk_cache=include_disk_cache,
-                    include_cache_storage=include_cache_storage,
+        # The file list is the only source for the partitions to search (#91):
+        # without a file list the run ends with an error, and a partition
+        # without a file list row of a cache file is not searched.
+        try:
+            # First the call that requires the file list
+            partition_indices = self._discover_cache_partitions(
+                evidence_conn=evidence_conn,
+                evidence_id=evidence_id,
+                browsers=browsers,
+                include_disk_cache=include_disk_cache,
+                include_cache_storage=include_cache_storage,
+            )
+            discovered_embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
+        except Exception as e:
+            # No file list, or which partitions hold cache data is unknown:
+            # no filesystem is searched in its place.
+            if isinstance(e, FileListError):
+                error_msg = file_list_error_message(e, "cache directories")
+            else:
+                error_msg = f"File list discovery for cache directories failed: {e}"
+            LOGGER.error(error_msg, exc_info=not isinstance(e, FileListError))
+            callbacks.on_error(file_list_error_title(e), error_msg)
+            if collector:
+                collector.finish_run(evidence_id, self.metadata.name, status="error")
+            # A resumed run keeps its partial manifest, so that it can
+            # still be continued; a final manifest would end it.
+            if not incomplete:
+                self._write_final_manifest(
+                    run_output, run_id, evidence_id, manifest_files, extraction_stats, hash_mode,
+                    status="error", notes=[error_msg],
+                    extraction_tool=self._get_extraction_tool_version(),
+                    e01_context=self._get_e01_context(evidence_fs),
+                    config={"browsers": browsers},
                 )
-            except Exception as e:
-                # Not "no match": which partitions hold cache data is unknown,
-                # so the open partition is not searched in their place.
-                if isinstance(e, FileListQueryError):
-                    error_msg = file_list_error_message(e, "cache directories")
-                else:
-                    error_msg = f"File list discovery for cache directories failed: {e}"
-                LOGGER.error(error_msg, exc_info=not isinstance(e, FileListQueryError))
-                callbacks.on_error(FILE_LIST_ERROR_TITLE, error_msg)
-                if collector:
-                    collector.finish_run(evidence_id, self.metadata.name, status="error")
-                # A resumed run keeps its partial manifest, so that it can
-                # still be continued; a final manifest would end it.
-                if not incomplete:
-                    self._write_final_manifest(
-                        run_output, run_id, evidence_id, manifest_files, extraction_stats, hash_mode,
-                        status="error", notes=[error_msg],
-                        extraction_tool=self._get_extraction_tool_version(),
-                        e01_context=self._get_e01_context(evidence_fs),
-                        config={"browsers": browsers},
-                    )
-                return False
+            return False
 
         if any(idx is not None for idx in partition_indices) and not (hasattr(evidence_fs, "ewf_paths") and evidence_fs.ewf_paths):
             partition_indices = [None]
@@ -841,15 +842,14 @@ class CacheSimpleExtractor(BaseExtractor):
         roots) if ``include_disk_cache`` and for Service Worker CacheStorage
         if ``include_cache_storage``, and returns the partitions of both.
 
-        Returns ``[None]`` (the open partition) when there is no file list or
-        it has no match.
+        The file list is the only source. Without a match the list is empty,
+        and no partition is searched.
 
         Raises:
+            FileListMissingError: If the evidence has no file list
             FileListQueryError: If the file_list query failed
         """
-        available, _ = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            return [None]
+        require_file_list(evidence_conn, evidence_id)
 
         chromium_browsers = [b for b in browsers if b in CHROMIUM_BROWSERS]
         partitions: set = set()
@@ -892,8 +892,6 @@ class CacheSimpleExtractor(BaseExtractor):
 
                 partitions.update(result.matches_by_partition.keys())
 
-        if not partitions:
-            return [None]
         return sorted(partitions)
 
     # -------------------------------------------------------------------------

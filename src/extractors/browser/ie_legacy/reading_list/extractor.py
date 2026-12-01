@@ -37,8 +37,8 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    FileListQueryError,
+    require_file_list,
+    FileListError,
     abort_on_file_list_error,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -192,44 +192,14 @@ class EdgeReadingListExtractor(BaseExtractor):
         callbacks.on_step(f"Searching {len(patterns)} Reading List patterns")
 
         # Discover files via file_list only (fail-fast when unavailable).
-        if evidence_conn is None:
-            error_msg = (
-                "file_list discovery requires evidence_conn; cannot run Reading List "
-                "extraction without file_list data"
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
-
         try:
-            available, count = check_file_list_available(evidence_conn, evidence_id)
-        except FileListQueryError as exc:
+            count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "Reading List files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
             )
-        LOGGER.debug("file_list available=%s, count=%d", available, count)
-        if not available:
-            error_msg = (
-                "file_list is empty/unavailable for this evidence; cannot run Reading List "
-                "extraction without file_list data. Run file_list extraction first."
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
 
         callbacks.on_step(f"Using file_list index for discovery ({count:,} files indexed)")
         LOGGER.info("Using file_list discovery with %d indexed files", count)
@@ -238,7 +208,7 @@ class EdgeReadingListExtractor(BaseExtractor):
                 evidence_conn, evidence_id,
                 path_patterns=patterns,
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "Reading List files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,

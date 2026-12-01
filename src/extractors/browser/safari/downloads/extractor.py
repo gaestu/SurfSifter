@@ -21,14 +21,14 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     unreadable_partition_reason,
     record_skipped_partition,
 )
-from .._discovery import discover_safari_files, discover_safari_files_fallback
+from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path
 from .._parsers import parse_downloads, get_download_stats
 
@@ -175,7 +175,7 @@ class SafariDownloadsExtractor(BaseExtractor):
             "notes": ["Safari support is EXPERIMENTAL"],
         }
 
-        # Multi-partition discovery with fallback to filesystem iteration
+        # Discovery through the file list, on all partitions
         callbacks.on_step("Discovering Safari downloads files")
         evidence_conn = config.get("evidence_conn")
 
@@ -185,15 +185,11 @@ class SafariDownloadsExtractor(BaseExtractor):
                 artifact_names=["downloads"],
                 callbacks=callbacks,
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "Safari downloads files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
-            )
-        if not files_by_partition:
-            files_by_partition = discover_safari_files_fallback(
-                evidence_fs, artifact_names=["downloads"], callbacks=callbacks,
             )
 
         manifest_data["multi_partition"] = len(files_by_partition) > 1

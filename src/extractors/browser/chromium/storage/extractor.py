@@ -46,7 +46,7 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     open_listed_partition,
     PartitionUnavailable,
@@ -200,17 +200,16 @@ class ChromiumStorageExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Multi-partition discovery
+        # Find the storage folders through the file list, the only source (#91)
         try:
             storage_by_partition = discover_storage_multi_partition(
                 evidence_conn,
                 evidence_id,
-                evidence_fs,
                 browsers_to_search,
                 config,
                 callbacks
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "storage directories", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,

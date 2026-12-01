@@ -49,11 +49,11 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
+    require_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     NO_EWF_PATHS_REASON,
-    FileListQueryError,
+    FileListError,
     abort_extraction,
     abort_on_file_list_error,
 )
@@ -234,31 +234,13 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
 
         # The file list is the only source for discovery.
         try:
-            file_list_available, file_count = (
-                check_file_list_available(evidence_conn, evidence_id)
-                if evidence_conn is not None
-                else (False, 0)
-            )
-        except FileListQueryError as exc:
-            # A database error is not a missing file list
+            file_count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
+            # No file list, or a database error (which is not reported as a
+            # missing file list)
             return abort_on_file_list_error(
                 exc, f"{HSTS_FILENAME} files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
-                collector=stats,
-            )
-
-        if not file_list_available:
-            return abort_extraction(
-                manifest_data,
-                output_dir,
-                callbacks,
-                extractor_name=self.metadata.name,
-                evidence_id=evidence_id,
-                error="File list required",
-                message=(
-                    "No file list for this evidence. Firefox HSTS finds files through the "
-                    "file list and does not scan the filesystem. Run the File List extractor first."
-                ),
                 collector=stats,
             )
 
@@ -276,7 +258,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 open_partition,
                 callbacks,
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, f"{HSTS_FILENAME} files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,

@@ -26,6 +26,7 @@ from extractors.browser.firefox._patterns import (
     get_artifact_patterns,
 )
 from extractors._shared.timestamps import prtime_to_datetime, unix_milliseconds_to_datetime
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 # ===========================================================================
@@ -70,9 +71,7 @@ def mock_callbacks():
 @pytest.fixture
 def mock_evidence_fs():
     """Create mock EvidenceFS for extraction tests."""
-    mock_fs = MagicMock()
-    mock_fs.iter_paths.return_value = []
-    return mock_fs
+    return MagicMock()
 
 
 @pytest.fixture
@@ -448,10 +447,12 @@ class TestFirefoxTimestamps:
 class TestFirefoxAutofillStatistics:
     """Test StatisticsCollector integration."""
 
-    def test_statistics_collector_used_on_extract(self, extractor, mock_callbacks, tmp_path):
+    def test_statistics_collector_used_on_extract(
+        self, extractor, mock_callbacks, tmp_path, evidence_db, case_context
+    ):
         """Test that extraction triggers statistics collection."""
         mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
 
         output_dir = tmp_path / "firefox_autofill"
         output_dir.mkdir(parents=True)
@@ -460,7 +461,11 @@ class TestFirefoxAutofillStatistics:
             mock_instance = MagicMock()
             mock_stats.instance.return_value = mock_instance
 
-            config = {"evidence_id": 1, "selected_browsers": ["firefox"]}
+            config = {
+                "evidence_id": case_context.evidence_id,
+                "evidence_conn": evidence_db,
+                "selected_browsers": ["firefox"],
+            }
 
             # Run extraction (will find nothing but should still track)
             try:

@@ -41,8 +41,8 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    FileListQueryError,
+    require_file_list,
+    FileListError,
     abort_on_file_list_error,
     get_ewf_paths_from_evidence_fs,
     open_partition_for_extraction,
@@ -213,50 +213,21 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         # Scan for container.dat files
         callbacks.on_step("Scanning for Legacy Edge container.dat files")
 
-        if evidence_conn is None:
-            error_msg = (
-                "file_list discovery requires evidence_conn; cannot run Legacy Edge "
-                "container extraction without file_list data"
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
-
         try:
-            available, count = check_file_list_available(evidence_conn, evidence_id)
-        except FileListQueryError as exc:
+            count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "Legacy Edge container.dat files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
             )
-        if not available:
-            error_msg = (
-                "file_list is empty/unavailable for this evidence; cannot run Legacy Edge "
-                "container extraction without file_list data. Run file_list extraction first."
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
         try:
             files_by_partition, skipped_zero_size = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, callbacks
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "Legacy Edge container.dat files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
@@ -655,16 +626,14 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         callbacks.on_log(f"SQL query completed in {query_elapsed:.2f}s ({result.total_matches} matches)", "info")
 
         if result.is_empty:
-            # file_list is available but found no matches - trust it!
-            # DO NOT fall back to slow iter_paths() with ** patterns
-            # If file_list is populated, the SQL query is authoritative
+            # The file list is the only source for discovery: no match means
+            # that there are no Legacy Edge containers.
             LOGGER.info(
                 "file_list returned no matches for Legacy Edge containers. "
-                "This is expected if no Legacy Edge was used on this system. "
-                "Skipping slow filesystem fallback."
+                "This is expected if no Legacy Edge was used on this system."
             )
             callbacks.on_log(
-                "No Legacy Edge container.dat files found in file_list (no fallback needed)",
+                "No Legacy Edge container.dat files found in file_list",
                 "info"
             )
             return {}, 0

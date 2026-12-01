@@ -23,7 +23,7 @@ from core.database import (
 from core.logging import get_logger
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -32,7 +32,7 @@ from extractors._shared.file_list_discovery import (
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from .._discovery import discover_safari_files, discover_safari_files_fallback
+from .._discovery import discover_safari_files
 from .._parsers import SafariReadingListItem, get_reading_list_stats, parse_reading_list
 from .._patterns import extract_user_from_path
 
@@ -158,16 +158,12 @@ class SafariReadingListExtractor(BaseExtractor):
                 artifact_names=["reading_list"],
                 callbacks=callbacks,
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "Safari reading list artifacts", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
                 manifest_path=run_dir / "manifest.json",
-            )
-        if not files_by_partition:
-            files_by_partition = discover_safari_files_fallback(
-                evidence_fs, artifact_names=["reading_list"], callbacks=callbacks,
             )
 
         manifest_data["multi_partition"] = len(files_by_partition) > 1

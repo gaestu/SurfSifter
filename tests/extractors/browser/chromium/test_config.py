@@ -11,6 +11,18 @@ from core.database.helpers.browser_config import get_browser_configs
 from extractors.browser.chromium._patterns import get_artifact_patterns
 from extractors.browser.chromium.config import ChromiumConfigExtractor
 from extractors.browser.chromium.config.extractor import MAX_CONFIG_FILE_BYTES
+from tests.fixtures.file_list_discovery import (
+    EWF_PATHS,
+    PartitionFS,
+    add_to_file_list,
+    make_partition_roots,
+    patch_open_ewf_partition,
+    write_file,
+)
+
+CHROME_USER_DATA = "Users/alice/AppData/Local/Google/Chrome/User Data"
+PREFERENCES_PATH = f"{CHROME_USER_DATA}/Default/Preferences"
+LOCAL_STATE_PATH = f"{CHROME_USER_DATA}/Local State"
 
 
 @pytest.fixture
@@ -54,36 +66,24 @@ class TestPatternsAndDiscovery:
         assert not any("/Default/Local State" in pattern for pattern in patterns)
         assert not any("/Profile */Local State" in pattern for pattern in patterns)
 
-    def test_single_partition_discovery_finds_preferences_and_local_state(self, extractor, mock_callbacks):
-        paths = {
-            "Preferences": [
-                "Users/alice/AppData/Local/Google/Chrome/User Data/Default/Preferences",
-            ],
-            "Local State": [
-                "Users/alice/AppData/Local/Google/Chrome/User Data/Local State",
-            ],
-        }
+    def test_file_list_discovery_finds_preferences_and_local_state(
+        self, extractor, evidence_db, case_context, mock_callbacks
+    ):
+        """Both config files are found through the file list (the only source, #91)."""
+        for path in (PREFERENCES_PATH, LOCAL_STATE_PATH):
+            add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", 1)
 
-        evidence_fs = Mock()
-        evidence_fs.partition_index = 1
-        evidence_fs.fs_type = "NTFS"
+        files_by_partition = extractor._discover_files_multi_partition(
+            evidence_db, case_context.evidence_id, ["chrome"], mock_callbacks
+        )
 
-        def iter_paths(pattern):
-            if pattern.endswith("/Preferences"):
-                return iter(paths["Preferences"])
-            if pattern.endswith("/Local State"):
-                return iter(paths["Local State"])
-            return iter([])
-
-        evidence_fs.iter_paths.side_effect = iter_paths
-
-        discovered = extractor._discover_config_files(evidence_fs, ["chrome"], mock_callbacks)
-
+        assert list(files_by_partition) == [1]
+        discovered = files_by_partition[1]
         assert {item["file_type"] for item in discovered} == {"preferences", "local_state"}
         preferences = next(item for item in discovered if item["file_type"] == "preferences")
         local_state = next(item for item in discovered if item["file_type"] == "local_state")
         assert preferences["profile"] == "Default"
-        assert preferences["fs_type"] == "NTFS"
+        assert preferences["partition_index"] == 1
         assert preferences["forensic_path"].startswith("p1:")
         assert local_state["profile"] is None
 
@@ -109,31 +109,37 @@ class TestPatternsAndDiscovery:
         assert result["md5"]
         assert result["sha256"]
 
-    def test_run_extraction_falls_back_without_file_list(self, extractor, tmp_path, evidence_db, mock_callbacks):
-        evidence_fs = Mock()
-        evidence_fs.partition_index = 0
-        evidence_fs.fs_type = "NTFS"
-        evidence_fs.source_path = "/evidence/test.E01"
-        evidence_fs.ewf_paths = None
-        evidence_fs.read_file.side_effect = lambda path: b'{"homepage":"https://example.com"}'
-
-        def iter_paths(pattern):
-            if pattern.endswith("/Default/Preferences"):
-                return iter(["Users/alice/AppData/Local/Google/Chrome/User Data/Default/Preferences"])
-            return iter([])
-
-        evidence_fs.iter_paths.side_effect = iter_paths
+    def test_run_extraction_copies_the_preferences_file_of_the_file_list(
+        self, extractor, tmp_path, evidence_db, case_context, mock_callbacks, monkeypatch
+    ):
+        """The file is found through the file list; the open partition is not searched (#91)."""
+        roots = make_partition_roots(tmp_path, count=1)
+        opened = patch_open_ewf_partition(monkeypatch, roots)
+        write_file(roots[1], PREFERENCES_PATH, b'{"homepage":"https://example.com"}')
+        # Local State is on the partition, but not in the file list
+        write_file(roots[1], LOCAL_STATE_PATH, b"{}")
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{PREFERENCES_PATH}", 1)
+        evidence_fs = PartitionFS(roots[1], 1, EWF_PATHS)
+        output_dir = tmp_path / "output"
 
         assert extractor.run_extraction(
             evidence_fs,
-            tmp_path,
-            {"evidence_conn": evidence_db, "evidence_id": 1, "selected_browsers": ["chrome"]},
+            output_dir,
+            {
+                "evidence_conn": evidence_db,
+                "evidence_id": case_context.evidence_id,
+                "selected_browsers": ["chrome"],
+            },
             mock_callbacks,
         ) is True
 
-        manifest = json.loads((tmp_path / "manifest.json").read_text())
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        assert manifest["status"] == "ok"
         assert len(manifest["files"]) == 1
         assert manifest["files"][0]["logical_path"].endswith("Default/Preferences")
+        assert manifest["files"][0]["copy_status"] == "ok"
+        assert evidence_fs.scanned_patterns == []
+        assert opened[1].scanned_patterns == []
 
     def test_extract_file_skips_oversized_config(self, extractor, tmp_path, mock_callbacks):
         evidence_fs = Mock()

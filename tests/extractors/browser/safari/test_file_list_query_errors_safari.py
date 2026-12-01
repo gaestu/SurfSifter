@@ -1,16 +1,16 @@
 """A failed file list query ends a Safari run with an error (issue #97).
 
-The Safari extractors search the open partition when the file list has no rows
-for the evidence or no match. A database error used to look the same: the
-check answered "no file list" and the search returned an empty result. The run
-must end with an error instead, and the open partition must not be searched.
+A database error must not look like "no file list" or "no match": the run
+ends with an error that names the database error, and the open partition is
+not searched.
 
 Covered for one extractor that writes its manifest into the output folder
 (History) and one that writes it into a run folder (Top Sites), and for the
 second file list search of the Extensions extractor (app extensions).
 
-A file list without rows for the evidence still falls back to the search of
-the open partition, unchanged.
+A file list without rows for the evidence ends the run with the request to
+run the File List extractor; the open partition is not searched either
+(issue #91). A file that the file list has is copied.
 """
 from __future__ import annotations
 
@@ -21,7 +21,11 @@ from unittest.mock import Mock
 import pytest
 
 from core.statistics_collector import StatisticsCollector
-from extractors._shared.file_list_discovery import FILE_LIST_ERROR_TITLE
+from extractors._shared.file_list_discovery import (
+    FILE_LIST_ERROR_TITLE,
+    FILE_LIST_REQUIRED_MESSAGE,
+    FILE_LIST_REQUIRED_TITLE,
+)
 from extractors.browser.safari.extensions import SafariExtensionsExtractor
 from extractors.browser.safari.history import SafariHistoryExtractor
 from extractors.browser.safari.top_sites import SafariTopSitesExtractor
@@ -95,7 +99,7 @@ def _logged(callbacks) -> list[str]:
 
 @FAILING_QUERY
 @pytest.mark.parametrize("extractor_class, path, artifact, in_run_folder", CASES)
-def test_database_error_ends_the_run_without_the_fallback_search(
+def test_database_error_ends_the_run_without_a_search(
     extractor_class, path, artifact, in_run_folder, failing_query,
     case_context, evidence_db, tmp_path, collector,
 ):
@@ -120,14 +124,42 @@ def test_database_error_ends_the_run_without_the_fallback_search(
     # The open partition is not searched in place of the file list
     assert fs.scanned_patterns == []
     assert fs.read_paths == []
-    assert "File list not available, using filesystem discovery" not in _logged(callbacks)
+    assert FILE_LIST_REQUIRED_MESSAGE not in manifest["notes"]
 
 
 @pytest.mark.parametrize("extractor_class, path, artifact, in_run_folder", CASES)
-def test_empty_file_list_still_falls_back_to_the_open_partition(
+def test_empty_file_list_ends_the_run_without_a_search(
     extractor_class, path, artifact, in_run_folder,
     case_context, evidence_db, tmp_path, collector,
 ):
+    """The file is on the open partition, but the evidence has no file list."""
+    extractor = extractor_class()
+
+    ok, output_dir, callbacks, fs = _run(extractor, evidence_db, case_context, tmp_path, path)
+
+    manifest = _only_manifest(output_dir, in_run_folder)
+    assert ok is False
+    assert manifest["status"] == "error"
+    assert manifest["notes"][-1] == FILE_LIST_REQUIRED_MESSAGE
+    assert manifest["files"] == []
+    callbacks.on_error.assert_called_once_with(
+        FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE
+    )
+    collector.finish_run.assert_called_once_with(
+        case_context.evidence_id, extractor.metadata.name, status="error",
+    )
+    assert fs.scanned_patterns == []
+    assert fs.read_paths == []
+    assert _logged(callbacks) == []
+
+
+@pytest.mark.parametrize("extractor_class, path, artifact, in_run_folder", CASES)
+def test_file_in_the_file_list_is_copied_without_a_search(
+    extractor_class, path, artifact, in_run_folder,
+    case_context, evidence_db, tmp_path, collector,
+):
+    """Control: the same file is copied when the file list has it."""
+    add_to_file_list(evidence_db, case_context.evidence_id, "/" + path, 1)
     extractor = extractor_class()
 
     ok, output_dir, callbacks, fs = _run(extractor, evidence_db, case_context, tmp_path, path)
@@ -135,9 +167,9 @@ def test_empty_file_list_still_falls_back_to_the_open_partition(
     manifest = _only_manifest(output_dir, in_run_folder)
     assert ok is True
     assert manifest["status"] == "ok"
-    assert "File list not available, using filesystem discovery" in _logged(callbacks)
-    assert fs.scanned_patterns
-    assert [entry["source_path"] for entry in manifest["files"]] == [path]
+    assert [entry["source_path"] for entry in manifest["files"]] == ["/" + path]
+    assert fs.scanned_patterns == []
+    assert fs.read_paths == ["/" + path]
     callbacks.on_error.assert_not_called()
 
 

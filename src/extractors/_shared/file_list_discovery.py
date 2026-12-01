@@ -8,8 +8,13 @@ walking the filesystem (which only scans the auto-selected main partition).
 Features:
 - SQL-based discovery (fast, seconds vs minutes)
 - Multi-partition support with partition_index preservation
-- Fallback to filesystem walk when file_list is empty
 - Context manager for safe partition handle management
+
+The file list is the only source for discovery (#91). An extractor that uses
+it calls ``require_file_list`` first and never searches a filesystem in its
+place: not when the evidence has no file list (the run ends with an error
+through ``abort_on_file_list_error``), and not when the file list has no
+match (nothing was found).
 
 Usage:
     from extractors._shared.file_list_discovery import (
@@ -62,6 +67,8 @@ if TYPE_CHECKING:
 __all__ = [
     "FileListMatch",
     "FileListDiscoveryResult",
+    "FileListError",
+    "FileListMissingError",
     "FileListQueryError",
     "discover_from_file_list",
     "open_partition_for_extraction",
@@ -76,10 +83,14 @@ __all__ = [
     "PartitionUnavailable",
     "NO_EWF_PATHS_REASON",
     "check_file_list_available",
+    "require_file_list",
     "abort_extraction",
     "abort_on_file_list_error",
     "file_list_error_message",
+    "file_list_error_title",
     "FILE_LIST_ERROR_TITLE",
+    "FILE_LIST_REQUIRED_TITLE",
+    "FILE_LIST_REQUIRED_MESSAGE",
 ]
 
 # Under the application logger, so that a failed query reaches processing.log
@@ -96,12 +107,44 @@ MAX_PATTERNS_PER_QUERY = 850
 # Title of the error a run ends with when a file_list query failed
 FILE_LIST_ERROR_TITLE = "File list discovery failed"
 
+# Title and message of the error a run ends with when the evidence has no
+# file list. The same text for every extractor.
+FILE_LIST_REQUIRED_TITLE = "File list required"
+FILE_LIST_REQUIRED_MESSAGE = (
+    "No file list for this evidence. The extractor finds files through the "
+    "file list and does not search the filesystem. Run the File List extractor first."
+)
+
 # Why the files of a numbered partition are not copied from evidence that is
 # not an EWF image (directory evidence)
 NO_EWF_PATHS_REASON = "the evidence has no EWF paths, so the partition cannot be opened"
 
 
-class FileListQueryError(RuntimeError):
+class FileListError(RuntimeError):
+    """
+    The file list cannot be used for discovery, so the run must end with an
+    error (see ``abort_on_file_list_error``).
+
+    Either the evidence has no file list (``FileListMissingError``) or a
+    query of it failed (``FileListQueryError``). In both cases the extractor
+    must not search a filesystem in its place.
+    """
+
+
+class FileListMissingError(FileListError):
+    """
+    The evidence has no file list: no database connection was passed, or the
+    ``file_list`` table has no rows for the evidence.
+
+    Raised by ``require_file_list``. The message is always
+    ``FILE_LIST_REQUIRED_MESSAGE``: every extractor reports the same text.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(FILE_LIST_REQUIRED_MESSAGE)
+
+
+class FileListQueryError(FileListError):
     """
     A file_list query failed, so it is not known which files exist.
 
@@ -810,7 +853,7 @@ def abort_extraction(
 
 
 def abort_on_file_list_error(
-    exc: FileListQueryError,
+    exc: FileListError,
     artifact: str,
     manifest_data: Dict[str, Any],
     output_dir: Path,
@@ -822,15 +865,19 @@ def abort_on_file_list_error(
     manifest_path: Optional[Path] = None,
 ) -> bool:
     """
-    End an extraction run because a file_list query failed.
+    End an extraction run because the file list cannot be used: the evidence
+    has none (``FileListMissingError``) or a query of it failed
+    (``FileListQueryError``).
 
-    The run log and the manifest name the database error, so that it is not
-    taken for a missing file list. See ``abort_extraction`` for what is
-    written.
+    For a missing file list the run log and the manifest ask for the File
+    List extractor (``FILE_LIST_REQUIRED_MESSAGE``). For a failed query they
+    name the database error, so that it is not taken for a missing file list.
+    See ``abort_extraction`` for what is written.
 
     Args:
         exc: The error raised by the file list helper
-        artifact: What was searched, for the message (e.g. "history databases")
+        artifact: What was searched, for the message of a failed query
+            (e.g. "history databases")
 
     Returns:
         False, the result of a failed ``run_extraction``
@@ -838,7 +885,7 @@ def abort_on_file_list_error(
     Example:
         try:
             files = self._discover_files_multi_partition(...)
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "history databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
@@ -851,20 +898,38 @@ def abort_on_file_list_error(
         callbacks,
         extractor_name=extractor_name,
         evidence_id=evidence_id,
-        error=FILE_LIST_ERROR_TITLE,
+        error=file_list_error_title(exc),
         message=file_list_error_message(exc, artifact),
         collector=collector,
         manifest_path=manifest_path,
     )
 
 
-def file_list_error_message(exc: BaseException, artifact: str) -> str:
+def file_list_error_title(exc: BaseException) -> str:
     """
-    Message for a run that ends because a file_list query failed.
+    Short title of the error for a run that ends because the file list cannot
+    be used: ``FILE_LIST_REQUIRED_TITLE`` for a missing file list,
+    ``FILE_LIST_ERROR_TITLE`` for a failed query.
 
     For extractors that write their manifest in their own way and cannot use
     ``abort_on_file_list_error``.
     """
+    if isinstance(exc, FileListMissingError):
+        return FILE_LIST_REQUIRED_TITLE
+    return FILE_LIST_ERROR_TITLE
+
+
+def file_list_error_message(exc: BaseException, artifact: str) -> str:
+    """
+    Message for a run that ends because the file list cannot be used: the
+    request to run File List for a missing file list, the database error for
+    a failed query.
+
+    For extractors that write their manifest in their own way and cannot use
+    ``abort_on_file_list_error``.
+    """
+    if isinstance(exc, FileListMissingError):
+        return str(exc)
     return f"File list discovery for {artifact} failed (database error): {exc}"
 
 
@@ -981,6 +1046,10 @@ def open_partition_for_extraction(
     partition's files from the open filesystem, applies the rule for evidence
     without EWF paths (#79) and reports a partition that cannot be opened.
 
+    Without a partition index the first argument must be the filesystem
+    itself. A list of EWF paths is rejected (#91): it would be yielded as the
+    "filesystem", and nothing would be read from it.
+
     Args:
         evidence_fs_or_paths: Either an existing evidence_fs object to use directly
                               (when partition_index is None), or a list of EWF paths
@@ -993,6 +1062,8 @@ def open_partition_for_extraction(
 
     Raises:
         RuntimeError: If partition cannot be opened
+        TypeError: If ``partition_index`` is None and the first argument is a
+            list of paths, not a filesystem
 
     Example:
         # For multi-partition support:
@@ -1002,12 +1073,17 @@ def open_partition_for_extraction(
                 for match in result.matches_by_partition[partition_idx]:
                     data = fs.open_for_read(match.file_path).read()
 
-        # For single partition fallback (partition_index=None):
+        # Evidence without EWF paths (directory evidence), partition_index=None:
         with open_partition_for_extraction(evidence_fs, None) as fs:
             # fs is the original evidence_fs
     """
     # If partition_index is None, use the provided evidence_fs directly
     if partition_index is None:
+        if isinstance(evidence_fs_or_paths, (list, tuple, str, Path)):
+            raise TypeError(
+                "open_partition_for_extraction needs the evidence filesystem when "
+                "partition_index is None, not EWF paths"
+            )
         yield evidence_fs_or_paths
         return
 
@@ -1056,6 +1132,49 @@ def check_file_list_available(
         LOGGER.error("file_list availability check failed: %s", e)
         raise FileListQueryError(str(e)) from e
     return count > 0, count
+
+
+def require_file_list(evidence_conn, evidence_id: int) -> int:
+    """
+    Return the number of file list rows of the evidence, or raise if it has
+    no file list.
+
+    Every extractor that finds its files through the file list calls this
+    before discovery. The file list is the only source: without one the run
+    ends with an error (``abort_on_file_list_error``), and no filesystem is
+    searched in its place (#91). A search of the open filesystem would cover
+    one partition only, and the run would look complete.
+
+    Args:
+        evidence_conn: Evidence database connection, or None
+        evidence_id: Evidence ID
+
+    Returns:
+        Number of file list rows for the evidence (at least 1)
+
+    Raises:
+        FileListMissingError: If ``evidence_conn`` is None or the file list
+            has no rows for the evidence.
+        FileListQueryError: If the query fails (see
+            ``check_file_list_available``).
+
+    Example:
+        try:
+            count = require_file_list(evidence_conn, evidence_id)
+            result = discover_from_file_list(evidence_conn, evidence_id, ...)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
+    """
+    if evidence_conn is None:
+        raise FileListMissingError()
+    available, count = check_file_list_available(evidence_conn, evidence_id)
+    if not available:
+        raise FileListMissingError()
+    return count
 
 
 def get_partition_stats(

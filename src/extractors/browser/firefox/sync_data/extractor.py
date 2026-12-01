@@ -52,7 +52,8 @@ from ...._shared.file_list_discovery import (
     glob_to_sql_like,
     unreadable_partition_reason,
     record_skipped_partition,
-    FileListQueryError,
+    require_file_list,
+    FileListError,
     abort_on_file_list_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
@@ -201,25 +202,18 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Discover files using multi-partition discovery (always enabled)
-        if evidence_conn:
-            try:
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_conn, evidence_id, browsers_to_search, callbacks
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "sync data files", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-        else:
-            # Fallback to single-partition filesystem walk
-            files_by_partition = {
-                None: self._discover_sync_files_filesystem(evidence_fs, browsers_to_search, callbacks)
-            }
-            ewf_paths = None
+        # Find the files through the file list (all partitions)
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers_to_search, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "sync data files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -635,11 +629,19 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         """Discover signedInUser.json files across all partitions using discover_from_file_list.
 
         Uses the shared file_list_discovery utility for consistent multi-partition
-        artifact discovery across all extractors.
+        artifact discovery across all extractors. The file list is the only
+        source: no filesystem is searched.
 
         Returns:
-            Dictionary mapping partition_index -> list of file info dicts
+            Dictionary mapping partition_index -> list of file info dicts;
+            empty if the file list has no match
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
         """
+        require_file_list(evidence_conn, evidence_id)
+
         files_by_partition: Dict[Optional[int], List[Dict]] = {}
 
         # Build path patterns from browser definitions using get_artifact_patterns
@@ -720,7 +722,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                         "info"
                     )
 
-        except FileListQueryError:
+        except FileListError:
             # A database error: which files exist is unknown; the run ends
             raise
         except Exception as e:
@@ -728,53 +730,6 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             callbacks.on_log(f"Multi-partition discovery failed: {e}", "warning")
 
         return files_by_partition
-
-    def _discover_sync_files_filesystem(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Fallback: Scan evidence for Firefox signedInUser.json files using filesystem.
-
-        Used when evidence_conn is not available (no file_list table).
-        """
-        sync_files = []
-
-        for browser_key in browsers:
-            if browser_key not in FIREFOX_BROWSERS:
-                continue
-
-            # Skip firefox_esr (label-only entry with no patterns)
-            if not FIREFOX_BROWSERS[browser_key].get("profile_roots"):
-                continue
-
-            # Use sync_data patterns which include signedInUser.json
-            patterns = get_artifact_patterns(browser_key, "sync_data")
-            # Filter to only signedInUser.json
-            patterns = [p for p in patterns if "signedInUser.json" in p]
-
-            display_name = FIREFOX_BROWSERS[browser_key]["display_name"]
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str)
-
-                        sync_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "artifact_type": "sync_data",
-                            "display_name": display_name,
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} signedInUser.json: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return sync_files
 
     def _extract_file(
         self,

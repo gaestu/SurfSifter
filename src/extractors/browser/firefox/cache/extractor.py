@@ -45,9 +45,11 @@ from PySide6.QtWidgets import (
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    FILE_LIST_ERROR_TITLE,
+    FileListError,
     FileListQueryError,
     file_list_error_message,
+    file_list_error_title,
+    require_file_list,
     unreadable_partition_reason,
     record_skipped_partition,
 )
@@ -282,12 +284,13 @@ class CacheFirefoxExtractor(BaseExtractor):
             discovered_files, discovery_cancelled = self._discover_cache_files(
                 evidence_fs, output_dir, merged_config, callbacks
             )
-        except FileListQueryError as e:
-            # A database error is not "no file list" and not "nothing found":
-            # which cache files exist is unknown.
+        except FileListError as e:
+            # No file list, or a database error. Neither is "nothing found":
+            # which cache files exist is unknown, and no filesystem is
+            # searched in place of the file list.
             error_msg = file_list_error_message(e, "cache files")
             LOGGER.error(error_msg)
-            callbacks.on_error(FILE_LIST_ERROR_TITLE, error_msg)
+            callbacks.on_error(file_list_error_title(e), error_msg)
             manifest_writer.write_partial("error", notes=[error_msg])
             if stats_collector:
                 stats_collector.finish_run(evidence_id, self.metadata.name, status="error")
@@ -444,11 +447,12 @@ class CacheFirefoxExtractor(BaseExtractor):
         """
         Discover Firefox cache files from evidence via file_list database.
 
-        Requires file_list to be populated (via SleuthKit file list generation).
-        This is much faster than filesystem walk and provides inode information
-        needed for parallel icat extraction.
+        The file list is the only source: no filesystem is searched. It also
+        provides the inode information needed for parallel icat extraction.
 
         Raises:
+            FileListMissingError: If the evidence has no file list, or there
+                is no case or evidence database to open.
             FileListQueryError: If the case or evidence database cannot be
                 read, or the file_list query fails.
         """
@@ -461,12 +465,10 @@ class CacheFirefoxExtractor(BaseExtractor):
             output_dir, config, callbacks
         )
 
-        if not evidence_conn or not evidence_id:
-            callbacks.on_log(
-                "file_list not available - run 'Generate File List' first for fast discovery",
-                level="error"
-            )
-            return [], False
+        # Without a case or evidence database to open there is no file list
+        if not evidence_id:
+            evidence_conn = None
+        require_file_list(evidence_conn, evidence_id)
 
         files, cancelled = self._discover_from_file_list(
             evidence_conn, evidence_id, callbacks

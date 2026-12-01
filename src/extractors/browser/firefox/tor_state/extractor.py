@@ -43,12 +43,14 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
+    require_file_list,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
-    FileListQueryError,
+    FileListError,
+    FILE_LIST_ERROR_TITLE,
+    abort_extraction,
     abort_on_file_list_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
@@ -198,29 +200,28 @@ class FirefoxTorStateExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for Tor Browser state files")
 
-        # Discover files - multi-partition or single
-        files_by_partition: Dict[int, List[Dict]] = {}
-
-        if evidence_conn is not None:
-            try:
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_fs, evidence_conn, evidence_id, callbacks
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "Tor state files", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-        else:
-            callbacks.on_log(
-                "No evidence_conn, using single partition",
-                "warning"
+        # Find the files through the file list (all partitions)
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, callbacks
             )
-            tor_files = self._discover_files_single_partition(evidence_fs, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if tor_files:
-                files_by_partition[partition_index] = tor_files
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Tor state files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        except Exception as exc:
+            # Which files exist is unknown: the run must not end as
+            # "nothing found", and no filesystem is searched instead
+            LOGGER.error("File list discovery failed: %s", exc, exc_info=True)
+            return abort_extraction(
+                manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                error=FILE_LIST_ERROR_TITLE,
+                message=f"File list discovery for Tor state files failed: {exc}",
+                collector=stats,
+            )
 
         # Flatten for processing
         all_tor_files = []
@@ -539,7 +540,6 @@ class FirefoxTorStateExtractor(BaseExtractor):
 
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         callbacks: ExtractorCallbacks,
@@ -547,22 +547,19 @@ class FirefoxTorStateExtractor(BaseExtractor):
         """
         Discover Tor files across all partitions using file_list table.
 
+        The file list is the only source: no filesystem is searched.
+
         Returns:
-            Dict mapping partition_index -> list of file info dicts
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
         """
         files_by_partition: Dict[int, List[Dict]] = {}
 
-        # Check if file_list is available
-        if not check_file_list_available(evidence_conn, evidence_id):
-            callbacks.on_log(
-                "file_list table empty, falling back to single partition scan",
-                "warning"
-            )
-            tor_files = self._discover_files_single_partition(evidence_fs, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if tor_files:
-                files_by_partition[partition_index] = tor_files
-            return files_by_partition
+        require_file_list(evidence_conn, evidence_id)
 
         # Use file_list discovery
         # Build filename and path patterns from artifact patterns.
@@ -595,74 +592,42 @@ class FirefoxTorStateExtractor(BaseExtractor):
         # only path constraints (no filename patterns)
         all_nested_results = []
         if nested_path_patterns:
-            try:
-                nested_result = discover_from_file_list(
-                    evidence_conn,
-                    evidence_id,
-                    path_patterns=nested_path_patterns,
-                )
-                if not nested_result.is_empty:
-                    for partition_idx, matches in nested_result.matches_by_partition.items():
-                        all_nested_results.extend(
-                            (partition_idx, m) for m in matches
-                        )
-            except FileListQueryError:
-                # A database error: which files exist is unknown; the run ends
-                raise
-            except Exception as e:
-                LOGGER.debug("Nested path discovery failed: %s", e)
-
-        try:
-            result = discover_from_file_list(
+            nested_result = discover_from_file_list(
                 evidence_conn,
                 evidence_id,
-                filename_patterns=filename_patterns,
-                path_patterns=path_patterns,
+                path_patterns=nested_path_patterns,
             )
-
-            LOGGER.info("discover_from_file_list: %s", result.get_partition_summary())
-
-            if result.is_empty and not all_nested_results:
-                callbacks.on_log("No Tor files found via file_list discovery", "info")
-                return files_by_partition
-
-            # Process matches by partition
-            seen_paths = set()
-            for partition_idx, matches in result.matches_by_partition.items():
-                partition_files = []
-                for match in matches:
-                    # The same path on another partition is another file (#90)
-                    seen_key = (partition_idx, match.file_path)
-                    if seen_key in seen_paths:
-                        continue
-                    seen_paths.add(seen_key)
-                    file_type = classify_tor_file(match.file_path)
-                    partition_files.append({
-                        "logical_path": match.file_path,
-                        "browser": "tor",
-                        "profile": "tor_data",
-                        "file_type": file_type,
-                        "artifact_type": "tor_state",
-                        "partition_index": partition_idx,
-                        "inode": match.inode,
-                        "size_bytes": match.size_bytes,
-                    })
-                    callbacks.on_log(
-                        f"Found Tor file (partition {partition_idx}): {match.file_path}",
-                        "info"
+            if not nested_result.is_empty:
+                for partition_idx, matches in nested_result.matches_by_partition.items():
+                    all_nested_results.extend(
+                        (partition_idx, m) for m in matches
                     )
 
-                if partition_files:
-                    files_by_partition[partition_idx] = partition_files
+        result = discover_from_file_list(
+            evidence_conn,
+            evidence_id,
+            filename_patterns=filename_patterns,
+            path_patterns=path_patterns,
+        )
 
-            # Merge nested path results (pt_state/*, keys/*)
-            for partition_idx, match in all_nested_results:
+        LOGGER.info("discover_from_file_list: %s", result.get_partition_summary())
+
+        if result.is_empty and not all_nested_results:
+            callbacks.on_log("No Tor files found via file_list discovery", "info")
+            return files_by_partition
+
+        # Process matches by partition
+        seen_paths = set()
+        for partition_idx, matches in result.matches_by_partition.items():
+            partition_files = []
+            for match in matches:
+                # The same path on another partition is another file (#90)
                 seen_key = (partition_idx, match.file_path)
                 if seen_key in seen_paths:
                     continue
                 seen_paths.add(seen_key)
                 file_type = classify_tor_file(match.file_path)
-                file_info = {
+                partition_files.append({
                     "logical_path": match.file_path,
                     "browser": "tor",
                     "profile": "tor_data",
@@ -671,66 +636,41 @@ class FirefoxTorStateExtractor(BaseExtractor):
                     "partition_index": partition_idx,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
-                }
-                if partition_idx not in files_by_partition:
-                    files_by_partition[partition_idx] = []
-                files_by_partition[partition_idx].append(file_info)
+                })
                 callbacks.on_log(
-                    f"Found Tor nested file (partition {partition_idx}): {match.file_path}",
+                    f"Found Tor file (partition {partition_idx}): {match.file_path}",
                     "info"
                 )
 
-        except FileListQueryError:
-            # A database error: the open partition is not searched in place
-            # of the file list; the run ends
-            raise
-        except Exception as e:
-            LOGGER.warning("file_list discovery failed: %s, falling back", e)
-            callbacks.on_log(f"file_list discovery failed: {e}", "warning")
-            tor_files = self._discover_files_single_partition(evidence_fs, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if tor_files:
-                files_by_partition[partition_index] = tor_files
+            if partition_files:
+                files_by_partition[partition_idx] = partition_files
+
+        # Merge nested path results (pt_state/*, keys/*)
+        for partition_idx, match in all_nested_results:
+            seen_key = (partition_idx, match.file_path)
+            if seen_key in seen_paths:
+                continue
+            seen_paths.add(seen_key)
+            file_type = classify_tor_file(match.file_path)
+            file_info = {
+                "logical_path": match.file_path,
+                "browser": "tor",
+                "profile": "tor_data",
+                "file_type": file_type,
+                "artifact_type": "tor_state",
+                "partition_index": partition_idx,
+                "inode": match.inode,
+                "size_bytes": match.size_bytes,
+            }
+            if partition_idx not in files_by_partition:
+                files_by_partition[partition_idx] = []
+            files_by_partition[partition_idx].append(file_info)
+            callbacks.on_log(
+                f"Found Tor nested file (partition {partition_idx}): {match.file_path}",
+                "info"
+            )
 
         return files_by_partition
-
-    def _discover_files_single_partition(
-        self,
-        evidence_fs,
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict[str, Any]]:
-        """
-        Discover Tor files using filesystem iteration (single partition).
-
-        Fallback when file_list is not available.
-        """
-        files = []
-        seen_paths = set()
-        partition_index = getattr(evidence_fs, 'partition_index', 0)
-
-        for root in TOR_DATA_ROOTS:
-            for artifact in TOR_ARTIFACT_PATTERNS:
-                pattern = f"{root}/{artifact}"
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        if path_str in seen_paths:
-                            continue
-                        seen_paths.add(path_str)
-
-                        file_type = classify_tor_file(path_str)
-                        files.append({
-                            "logical_path": path_str,
-                            "browser": "tor",
-                            "profile": "tor_data",
-                            "file_type": file_type,
-                            "artifact_type": "tor_state",
-                            "partition_index": partition_index,
-                        })
-                        callbacks.on_log(f"Found Tor state file: {path_str}", "info")
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return files
 
     def _extract_file(
         self,

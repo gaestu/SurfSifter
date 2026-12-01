@@ -42,13 +42,13 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     FileListDiscoveryResult,
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
-    check_file_list_available,
     discover_from_file_list,
     get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
     open_partition_for_extraction,
+    require_file_list,
     unreadable_partition_reason,
     record_skipped_partition,
 )
@@ -208,39 +208,21 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         )
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Discover files using file_list (fast) or iter_paths (mounted paths only)
-        ts_files: List[Dict] = []
-
-        if evidence_conn:
-            # Forensic workflow: require file_list for efficient discovery
-            try:
-                file_list_available, file_count = check_file_list_available(evidence_conn, evidence_id)
-                if file_list_available:
-                    callbacks.on_log(f"Using file_list discovery ({file_count} files indexed)", "info")
-                    ts_files = self._discover_files_multi_partition(
-                        evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
-                    )
-            except FileListQueryError as exc:
-                # A database error is not a missing file list
-                return abort_on_file_list_error(
-                    exc, "TransportSecurity files", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-            if not file_list_available:
-                # Don't fall back to slow iter_paths on E01 images
-                callbacks.on_error(
-                    "File list not populated",
-                    "Run the 'File List' extractor first for efficient discovery. "
-                    "Direct filesystem scanning on E01 images is too slow.",
-                )
-                if stats:
-                    stats.finish_run(evidence_id, self.metadata.name, status="error")
-                return False
-        else:
-            # No database connection (mounted path or testing) - iter_paths is acceptable
-            callbacks.on_log("No evidence database, using direct filesystem scan", "info")
-            ts_files = self._discover_files_single_partition(evidence_fs, browsers_to_search, callbacks)
+        # Find the files through the file list, the only source (#91). Without
+        # a file list, or after a database error, the run ends with an error
+        # and a manifest that says so.
+        try:
+            file_count = require_file_list(evidence_conn, evidence_id)
+            callbacks.on_log(f"Using file_list discovery ({file_count} files indexed)", "info")
+            ts_files = self._discover_files_multi_partition(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "TransportSecurity files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         # Report discovered files (always, even if 0)
         if stats:
@@ -529,50 +511,6 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
     # File Discovery Methods
     # ─────────────────────────────────────────────────────────────────
 
-    def _discover_files_single_partition(
-        self, evidence_fs, browsers: List[str], callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Discover TransportSecurity files using iter_paths (single partition).
-
-        Fallback method when file_list is not available.
-        """
-        ts_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                continue
-
-            patterns = get_artifact_patterns(browser_key, "transport_security")
-            display_name = CHROMIUM_BROWSERS[browser_key]["display_name"]
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str) or "Default"
-                        user = self._extract_user_from_path(path_str)
-
-                        ts_files.append(
-                            {
-                                "logical_path": path_str,
-                                "browser": browser_key,
-                                "profile": profile,
-                                "user": user,
-                                "file_type": "chromium",
-                                "artifact_type": "transport_security",
-                                "display_name": display_name,
-                                "partition_index": None,  # Single partition mode
-                                "fs_type": getattr(evidence_fs, "fs_type", None),
-                            }
-                        )
-
-                        callbacks.on_log(f"Found {browser_key} TransportSecurity: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return ts_files
-
     def _discover_files_multi_partition(
         self,
         evidence_fs,
@@ -585,6 +523,8 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         Discover TransportSecurity files across ALL partitions using file_list.
 
         This provides comprehensive coverage for multi-partition disk images.
+        The caller has checked that the evidence has a file list
+        (``require_file_list``); no filesystem is searched.
         """
         # Build filename pattern for TransportSecurity
         filename_patterns = ["TransportSecurity"]

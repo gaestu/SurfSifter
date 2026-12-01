@@ -42,14 +42,13 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
-    check_file_list_available,
+    require_file_list,
     FileListDiscoveryResult,
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
-    get_artifact_patterns,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -221,30 +220,17 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         # Discover permission files
         callbacks.on_step("Scanning for Firefox permissions files")
 
-        files_by_partition: Dict[int, List[Dict]] = {}
-
-        if evidence_conn is not None:
-            # Multi-partition discovery via file_list
-            try:
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_fs, evidence_conn, evidence_id, browsers, callbacks
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "permissions databases", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-        else:
-            # Single partition fallback
-            callbacks.on_log(
-                "No evidence_conn provided, using single partition",
-                "warning"
+        # The file list is the only source (all partitions)
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_fs, evidence_conn, evidence_id, browsers, callbacks
             )
-            permission_files = self._discover_permission_files(evidence_fs, browsers, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if permission_files:
-                files_by_partition[partition_index] = permission_files
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "permissions databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         # Flatten for counting
         all_permission_files = []
@@ -596,66 +582,6 @@ class FirefoxPermissionsExtractor(BaseExtractor):
     # File Discovery
     # =========================================================================
 
-    def _discover_permission_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Scan evidence for Firefox permissions.sqlite and content-prefs.sqlite files.
-
-        Single-partition fallback when file_list is not available.
-        """
-        permission_files = []
-
-        for browser in browsers:
-            if browser not in self.SUPPORTED_BROWSERS:
-                callbacks.on_log(f"Unsupported browser: {browser}", "warn")
-                continue
-
-            if browser not in FIREFOX_BROWSERS:
-                continue
-
-            # Use get_artifact_patterns to get properly constructed glob patterns
-            patterns = get_artifact_patterns(browser, "permissions")
-            display_name = FIREFOX_BROWSERS[browser]["display_name"]
-
-            for pattern in patterns:
-                try:
-                    # Use iter_paths (correct EvidenceFS API)
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        path_lower = path_str.lower()
-
-                        # Determine file type
-                        if "permissions.sqlite" in path_lower:
-                            file_type = "permissions_sqlite"
-                        elif "content-prefs.sqlite" in path_lower:
-                            file_type = "content_prefs_sqlite"
-                        else:
-                            continue
-
-                        # Use shared profile extraction
-                        profile = extract_profile_from_path(path_str)
-                        partition_index = getattr(evidence_fs, 'partition_index', 0)
-
-                        permission_files.append({
-                            "browser": browser,
-                            "profile": profile,
-                            "logical_path": path_str,
-                            "file_type": file_type,
-                            "fs_type": getattr(evidence_fs, "fs_type", "unknown"),
-                            "partition_index": partition_index,
-                            "display_name": display_name,
-                        })
-
-                        callbacks.on_log(f"Found {browser} {file_type}: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Error with pattern %s: %s", pattern, e)
-
-        return permission_files
-
     def _discover_files_multi_partition(
         self,
         evidence_fs,
@@ -667,29 +593,24 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         """
         Discover Firefox permission files across ALL partitions using file_list.
 
-        Falls back to single-partition iter_paths() if file_list is empty.
+        The file list is the only source: no filesystem is searched.
 
         Args:
-            evidence_fs: Evidence filesystem
-            evidence_conn: Evidence database connection
+            evidence_fs: Evidence filesystem (not searched)
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_permission_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 

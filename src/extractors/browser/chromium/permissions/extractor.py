@@ -31,10 +31,10 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     discover_from_file_list,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
     get_ewf_paths_from_evidence_fs,
     unreadable_partition_reason,
@@ -182,24 +182,17 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         # Filter to only Chromium browsers
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Scan for Preferences files (multi-partition aware)
-        if evidence_conn is not None:
-            # Use file_list discovery for multi-partition support
-            try:
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_conn, evidence_id, browsers_to_search, callbacks
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "Preferences files", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-        else:
-            # Single partition fallback
-            files_by_partition = {
-                None: self._discover_preference_files(evidence_fs, browsers_to_search, callbacks)
-            }
+        # Find the Preferences files through the file list, the only source (#91)
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers_to_search, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Preferences files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -512,50 +505,6 @@ class ChromiumPermissionsExtractor(BaseExtractor):
 
         return f"pytsk3:{pytsk_version}"
 
-    def _discover_preference_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for Chromium Preferences files."""
-        preference_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                continue
-
-            patterns = get_artifact_patterns(browser_key, "permissions")
-
-            if not patterns:
-                continue
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        # Only process Preferences files (not permissions.sqlite)
-                        filename = path_str.split('/')[-1].lower()
-                        if filename != "preferences":
-                            continue
-
-                        profile = extract_profile_from_path(path_str) or "Default"
-
-                        preference_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": "preferences",
-                            "artifact_type": "permissions",
-                            "display_name": CHROMIUM_BROWSERS[browser_key]["display_name"],
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} Preferences: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return preference_files
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
@@ -566,14 +515,16 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         """
         Discover Preferences files across all partitions using file_list table.
 
+        The file list is the only source: no filesystem is searched.
+
         Returns:
             Dict mapping partition_index -> list of file_info dicts.
-            partition_index=None means use default evidence_fs.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
         """
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log("file_list not available, using single-partition discovery", "warning")
-            return {}
+        count = require_file_list(evidence_conn, evidence_id)
 
         path_patterns = set()
         for browser in browsers:

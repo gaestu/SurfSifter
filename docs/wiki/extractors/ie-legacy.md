@@ -4,7 +4,7 @@ Source: `src/extractors/browser/ie_legacy/`
 
 ## Overview
 - Scope: Internet Explorer 10/11 and Legacy Edge (EdgeHTML/UWP) artifacts, including WebCache ESE, container.dat, favorites, cookies, typed URLs, DOMStore, recovery, and reading list.
-- Extraction: Uses ie_legacy/_patterns globs and targeted file_list discovery to copy WebCacheV01.dat plus ESE logs and file-based artifacts into per-extractor output dirs with manifests.
+- Extraction: Uses ie_legacy/_patterns globs and targeted file_list discovery to copy WebCacheV01.dat plus ESE logs and file-based artifacts into per-extractor output dirs with manifests. The filesystem is not searched: without a file list a run stops with "File list required" (see Workflow and Behavior → Partitions).
 - Ingestion: Parses ESE databases, registry hives, and file-based formats (INI, cookie text, XML/JSON, binary recovery) and inserts into browser_history, downloads, cookies, bookmarks, local_storage, and urls tables.
 
 ## Extractors

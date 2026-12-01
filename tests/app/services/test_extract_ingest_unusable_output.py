@@ -15,6 +15,7 @@ import pytest
 
 from app.services.workers import ExtractAndIngestWorker
 from core.database import slugify_label
+from extractors._shared.file_list_discovery import FILE_LIST_REQUIRED_MESSAGE
 from tests.fixtures.file_list_discovery import EWF_PATHS, PartitionFS, add_to_file_list
 
 NAME = "fake_unusable_output_extractor"
@@ -259,6 +260,7 @@ def test_ie_extractor_that_stopped_without_file_list_is_extracted_again(
     manifest = json.loads((output_dir / "manifest.json").read_text())
     assert first[0] is False
     assert manifest["status"] == "error"
+    assert FILE_LIST_REQUIRED_MESSAGE in manifest["notes"]
 
     # The investigator creates the file list (here: one unrelated file)
     conn = case_context.manager.get_evidence_conn(case_context.evidence_id, case_context.evidence_label)
@@ -274,7 +276,7 @@ def test_ie_extractor_that_stopped_without_file_list_is_extracted_again(
     manifest = json.loads((output_dir / "manifest.json").read_text())
     assert manifest["status"] != "error", manifest
     assert second == (True, "")
-    assert not any("file_list" in note.lower() and "first" in note.lower() for note in manifest.get("notes", []))
+    assert FILE_LIST_REQUIRED_MESSAGE not in manifest.get("notes", [])
 
 
 def worker_slug(case_context) -> str:

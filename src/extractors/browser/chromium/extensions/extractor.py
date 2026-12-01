@@ -49,9 +49,9 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -225,25 +225,23 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         evidence_conn = config.get("evidence_conn")
         ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
-        partitions: List[Optional[int]] = [None]
-        embedded_roots_all = []
+        # The file list is the only source for the partitions to search (#91):
+        # without a file list the run ends with an error, and a partition
+        # without a file list row of an extension file is not searched.
         # File list paths that select each partition, for the skip record
         paths_by_partition: Dict[Optional[int], List[str]] = {}
-        if evidence_conn is not None:
-            try:
-                partitions = self._discover_relevant_partitions(
-                    evidence_conn, evidence_id, browsers_to_search,
-                    paths_by_partition=paths_by_partition,
-                )
-                if not partitions:
-                    partitions = [None]
-                embedded_roots_all = discover_embedded_roots(evidence_conn, evidence_id)
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "extension files", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
+        try:
+            partitions = self._discover_relevant_partitions(
+                evidence_conn, evidence_id, browsers_to_search,
+                paths_by_partition=paths_by_partition,
+            )
+            embedded_roots_all = discover_embedded_roots(evidence_conn, evidence_id)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "extension files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         preferences_data = {"extensions": {}, "files_parsed": []}
         extensions: List[Dict[str, Any]] = []
@@ -722,12 +720,17 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         """
         Find partitions containing extension manifests or Preferences files.
 
+        The file list is the only source. Without a match the list is empty,
+        and no partition is searched.
+
         If ``paths_by_partition`` is given, the file list paths found on each
         partition are added to it.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
         """
-        available, _ = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            return [None]
+        require_file_list(evidence_conn, evidence_id)
 
         partitions: set[Optional[int]] = set()
         for artifact, filenames in (
@@ -758,7 +761,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         match.file_path for match in matches
                     )
 
-        return sorted(partitions) if partitions else [None]
+        return sorted(partitions)
 
     def _generate_run_id(self) -> str:
         """Generate unique run ID."""

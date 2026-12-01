@@ -44,12 +44,12 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     discover_from_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
-    check_file_list_available,
+    require_file_list,
     unreadable_partition_reason,
     record_skipped_partition,
 )
@@ -188,36 +188,21 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         # --- Discover embedded roots ---
         callbacks.on_step("Discovering embedded Chromium roots")
 
-        if evidence_conn is None:
-            callbacks.on_log(
-                "No evidence_conn — cannot discover embedded roots", "error"
-            )
-            manifest["status"] = "error"
-            manifest["notes"].append("No evidence_conn provided")
-            self._write_manifest(output_dir, manifest)
-            return False
-
+        # The file list is the only source (#91): without one the run ends
+        # with an error
         try:
-            available, count = check_file_list_available(evidence_conn, evidence_id)
-        except FileListQueryError as exc:
+            count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "embedded Chromium roots", manifest, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
             )
-        if not available:
-            callbacks.on_log(
-                "file_list is empty — run File List extractor first", "warning"
-            )
-            manifest["status"] = "no_data"
-            manifest["notes"].append("file_list empty")
-            self._write_manifest(output_dir, manifest)
-            return True  # not a hard failure
 
         callbacks.on_log(f"file_list contains {count:,} records", "info")
 
         try:
             embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "embedded Chromium roots", manifest, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
@@ -276,7 +261,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 path_patterns=root_path_patterns,
                 exclude_deleted=True,
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "debug.log files", manifest, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,

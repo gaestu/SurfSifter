@@ -19,6 +19,10 @@ from unittest.mock import Mock
 import pytest
 
 from core.statistics_collector import StatisticsCollector
+from extractors._shared.file_list_discovery import (
+    FILE_LIST_REQUIRED_MESSAGE,
+    FILE_LIST_REQUIRED_TITLE,
+)
 from extractors.browser.chromium.embedded_artifacts.extractor import (
     ChromiumEmbeddedArtifactsExtractor,
 )
@@ -116,8 +120,9 @@ class TestSyncData:
         # The file is on the open partition and in the file list
         write_file(roots[1], PREFERENCES_PATH, b"{}")
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{PREFERENCES_PATH}", 1)
-        # Sync Data has no availability check: its first query is the search
-        conn = QueryRecorder(evidence_db, fail_on_query=1)
+        # Query 1 is the check of the file list (#91), query 2 the first
+        # query of the search, inside the discovery ``try``
+        conn = QueryRecorder(evidence_db, fail_on_query=2)
         fs = PartitionFS(roots[1], 1, EWF_PATHS)
         output_dir = tmp_path / "output"
 
@@ -127,7 +132,8 @@ class TestSyncData:
             callbacks,
         )
 
-        assert len(conn.queries) == 1
+        assert len(conn.queries) == 2
+        assert "COUNT(*)" in conn.queries[0]
         assert ok is False
         manifest = json.loads((output_dir / "manifest.json").read_text())
         assert manifest["status"] == "error"
@@ -247,10 +253,10 @@ class TestTransportSecurity:
         assert fs.read_paths == []
         assert_finished_once_with_error(collector)
 
-    def test_empty_file_list_still_aborts_with_file_list_not_populated(
+    def test_empty_file_list_ends_with_error_and_a_manifest(
         self, roots, tmp_path, callbacks, evidence_db, case_context, collector
     ):
-        """Unchanged (#91): no rows for the evidence, no manifest."""
+        """No rows for the evidence. Before #91: an own error text and no manifest."""
         write_file(roots[1], TRANSPORT_SECURITY_PATH, b"{}")
         fs = PartitionFS(roots[1], 1, EWF_PATHS)
         output_dir = tmp_path / "output"
@@ -258,12 +264,37 @@ class TestTransportSecurity:
         ok = self.run(evidence_db, fs, output_dir, case_context, callbacks)
 
         assert ok is False
-        callbacks.on_error.assert_called_once_with(
-            "File list not populated",
-            "Run the 'File List' extractor first for efficient discovery. "
-            "Direct filesystem scanning on E01 images is too slow.",
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        assert manifest["extractor"] == "chromium_transport_security"
+        assert manifest["status"] == "error"
+        assert manifest["files"] == []
+        assert manifest["notes"] == [FILE_LIST_REQUIRED_MESSAGE]
+        callbacks.on_error.assert_called_once_with(FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE)
+        assert fs.scanned_patterns == []
+        assert fs.read_paths == []
+        assert_finished_once_with_error(collector)
+        collector.report_discovered.assert_not_called()
+
+    def test_without_database_connection_the_open_partition_is_not_searched(
+        self, roots, tmp_path, callbacks, case_context, collector
+    ):
+        """Before #91 a run without a connection searched the open partition."""
+        write_file(roots[1], TRANSPORT_SECURITY_PATH, b"{}")
+        fs = PartitionFS(roots[1], 1, EWF_PATHS)
+        output_dir = tmp_path / "output"
+
+        ok = ChromiumTransportSecurityExtractor().run_extraction(
+            fs, output_dir,
+            {"evidence_id": case_context.evidence_id, "browsers": ["chrome"]},
+            callbacks,
         )
-        assert not (output_dir / "manifest.json").exists()
+
+        assert ok is False
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        assert manifest["status"] == "error"
+        assert manifest["files"] == []
+        assert manifest["notes"] == [FILE_LIST_REQUIRED_MESSAGE]
+        callbacks.on_error.assert_called_once_with(FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE)
         assert fs.scanned_patterns == []
         assert fs.read_paths == []
         assert_finished_once_with_error(collector)

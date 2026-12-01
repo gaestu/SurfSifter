@@ -36,9 +36,9 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -224,7 +224,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             )
             manifest_data["files"].extend(top_sites_dbs)
             top_sites_db_count = len(top_sites_dbs)
-        except FileListQueryError as exc:
+        except FileListError as exc:
             # Databases copied before the error stay in the manifest, and
             # they get their audit rows like the files of a complete run
             if manifest_data["files"]:
@@ -507,138 +507,94 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         """
         Discover and copy databases for a given artifact type.
 
-        Databases of a partition that cannot be opened are not copied; they
-        are recorded in ``manifest_data``.
+        The databases are found through the file list, the only source: no
+        filesystem is searched. Databases of a partition that cannot be
+        opened are not copied; they are recorded in ``manifest_data``.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
         """
         copied_files = []
         copied_paths: set[str] = set()
-        skipped_partition = False
 
         filename_patterns = ["Favicons"] if artifact_type == "favicons" else ["Top Sites"]
 
-        if evidence_conn is not None and evidence_id is not None:
-            available, count = check_file_list_available(evidence_conn, evidence_id)
-            if available:
-                callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
-                path_patterns = set()
-                for browser in browsers:
-                    if browser not in CHROMIUM_BROWSERS:
-                        continue
-                    try:
-                        for pattern in get_artifact_patterns(browser, artifact_type):
-                            path_patterns.add(glob_to_sql_like(pattern))
-                    except ValueError:
-                        continue
-
-                result, embedded_roots = discover_artifacts_with_embedded_roots(
-                    evidence_conn,
-                    evidence_id,
-                    artifact=artifact_type,
-                    filename_patterns=filename_patterns,
-                    path_patterns=sorted(path_patterns) if path_patterns else None,
-                )
-
-                for partition_index, matches in result.matches_by_partition.items():
-                    # The databases to copy: no journal files, selected browsers only
-                    embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
-                    databases: List[tuple] = []
-                    for match in matches:
-                        path_str = match.file_path
-                        if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
-                            continue
-
-                        browser = detect_browser_from_path(path_str, embedded_roots=embedded_paths)
-                        if browser and browser not in browsers and browser != "chromium_embedded":
-                            continue
-                        databases.append((path_str, browser))
-
-                    # Databases of a partition that cannot be opened are not
-                    # copied (#79)
-                    skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                    if skip_reason:
-                        if databases:
-                            skipped_partition = True
-                            if manifest_data is not None:
-                                record_skipped_partition(
-                                    manifest_data, callbacks, partition_index,
-                                    [path_str for path_str, _ in databases],
-                                    skip_reason,
-                                    "favicon database" if artifact_type == "favicons" else "top sites database",
-                                )
-                        continue
-
-                    # Evidence without EWF paths is read from the open filesystem
-                    with open_partition_for_extraction(
-                        ewf_paths if ewf_paths else evidence_fs,
-                        partition_index if ewf_paths else None,
-                    ) as partition_fs:
-                        if partition_fs is None:
-                            continue
-
-                        for path_str, browser in databases:
-                            if path_str in copied_paths:
-                                continue
-
-                            file_info = self._copy_database(
-                                partition_fs,
-                                path_str,
-                                output_dir,
-                                browser or "chromium",
-                                artifact_type,
-                                callbacks,
-                                partition_index=partition_index,
-                            )
-                            if file_info:
-                                copied_paths.add(path_str)
-                                copied_files.append(file_info)
-                                callbacks.on_log(
-                                    f"Copied {file_info['browser']} {artifact_type} (partition {partition_index}): {path_str}",
-                                    "info",
-                                )
-
-                # After a skip the open filesystem is not searched: the search
-                # would copy the skipped paths from it.
-                if copied_files or skipped_partition:
-                    return copied_files
-
+        count = require_file_list(evidence_conn, evidence_id)
+        callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
+        path_patterns = set()
         for browser in browsers:
             if browser not in CHROMIUM_BROWSERS:
                 continue
-
             try:
-                patterns = get_artifact_patterns(browser, artifact_type)
+                for pattern in get_artifact_patterns(browser, artifact_type):
+                    path_patterns.add(glob_to_sql_like(pattern))
             except ValueError:
                 continue
 
-            if not patterns:
-                continue
+        result, embedded_roots = discover_artifacts_with_embedded_roots(
+            evidence_conn,
+            evidence_id,
+            artifact=artifact_type,
+            filename_patterns=filename_patterns,
+            path_patterns=sorted(path_patterns) if path_patterns else None,
+        )
 
-            for pattern in patterns:
-                # Skip journal files for separate handling
-                if "-journal" in pattern:
+        for partition_index, matches in result.matches_by_partition.items():
+            # The databases to copy: no journal files, selected browsers only
+            embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
+            databases: List[tuple] = []
+            for match in matches:
+                path_str = match.file_path
+                if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
                     continue
 
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        # Skip journal/wal files for separate tracking
-                        if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
-                            continue
+                browser = detect_browser_from_path(path_str, embedded_roots=embedded_paths)
+                if browser and browser not in browsers and browser != "chromium_embedded":
+                    continue
+                databases.append((path_str, browser))
 
-                        try:
-                            file_info = self._copy_database(
-                                evidence_fs, path_str, output_dir,
-                                browser, artifact_type, callbacks
-                            )
-                            if file_info:
-                                copied_files.append(file_info)
-                                callbacks.on_log(
-                                    f"Copied {browser} {artifact_type}: {path_str}", "info"
-                                )
-                        except Exception as e:
-                            LOGGER.debug("Failed to copy %s: %s", path_str, e)
+            # Databases of a partition that cannot be opened are not
+            # copied (#79)
+            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+            if skip_reason:
+                if databases and manifest_data is not None:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [path_str for path_str, _ in databases],
+                        skip_reason,
+                        "favicon database" if artifact_type == "favicons" else "top sites database",
+                    )
+                continue
 
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
+            # Evidence without EWF paths is read from the open filesystem
+            with open_partition_for_extraction(
+                ewf_paths if ewf_paths else evidence_fs,
+                partition_index if ewf_paths else None,
+            ) as partition_fs:
+                if partition_fs is None:
+                    continue
+
+                for path_str, browser in databases:
+                    if path_str in copied_paths:
+                        continue
+
+                    file_info = self._copy_database(
+                        partition_fs,
+                        path_str,
+                        output_dir,
+                        browser or "chromium",
+                        artifact_type,
+                        callbacks,
+                        partition_index=partition_index,
+                    )
+                    if file_info:
+                        copied_paths.add(path_str)
+                        copied_files.append(file_info)
+                        callbacks.on_log(
+                            f"Copied {file_info['browser']} {artifact_type} (partition {partition_index}): {path_str}",
+                            "info",
+                        )
 
         return copied_files
 

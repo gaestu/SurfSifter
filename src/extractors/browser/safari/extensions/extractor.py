@@ -28,7 +28,7 @@ from extractors._shared.extraction_warnings import (
     CATEGORY_JSON,
 )
 from extractors._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -39,7 +39,7 @@ from extractors._shared.known_extensions import load_known_extensions, match_kno
 from extractors._shared.risk_classifier import calculate_risk_level
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from .._discovery import discover_safari_files, discover_safari_files_fallback
+from .._discovery import discover_safari_files
 from .._parsers import (
     SafariExtension,
     get_extension_stats,
@@ -178,32 +178,26 @@ class SafariExtensionsExtractor(BaseExtractor):
                 artifact_names=["extensions"],
                 callbacks=callbacks,
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "Safari extension artifacts", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
                 manifest_path=run_dir / "manifest.json",
             )
-        if not files_by_partition:
-            files_by_partition = discover_safari_files_fallback(
-                evidence_fs, artifact_names=["extensions"], callbacks=callbacks,
-            )
 
         # --- App Extension discovery via file_list ---
-        appex_by_partition: Dict[int, List[Dict[str, Any]]] = {}
-        if evidence_conn is not None:
-            try:
-                appex_by_partition = discover_app_extensions(
-                    evidence_conn, evidence_id, callbacks=callbacks,
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "Safari app extensions", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=collector,
-                    manifest_path=run_dir / "manifest.json",
-                )
+        try:
+            appex_by_partition: Dict[int, List[Dict[str, Any]]] = discover_app_extensions(
+                evidence_conn, evidence_id, callbacks=callbacks,
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Safari app extensions", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+                manifest_path=run_dir / "manifest.json",
+            )
 
         manifest_data["multi_partition"] = (
             len(files_by_partition) > 1 or len(appex_by_partition) > 1

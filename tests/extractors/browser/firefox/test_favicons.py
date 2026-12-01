@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from extractors.browser.firefox.favicons import FirefoxFaviconsExtractor
+from tests.fixtures.file_list_discovery import add_to_file_list
 from extractors.browser.firefox.favicons._parsers import (
     parse_favicons_database,
     parse_moz_icons,
@@ -365,17 +366,17 @@ class TestFirefoxFaviconsProfileExtraction:
 class TestFirefoxFaviconsStatistics:
     """Test StatisticsCollector integration."""
 
-    def test_extraction_starts_statistics_run(self, tmp_path):
-        """Test that extraction starts a statistics run."""
+    def test_extraction_starts_statistics_run(self, tmp_path, evidence_db, case_context):
+        """Test that extraction starts a statistics run (file list without a favicon database)."""
         extractor = FirefoxFaviconsExtractor()
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
 
         mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
         mock_fs.source_path = "/test/image.E01"
         mock_fs.fs_type = "NTFS"
 
         callbacks = MagicMock()
-        config = {"evidence_id": 1}
+        config = {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db}
         output_dir = tmp_path / "output"
 
         # Patch at core.statistics_collector since the import happens inside _get_statistics_collector

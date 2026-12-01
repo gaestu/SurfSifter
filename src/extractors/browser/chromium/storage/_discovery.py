@@ -14,13 +14,13 @@ import logging
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
 
-from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_patterns
+from .._patterns import CHROMIUM_BROWSERS, get_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     get_embedded_root_paths,
 )
-from extractors._shared.file_list_discovery import glob_to_sql_like
+from extractors._shared.file_list_discovery import glob_to_sql_like, require_file_list
 
 if TYPE_CHECKING:
     from extractors.callbacks import ExtractorCallbacks
@@ -31,7 +31,6 @@ LOGGER = logging.getLogger(__name__)
 def discover_storage_multi_partition(
     evidence_conn,
     evidence_id: int,
-    evidence_fs,
     browsers: List[str],
     config: Dict[str, Any],
     callbacks: "ExtractorCallbacks",
@@ -39,20 +38,27 @@ def discover_storage_multi_partition(
     """
     Discover storage directories across ALL partitions.
 
-    Uses file_list SQL queries for fast multi-partition discovery,
-    with fallback to filesystem walk if file_list is empty.
+    Uses file_list SQL queries. The file list is the only source: no
+    filesystem is searched.
 
     Args:
-        evidence_conn: Evidence database connection
+        evidence_conn: Evidence database connection, or None
         evidence_id: Evidence ID
-        evidence_fs: Evidence filesystem (for fallback)
         browsers: List of browser keys to search
         config: Extraction config
         callbacks: Extractor callbacks
 
     Returns:
-        Dict mapping partition_index -> list of storage location dicts
+        Dict mapping partition_index -> list of storage location dicts;
+        empty if the file list has no match
+
+    Raises:
+        FileListMissingError: If the evidence has no file list
+        FileListQueryError: If a file_list query failed
     """
+    count = require_file_list(evidence_conn, evidence_id)
+    callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
+
     files_by_partition: Dict[int, List[Dict]] = {}
 
     # Storage types to search for
@@ -135,19 +141,8 @@ def discover_storage_multi_partition(
                     "info"
                 )
 
-    # If no results from file_list, fall back to filesystem walk
     if not files_by_partition:
-        callbacks.on_log(
-            "No storage found in file_list, falling back to filesystem scan",
-            "warning"
-        )
-        partition_index = getattr(evidence_fs, 'partition_index', 0)
-        locations = _discover_storage_filesystem(evidence_fs, browsers, config, callbacks)
-        if locations:
-            # Add partition_index to all locations
-            for loc in locations:
-                loc["partition_index"] = partition_index
-            files_by_partition[partition_index] = locations
+        callbacks.on_log("No storage found in file_list", "info")
 
     # Log summary
     total_locations = sum(len(locs) for locs in files_by_partition.values())
@@ -190,97 +185,6 @@ def _build_storage_path_patterns(browsers: List[str], storage_type: str) -> List
             continue
 
     return sorted(patterns)
-
-
-def _discover_storage_filesystem(
-    evidence_fs,
-    browsers: List[str],
-    config: Dict[str, Any],
-    callbacks: "ExtractorCallbacks"
-) -> List[Dict]:
-    """
-    Fallback: discover storage via filesystem walk (single partition).
-
-    Used when file_list is empty.
-    """
-    locations = []
-
-    for browser_key in browsers:
-        if browser_key not in CHROMIUM_BROWSERS:
-            continue
-
-        display_name = CHROMIUM_BROWSERS[browser_key]["display_name"]
-
-        # Local Storage
-        if config.get("local_storage", True):
-            patterns = get_artifact_patterns(browser_key, "local_storage")
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        try:
-                            stat_info = evidence_fs.stat(path_str)
-                            if stat_info.is_dir:
-                                profile = extract_profile_from_path(path_str) or "Default"
-                                locations.append({
-                                    "logical_path": path_str,
-                                    "browser": browser_key,
-                                    "profile": profile,
-                                    "storage_type": "local_storage",
-                                    "display_name": display_name,
-                                })
-                                callbacks.on_log(f"Found {browser_key} Local Storage: {path_str}", "info")
-                        except FileNotFoundError:
-                            pass
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        # Session Storage
-        if config.get("session_storage", True):
-            patterns = get_artifact_patterns(browser_key, "session_storage")
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        try:
-                            stat_info = evidence_fs.stat(path_str)
-                            if stat_info.is_dir:
-                                profile = extract_profile_from_path(path_str) or "Default"
-                                locations.append({
-                                    "logical_path": path_str,
-                                    "browser": browser_key,
-                                    "profile": profile,
-                                    "storage_type": "session_storage",
-                                    "display_name": display_name,
-                                })
-                                callbacks.on_log(f"Found {browser_key} Session Storage: {path_str}", "info")
-                        except FileNotFoundError:
-                            pass
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        # IndexedDB
-        if config.get("indexeddb", True):
-            patterns = get_artifact_patterns(browser_key, "indexeddb")
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        try:
-                            stat_info = evidence_fs.stat(path_str)
-                            if stat_info.is_dir:
-                                profile = extract_profile_from_path(path_str) or "Default"
-                                locations.append({
-                                    "logical_path": path_str,
-                                    "browser": browser_key,
-                                    "profile": profile,
-                                    "storage_type": "indexeddb",
-                                    "display_name": display_name,
-                                })
-                                callbacks.on_log(f"Found {browser_key} IndexedDB: {path_str}", "info")
-                        except FileNotFoundError:
-                            pass
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-    return locations
 
 
 def extract_storage_directory(

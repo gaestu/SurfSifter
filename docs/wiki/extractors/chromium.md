@@ -4,7 +4,7 @@ Source: `src/extractors/browser/chromium/`
 
 ## Overview
 - Scope: 17 Chromium family extractors for Chrome, Chromium, Edge, Brave, and Opera (stable plus beta/dev/canary/nightly/GX where listed in chromium/_patterns), plus embedded Chromium/CEF/CefSharp artifact recovery.
-- Extraction: Uses chromium/_patterns path globs to locate profile artifacts; several extractors copy companion WAL/journal/shm files and write per-run manifests.
+- Extraction: Uses chromium/_patterns path globs to locate profile artifacts in the file list, on all partitions; several extractors copy companion WAL/journal/shm files and write per-run manifests. The filesystem is not searched: without a file list a run stops with "File list required" (see Workflow and Behavior → Partitions).
 - Ingestion: Parses SQLite/JSON/SNSS/LevelDB artifacts, converts WebKit/Chrome timestamps to ISO 8601, and inserts into evidence DB via core.database helpers (plus cross-posts to urls/images where implemented).
 
 ## Extractors
@@ -18,7 +18,7 @@ Source: `src/extractors/browser/chromium/`
 
 ### ChromiumCookiesExtractor
 - Purpose: Extract cookie records from Chromium Cookies databases.
-- Extraction (source): Cookies and Network/Cookies SQLite files via chromium/_patterns; multi-partition file_list discovery when evidence_db_path is provided; copies WAL/journal/shm.
+- Extraction (source): Cookies and Network/Cookies SQLite files via chromium/_patterns; multi-partition file_list discovery; copies WAL/journal/shm.
 - Ingestion (transform + store): parse_cookies maps SameSite values, detects encrypted cookies, converts WebKit timestamps, inserts via insert_cookie_row (domain=host_key) with encrypted_value preserved.
 - Outputs: Copied cookie DBs, manifest.json, and extracted_files audit records.
 - Special behavior: Encrypted detection when encrypted_value present and value empty; counts encrypted cookies.
@@ -45,7 +45,7 @@ Source: `src/extractors/browser/chromium/`
 - Extraction (source): Cache/Cache_Data and Cache directories via chromium/_patterns; optional Service Worker CacheStorage via extractors.browser_patterns.get_browser_paths('cache_storage'); concurrent extraction with resume and hash mode options.
 - Ingestion (transform + store): Parses simple cache headers/HTTP headers and blockfile entries, decompresses bodies (gzip/br/zstd/deflate), inserts URLs via insert_urls, images via insert_image_with_discovery, and registers inventory via insert_browser_inventory/update_inventory_ingestion_status.
 - Outputs: Run-id subdirectory with manifest.json (and manifest.partial.json during resume), extracted cache files, carved_images output, and extracted_files audit records.
-- Special behavior: Auto-detects cache format; uses index files to populate last_used_time for timeline correlation. The partitions to search come from the file list, for the disk cache and for Service Worker CacheStorage (each only when selected; a partition is searched for every selected kind). If neither is in the file list, the open partition is searched. If a file list query fails, the run stops with status `error` and a note in the manifest, and the open partition is not searched in its place. A resumed run that fails this way keeps its manifest.partial.json, so the reason is only in the evidence log. Ingest Results refuses a run that ended with an error.
+- Special behavior: Auto-detects cache format; uses index files to populate last_used_time for timeline correlation. The partitions to search come from the file list, for the disk cache and for Service Worker CacheStorage (each only when selected; a partition is searched for every selected kind). Without a file list the run stops with "File list required" (status `error`). If the file list has no cache entry for the selected kinds, nothing is found and no partition is searched. If a file list query fails, the run stops with status `error` and a note in the manifest, and the open partition is not searched in its place. A resumed run that fails this way keeps its manifest.partial.json, so the reason is only in the evidence log. Ingest Results refuses a run that ended with an error.
 - Notes: Optional brotli/zstandard dependencies; hash mode can be deferred to ingestion.
 
 ### ChromiumMediaHistoryExtractor (MediaHistoryExtractor alias)
@@ -134,7 +134,7 @@ Source: `src/extractors/browser/chromium/`
 - Extraction (behavior): Uses signal-based detection to identify non-browser CEF/CefSharp instances; copies debug.log files with collision-safe filenames (partition index + MD5 hash prefix).
 - Ingestion (transform + store): Parses Chromium debug.log format, extracting CONSOLE source URLs and navigation events with timestamps; inserts into urls with discovered_by="embedded_debuglog" and provenance="embedded_chromium_debuglog".
 - Outputs: manifest.json plus copied debug.log files; urls and process_log entries.
-- Notes: Requires file_list extractor to have run first; recovers thousands of JavaScript execution origins unique to debug.log; returns status="skipped" if no embedded roots found.
+- Notes: Requires the file list like the other Chromium extractors (without one: "File list required", status `error`); recovers thousands of JavaScript execution origins unique to debug.log; returns status="skipped" if no embedded roots found.
 
 ### ChromiumSiteEngagementExtractor
 - Purpose: Extract site engagement metrics (user interaction scores, visit counts) and media engagement data from Chromium Preferences JSON.

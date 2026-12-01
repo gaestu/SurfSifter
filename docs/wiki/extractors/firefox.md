@@ -4,7 +4,7 @@ Source: `src/extractors/browser/firefox/`
 
 ## Overview
 - Scope: Firefox family extractors for Firefox, Firefox ESR (label-only), and Tor Browser using firefox/_patterns.
-- Extraction: Uses firefox/_patterns glob paths for profile/cache roots; most extractors copy SQLite/JSON/LZ4 artifacts (plus WAL/journal/shm when present) and write per-run manifests.
+- Extraction: Uses firefox/_patterns glob paths for profile/cache roots to locate artifacts in the file list, on all partitions; most extractors copy SQLite/JSON/LZ4 artifacts (plus WAL/journal/shm when present) and write per-run manifests. The filesystem is not searched: without a file list a run stops with "File list required" (see Workflow and Behavior → Partitions).
 - Ingestion: Parses Firefox artifacts (places.sqlite, cookies.sqlite, sessionstore.jsonlz4, etc.), converts PRTime/epoch timestamps, and inserts into evidence DB tables via core.database helpers (plus urls/images integrations where implemented).
 
 ## Extractors
@@ -42,7 +42,7 @@ Source: `src/extractors/browser/firefox/`
 
 ### FirefoxCacheExtractor (CacheFirefoxExtractor alias)
 - Purpose: Extract Firefox cache2 HTTP cache entries and carve images.
-- Extraction (source): cache2/entries/* via firefox/_patterns ("cache"); uses file_list discovery and icat/concurrent/sequential strategies; writes manifest.part-*.jsonl and manifest.json. If the file list query fails, or the evidence database cannot be opened, the run stops with status `error`: the reason is in the evidence log and as a note in `manifest.partial.json` of the run, and no `manifest.json` is written, so that an earlier run can still be ingested.
+- Extraction (source): cache2/entries/* via firefox/_patterns ("cache"); uses file_list discovery and icat/concurrent/sequential strategies; writes manifest.part-*.jsonl and manifest.json. If the evidence has no file list ("File list required"), if the file list query fails, or if the evidence database cannot be opened, the run stops with status `error`: the reason is in the evidence log and as a note in `manifest.partial.json` of the run, and no `manifest.json` is written, so that an earlier run can still be ingested.
 - Ingestion (transform + store): CacheIngestionHandler parses cache2 entries (URL, headers, metadata), inserts urls via insert_urls, registers browser_inventory, and carves images from response bodies (gzip/brotli/zstd/deflate) via insert_image_with_discovery; can compute deferred hashes.
 - Outputs: Run-id subdirectory with extracted cache files, manifest.json (and part files), carved_images/ output, extracted_files audit records, urls/images/inventory entries.
 - Special behavior: Hash mode selectable (extraction/ingestion/disabled) and skips supporting files (index/doomed/trash) during ingestion.

@@ -47,9 +47,9 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -121,7 +121,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
     Extract autofill data from Chromium-based browsers.
 
     Dual-helper strategy:
-    - Extraction: Scans filesystem, copies Web Data and Login Data files
+    - Extraction: Finds the files through the file list, copies Web Data and Login Data files
     - Ingestion: Parses copied SQLite databases, inserts with forensic fields
 
     Supported browsers: Chrome, Edge, Opera, Brave
@@ -228,24 +228,19 @@ class ChromiumAutofillExtractor(BaseExtractor):
 
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         evidence_conn = config.get("evidence_conn")
-        ewf_paths = None
 
-        if evidence_conn is not None:
-            try:
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_conn, evidence_id, browsers_to_search, callbacks
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "autofill databases", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-        else:
-            files_by_partition = {
-                None: self._discover_autofill_files(evidence_fs, browsers_to_search, callbacks)
-            }
+        # Find the files through the file list, the only source (#91)
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers_to_search, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "autofill databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
         autofill_files: List[Dict] = []
         for partition_files in files_by_partition.values():
@@ -521,47 +516,6 @@ class ChromiumAutofillExtractor(BaseExtractor):
             pytsk_version = "unknown"
         return f"pytsk3:{pytsk_version}"
 
-    def _discover_autofill_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for Chromium autofill files (Web Data, Login Data)."""
-        autofill_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                callbacks.on_log(f"Unknown Chromium browser: {browser_key}", "warning")
-                continue
-
-            browser_config = CHROMIUM_BROWSERS[browser_key]
-
-            # Get autofill patterns (Web Data and Login Data)
-            patterns = get_artifact_patterns(browser_key, "autofill")
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        file_type = self._classify_autofill_file(path_str)
-                        profile = extract_profile_from_path(path_str) or "Default"
-
-                        autofill_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": file_type,
-                            "artifact_type": "autofill",
-                            "display_name": browser_config["display_name"],
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} {file_type}: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return autofill_files
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
@@ -569,11 +523,16 @@ class ChromiumAutofillExtractor(BaseExtractor):
         browsers: List[str],
         callbacks: ExtractorCallbacks,
     ) -> Dict[Optional[int], List[Dict]]:
-        """Discover Web Data/Login Data files across all partitions."""
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log("file_list not available, using single-partition discovery", "warning")
-            return {}
+        """
+        Discover Web Data/Login Data files across all partitions via file_list.
+
+        The file list is the only source: no filesystem is searched.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         path_patterns = set()
         for browser in browsers:

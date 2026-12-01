@@ -11,8 +11,8 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from extractors._shared.file_list_discovery import (
-    check_file_list_available,
     discover_from_file_list,
+    require_file_list,
 )
 from .._patterns import extract_user_from_path
 
@@ -30,7 +30,8 @@ def discover_app_extensions(
     Groups results by .appex bundle path.
 
     Args:
-        evidence_conn: Evidence database connection (may be None).
+        evidence_conn: Evidence database connection (None raises
+            FileListMissingError).
         evidence_id: Evidence ID.
         callbacks: Optional ExtractorCallbacks for logging.
 
@@ -41,22 +42,14 @@ def discover_app_extensions(
         - manifest_json_path: optional path to manifest.json
         - partition_index: partition index
         - user: extracted username
-        Empty when there is no connection, when the file list has no rows
-        for this evidence, or when it has no matches.
+        Empty when the file list has no matches.
 
     Raises:
+        FileListMissingError: If there is no connection or the file list has
+            no rows for this evidence.
         FileListQueryError: If a file_list query fails (database error).
     """
-    if evidence_conn is None:
-        return {}
-
-    available, _count = check_file_list_available(evidence_conn, evidence_id)
-    if not available:
-        if callbacks:
-            callbacks.on_log(
-                "File list not available for app extension discovery", "info"
-            )
-        return {}
+    require_file_list(evidence_conn, evidence_id)
 
     result = discover_from_file_list(
         evidence_conn,

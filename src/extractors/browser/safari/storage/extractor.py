@@ -34,7 +34,7 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -217,11 +217,10 @@ class SafariStorageExtractor(BaseExtractor):
             files_by_partition = discover_storage_files(
                 evidence_conn=evidence_conn,
                 evidence_id=evidence_id,
-                evidence_fs=evidence_fs,
                 config=config,
                 callbacks=callbacks,
             )
-        except FileListQueryError as exc:
+        except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "Safari storage files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,

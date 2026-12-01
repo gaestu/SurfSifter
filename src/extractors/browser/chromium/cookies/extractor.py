@@ -43,10 +43,10 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.file_list_discovery import (
-    FileListQueryError,
+    FileListError,
     abort_on_file_list_error,
     discover_from_file_list,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
     get_ewf_paths_from_evidence_fs,
     unreadable_partition_reason,
@@ -54,7 +54,6 @@ from ...._shared.file_list_discovery import (
 )
 from .._patterns import (
     CHROMIUM_BROWSERS,
-    get_patterns,
     get_artifact_patterns,
     get_browser_display_name,
     get_all_browsers,
@@ -89,7 +88,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
     Firefox and Safari are handled by separate family extractors.
 
     Dual-phase workflow:
-    - Extraction: Scans filesystem, copies Cookies files to workspace
+    - Extraction: Finds the files through the file list, copies Cookies files to workspace
     - Ingestion: Parses SQLite databases, inserts with forensic fields
 
     Features:
@@ -225,26 +224,19 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
         evidence_conn = config.get("evidence_conn")
 
-        # Scan for cookie files (multi-partition aware)
+        # Find the cookie files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium cookie databases")
 
-        if evidence_conn is not None:
-            # Use file_list discovery for multi-partition support
-            try:
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_conn, evidence_id, browsers, callbacks
-                )
-            except FileListQueryError as exc:
-                return abort_on_file_list_error(
-                    exc, "cookie databases", manifest_data, output_dir, callbacks,
-                    extractor_name=self.metadata.name, evidence_id=evidence_id,
-                    collector=stats,
-                )
-        else:
-            # Single partition fallback
-            files_by_partition = {
-                None: self._discover_files(evidence_fs, browsers, callbacks)
-            }
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "cookie databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -495,36 +487,6 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
         return context
 
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[tuple]:
-        """
-        Discover cookie files in evidence filesystem (single partition).
-
-        Returns:
-            List of (source_path, browser) tuples
-        """
-        found_files = []
-
-        for browser in browsers:
-            if browser not in CHROMIUM_BROWSERS:
-                continue
-
-            patterns = get_patterns(browser, "cookies")
-
-            for pattern in patterns:
-                try:
-                    matches = list(evidence_fs.iter_paths(pattern))
-                    for match in matches:
-                        found_files.append((match, browser))
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return found_files
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
@@ -535,14 +497,16 @@ class ChromiumCookiesExtractor(BaseExtractor):
         """
         Discover cookie files across all partitions using file_list table.
 
+        The file list is the only source: no filesystem is searched.
+
         Returns:
             Dict mapping partition_index -> list of (source_path, browser) tuples.
-            partition_index=None means use default evidence_fs.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
         """
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log("file_list not available, using single-partition discovery", "warning")
-            return {}
+        count = require_file_list(evidence_conn, evidence_id)
 
         path_patterns = set()
 

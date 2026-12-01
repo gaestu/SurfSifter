@@ -3,6 +3,9 @@
 The partitions to open come from the file list. Before #88, only the disk
 cache was looked up there, so with only Service Worker CacheStorage selected
 the extractor searched the open partition only.
+
+The file list is the only source (#91): without a match no partition is
+opened or searched, and without a file list the lookup raises.
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from extractors._shared.file_list_discovery import FileListQueryError
+from extractors._shared.file_list_discovery import FileListMissingError, FileListQueryError
 from extractors.browser.chromium._patterns import get_all_browsers
 from extractors.browser.chromium.cache import extractor as cache_module
 from extractors.browser.chromium.cache._discovery import (
@@ -98,7 +101,7 @@ class TestDiscoverCachePartitions:
             evidence_db, case_context.evidence_id, f"/{CHROME}/Service Worker/CacheStorage/{path}", 2
         )
 
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == [None]
+        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == []
 
     def test_both_kinds_give_both_partitions(self, evidence_db, case_context):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{DISK_CACHE_DIR}/index", 1)
@@ -115,7 +118,7 @@ class TestDiscoverCachePartitions:
 
         monkeypatch.setattr(cache_module, "discover_from_file_list", no_query)
 
-        assert discover(evidence_db, case_context.evidence_id, disk=True, storage=False) == [None]
+        assert discover(evidence_db, case_context.evidence_id, disk=True, storage=False) == []
 
     def test_disk_cache_only_is_unchanged(self, evidence_db, case_context):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{DISK_CACHE_DIR}/index", 2)
@@ -126,7 +129,7 @@ class TestDiscoverCachePartitions:
     def test_cache_storage_only_does_not_search_disk_cache(self, evidence_db, case_context):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{DISK_CACHE_DIR}/index", 2)
 
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == [None]
+        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == []
 
     def test_default_argument_does_not_search_cache_storage(self, evidence_db, case_context):
         """Callers that do not pass include_cache_storage keep the old behaviour."""
@@ -139,7 +142,7 @@ class TestDiscoverCachePartitions:
             include_disk_cache=True,
         )
 
-        assert partitions == [None]
+        assert partitions == []
 
     def test_cache_storage_with_all_browsers(self, evidence_db, case_context):
         opera = "Users/alice/AppData/Roaming/Opera Software/Opera Stable/Service Worker/CacheStorage/ab/cd"
@@ -158,19 +161,27 @@ class TestDiscoverCachePartitions:
             evidence_db, case_context.evidence_id, disk=False, storage=True, browsers=get_all_browsers()
         )
 
-        assert partitions == [None]
+        assert partitions == []
 
     def test_unselected_browser_is_not_searched(self, evidence_db, case_context):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
 
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True, browsers=["edge"]) == [None]
+        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True, browsers=["edge"]) == []
 
     def test_deleted_files_are_ignored(self, evidence_db, case_context):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
         evidence_db.execute("UPDATE file_list SET deleted = 1")
         evidence_db.commit()
 
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == [None]
+        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == []
+
+    @pytest.mark.parametrize("with_connection", [True, False], ids=["empty-file-list", "no-connection"])
+    def test_without_file_list_raises(self, with_connection, evidence_db, case_context):
+        """Not [None] (the open partition), which the run then searched (#91)."""
+        conn = evidence_db if with_connection else None
+
+        with pytest.raises(FileListMissingError):
+            discover(conn, case_context.evidence_id, disk=True, storage=True)
 
     def test_failed_cache_storage_query_raises(self, evidence_db, case_context, monkeypatch):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)

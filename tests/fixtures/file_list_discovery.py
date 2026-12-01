@@ -7,7 +7,10 @@ so that it returns the directory of the requested partition.
 """
 from __future__ import annotations
 
+import inspect
+import re
 import sqlite3
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional
 from unittest.mock import Mock
@@ -15,6 +18,48 @@ from unittest.mock import Mock
 from core.evidence_fs import MountedFS
 
 EWF_PATHS = [Path("/evidence/image.E01")]
+
+# What marks an extractor package as a user of the file list helpers: the
+# shared module, the Chromium helper built on it, and the Safari discovery
+# functions.
+_USES_FILE_LIST = re.compile(
+    r"file_list_discovery|_embedded_discovery|discover_safari_files|discover_storage_files"
+)
+
+# Extractors that open their own database connection and ignore the one in
+# the run config, with the file that tests their file list handling. The
+# tests over all extractors pass the connection in the config and leave them
+# out.
+OWN_CONNECTION = {
+    "cache_firefox": "tests/extractors/browser/firefox/test_cache_file_list_errors.py",
+}
+
+_FILE_LIST_QUERY = re.compile(r"\bFROM\s+file_list\b", re.IGNORECASE)
+
+
+def _uses_file_list(extractor) -> bool:
+    package_dir = Path(inspect.getfile(type(extractor))).parent
+    return any(
+        _USES_FILE_LIST.search(path.read_text(encoding="utf-8"))
+        for path in package_dir.rglob("*.py")
+    )
+
+
+@lru_cache(maxsize=1)
+def file_list_extractor_names() -> tuple[str, ...]:
+    """Names of all registered extractors that use the file list helpers.
+
+    The extractors are found by their source, so a new extractor that uses
+    the helpers is covered by the tests over all extractors without a change
+    there.
+    """
+    from extractors.extractor_registry import ExtractorRegistry
+
+    return tuple(sorted(
+        extractor.metadata.name
+        for extractor in ExtractorRegistry().get_all()
+        if _uses_file_list(extractor)
+    ))
 
 
 class PartitionFS(MountedFS):
@@ -127,6 +172,47 @@ def mock_callbacks() -> Mock:
     callbacks = Mock()
     callbacks.is_cancelled = Mock(return_value=False)
     return callbacks
+
+
+def logged_texts(callbacks) -> list[str]:
+    """Every text the run passed to on_log, on_error and on_step."""
+    texts = []
+    for method in (callbacks.on_log, callbacks.on_error, callbacks.on_step):
+        for call in method.call_args_list:
+            texts.extend(str(arg) for arg in call.args)
+    return texts
+
+
+class FileListFailure:
+    """Evidence connection on which queries of the file list can fail.
+
+    Records every query of the file list. ``fail`` decides which of them raise
+    ``sqlite3.OperationalError``; all other statements, and everything else a
+    connection offers, go to the real connection.
+    """
+
+    def __init__(self, conn, fail=lambda sql: False, error: str = "database is locked") -> None:
+        self._conn = conn
+        self._fail = fail
+        self._error = error
+        self.file_list_queries: list[str] = []
+
+    def execute(self, sql, params=()):
+        if _FILE_LIST_QUERY.search(sql):
+            self.file_list_queries.append(sql)
+            if self._fail(sql):
+                raise sqlite3.OperationalError(self._error)
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    # "with conn:" looks these up on the class, not through __getattr__
+    def __enter__(self):
+        return self._conn.__enter__()
+
+    def __exit__(self, *exc_info):
+        return self._conn.__exit__(*exc_info)
 
 
 class QueryRecorder:
