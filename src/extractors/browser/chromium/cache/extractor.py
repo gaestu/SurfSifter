@@ -777,6 +777,12 @@ class CacheSimpleExtractor(BaseExtractor):
             notes.append(f"{extraction_stats['cache_files_failed']} files failed to extract")
             if collector:
                 collector.report_failed(evidence_id, self.metadata.name, files=extraction_stats["cache_files_failed"])
+        if callbacks.is_cancelled():
+            # The copy is incomplete: not reused, not ingested (#96)
+            status = "cancelled"
+            notes.append(
+                f"Extraction cancelled: {extraction_stats['cache_files_copied']} file(s) copied before the cancel"
+            )
 
         # Write final manifest
         self._write_final_manifest(
@@ -816,7 +822,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
         # FINISH: End statistics tracking
         if collector:
-            final_status = "success" if status == "ok" else ("partial" if status == "partial" else "error")
+            final_status = {"ok": "success", "partial": "partial", "cancelled": "cancelled"}.get(status, "error")
             collector.finish_run(evidence_id, self.metadata.name, status=final_status)
 
         return status != "error"

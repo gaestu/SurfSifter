@@ -495,6 +495,21 @@ def test_existing_output_is_never_deleted(tab, env, monkeypatch, three_partition
     assert tab._active_workers == {}
 
 
+@pytest.mark.parametrize("status", ["error", "cancelled"])
+def test_output_of_error_run_is_deleted_first(tab, env, three_partitions, status):
+    """Output of a run that ended with error or cancelled is not reused (#96)."""
+    env.output_dir.mkdir(parents=True)
+    (env.output_dir / "manifest.json").write_text(json.dumps({"status": status}))
+    (env.output_dir / "leftover.txt").write_text("from the earlier run")
+
+    outcome = tab.run_extractor_unattended("file_list", **PROGRESS)
+
+    assert outcome.status == "success"
+    assert not (env.output_dir / "leftover.txt").exists()
+    assert manifest_of(env)["status"] == "ok"
+    assert f"Output of the last run was not reused (status: {status})" in env.evidence_log.read_text()
+
+
 def test_extractor_that_is_already_running_is_not_started_again(tab, env, three_partitions):
     running = object()
     tab._active_workers["file_list"] = running

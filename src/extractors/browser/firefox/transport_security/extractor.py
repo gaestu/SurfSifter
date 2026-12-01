@@ -147,17 +147,10 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
     def has_existing_output(self, output_dir: Path) -> bool:
         """Check if output directory has existing extraction output.
 
-        The manifest of a run that ended with an error (for example: no file
-        list) or was cancelled is not output, so that the next run extracts
-        again instead of reusing an empty or incomplete result.
+        Whether that output is reused (not after a run that ended with error
+        or cancelled) is decided by the callers (extractors._shared.output_reuse).
         """
-        manifest = output_dir / "manifest.json"
-        if not manifest.exists():
-            return False
-        try:
-            return json.loads(manifest.read_text()).get("status") not in ("error", "cancelled")
-        except (OSError, ValueError, AttributeError):
-            return True
+        return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """Return configuration widget (browser selection)."""

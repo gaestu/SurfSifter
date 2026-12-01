@@ -1238,6 +1238,7 @@ class ExtractAndIngestWorker(QThread):
         import shutil
         import time
         from core.logging import get_logger
+        from extractors._shared.output_reuse import has_reusable_output, not_reused_message
         from extractors.workers import WorkerCallbacks
 
         logger = get_logger("app.services.workers")
@@ -1302,17 +1303,27 @@ class ExtractAndIngestWorker(QThread):
 
         start_time = time.time()
 
-        # Smart output reuse: only delete if we need to re-extract
+        # Smart output reuse: only delete if we need to re-extract. Output of
+        # a run that ended with error or cancelled is never reused (#96).
         should_extract = True
+        # Set when output that is not reused could not be deleted: the run
+        # then fails instead of extracting next to files of the earlier run
+        cleanup_error = None
+        not_reused = None
         if output_dir.exists():
             try:
                 manifest_path = output_dir / "manifest.json"
-                if manifest_path.exists() and extractor.has_existing_output(output_dir):
+                if manifest_path.exists() and has_reusable_output(extractor, output_dir):
                     # Reuse existing output (skip extraction, still log to process_log)
                     should_extract = False
                     logger.info(f"Reusing existing output for {meta.name}")
                 else:
+                    not_reused = not_reused_message(output_dir)
                     shutil.rmtree(output_dir)
+                    if not_reused:
+                        self._log_output_not_reused(
+                            meta.name, f"{not_reused}; it was deleted and the extractor runs again"
+                        )
                     logger.info(f"Removing incomplete output for {meta.name}")
             except Exception as e:
                 logger.warning(f"Failed to check/remove existing output for {meta.name}: {e}")
@@ -1320,6 +1331,14 @@ class ExtractAndIngestWorker(QThread):
                     shutil.rmtree(output_dir)
                 except Exception:
                     pass
+                if output_dir.exists():
+                    cleanup_error = f"The output of the last run could not be deleted: {e}"
+                    self._log_output_not_reused(meta.name, cleanup_error, level="error")
+                elif not_reused:
+                    # Deleted by the second attempt
+                    self._log_output_not_reused(
+                        meta.name, f"{not_reused}; it was deleted and the extractor runs again"
+                    )
 
         # Create callbacks
         callbacks = WorkerCallbacks(
@@ -1336,6 +1355,10 @@ class ExtractAndIngestWorker(QThread):
 
         evidence_conn = None
         try:
+            if cleanup_error:
+                # Ends through the error handling below (process_log, result)
+                raise RuntimeError(cleanup_error)
+
             # Create evidence_conn once - passed to the extractor in config
             # This enables extractors to use file_list index for fast discovery
             if self.db_manager:
@@ -1506,6 +1529,7 @@ class ExtractAndIngestWorker(QThread):
         import inspect
         import time
         from core.logging import get_logger
+        from extractors._shared.output_reuse import unusable_output_message, unusable_run_status
         from extractors.workers import WorkerCallbacks
 
         logger = get_logger("app.services.workers")
@@ -1514,6 +1538,14 @@ class ExtractAndIngestWorker(QThread):
 
         # Get output directory
         output_dir = extractor.get_output_dir(self.workspace_dir, evidence_slug)
+
+        # Output of a run that ended with error or cancelled is not ingested
+        # (#96); some extractors report success for a cancelled run. The
+        # message has no manifest notes: run() searches skip reasons for
+        # "already exists", and the run's reason is already in this run's log.
+        unusable_status = unusable_run_status(output_dir)
+        if unusable_status:
+            return (None, unusable_output_message(meta.display_name, unusable_status))
 
         # Check if can run ingestion
         can_run_sig = inspect.signature(extractor.can_run_ingestion)
@@ -1653,6 +1685,22 @@ class ExtractAndIngestWorker(QThread):
                     evidence_conn.close()
                 except Exception as e:
                     logger.warning(f"Failed to close evidence_conn: {e}")
+
+    def _log_output_not_reused(self, extractor_name: str, message: str, level: str = "warning") -> None:
+        """
+        Write to the run log and the evidence log what happened to the output
+        of the last run when it was not reused (#96): that it was deleted, or
+        that it could not be deleted.
+        """
+        self.log_message.emit(f"[{extractor_name}] {message}")
+        if self.evidence_logger:
+            try:
+                self.evidence_logger.log_message(message, level=level, extractor=extractor_name)
+            except Exception as exc:
+                from core.logging import get_logger
+                get_logger("app.services.workers").warning(
+                    "Failed to log output not reused for %s: %s", extractor_name, exc
+                )
 
     def _has_existing_data(self, extractor, evidence_conn) -> bool:
         """Check if extractor has data in database."""

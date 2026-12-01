@@ -25,6 +25,7 @@ from extractors._shared.file_list_discovery import FileListQueryError
 from extractors.browser.firefox.transport_security import FirefoxTransportSecurityExtractor
 from extractors.browser.firefox.transport_security import extractor as extractor_module
 from extractors.browser.firefox.transport_security._parsers import parse_transport_security_file
+from extractors._shared.output_reuse import has_reusable_output
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -769,28 +770,28 @@ class TestOutputNames:
 
 
 class TestExistingOutput:
-    """An error manifest is not output that a later run may reuse."""
+    """An error or cancelled run is not output that a later run may reuse (#96)."""
 
-    def test_error_manifest_is_not_existing_output(
+    def test_error_manifest_is_not_reused(
         self, extractor, roots, output_dir, callbacks, evidence_db, case_context
     ):
-        assert extractor.has_existing_output(output_dir) is False
+        assert has_reusable_output(extractor, output_dir) is False
 
         fs = PartitionFS(roots[1], 1, EWF_PATHS)
         _, manifest = run_extraction(
             extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id
         )
         assert manifest["status"] == "error"
-        assert extractor.has_existing_output(output_dir) is False
+        assert has_reusable_output(extractor, output_dir) is False
 
         add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
         _, manifest = run_extraction(
             extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id
         )
         assert manifest["status"] == "skipped"
-        assert extractor.has_existing_output(output_dir) is True
+        assert has_reusable_output(extractor, output_dir) is True
 
-    def test_cancelled_run_is_not_existing_output(
+    def test_cancelled_run_is_not_reused(
         self, extractor, roots, output_dir, callbacks, evidence_db, case_context
     ):
         for path in (HSTS_PATH, ESR_PATH):
@@ -808,7 +809,7 @@ class TestExistingOutput:
         assert manifest["status"] == "cancelled"
         assert len(manifest["files"]) == 1
         assert "cancelled after 1 of 2 file(s)" in manifest["notes"][-1]
-        assert extractor.has_existing_output(output_dir) is False
+        assert has_reusable_output(extractor, output_dir) is False
 
 
 class TestStatistics:

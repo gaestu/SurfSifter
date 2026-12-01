@@ -1397,6 +1397,9 @@ class FilesystemImagesExtractor(BaseExtractor):
             "total_bytes": total_bytes,
             "error_count": error_count,
             "was_cancelled": extraction_cancelled,
+            # Same outcome as the statistics; a cancelled run is not reused
+            # or ingested (#96)
+            "status": "cancelled" if extraction_cancelled else "ok",
             # Audit fields - record what actually happened
             "extraction_mode": {
                 "used_parallel": used_parallel,

@@ -47,6 +47,13 @@ from app.common.screen_fit import limit_to_screen
 from app.common.widgets import ExtractorRunStatusWidget, CollapsibleSection, wrap_in_scroll_area
 from extractors import ExtractorRegistry
 from extractors.workers import ExtractionWorker, IngestionWorker
+from extractors._shared.output_reuse import (
+    has_reusable_output,
+    last_run_notes,
+    not_reused_message,
+    unusable_output_message,
+    unusable_run_status,
+)
 from core.database import slugify_label
 from core.logging import get_logger
 from core.process_log_service import get_extractor_run_status
@@ -1032,7 +1039,9 @@ class ExtractionTab(QWidget):
         and create its output folder.
 
         Shared by a run from this tab and an unattended run. Existing output
-        is left to the caller: one asks the user, the other does not start.
+        is left to the caller: over output that a run would reuse, one asks
+        the user, the other does not start; output of a run that ended with
+        error or cancelled is deleted by both (_remove_unusable_output).
 
         Raises:
             _ExtractionNotPrepared: The run cannot start; the caller reports it.
@@ -1231,10 +1240,11 @@ class ExtractionTab(QWidget):
 
         # Check for existing output files
         if output_dir.exists():
-            # Check if extractor has existing output
+            # Check if extractor has output that a run would reuse; output of
+            # a run that ended with error or cancelled is not (#96)
             has_output = False
             try:
-                has_output = extractor.has_existing_output(output_dir)
+                has_output = has_reusable_output(extractor, output_dir)
             except Exception as e:
                 LOGGER.warning(f"Error checking existing output: {e}")
 
@@ -1274,6 +1284,17 @@ class ExtractionTab(QWidget):
                         self,
                         "Error",
                         f"Failed to delete existing output:\n\n{e}\n\nCannot continue."
+                    )
+                    return
+            else:
+                try:
+                    self._remove_unusable_output(extractor, output_dir)
+                except OSError as e:
+                    LOGGER.error(f"Failed to delete the output of the last run: {e}")
+                    QMessageBox.critical(
+                        self,
+                        "Error",
+                        f"Failed to delete the output of the last run:\n\n{e}\n\nCannot continue."
                     )
                     return
 
@@ -1333,9 +1354,10 @@ class ExtractionTab(QWidget):
         _start_extraction_worker, _finish_extraction), so it leaves the same
         records: process_log row, evidence log, statistics run and the
         extractor's manifest. Nothing is asked or reported in a message box;
-        the caller gets the outcome and decides what to show. Existing output
-        is never deleted: an extractor that reports existing output is not
-        started.
+        the caller gets the outcome and decides what to show. Output that a
+        run would reuse is never deleted: an extractor that has such output
+        is not started. Output of a run that ended with error or cancelled
+        is deleted first, as Run Extraction does (#96).
 
         A progress dialog with Cancel is shown and the UI stays responsive.
         After Cancel the method returns at once; the worker stops at its next
@@ -1396,11 +1418,15 @@ class ExtractionTab(QWidget):
                     )
                 return not_started(f"{display_name} cannot run: {exc.reason}")
 
-            if extractor.has_existing_output(prepared.output_dir):
+            if has_reusable_output(extractor, prepared.output_dir):
                 return not_started(
                     f"{display_name} has output from an earlier run. "
                     "Run it from the Extraction tab to replace the output."
                 )
+            try:
+                self._remove_unusable_output(extractor, prepared.output_dir)
+            except OSError as exc:
+                return not_started(f"The output of the last run could not be deleted: {exc}")
 
             worker = self._create_extraction_worker(
                 extractor, prepared, getattr(extractor, "_config", {})
@@ -1464,6 +1490,34 @@ class ExtractionTab(QWidget):
         finally:
             state["waiting"] = False
             progress.close()
+
+    def _remove_unusable_output(self, extractor: BaseExtractor, output_dir: Path) -> None:
+        """
+        Delete the output of the last run if it ended with error or cancelled.
+
+        Such output is not reused (#96), and a new run must not leave files
+        of it in the folder without an entry in the new manifest. Output of
+        any other run, and a folder without a manifest (for example the
+        partial manifest from which Chromium Cache resumes an interrupted
+        run), is left as it is. The deletion is written to the evidence log.
+
+        Raises:
+            OSError: The folder could not be deleted.
+        """
+        not_reused = not_reused_message(output_dir)
+        if not not_reused:
+            return
+        extractor_name = extractor.metadata.name
+        LOGGER.info("Deleting output of the last %s run: %s", extractor_name, output_dir)
+        shutil.rmtree(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        message = f"{not_reused}; deleted {output_dir.name} before extracting again"
+        if self.evidence_logger is not None:
+            try:
+                self.evidence_logger.log_message(message, "warning", extractor_name)
+            except Exception as exc:
+                LOGGER.warning("Could not write to the evidence log: %s", exc)
+        self.log_message.emit(self.evidence_id, f"[{extractor_name}] {message}")
 
     def log_unattended_run(self, extractor_name: str, message: str, level: str = "info") -> None:
         """
@@ -1538,6 +1592,18 @@ class ExtractionTab(QWidget):
             Path(self.current_case.workspace_dir),
             evidence_slug
         )
+
+        # Output of a run that ended with error or cancelled is not ingested (#96)
+        unusable_status = unusable_run_status(output_dir)
+        if unusable_status:
+            QMessageBox.warning(
+                self,
+                "Cannot Run Ingestion",
+                unusable_output_message(
+                    extractor.metadata.display_name, unusable_status, last_run_notes(output_dir)
+                )
+            )
+            return
 
         # Check if can run
         can_run, reason = extractor.can_run_ingestion(output_dir)

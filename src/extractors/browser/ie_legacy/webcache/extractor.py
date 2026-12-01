@@ -284,6 +284,8 @@ class IEWebCacheExtractor(BaseExtractor):
 
             # Process each partition
             for partition_index in sorted(files_by_partition.keys()):
+                if manifest_data["status"] == "cancelled":
+                    break
                 partition_files = files_by_partition[partition_index]
 
                 # Files of a partition that cannot be opened are not copied (#79)
@@ -317,6 +319,11 @@ class IEWebCacheExtractor(BaseExtractor):
 
                         for file_info in partition_files:
                             if callbacks.is_cancelled():
+                                # The copy is incomplete: not reused, not ingested (#96)
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append(
+                                    f"Extraction cancelled after {file_index} of {len(all_files)} file(s)"
+                                )
                                 break
 
                             file_index += 1

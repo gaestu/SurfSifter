@@ -44,7 +44,7 @@
 - The extractor could not read the file list in the evidence database. The text after "(database error)" is the error of SQLite. The file list itself can be complete; the extractor did not search for files, also not on the automatically selected partition.
 - `database is locked`: the evidence database was in use by another task or program and did not become free in time. Wait until other runs on this evidence have finished, then run the extractor again.
 - `no such table: file_list`: the evidence database has no file list table. It is damaged or was not created by SurfSifter; running the extractor again does not help.
-- To repeat the run, use **Run Extraction**. **Run All** takes the `manifest.json` of the failed run as existing output for most extractors and does not extract again.
+- To repeat the run, use **Run Extraction** or **Run All**. Both extract again: the output of a run that ended with an error is not reused (Extraction tab → When output is reused).
 - **Audit → Statistics** shows the run as `ERROR`. `processing.log` has an entry for the failed query (`file_list query failed` or `file_list availability check failed`) and one for the run that ended. The reason is also a note in `manifest.json` of the run; Firefox Cache writes it to `manifest.partial.json` and writes no `manifest.json`.
 - Firefox Cache opens the evidence database itself. It reports a database that it cannot open in the same way, with the reason after "(database error)".
 

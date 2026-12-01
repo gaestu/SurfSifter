@@ -30,6 +30,7 @@ from extractors.browser.chromium.cache import extractor as cache_module
 from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
 from extractors.browser.chromium.sessions import extractor as sessions_module
 from extractors.browser.chromium.sessions.extractor import ChromiumSessionsExtractor
+from extractors._shared.output_reuse import has_reusable_output
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -229,7 +230,7 @@ class TestSessionsAllBrowsers:
 
         # The error run is not output that Run All may reuse, and it is not ingested.
         extractor = ChromiumSessionsExtractor()
-        assert extractor.has_existing_output(output_dir) is False
+        assert has_reusable_output(extractor, output_dir) is False
         can_ingest, reason = extractor.can_run_ingestion(output_dir)
         assert can_ingest is False
         assert "database is locked" in reason
