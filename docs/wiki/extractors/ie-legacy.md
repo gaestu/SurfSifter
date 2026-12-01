@@ -13,7 +13,7 @@ Source: `src/extractors/browser/ie_legacy/`
 - Extraction (source): WebCacheV01.dat matches from ie_legacy/_patterns ("webcache") plus same-directory logs (V01.log/chk/tmp, V01*.log, V01res*.jrs, WebCacheV01.jfm).
 - Ingestion (transform + store): None; artifact-specific WebCache ingestors handle parsing.
 - Outputs: Copied WebCache DBs and log files, manifest.json, and extracted_files audit records.
-- Special behavior: Multi-partition discovery via file_list (filename WebCacheV01.dat, path %WebCache%); per-user filenames and hashes.
+- Special behavior: Multi-partition discovery via file_list (filename WebCacheV01.dat, path %WebCache%). Output names carry partition, user and a hash of the database path: the database is `p<partition>_<user>_<hash>_WebCacheV01.dat`, and its log and journal files keep their own name behind the same prefix (`p<partition>_<user>_<hash>_V01.log`), so the files of two WebCache folders of one user name never replace each other.
 - Notes: ESE library checked for status/version only; can_extract=True, can_ingest=False.
 
 ### IEHistoryExtractor

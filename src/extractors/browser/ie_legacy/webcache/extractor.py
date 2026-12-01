@@ -487,6 +487,21 @@ class IEWebCacheExtractor(BaseExtractor):
 
         return files_by_partition
 
+    @staticmethod
+    def _output_prefix(file_info: Dict) -> str:
+        """
+        Output file name prefix of one WebCache database and its log files.
+
+        Partition, user and a hash of the database path: the files of two
+        WebCache folders never share a name, also for the same user name on
+        two partitions or in two folders of one partition (#113).
+        """
+        user = file_info.get("user", "unknown")
+        safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
+        partition_index = file_info.get("partition_index", 0)
+        path_hash = hashlib.sha256(file_info["logical_path"].encode()).hexdigest()[:8]
+        return f"p{partition_index}_{safe_user}_{path_hash}_"
+
     def _extract_file(
         self,
         evidence_fs,
@@ -496,15 +511,7 @@ class IEWebCacheExtractor(BaseExtractor):
     ) -> Dict:
         """Copy WebCache file from evidence to workspace with metadata."""
         source_path = file_info["logical_path"]
-        user = file_info.get("user", "unknown")
-
-        # Create output filename with path hash for uniqueness
-        # Path hash prevents collisions when same user exists in different locations
-        safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
-        partition_index = file_info.get("partition_index", 0)
-        path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
-        filename = f"p{partition_index}_{safe_user}_{path_hash}_WebCacheV01.dat"
-        dest_path = output_dir / filename
+        dest_path = output_dir / f"{self._output_prefix(file_info)}WebCacheV01.dat"
 
         callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -554,7 +561,8 @@ class IEWebCacheExtractor(BaseExtractor):
         source_path = file_info["logical_path"]
         source_dir = str(Path(source_path).parent)
         user = file_info.get("user", "unknown")
-        safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
+        # Named like the database they belong to (#113)
+        prefix = self._output_prefix(file_info)
 
         log_files = []
 
@@ -572,7 +580,7 @@ class IEWebCacheExtractor(BaseExtractor):
                 log_path = f"{source_dir}/{pattern}"
                 log_content = evidence_fs.read_file(log_path)
 
-                dest_filename = f"{safe_user}_{pattern}"
+                dest_filename = f"{prefix}{pattern}"
                 dest_path = output_dir / dest_filename
                 dest_path.write_bytes(log_content)
 
@@ -605,7 +613,7 @@ class IEWebCacheExtractor(BaseExtractor):
                 if filename.startswith("V01") and filename.endswith(".log"):
                     try:
                         log_content = evidence_fs.read_file(entry)
-                        dest_filename = f"{safe_user}_{filename}"
+                        dest_filename = f"{prefix}{filename}"
                         dest_path = output_dir / dest_filename
                         dest_path.write_bytes(log_content)
 
@@ -634,7 +642,7 @@ class IEWebCacheExtractor(BaseExtractor):
                 if filename.startswith("V01res") and filename.endswith(".jrs"):
                     try:
                         log_content = evidence_fs.read_file(entry)
-                        dest_filename = f"{safe_user}_{filename}"
+                        dest_filename = f"{prefix}{filename}"
                         dest_path = output_dir / dest_filename
                         dest_path.write_bytes(log_content)
 
