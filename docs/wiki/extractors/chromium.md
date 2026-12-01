@@ -109,7 +109,7 @@ Source: `src/extractors/browser/chromium/`
 - Extraction (source): TransportSecurity JSON via get_artifact_patterns("transport_security"); copied with hashes.
 - Ingestion (transform + store): Parses sts list with hashed_host, timestamps, and flags; inserts via insert_hsts_entries; cross-references hashed domains against urls/bookmarks to populate decoded_host.
 - Outputs: Copied TransportSecurity files, manifest.json, and extracted_files audit records.
-- Special behavior: hashed_host is SHA256+Base64; decoded_host populated via cross-reference with known domains.
+- Special behavior: hashed_host is SHA256+Base64; decoded_host populated via cross-reference with known domains. Only the `sts` entries are read (`entry_type` `HSTS`). One `hsts_entries` row per hashed host, file path and partition: the same profile path on two partitions gives a row for each. Rows ingested before this column existed have `entry_type` NULL; a later run replaces such a row for the same host, file path and partition, as it replaces the rows of an earlier run. A hashed host repeated within one file keeps the last entry.
 - Notes: Clears previous run data from hsts_entries.
 
 ### ChromiumSessionsExtractor

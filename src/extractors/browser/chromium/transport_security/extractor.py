@@ -833,6 +833,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                 "expiry": _parse_timestamp(item.get("expiry")),
                 "mode": item.get("mode", "force-https"),
                 "include_subdomains": 1 if item.get("sts_include_subdomains", False) else 0,
+                "entry_type": "HSTS",  # only the sts entries are read
                 "decoded_host": None,
                 "decode_method": None,
                 "run_id": run_id,
@@ -878,6 +879,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                     "expiry": _parse_timestamp(value.get("expiry")),
                     "mode": value.get("mode", "force-https"),
                     "include_subdomains": 1 if value.get("sts_include_subdomains", False) else 0,
+                    "entry_type": "HSTS",  # only the sts entries are read
                     "decoded_host": None,
                     "decode_method": None,
                     "run_id": run_id,

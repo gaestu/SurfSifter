@@ -1397,6 +1397,7 @@ HSTS_ENTRIES_SCHEMA = TableSchema(
         Column("expiry", "REAL"),
         Column("include_subdomains", "INTEGER", default=0),
         Column("mode", "TEXT"),
+        Column("entry_type", "TEXT"),
         Column("source_path", "TEXT", nullable=False),
         Column("run_id", "TEXT", nullable=False),
         Column("discovered_by", "TEXT", default="transport_security"),
@@ -1408,7 +1409,9 @@ HSTS_ENTRIES_SCHEMA = TableSchema(
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
     ],
-    conflict_action=ConflictAction.REPLACE,  # UNIQUE on (evidence_id, hashed_host, source_path); REPLACE for re-runs
+    # UNIQUE on (evidence_id, hashed_host, source_path, partition, entry type)
+    # since evidence migration 0008 (#94); REPLACE for re-runs
+    conflict_action=ConflictAction.REPLACE,
     sortable_columns=["created_at_utc"],
     default_order=[OrderColumn("created_at_utc", "DESC")],
     filterable_columns=[

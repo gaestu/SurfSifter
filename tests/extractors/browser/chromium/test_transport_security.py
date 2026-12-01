@@ -17,6 +17,8 @@ from core.database.helpers.hsts import (
     get_hsts_entries,
     delete_hsts_by_run,
 )
+from core.database import EVIDENCE_MIGRATIONS_DIR, migrate
+from core.database.manager import _ensure_hsts_entries_key
 from core.database.schema import TABLE_SCHEMAS
 
 
@@ -26,40 +28,13 @@ from core.database.schema import TABLE_SCHEMAS
 
 @pytest.fixture
 def hsts_db():
-    """In-memory SQLite database with hsts_entries table and unique index."""
+    """In-memory evidence database with all migrations, as DatabaseManager opens it."""
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
-    conn.execute("""
-        CREATE TABLE hsts_entries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            evidence_id INTEGER NOT NULL,
-            browser TEXT NOT NULL,
-            profile TEXT,
-            hashed_host TEXT NOT NULL,
-            decoded_host TEXT,
-            decode_method TEXT,
-            sts_observed REAL,
-            expiry REAL,
-            include_subdomains INTEGER DEFAULT 0,
-            mode TEXT,
-            source_path TEXT NOT NULL,
-            run_id TEXT NOT NULL,
-            discovered_by TEXT DEFAULT 'transport_security',
-            partition_index INTEGER,
-            fs_type TEXT,
-            logical_path TEXT,
-            forensic_path TEXT,
-            tags TEXT,
-            notes TEXT,
-            created_at_utc TEXT
-        )
-    """)
-    conn.execute("""
-        CREATE UNIQUE INDEX idx_hsts_entries_unique
-            ON hsts_entries(evidence_id, hashed_host, source_path)
-    """)
-    conn.commit()
-    return conn
+    migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
+    _ensure_hsts_entries_key(conn)
+    yield conn
+    conn.close()
 
 
 def _make_hsts_record(
@@ -313,3 +288,131 @@ class TestHashedHostFormat:
             fp, file_entry, "run1", 1, hsts_db, callbacks,
         )
         assert count == 0
+
+
+# =============================================================================
+# Partition and entry type in the key (issue #94)
+# =============================================================================
+
+class TestHstsKeyPartitionAndEntryType:
+    """Rows that differ only in partition or entry type are kept apart."""
+
+    def test_same_host_and_path_on_two_partitions(self, hsts_db):
+        records = [
+            _make_hsts_record("hash_abc", partition_index=1, expiry=1700000000.0),
+            _make_hsts_record("hash_abc", partition_index=2, expiry=1800000000.0),
+        ]
+        assert insert_hsts_entries(hsts_db, evidence_id=1, entries=records) == 2
+
+        rows = get_hsts_entries(hsts_db, evidence_id=1)
+        assert sorted((r["partition_index"], r["expiry"]) for r in rows) == [
+            (1, 1700000000.0),
+            (2, 1800000000.0),
+        ]
+
+    def test_without_partition_and_with_partition(self, hsts_db):
+        records = [
+            _make_hsts_record("hash_abc", partition_index=None),
+            _make_hsts_record("hash_abc", partition_index=1),
+        ]
+        assert insert_hsts_entries(hsts_db, evidence_id=1, entries=records) == 2
+        assert len(get_hsts_entries(hsts_db, evidence_id=1)) == 2
+
+    def test_two_entry_types_for_one_host(self, hsts_db):
+        records = [
+            _make_hsts_record("hash_abc", entry_type="HSTS", include_subdomains=1),
+            _make_hsts_record("hash_abc", entry_type="HPKP", include_subdomains=0),
+        ]
+        assert insert_hsts_entries(hsts_db, evidence_id=1, entries=records) == 2
+
+        rows = get_hsts_entries(hsts_db, evidence_id=1)
+        assert sorted((r["entry_type"], r["include_subdomains"]) for r in rows) == [
+            ("HPKP", 0),
+            ("HSTS", 1),
+        ]
+
+    def test_same_key_from_a_new_run_replaces(self, hsts_db):
+        insert_hsts_entries(
+            hsts_db, 1, [_make_hsts_record("hash_abc", run_id="run_old", partition_index=None)]
+        )
+        insert_hsts_entries(
+            hsts_db, 1, [_make_hsts_record("hash_abc", run_id="run_new", partition_index=None)]
+        )
+
+        rows = get_hsts_entries(hsts_db, evidence_id=1)
+        assert [r["run_id"] for r in rows] == ["run_new"]
+
+
+class TestIngestionSamePathOnTwoPartitions:
+    """Case 1 of #94 for Chromium: discovery lists the same path on two partitions."""
+
+    LOGICAL_PATH = "/Users/alice/AppData/Local/Google/Chrome/User Data/Default/TransportSecurity"
+
+    def _write_run(self, output_dir):
+        import json
+
+        output_dir.mkdir(parents=True)
+        contents = {
+            1: {"sts": [
+                {"host": "shared_hash", "expiry": 1800000000.0, "sts_include_subdomains": False},
+                {"host": "only_on_p1", "expiry": 1800000100.0},
+            ]},
+            2: {"sts": [
+                {"host": "shared_hash", "expiry": 1900000000.0, "sts_include_subdomains": True},
+                {"host": "only_on_p2", "expiry": 1900000100.0},
+            ]},
+        }
+        files = []
+        for partition_index, data in contents.items():
+            path = output_dir / f"p{partition_index}_chrome_alice_Default_TransportSecurity"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            files.append({
+                "copy_status": "ok",
+                "extracted_path": str(path),
+                "browser": "chrome",
+                "profile": "Default",
+                "logical_path": self.LOGICAL_PATH,
+                "partition_index": partition_index,
+                "fs_type": "NTFS",
+            })
+        manifest = {
+            "run_id": "run1",
+            "extraction_timestamp_utc": "2026-12-01T00:00:00+00:00",
+            "files": files,
+        }
+        (output_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_both_partitions_keep_their_rows(self, tmp_path, evidence_db, case_context):
+        from extractors.browser.chromium.transport_security import (
+            ChromiumTransportSecurityExtractor,
+        )
+        from tests.fixtures.file_list_discovery import mock_callbacks
+
+        extractor = ChromiumTransportSecurityExtractor()
+        output_dir = tmp_path / "output"
+        self._write_run(output_dir)
+        evidence_id = case_context.evidence_id
+
+        counts = extractor.run_ingestion(output_dir, evidence_db, evidence_id, {}, mock_callbacks())
+
+        rows = get_hsts_entries(evidence_db, evidence_id)
+        assert counts == {"hsts_entries": 4}
+        assert len(rows) == 4
+        shared = sorted(
+            (r["partition_index"], r["expiry"], r["include_subdomains"], r["entry_type"])
+            for r in rows
+            if r["hashed_host"] == "shared_hash"
+        )
+        assert shared == [(1, 1800000000.0, 0, "HSTS"), (2, 1900000000.0, 1, "HSTS")]
+        parsed = [
+            row[0]
+            for row in evidence_db.execute(
+                "SELECT records_parsed FROM browser_cache_inventory WHERE run_id = 'run1' "
+                "ORDER BY partition_index"
+            )
+        ]
+        assert parsed == [2, 2]
+
+        # Ingesting the same run again does not add rows
+        extractor.run_ingestion(output_dir, evidence_db, evidence_id, {}, mock_callbacks())
+        assert len(get_hsts_entries(evidence_db, evidence_id)) == 4

@@ -8,7 +8,9 @@ Firefox Format:
     <host>:<type>\t<score>\t<last_access>\t<expiry_ms>,<state>,<include_subdomains>
 
 - host: cleartext domain name (HIGH forensic value - unlike Chromium hashing)
-- type: entry type (usually 'HSTS')
+- type: entry type ('HSTS'; older versions also 'HPKP'). A non-default
+  OriginAttributes suffix (e.g. '^firstPartyDomain=...') stands before
+  ':TYPE' and therefore stays part of the host.
 - score: internal scoring value (not forensically significant)
 - last_access: days since Unix epoch (PRTime / 86400000000)
 - expiry_ms: milliseconds since Unix epoch
@@ -31,14 +33,13 @@ from typing import Dict, Set
 # Format: host:TYPE where TYPE is one of these
 KNOWN_ENTRY_TYPES: Set[str] = {
     "HSTS",  # HTTP Strict Transport Security (most common)
-    # Future Firefox versions might add:
-    # "PKP",  # Public Key Pinning (deprecated in browsers)
-    # "CT",   # Certificate Transparency
+    "HPKP",  # HTTP Public Key Pinning (older Firefox versions; data field adds the pins)
 }
 
 # Human-readable names for entry types
 ENTRY_TYPE_NAMES: Dict[str, str] = {
     "HSTS": "HTTP Strict Transport Security",
+    "HPKP": "HTTP Public Key Pinning",
 }
 
 

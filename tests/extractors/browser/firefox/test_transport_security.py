@@ -776,6 +776,162 @@ class TestStatistics:
         assert json.loads((output_dir / "manifest.json").read_text())["status"] == manifest["status"]
 
 
+
+class TestHstsEntriesKey:
+    """Rows that differ in partition or entry type are all kept (issue #94)."""
+
+    @pytest.fixture
+    def collector(self, case_context):
+        StatisticsCollector.reset()
+        collector = StatisticsCollector.install(db_manager=case_context.manager)
+        yield collector
+        StatisticsCollector.reset()
+
+    def _ingest(self, extractor, output_dir, evidence_db, case_context, callbacks):
+        return extractor.run_ingestion(
+            output_dir,
+            evidence_db,
+            case_context.evidence_id,
+            {"evidence_label": case_context.evidence_label},
+            callbacks,
+        )
+
+    def _records_parsed(self, evidence_db, run_id):
+        return {
+            row[0]: row[1]
+            for row in evidence_db.execute(
+                "SELECT partition_index, records_parsed FROM browser_cache_inventory "
+                "WHERE run_id = ?",
+                (run_id,),
+            )
+        }
+
+    def test_same_path_on_two_partitions_keeps_both_rows(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context,
+        opened_partitions, collector,
+    ):
+        """Case 1: the same profile path on two partitions, one host in both files."""
+        write_file(
+            roots[1], HSTS_PATH,
+            b"shared.example:HSTS\t0\t19000\t1893456000000,1,0\n"
+            b"only-one.example:HSTS\t0\t19000\t1893456000000,1,0\n",
+        )
+        write_file(
+            roots[2], HSTS_PATH,
+            b"shared.example:HSTS\t0\t19001\t1924992000000,1,1\n"
+            b"only-two.example:HSTS\t0\t19001\t1924992000000,1,1\n",
+        )
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{HSTS_PATH}", 1)
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{HSTS_PATH}", 2)
+        fs = PartitionFS(roots[1], 1, EWF_PATHS)
+        _, manifest = run_extraction(
+            extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id,
+            evidence_label=case_context.evidence_label,
+        )
+        assert len(manifest["files"]) == 2
+
+        counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks)
+
+        rows = get_hsts_entries(evidence_db, case_context.evidence_id)
+        assert counts == {"urls": 4, "hsts_entries": 4}
+        assert len(rows) == 4
+        shared = sorted(
+            (r["partition_index"], r["expiry"], r["include_subdomains"], r["forensic_path"])
+            for r in rows
+            if r["decoded_host"] == "shared.example"
+        )
+        assert shared == [
+            (1, 1893456000.0, 0, f"p1:/{HSTS_PATH}"),
+            (2, 1924992000.0, 1, f"p2:/{HSTS_PATH}"),
+        ]
+        assert {r["entry_type"] for r in rows} == {"HSTS"}
+        # Inventory: 2 URL rows + 2 HSTS rows per file
+        assert self._records_parsed(evidence_db, manifest["run_id"]) == {1: 4, 2: 4}
+        stats = get_extractor_statistics_by_name(
+            case_context.manager,
+            case_context.evidence_id,
+            case_context.evidence_label,
+            extractor.metadata.name,
+        )
+        ingested = stats["ingested"]
+        ingested = json.loads(ingested) if isinstance(ingested, str) else ingested
+        assert ingested["hsts_entries"] == len(rows)
+
+        # Ingesting the same run again does not add rows
+        self._ingest(extractor, output_dir, evidence_db, case_context, callbacks)
+        assert len(get_hsts_entries(evidence_db, case_context.evidence_id)) == 4
+
+    def test_hsts_and_hpkp_line_for_one_host(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context
+    ):
+        """Case 2: an older Firefox file with an HSTS and an HPKP line for one host."""
+        write_file(
+            roots[1], HSTS_PATH,
+            b"example.com:HSTS\t0\t19000\t1893456000000,1,1\n"
+            b"example.com:HPKP\t0\t19000\t1700000000000,1,0,AAAA=\n"
+            b"other.example:HSTS\t0\t19000\t1893456000000,1,0\n",
+        )
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{HSTS_PATH}", 1)
+        fs = PartitionFS(roots[1], 1, EWF_PATHS)
+        _, manifest = run_extraction(
+            extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id
+        )
+
+        counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks)
+
+        rows = get_hsts_entries(evidence_db, case_context.evidence_id)
+        assert counts == {"urls": 3, "hsts_entries": 3}
+        assert len(rows) == 3
+        example = sorted(
+            (r["entry_type"], r["expiry"], r["include_subdomains"])
+            for r in rows
+            if r["decoded_host"] == "example.com"
+        )
+        assert example == [("HPKP", 1700000000.0, 0), ("HSTS", 1893456000.0, 1)]
+        assert self._records_parsed(evidence_db, manifest["run_id"]) == {1: 6}
+        warnings = get_extraction_warnings_by_run(
+            evidence_db, case_context.evidence_id, extractor.metadata.name, manifest["run_id"]
+        )
+        assert not [w for w in warnings if w["warning_type"] == "unknown_entry_type"]
+
+    def test_repeated_host_and_type_keeps_the_first_line(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context
+    ):
+        """A repeated key in one file is one row, from the first line, as Firefox reads it.
+
+        The further line is recorded as an extraction warning; the count is the rows.
+        """
+        write_file(
+            roots[1], HSTS_PATH,
+            b"example.com:HSTS\t0\t19000\t1700000000000,1,0\n"
+            b"example.com:HSTS\t0\t19001\t1893456000000,1,1\n",
+        )
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{HSTS_PATH}", 1)
+        fs = PartitionFS(roots[1], 1, EWF_PATHS)
+        _, manifest = run_extraction(
+            extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id
+        )
+
+        counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks)
+
+        rows = get_hsts_entries(evidence_db, case_context.evidence_id)
+        assert counts["hsts_entries"] == len(rows) == 1
+        assert (rows[0]["expiry"], rows[0]["include_subdomains"]) == (1700000000.0, 0)
+        warnings = [
+            w
+            for w in get_extraction_warnings_by_run(
+                evidence_db, case_context.evidence_id, extractor.metadata.name, manifest["run_id"]
+            )
+            if w["warning_type"] == "duplicate_entry"
+        ]
+        assert len(warnings) == 1
+        assert warnings[0]["item_name"] == "example.com:HSTS"
+        assert warnings[0]["source_file"] == f"/{HSTS_PATH}"
+        context = warnings[0]["context_json"]
+        context = json.loads(context) if isinstance(context, str) else context
+        assert context["expiry_ms"] == 1893456000000
+
+
 class TestStateValues:
     """State values of Firefox's SecurityPropertyState enum."""
 

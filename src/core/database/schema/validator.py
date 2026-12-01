@@ -59,6 +59,7 @@ def _apply_ensure_column_functions(conn: sqlite3.Connection) -> None:
         _ensure_autofill_enhancement_columns,
         _ensure_dpapi_decrypt_columns,
         _ensure_extractor_statistics_phase_columns,
+        _ensure_hsts_entries_key,
     )
 
     _ensure_file_list_partition_columns(conn)
@@ -69,6 +70,7 @@ def _apply_ensure_column_functions(conn: sqlite3.Connection) -> None:
     _ensure_autofill_enhancement_columns(conn)
     _ensure_dpapi_decrypt_columns(conn)
     _ensure_extractor_statistics_phase_columns(conn)
+    _ensure_hsts_entries_key(conn)
 
 
 def _baseline_connection() -> sqlite3.Connection:

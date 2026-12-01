@@ -419,6 +419,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_dpapi_decrypt_columns(conn)
         # Per-phase run outcome in extractor statistics (issue #102)
         _ensure_extractor_statistics_phase_columns(conn)
+        # Partition and entry type in the hsts_entries unique key (issue #94)
+        _ensure_hsts_entries_key(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -926,6 +928,50 @@ def _ensure_extractor_statistics_phase_columns(conn: sqlite3.Connection) -> None
 
     if needs_commit:
         conn.commit()
+
+
+# Unique index of hsts_entries since migration 0008 (#94), and the one it replaces
+HSTS_ENTRIES_UNIQUE_KEY_INDEX = "idx_hsts_entries_unique_key"
+HSTS_ENTRIES_FORMER_UNIQUE_INDEX = "idx_hsts_entries_unique"
+
+
+def _ensure_hsts_entries_key(conn: sqlite3.Connection) -> None:
+    """Ensure hsts_entries has entry_type and the partition-aware unique key (marker migration 0008).
+
+    Adds ``entry_type`` (NULL on existing rows), creates the unique index on
+    (evidence_id, hashed_host, source_path, partition, entry type) and drops
+    the former index without partition and entry type (issue #94). The old
+    key is stricter than the new one, so creating the new index cannot fail
+    on existing rows.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "hsts_entries" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(hsts_entries)")}
+    indexes = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='hsts_entries'"
+    )}
+    if (
+        "entry_type" in existing
+        and HSTS_ENTRIES_UNIQUE_KEY_INDEX in indexes
+        and HSTS_ENTRIES_FORMER_UNIQUE_INDEX not in indexes
+    ):
+        return
+
+    with conn:
+        if "entry_type" not in existing:
+            conn.execute("ALTER TABLE hsts_entries ADD COLUMN entry_type TEXT DEFAULT NULL")
+            LOGGER.info("Added entry_type column to hsts_entries")
+        conn.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {HSTS_ENTRIES_UNIQUE_KEY_INDEX} "
+            "ON hsts_entries(evidence_id, hashed_host, source_path, "
+            "COALESCE(partition_index, -1), COALESCE(entry_type, ''))"
+        )
+        conn.execute(f"DROP INDEX IF EXISTS {HSTS_ENTRIES_FORMER_UNIQUE_INDEX}")
+    LOGGER.info("hsts_entries unique key includes partition and entry type")
 
 
 def _assert_evidence_baseline(conn: sqlite3.Connection, db_path: Path) -> None:

@@ -480,6 +480,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                     run_id,
                     evidence_id,
                     evidence_conn,
+                    warning_collector,
                 )
 
                 total_urls += url_count
@@ -1046,24 +1047,55 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         run_id: str,
         evidence_id: int,
         evidence_conn,
+        warning_collector: Optional[ExtractionWarningCollector] = None,
     ) -> int:
         """Insert parsed entries into hsts_entries table.
 
         Firefox stores cleartext domains, so decoded_host is the actual domain.
         hashed_host is set to a placeholder since Firefox doesn't hash.
+
+        One row per host and entry type (``HSTS``, ``HPKP``): Firefox keys its
+        store by ``host:TYPE`` and, when it reads the file, keeps the first
+        line of a repeated key. The same line is kept here; each further line
+        is recorded as an extraction warning. Returns the number of rows
+        written.
         """
         browser = file_entry["browser"]
         profile = file_entry.get("profile", "Default")
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
+        source_path = file_entry["logical_path"]
 
-        records = []
+        records_by_key: Dict[tuple, Dict] = {}
+        repeated = 0
 
         for entry in entries:
             domain = entry.get("host", "")
             if not domain:
                 continue
 
-            record = {
+            entry_type = entry.get("entry_type")
+            key = (domain, entry_type)
+            if key in records_by_key:
+                repeated += 1
+                if warning_collector:
+                    warning_collector.add_warning(
+                        warning_type="duplicate_entry",
+                        category=WARNING_CATEGORY,
+                        severity="warning",
+                        artifact_type=WARNING_ARTIFACT_TYPE,
+                        source_file=source_path,
+                        item_name=f"{domain}:{entry_type}",
+                        item_value="repeated_key_not_ingested",
+                        context_json={
+                            "expiry_ms": entry.get("expiry_ms"),
+                            "state": entry.get("state"),
+                            "include_subdomains": entry.get("include_subdomains"),
+                            "last_access_days": entry.get("last_access_days"),
+                        },
+                    )
+                continue
+
+            records_by_key[key] = {
                 "browser": browser,
                 "profile": profile,
                 # Firefox stores cleartext - use marker for hashed_host
@@ -1074,8 +1106,9 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 "expiry": entry.get("expiry_seconds"),  # Unix seconds
                 "mode": entry.get("mode", "force-https"),
                 "include_subdomains": entry.get("include_subdomains", 0),
+                "entry_type": entry_type,
                 "run_id": run_id,
-                "source_path": file_entry["logical_path"],
+                "source_path": source_path,
                 "discovered_by": discovered_by,
                 "partition_index": file_entry.get("partition_index"),
                 "fs_type": file_entry.get("fs_type"),
@@ -1083,12 +1116,17 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 "forensic_path": file_entry.get("forensic_path"),
                 "notes": f"last_access_days={entry.get('last_access_days')}, state={entry.get('state')}",
             }
-            records.append(record)
 
-        if records:
-            insert_hsts_entries(evidence_conn, evidence_id, records)
+        if repeated:
+            LOGGER.info(
+                "Kept the first of repeated host and type lines; %d line(s) not ingested in %r",
+                repeated, source_path,
+            )
 
-        return len(records)
+        records = list(records_by_key.values())
+        if not records:
+            return 0
+        return insert_hsts_entries(evidence_conn, evidence_id, records)
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
         """Clear URL and HSTS data from a previous run.
