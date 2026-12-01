@@ -29,6 +29,13 @@ from .base import (
 
 LOGGER = get_logger("extractors.cache_firefox.strategies.icat")
 
+# Why the files of a partition are not read with icat (#111)
+UNKNOWN_OFFSET_REASON = (
+    "the offset of the partition in the image is not known, so icat cannot read it"
+)
+# Why a file is not read with icat, which reads a file by its inode (#111)
+NO_INODE_REASON = "the file list has no inode for the file, so icat cannot read it"
+
 
 class IcatExtractionStrategy(ExtractionStrategy):
     """
@@ -47,6 +54,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
         """
         self._max_workers = max_workers
         self._icat_path: Optional[str] = None
+        self._partition_info: Optional[dict] = None
 
     @property
     def name(self) -> str:
@@ -85,7 +93,9 @@ class IcatExtractionStrategy(ExtractionStrategy):
         Extract files using parallel icat commands.
 
         Args:
-            files: List of discovered files (must have inode set)
+            files: List of discovered files. The extractor hands over only
+                files with an inode; a file without one cannot be read and
+                gets a manifest entry with ``NO_INODE_REASON`` (#111).
             context: Extraction context
 
         Returns:
@@ -94,23 +104,38 @@ class IcatExtractionStrategy(ExtractionStrategy):
         if not files:
             return 0, 0
 
-        # Filter to files with inodes
-        files_with_inodes = [f for f in files if f.inode is not None]
+        extracted = 0
+        errors = 0
+
+        # Every file gets a manifest entry: one without an inode is not
+        # dropped (#111)
+        files_with_inodes = []
+        for file in files:
+            if file.inode is not None:
+                files_with_inodes.append(file)
+                continue
+            entry = ExtractionResult(
+                success=False,
+                source_path=file.path,
+                error=NO_INODE_REASON,
+                partition_index=file.partition_index,
+            )
+            context.manifest_writer.append(entry.to_dict())
+            errors += 1
         if not files_with_inodes:
             LOGGER.warning("No files with inode information for icat extraction")
-            return 0, len(files)
+            return 0, errors
 
         evidence_fs = context.evidence_fs
         # Get E01 path (prefer ewf_paths[0], fallback to source_path)
         ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
         e01_path = ewf_paths[0] if ewf_paths else getattr(evidence_fs, 'source_path', None)
 
-        extracted = 0
-        errors = 0
-        total = len(files_with_inodes)
+        # Progress counts the files without an inode as errors
+        total = len(files)
 
         # Get partition info for offset calculation
-        partition_info = self._get_partition_info(evidence_fs)
+        partition_info = self.partition_offsets(evidence_fs)
 
         # Track used output filenames to avoid collisions
         used_filenames: set = set()
@@ -127,6 +152,20 @@ class IcatExtractionStrategy(ExtractionStrategy):
 
                 # Calculate offset for partition
                 offset = self._calculate_offset(file.partition_index, partition_info)
+                if offset is None:
+                    # Never read at offset 0 in its place: that is the start
+                    # of the disk, not the partition (#111). The extractor
+                    # skips such partitions before the run.
+                    entry = ExtractionResult(
+                        success=False,
+                        source_path=file.path,
+                        error=UNKNOWN_OFFSET_REASON,
+                        partition_index=file.partition_index,
+                        inode=file.inode,
+                    )
+                    context.manifest_writer.append(entry.to_dict())
+                    errors += 1
+                    continue
 
                 # Generate unique output path with collision handling
                 base_filename = Path(file.path).name
@@ -281,6 +320,29 @@ class IcatExtractionStrategy(ExtractionStrategy):
                 output_path.unlink()
             return IcatResult(success=False, error=str(e))
 
+    def partition_offsets(self, evidence_fs: Any) -> dict:
+        """
+        Sector offsets of the partitions of the image, by partition index.
+
+        Read once per strategy (``_get_partition_info``). A partition from 1
+        on that is not in the result has no known offset: icat cannot read
+        its files (see ``unknown_offset_partitions``).
+        """
+        if self._partition_info is None:
+            self._partition_info = self._get_partition_info(evidence_fs)
+        return self._partition_info
+
+    def unknown_offset_partitions(
+        self, files: List[DiscoveredFile], evidence_fs: Any,
+    ) -> List[int]:
+        """Partitions from 1 on that ``files`` list and whose offset is not known."""
+        offsets = self.partition_offsets(evidence_fs)
+        return sorted({
+            f.partition_index
+            for f in files
+            if self._calculate_offset(f.partition_index, offsets) is None
+        })
+
     def _get_partition_info(self, evidence_fs: Any) -> dict:
         """
         Get partition information from evidence filesystem.
@@ -315,12 +377,13 @@ class IcatExtractionStrategy(ExtractionStrategy):
             except Exception as e:
                 LOGGER.debug("list_ewf_partitions failed: %s", e)
 
-        # Fallback: PyEwfTskFS single partition case
-        # When opening via PyEwfTskFS with partition_index, offset is handled internally
-        # so we return 0 to indicate no additional offset needed
+        # Fallback: a filesystem at the start of the image (partition 0).
+        # icat reads the whole image, so offset 0 is right only there; the
+        # offset of a partition from 1 on is not known without the partition
+        # table, and its files are not read (#111).
         partition_index = getattr(evidence_fs, '_partition_index', None)
-        if partition_index is not None:
-            info[partition_index] = 0  # Offset already applied by PyEwfTskFS
+        if partition_index == 0:
+            info[partition_index] = 0
             LOGGER.debug("Using single partition fallback: index=%d, offset=0", partition_index)
 
         return info
@@ -329,7 +392,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
         self,
         partition_index: Optional[int],
         partition_info: dict,
-    ) -> int:
+    ) -> Optional[int]:
         """
         Calculate sector offset for partition.
 
@@ -338,10 +401,15 @@ class IcatExtractionStrategy(ExtractionStrategy):
             partition_info: Partition info dict
 
         Returns:
-            Sector offset
+            Sector offset, or None for a partition from 1 on whose offset is
+            not known. Rows without a partition number (None, -1) and
+            partition 0 are read at offset 0, as before.
         """
         if partition_index is None:
             return 0
+
+        if partition_index >= 1 and partition_index not in partition_info:
+            return None
 
         return partition_info.get(partition_index, 0)
 

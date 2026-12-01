@@ -40,9 +40,9 @@ from ...._shared.file_list_discovery import (
     abort_on_file_list_error,
     require_file_list,
     glob_to_sql_like,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from .._patterns import (
@@ -185,7 +185,6 @@ class ChromiumFaviconsExtractor(BaseExtractor):
 
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         evidence_conn = config.get("evidence_conn")
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
         favicon_db_count = 0
         top_sites_db_count = 0
@@ -202,7 +201,6 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 callbacks,
                 evidence_conn=evidence_conn,
                 evidence_id=evidence_id,
-                ewf_paths=ewf_paths,
                 manifest_data=manifest_data,
             )
             manifest_data["files"].extend(favicon_dbs)
@@ -219,7 +217,6 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 callbacks,
                 evidence_conn=evidence_conn,
                 evidence_id=evidence_id,
-                ewf_paths=ewf_paths,
                 manifest_data=manifest_data,
             )
             manifest_data["files"].extend(top_sites_dbs)
@@ -501,7 +498,6 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         evidence_conn=None,
         evidence_id: Optional[int] = None,
-        ewf_paths=None,
         manifest_data: Optional[Dict[str, Any]] = None,
     ) -> List[Dict]:
         """
@@ -553,48 +549,50 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue
                 databases.append((path_str, browser))
+            if not databases:
+                continue
 
-            # Databases of a partition that cannot be opened are not
-            # copied (#79)
-            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-            if skip_reason:
-                if databases and manifest_data is not None:
+            # Every database is read from the partition the file list gives
+            # for it; a partition that cannot be read is skipped (#79, #90, #111)
+            try:
+                with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                    for path_str, browser in databases:
+                        if path_str in copied_paths:
+                            continue
+
+                        file_info = self._copy_database(
+                            partition_fs,
+                            path_str,
+                            output_dir,
+                            browser or "chromium",
+                            artifact_type,
+                            callbacks,
+                            partition_index=partition_index,
+                        )
+                        if file_info:
+                            copied_paths.add(path_str)
+                            copied_files.append(file_info)
+                            callbacks.on_log(
+                                f"Copied {file_info['browser']} {artifact_type} (partition {partition_index}): {path_str}",
+                                "info",
+                            )
+                        elif manifest_data is not None:
+                            # The file list gives the database, so it must be copied (#90)
+                            record_failed_copy(
+                                manifest_data, callbacks, path_str, partition_index,
+                                "the database could not be read",
+                            )
+                            stats = StatisticsCollector.get_instance()
+                            if stats:
+                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+            except PartitionUnavailable as exc:
+                if manifest_data is not None:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_index,
                         [path_str for path_str, _ in databases],
-                        skip_reason,
+                        exc.reason,
                         "favicon database" if artifact_type == "favicons" else "top sites database",
                     )
-                continue
-
-            # Evidence without EWF paths is read from the open filesystem
-            with open_partition_for_extraction(
-                ewf_paths if ewf_paths else evidence_fs,
-                partition_index if ewf_paths else None,
-            ) as partition_fs:
-                if partition_fs is None:
-                    continue
-
-                for path_str, browser in databases:
-                    if path_str in copied_paths:
-                        continue
-
-                    file_info = self._copy_database(
-                        partition_fs,
-                        path_str,
-                        output_dir,
-                        browser or "chromium",
-                        artifact_type,
-                        callbacks,
-                        partition_index=partition_index,
-                    )
-                    if file_info:
-                        copied_paths.add(path_str)
-                        copied_files.append(file_info)
-                        callbacks.on_log(
-                            f"Copied {file_info['browser']} {artifact_type} (partition {partition_index}): {path_str}",
-                            "info",
-                        )
 
         return copied_files
 

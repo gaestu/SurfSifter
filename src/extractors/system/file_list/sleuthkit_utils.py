@@ -12,11 +12,11 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from core.subprocess_env import clean_subprocess_env
+from extractors._shared.log_text import log_safe
 
 __all__ = [
     "get_sleuthkit_bin",
     "get_sleuthkit_version",
-    "log_safe",
     "first_error_line",
     "NO_STDERR",
     "SLEUTHKIT_REQUIRED_TITLE",
@@ -34,34 +34,6 @@ SLEUTHKIT_REQUIRED_DETAILS = (
     "  macOS: brew install sleuthkit\n"
     "  Windows: download from sleuthkit.org"
 )
-
-
-def log_safe(text: object, limit: int = 200) -> str:
-    """
-    Make text from an evidence or from tool output safe for one log line.
-
-    A partition name is written on the disk, and fls reports what it finds
-    there. In a log line such text must not start a new line or be taken for
-    markup by a viewer that renders rich text. Control characters, line and
-    paragraph separators, ``<``, ``>``, ``&`` and the backslash are written
-    as escapes (``\\n``, ``\\x3c``, ...), so the original text can still be
-    read from the line; text over ``limit`` characters is cut and ends with
-    ``...``. manifest.json keeps the unchanged values.
-    """
-    raw = str(text)
-    out: List[str] = []
-    for char in raw[:limit]:
-        if char == "\\":
-            out.append("\\\\")
-        elif char in "<>&":
-            out.append(f"\\x{ord(char):02x}")
-        elif char.isprintable():
-            out.append(char)
-        else:
-            out.append(char.encode("unicode_escape").decode("ascii"))
-    if len(raw) > limit:
-        out.append("...")
-    return "".join(out)
 
 
 # Recorded as the error text of an fls pass that failed without one

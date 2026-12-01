@@ -15,6 +15,7 @@ Source: `src/extractors/media/`
 - Extraction (processing): Copies files to `output_dir/extracted`, computes MD5/SHA256, records MACB timestamps/inode, optional signature verification, and skips sparse/OneDrive placeholders.
 - Outputs: `manifest.json`, `files_to_extract.csv`, `discovery_summary.json`, extracted files under `extracted/`, plus `extracted_files` audit rows.
 - Ingestion (transform + store): Loads manifest, computes pHash/EXIF/thumbnail via `ParallelImageProcessor`, inserts/enriches via `insert_image_with_discovery` (images + image_discoveries), updates manifest ingestion stats.
+- Partitions and failures: each image is read from the partition the file list gives for it. A partition that cannot be opened, or that opens as another partition, is skipped: a note `Skipped N image(s) on partition P: …`, the images under `skipped_files`, and the run ends with `partial` (see Workflow and Behavior → Partitions). An image that cannot be copied also makes the run end with `partial`: one note `Failed to copy N image(s); they are listed under failed_files`, and the images under `failed_files` (path, partition, inode, reason). **Audit → Statistics** shows `PARTIAL`; the run is still ingested. Before, such a run ended with `success`, and the images were only counted in `error_count`.
 - Notes: Parallel extraction is supported for `PyEwfTskFS` with multiple workers; run IDs are generated per extraction run.
 
 ### ForemostCarverExtractor (slow)

@@ -43,10 +43,9 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    is_on_open_filesystem,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
     require_file_list,
     FileListError,
@@ -265,8 +264,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 f"Found {total_files} autofill file(s) on {len(manifest_data['partitions_with_artifacts'])} partition(s)"
             )
 
-            # Extract files from each partition
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
 
             for partition_index in sorted(files_by_partition.keys()):
@@ -274,66 +273,12 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 if not partition_files:
                     continue
 
-                # Evidence without EWF paths is one filesystem: files that the
-                # file list gives for another partition are not read (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                if skip_reason:
-                    record_skipped_partition(
-                        manifest_data, callbacks, partition_index,
-                        [f["logical_path"] for f in partition_files],
-                        skip_reason, "autofill file",
-                    )
-                    file_index += len(partition_files)
-                    continue
-
                 callbacks.on_log(
                     f"Processing partition {partition_index}: {len(partition_files)} files"
                 )
 
-                # Determine how to access this partition
-                if is_on_open_filesystem(evidence_fs, partition_index):
-                    # Use existing evidence_fs
-                    fs_to_use = evidence_fs
-                    need_close = False
-                elif ewf_paths:
-                    # Open specific partition
-                    fs_to_use = None
-                    need_close = True
-                else:
-                    # Can't access different partition
-                    callbacks.on_log(
-                        f"Cannot access partition {partition_index} - skipping",
-                        "warning"
-                    )
-                    continue
-
                 try:
-                    if need_close:
-                        # Open partition using context manager
-                        with open_partition_for_extraction(ewf_paths, partition_index) as fs:
-                            for file_info in partition_files:
-                                if callbacks.is_cancelled():
-                                    manifest_data["status"] = "cancelled"
-                                    break
-
-                                file_index += 1
-                                callbacks.on_progress(
-                                    file_index, total_files,
-                                    f"Copying {file_info['browser']} {file_info['file_type']}"
-                                )
-
-                                try:
-                                    extracted_file = self._extract_file(
-                                        fs, file_info, output_dir, callbacks
-                                    )
-                                    manifest_data["files"].append(extracted_file)
-                                except Exception as e:
-                                    error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                                    LOGGER.error(error_msg, exc_info=True)
-                                    manifest_data["notes"].append(error_msg)
-                                    manifest_data["status"] = "partial"
-                    else:
-                        # Use existing filesystem
+                    with open_listed_partition(evidence_fs, partition_index) as fs:
                         for file_info in partition_files:
                             if callbacks.is_cancelled():
                                 manifest_data["status"] = "cancelled"
@@ -347,18 +292,28 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
                             try:
                                 extracted_file = self._extract_file(
-                                    fs_to_use, file_info, output_dir, callbacks
+                                    fs, file_info, output_dir, callbacks
                                 )
                                 manifest_data["files"].append(extracted_file)
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
                             except Exception as e:
                                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
                                 manifest_data["notes"].append(error_msg)
                                 manifest_data["status"] = "partial"
-
-                except Exception as e:
-                    LOGGER.error("Error accessing partition %d: %s", partition_index, e)
-                    manifest_data["notes"].append(f"Partition {partition_index} error: {e}")
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in partition_files],
+                        exc.reason, "autofill file",
+                    )
+                    file_index += len(partition_files)
 
                 if callbacks.is_cancelled():
                     break

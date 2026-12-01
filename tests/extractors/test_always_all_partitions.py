@@ -191,12 +191,12 @@ def test_other_partition_is_opened_even_if_the_old_option_is_off(
     opened = []
 
     @contextmanager
-    def record_partition(evidence_fs_or_paths, partition_index):  # noqa: ARG001
+    def record_partition(evidence_fs, partition_index):  # noqa: ARG001
         opened.append(partition_index)
         yield _EmptyOpenPartition()
 
     monkeypatch.setattr(
-        importlib.import_module(module_name), "open_partition_for_extraction", record_partition
+        importlib.import_module(module_name), "open_listed_partition", record_partition
     )
     config = {
         "evidence_id": case_context.evidence_id,

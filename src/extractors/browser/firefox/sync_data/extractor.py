@@ -47,10 +47,10 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    open_listed_partition,
+    PartitionUnavailable,
     glob_to_sql_like,
-    unreadable_partition_reason,
+    record_failed_copy,
     record_skipped_partition,
     require_file_list,
     FileListError,
@@ -213,7 +213,6 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -239,62 +238,59 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
-                # Evidence without EWF paths is one filesystem: files that the
-                # file list gives for another partition are not read (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                if skip_reason:
-                    if files:
-                        record_skipped_partition(
-                            manifest_data, callbacks, partition_index,
-                            [f["logical_path"] for f in files],
-                            skip_reason, "sync data file",
-                        )
-                        file_index += len(files)
+                if not files:
                     continue
 
-                # Get partition-specific filesystem. Without EWF paths the
-                # remaining files are on the open filesystem.
-                with open_partition_for_extraction(
-                    ewf_paths if ewf_paths else evidence_fs,
-                    partition_index if ewf_paths else None,
-                ) as partition_fs:
-                    if partition_fs is None:
-                        LOGGER.warning("Cannot open partition %s", partition_index)
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}")
-                        continue
+                # Every file is read from the partition the file list gives
+                # for it. A partition that cannot be read is skipped (#79, #90, #111).
+                try:
+                    with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                        for file_info in files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                    for file_info in files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-
-                        file_index += 1
-                        callbacks.on_progress(
-                            file_index, total_files,
-                            f"Copying {file_info['browser']} sync data"
-                        )
-
-                        try:
-                            extracted_file = self._extract_file(
-                                partition_fs,
-                                file_info,
-                                output_dir,
-                                callbacks,
-                                partition_index=partition_index,
+                            file_index += 1
+                            callbacks.on_progress(
+                                file_index, total_files,
+                                f"Copying {file_info['browser']} sync data"
                             )
-                            manifest_data["files"].append(extracted_file)
 
-                            total_accounts += extracted_file.get("accounts_preview", 0)
-                            total_devices += extracted_file.get("devices_preview", 0)
+                            try:
+                                extracted_file = self._extract_file(
+                                    partition_fs,
+                                    file_info,
+                                    output_dir,
+                                    callbacks,
+                                    partition_index=partition_index,
+                                )
+                                manifest_data["files"].append(extracted_file)
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
 
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            manifest_data["status"] = "partial"
-                            if stats:
-                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+                                total_accounts += extracted_file.get("accounts_preview", 0)
+                                total_devices += extracted_file.get("devices_preview", 0)
+
+                            except Exception as e:
+                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in files],
+                        exc.reason, "sync data file",
+                    )
+                    file_index += len(files)
 
             manifest_data["accounts_found"] = total_accounts
             manifest_data["devices_found"] = total_devices

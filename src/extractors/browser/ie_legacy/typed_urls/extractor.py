@@ -38,9 +38,9 @@ from ...._shared.file_list_discovery import (
     require_file_list,
     FileListError,
     abort_on_file_list_error,
-    get_ewf_paths_from_evidence_fs,
-    open_partition_for_extraction,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from .._patterns import (
@@ -257,36 +257,15 @@ class IETypedURLsExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_files), "Extracting registry hives")
 
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
             file_index = 0
 
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
 
-                # Files of a partition that cannot be opened are not copied (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                if skip_reason:
-                    record_skipped_partition(
-                        manifest_data, callbacks, partition_index,
-                        [file_info["logical_path"] for file_info in partition_files],
-                        skip_reason, "registry hive",
-                    )
-                    file_index += len(partition_files)
-                    continue
-
-                fs_ctx = (
-                    open_partition_for_extraction(evidence_fs, None)
-                    if (partition_index == current_partition or ewf_paths is None)
-                    else open_partition_for_extraction(ewf_paths, partition_index)
-                )
-
+                # Every file is read from the partition the file list gives
+                # for it. A partition that cannot be read is skipped (#79, #90, #111).
                 try:
-                    with fs_ctx as fs_to_use:
-                        if fs_to_use is None:
-                            callbacks.on_log(f"Failed to open partition {partition_index}", "warning")
-                            continue
-
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
                         for file_info in partition_files:
                             if callbacks.is_cancelled():
                                 manifest_data["status"] = "cancelled"
@@ -308,11 +287,19 @@ class IETypedURLsExtractor(BaseExtractor):
                             except Exception as e:
                                 error_msg = f"Failed to extract {file_info.get('logical_path')}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
-                                manifest_data["notes"].append(error_msg)
-                except Exception as e:
-                    error_msg = f"Failed to open/read partition {partition_index}: {e}"
-                    callbacks.on_log(error_msg, "warning")
-                    manifest_data["notes"].append(error_msg)
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info.get("logical_path"),
+                                    partition_index, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        exc.reason, "registry hive",
+                    )
+                    file_index += len(partition_files)
 
                 if manifest_data["status"] == "cancelled":
                     break

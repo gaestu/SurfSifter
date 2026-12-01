@@ -139,7 +139,9 @@ class TestPatternsAndDiscovery:
         assert manifest["files"][0]["logical_path"].endswith("Default/Preferences")
         assert manifest["files"][0]["copy_status"] == "ok"
         assert evidence_fs.scanned_patterns == []
-        assert opened[1].scanned_patterns == []
+        # The open partition's file is read from the open filesystem (#111)
+        assert opened == {}
+        assert evidence_fs.read_paths
 
     def test_extract_file_skips_oversized_config(self, extractor, tmp_path, mock_callbacks):
         evidence_fs = Mock()

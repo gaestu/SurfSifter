@@ -16,11 +16,11 @@ from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
-    get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
-    open_partition_for_extraction,
+    open_listed_partition,
+    PartitionUnavailable,
     require_file_list,
-    unreadable_partition_reason,
+    record_failed_copy,
     record_skipped_partition,
 )
 from ....base import BaseExtractor, ExtractorMetadata
@@ -172,7 +172,6 @@ class ChromiumConfigExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
         total_files = sum(len(files) for files in files_by_partition.values())
         if stats:
@@ -192,47 +191,38 @@ class ChromiumConfigExtractor(BaseExtractor):
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
-                # Files of a partition that cannot be opened are not copied (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                if skip_reason:
+                # Every file is read from the partition the file list gives
+                # for it; a partition that cannot be read is skipped (#79, #90, #111)
+                try:
+                    with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                        for file_info in files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
+
+                            file_index += 1
+                            callbacks.on_progress(
+                                file_index,
+                                total_files,
+                                f"Copying {file_info['browser']} {file_info['file_type']}",
+                            )
+                            extracted_file = self._extract_file(partition_fs, file_info, output_dir, callbacks)
+                            manifest_data["files"].append(extracted_file)
+                            if extracted_file.get("copy_status") == "error":
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, extracted_file.get("error_message"),
+                                )
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_index,
                         [file_info["logical_path"] for file_info in files],
-                        skip_reason, "config file",
+                        exc.reason, "config file",
                     )
                     file_index += len(files)
-                    continue
-
-                # Evidence without EWF paths is read from the open filesystem
-                with open_partition_for_extraction(
-                    ewf_paths if ewf_paths else evidence_fs,
-                    partition_index if ewf_paths else None,
-                ) as partition_fs:
-                    if partition_fs is None:
-                        LOGGER.warning("Cannot open partition %s", partition_index)
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}")
-                        file_index += len(files)
-                        callbacks.on_progress(
-                            file_index,
-                            total_files,
-                            f"Skipped unavailable partition {partition_index}",
-                        )
-                        continue
-
-                    for file_info in files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-
-                        file_index += 1
-                        callbacks.on_progress(
-                            file_index,
-                            total_files,
-                            f"Copying {file_info['browser']} {file_info['file_type']}",
-                        )
-                        extracted_file = self._extract_file(partition_fs, file_info, output_dir, callbacks)
-                        manifest_data["files"].append(extracted_file)
 
         if stats:
             status = "success" if manifest_data["status"] == "ok" else manifest_data["status"]

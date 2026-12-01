@@ -1,0 +1,430 @@
+"""Firefox Cache: files of a partition that cannot be read (issue #111).
+
+Firefox Cache opens its own connection to the evidence database and is left
+out of ``tests/extractors/test_listed_partition_unavailable.py``. These tests
+cover its two ways of reading another partition than the open one:
+
+- With SleuthKit ``icat`` the image is read at the offset of the partition.
+  A partition from 1 on whose offset is not known used to be read at offset
+  0, the start of the disk. It is skipped: a note, its files under
+  ``skipped_files``, status ``partial``; icat is not run for them. Rows
+  without a partition number (-1) are read at offset 0, as before.
+- Without ``icat`` (sequential and concurrent extraction) only the open
+  partition is read. The files of other partitions used to be left out with
+  an info line, and the run ended ``ok``. They are skipped in the same way.
+
+A cache file that could not be copied leaves the run ``partial`` (#90): one
+note with the count; each file keeps its manifest entry with the error.
+
+icat reads a file by its inode. A file without an inode in the file list is
+read through the open filesystem if it is on the open partition; otherwise
+it is listed under ``failed_files`` with a note (#111). It used to be left
+out without a record.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from core.statistics_collector import StatisticsCollector
+from extractors.browser.firefox.cache import CacheFirefoxExtractor
+from extractors.browser.firefox.cache import extractor as cache_extractor
+from extractors.browser.firefox.cache.extractor import OPEN_PARTITION_ONLY_REASON
+from extractors.browser.firefox.cache.strategies import (
+    IcatExtractionStrategy,
+    SequentialExtractionStrategy,
+)
+from extractors.browser.firefox.cache.strategies import icat as icat_module
+from extractors.browser.firefox.cache.strategies.base import (
+    DiscoveredFile,
+    ExtractionContext,
+    IcatResult,
+)
+from extractors.browser.firefox.cache.strategies.icat import (
+    NO_INODE_REASON,
+    UNKNOWN_OFFSET_REASON,
+)
+from tests.fixtures.file_list_discovery import (
+    EWF_PATHS,
+    PartitionFS,
+    add_to_file_list,
+    mock_callbacks,
+    write_file,
+)
+
+RUN_ID = "20260101_000000"
+CACHE_DIR = (
+    "/Users/alice/AppData/Local/Mozilla/Firefox/Profiles/abc123.default-release/"
+    "cache2/entries"
+)
+ENTRY_P1 = f"{CACHE_DIR}/1111111111111111111111111111111111111111"
+ENTRY_P2 = f"{CACHE_DIR}/2222222222222222222222222222222222222222"
+ENTRY_NO_PARTITION = f"{CACHE_DIR}/3333333333333333333333333333333333333333"
+
+# Sector offset of partition 1 (1 MiB)
+PARTITION_1_SECTORS = 2048
+
+
+@pytest.fixture
+def collector(monkeypatch):
+    """Statistics collector that records the calls of the run."""
+    recorder = Mock()
+    monkeypatch.setattr(StatisticsCollector, "_instance", recorder)
+    return recorder
+
+
+@pytest.fixture
+def roots(tmp_path):
+    """Folders of partitions 1 and 2, both with every cache entry."""
+    result = {}
+    for index in (1, 2):
+        root = tmp_path / f"partition{index}"
+        for path in (ENTRY_P1, ENTRY_P2, ENTRY_NO_PARTITION):
+            write_file(root, path.lstrip("/"), f"partition {index}: {path}".encode())
+        result[index] = root
+    return result
+
+
+@pytest.fixture
+def partition(roots):
+    """Open partition 1 of an EWF image."""
+    return PartitionFS(roots[1], 1, EWF_PATHS)
+
+
+@pytest.fixture
+def output_dir(case_context):
+    evidence_dir = case_context.manager.evidence_db_path(
+        case_context.evidence_id, case_context.evidence_label
+    ).parent
+    return evidence_dir / "cache_firefox"
+
+
+@pytest.fixture
+def opened(monkeypatch):
+    """No partition may be opened: the strategies read the open one or the image."""
+    calls = []
+
+    def fake_open_ewf_partition(ewf_paths, partition_index=-1):
+        calls.append(partition_index)
+        raise AssertionError(f"partition {partition_index} was opened")
+
+    monkeypatch.setattr("core.evidence_fs.open_ewf_partition", fake_open_ewf_partition)
+    return calls
+
+
+def run(partition, output_dir, case_context):
+    config = {
+        "evidence_id": case_context.evidence_id,
+        "evidence_label": case_context.evidence_label,
+        "case_root": case_context.case_dir,
+        "case_db_path": case_context.case_db_path,
+        "run_id": RUN_ID,
+        "hash_mode": "extraction",
+    }
+    callbacks = mock_callbacks()
+    ok = CacheFirefoxExtractor().run_extraction(partition, output_dir, config, callbacks)
+    manifest = json.loads((output_dir / RUN_ID / "manifest.json").read_text())
+    return ok, manifest, callbacks
+
+
+def finish_status(collector) -> str:
+    collector.finish_run.assert_called_once()
+    return collector.finish_run.call_args.kwargs["status"]
+
+
+def assert_skipped(manifest, partition_index, paths, reason) -> None:
+    skipped = [e for e in manifest["skipped_files"] if e["partition_index"] == partition_index]
+    assert sorted(e["logical_path"] for e in skipped) == sorted(p.lstrip("/") for p in paths)
+    assert {e["reason"] for e in skipped} == {reason}
+    assert any(
+        note == f"Skipped {len(paths)} cache file(s) on partition {partition_index}: {reason}"
+        for note in manifest["notes"]
+    ), manifest["notes"]
+
+
+# ---------------------------------------------------------------------------
+# icat
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def icat_runs(monkeypatch):
+    """icat is available; each run writes the inode and offset it was given."""
+    monkeypatch.setattr(cache_extractor, "icat_available", lambda: True)
+    monkeypatch.setattr(icat_module, "get_sleuthkit_bin", lambda name: f"/usr/bin/{name}")
+    runs = []
+
+    def fake_icat(self, e01_path, inode, output_path, offset=0):
+        runs.append((str(inode), offset))
+        output_path.write_bytes(f"inode {inode} at {offset}".encode())
+        return IcatResult(success=True, output_path=output_path, file_size=output_path.stat().st_size)
+
+    monkeypatch.setattr(IcatExtractionStrategy, "_run_icat_single", fake_icat)
+    return runs
+
+
+def list_partitions(monkeypatch, partitions):
+    """The partition table of the image, as list_ewf_partitions gives it."""
+    if isinstance(partitions, Exception):
+        def fake_list(ewf_paths):
+            raise partitions
+    else:
+        def fake_list(ewf_paths):
+            return partitions
+    monkeypatch.setattr("core.evidence_fs.list_ewf_partitions", fake_list)
+
+
+class TestIcat:
+    def test_partition_without_known_offset_is_skipped(
+        self, partition, output_dir, case_context, evidence_db, collector,
+        icat_runs, opened, monkeypatch,
+    ):
+        """Partition 2 is not in the partition table: not read at offset 0."""
+        list_partitions(monkeypatch, [{"index": 1, "offset": PARTITION_1_SECTORS * 512}])
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1, inode="101")
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2, inode="202")
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        callbacks.on_error.assert_not_called()
+        assert manifest["extraction_mode"] == "icat"
+        assert icat_runs == [("101", PARTITION_1_SECTORS)]
+        assert manifest["status"] == "partial"
+        assert_skipped(manifest, 2, [ENTRY_P2], UNKNOWN_OFFSET_REASON)
+        assert [(e["partition_index"], e["success"]) for e in manifest["files"]] == [(1, True)]
+        assert finish_status(collector) == "partial"
+        assert opened == []
+        assert partition.read_paths == []
+
+    def test_open_partition_without_partition_table_is_skipped(
+        self, partition, output_dir, case_context, evidence_db, collector,
+        icat_runs, opened, monkeypatch,
+    ):
+        """The partition table cannot be read: the offset of partition 1 is not known either."""
+        list_partitions(monkeypatch, RuntimeError("no volume system"))
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1, inode="101")
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2, inode="202")
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        callbacks.on_error.assert_not_called()
+        assert icat_runs == []
+        assert manifest["status"] == "partial"
+        assert_skipped(manifest, 1, [ENTRY_P1], UNKNOWN_OFFSET_REASON)
+        assert_skipped(manifest, 2, [ENTRY_P2], UNKNOWN_OFFSET_REASON)
+        assert manifest["files"] == []
+        assert finish_status(collector) == "partial"
+
+    def test_every_offset_known_is_unchanged(
+        self, partition, output_dir, case_context, evidence_db, collector,
+        icat_runs, opened, monkeypatch,
+    ):
+        """Control: each partition is read at its offset, a row without partition at 0."""
+        list_partitions(monkeypatch, [
+            {"index": 1, "offset": PARTITION_1_SECTORS * 512},
+            {"index": 2, "offset": 4096 * 512},
+        ])
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1, inode="101")
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2, inode="202")
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_NO_PARTITION, -1, inode="303")
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        assert sorted(icat_runs) == [("101", PARTITION_1_SECTORS), ("202", 4096), ("303", 0)]
+        assert manifest["status"] == "ok"
+        assert "skipped_files" not in manifest
+        assert sorted(e["partition_index"] for e in manifest["files"]) == [-1, 1, 2]
+        assert all(e["success"] for e in manifest["files"])
+        assert finish_status(collector) == "success"
+
+    def test_failed_icat_copy_is_partial(
+        self, partition, output_dir, case_context, evidence_db, collector,
+        icat_runs, opened, monkeypatch,
+    ):
+        """A file that icat cannot copy keeps its entry with the error; the run is partial."""
+        list_partitions(monkeypatch, [{"index": 1, "offset": PARTITION_1_SECTORS * 512}])
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1, inode="101")
+        monkeypatch.setattr(
+            IcatExtractionStrategy, "_run_icat_single",
+            lambda self, **kwargs: IcatResult(success=False, error="icat: inode not allocated"),
+        )
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert manifest["status"] == "partial"
+        assert manifest["total_errors"] == 1
+        assert manifest["notes"] == [
+            "Failed to copy 1 cache file(s); their entries under files give the error"
+        ]
+        [entry] = manifest["files"]
+        assert entry["success"] is False
+        assert entry["error"] == "icat: inode not allocated"
+        assert entry["partition_index"] == 1
+        assert "skipped_files" not in manifest
+        assert finish_status(collector) == "partial"
+        collector.report_failed.assert_called_once()
+        assert collector.report_failed.call_args.kwargs == {"files": 1}
+
+
+def add_inode_entries(roots, conn, evidence_id, count, partition_index=1):
+    """Cache entries with an inode on a partition, so that icat is selected (> 80 %)."""
+    paths = []
+    for number in range(count):
+        path = f"{CACHE_DIR}/{number:040d}"
+        write_file(roots[partition_index], path.lstrip("/"), f"entry {number}".encode())
+        add_to_file_list(conn, evidence_id, path, partition_index, inode=str(500 + number))
+        paths.append(path)
+    return paths
+
+
+class TestIcatFilesWithoutInode:
+    """icat is selected, but some files have no inode in the file list (#111)."""
+
+    def test_file_of_open_partition_is_read_from_the_open_filesystem(
+        self, roots, partition, output_dir, case_context, evidence_db, collector,
+        icat_runs, opened, monkeypatch,
+    ):
+        list_partitions(monkeypatch, [{"index": 1, "offset": PARTITION_1_SECTORS * 512}])
+        add_inode_entries(roots, evidence_db, case_context.evidence_id, 5)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1)
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        assert manifest["extraction_mode"] == "icat"
+        assert len(icat_runs) == 5
+        # Read through the open partition, not dropped
+        assert [Path(p).name for p in partition.read_paths] == [Path(ENTRY_P1).name]
+        assert len(manifest["files"]) == 6
+        assert all(e["success"] for e in manifest["files"])
+        [entry] = [e for e in manifest["files"] if e["source_path"] == ENTRY_P1.lstrip("/")]
+        assert entry["partition_index"] == 1
+        assert manifest["status"] == "ok"
+        assert "failed_files" not in manifest
+        assert finish_status(collector) == "success"
+        assert opened == []
+
+    def test_file_of_another_partition_is_recorded_as_failed(
+        self, roots, partition, output_dir, case_context, evidence_db, collector,
+        icat_runs, opened, monkeypatch,
+    ):
+        list_partitions(monkeypatch, [
+            {"index": 1, "offset": PARTITION_1_SECTORS * 512},
+            {"index": 2, "offset": 4096 * 512},
+        ])
+        add_inode_entries(roots, evidence_db, case_context.evidence_id, 5)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2)
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        callbacks.on_error.assert_not_called()
+        assert manifest["extraction_mode"] == "icat"
+        assert len(icat_runs) == 5
+        # Not read: not with icat, and not from the open partition
+        assert partition.read_paths == []
+        assert opened == []
+        assert manifest["status"] == "partial"
+        assert manifest["failed_files"] == [{
+            "logical_path": ENTRY_P2.lstrip("/"),
+            "partition_index": 2,
+            "reason": NO_INODE_REASON,
+        }]
+        assert manifest["notes"] == [
+            f"Failed to copy 1 cache file(s) on partition 2: {NO_INODE_REASON}"
+        ]
+        assert manifest["total_errors"] == 1
+        assert len(manifest["files"]) == 5
+        assert "skipped_files" not in manifest
+        assert finish_status(collector) == "partial"
+        collector.report_failed.assert_called_once()
+        assert collector.report_failed.call_args.kwargs == {"files": 1}
+
+    def test_strategy_gives_every_file_without_inode_an_entry(self, tmp_path):
+        """Before: no entry; with no inode at all, (0, n) and nothing written."""
+        writer = Mock()
+        context = ExtractionContext(
+            evidence_fs=PartitionFS(tmp_path, 1, EWF_PATHS),
+            output_dir=tmp_path,
+            run_id=RUN_ID,
+            manifest_writer=writer,
+        )
+        files = [
+            DiscoveredFile(path=ENTRY_P1.lstrip("/"), partition_index=1),
+            DiscoveredFile(path=ENTRY_P2.lstrip("/"), partition_index=2),
+        ]
+
+        assert IcatExtractionStrategy().run(files, context) == (0, 2)
+
+        entries = [c.args[0] for c in writer.append.call_args_list]
+        assert [(e["source_path"], e["success"], e["error"]) for e in entries] == [
+            (ENTRY_P1.lstrip("/"), False, NO_INODE_REASON),
+            (ENTRY_P2.lstrip("/"), False, NO_INODE_REASON),
+        ]
+
+
+class TestCalculateOffset:
+    @pytest.mark.parametrize(
+        ("partition_index", "expected"),
+        [(None, 0), (-1, 0), (0, 0), (1, PARTITION_1_SECTORS), (2, None)],
+    )
+    def test_offsets(self, partition_index, expected):
+        strategy = IcatExtractionStrategy()
+        assert strategy._calculate_offset(partition_index, {1: PARTITION_1_SECTORS}) == expected
+
+
+# ---------------------------------------------------------------------------
+# Without icat
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def without_icat(monkeypatch):
+    """Extraction through the open filesystem (sequential, as the concurrent strategy)."""
+    monkeypatch.setattr(
+        CacheFirefoxExtractor, "_select_strategy",
+        lambda self, evidence_fs, files, worker_count: SequentialExtractionStrategy(),
+    )
+
+
+class TestWithoutIcat:
+    def test_files_of_another_partition_are_skipped(
+        self, partition, output_dir, case_context, evidence_db, collector,
+        without_icat, opened,
+    ):
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1, inode="101")
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2, inode="202")
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        callbacks.on_error.assert_not_called()
+        assert manifest["extraction_mode"] == "sequential"
+        assert manifest["status"] == "partial"
+        assert_skipped(manifest, 2, [ENTRY_P2], OPEN_PARTITION_ONLY_REASON)
+        # The file of partition 2 is not read from the open partition
+        assert [Path(p).name for p in partition.read_paths] == [Path(ENTRY_P1).name]
+        assert [(e["partition_index"], e["success"]) for e in manifest["files"]] == [(1, True)]
+        assert finish_status(collector) == "partial"
+        assert opened == []
+
+    def test_open_partition_only_is_unchanged(
+        self, partition, output_dir, case_context, evidence_db, collector,
+        without_icat, opened,
+    ):
+        """Control: the files of the open partition are read, nothing is skipped."""
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1, inode="101")
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        assert manifest["status"] == "ok"
+        assert "skipped_files" not in manifest
+        assert [(e["partition_index"], e["success"]) for e in manifest["files"]] == [(1, True)]
+        assert finish_status(collector) == "success"

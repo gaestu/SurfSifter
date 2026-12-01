@@ -38,7 +38,8 @@ from extractors.system.file_list.sleuthkit_generator import (
     GenerationResult,
     SleuthKitFileListGenerator,
 )
-from extractors.system.file_list.sleuthkit_utils import get_sleuthkit_version, log_safe
+from extractors._shared.log_text import log_safe
+from extractors.system.file_list.sleuthkit_utils import get_sleuthkit_version
 from tests.fixtures.fake_fls import FAKE_FLS_VERSION, FakeFls, partition
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the fake fls is a shell script")

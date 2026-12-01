@@ -20,7 +20,8 @@ import json
 from pathlib import Path
 from typing import Iterable, List, Optional
 
-from .sleuthkit_utils import first_error_line, log_safe
+from .sleuthkit_utils import first_error_line
+from ..._shared.log_text import log_safe
 
 __all__ = [
     "MANIFEST_NAME",

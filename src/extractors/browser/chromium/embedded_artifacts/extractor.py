@@ -47,10 +47,10 @@ from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
     require_file_list,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from .._embedded_discovery import (
@@ -278,23 +278,13 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         callbacks.on_log(f"Found {len(all_matches)} debug.log file(s)", "info")
         callbacks.on_progress(0, len(all_matches), "Copying files")
 
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
         copied = 0
 
-        # Files of a partition that cannot be opened are not copied (#79).
-        # One record per partition.
-        skipped_by_partition: Dict[int, List[str]] = {}
-        skip_reasons: Dict[int, str] = {}
-        for match in all_matches:
-            skip_reason = unreadable_partition_reason(evidence_fs, match.partition_index)
-            if skip_reason:
-                skipped_by_partition.setdefault(match.partition_index, []).append(match.file_path)
-                skip_reasons[match.partition_index] = skip_reason
-        for skipped_partition, skipped_paths in skipped_by_partition.items():
-            record_skipped_partition(
-                manifest, callbacks, skipped_partition, skipped_paths,
-                skip_reasons[skipped_partition], "debug.log file",
-            )
+        # Every file is read from the partition the file list gives for it;
+        # the files of a partition that cannot be read are skipped, with one
+        # record per partition (#79, #90, #111)
+        skipped_by_partition: Dict[Optional[int], List[str]] = {}
+        skip_reasons: Dict[Optional[int], str] = {}
 
         for idx, match in enumerate(all_matches):
             if callbacks.is_cancelled():
@@ -305,62 +295,59 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             callbacks.on_progress(idx + 1, len(all_matches), f"Copying {match.file_path}")
 
             partition_index = match.partition_index
-            if partition_index in skipped_by_partition:
+            if partition_index in skip_reasons:
+                skipped_by_partition[partition_index].append(match.file_path)
                 continue
 
             try:
-                with open_partition_for_extraction(
-                    ewf_paths if ewf_paths else evidence_fs,
-                    partition_index if ewf_paths else None,
-                ) as fs:
-                    file_content = fs.read_file(match.file_path)
+                with open_listed_partition(evidence_fs, partition_index) as fs:
+                    try:
+                        file_content = fs.read_file(match.file_path)
+                        if file_content is None:
+                            raise OSError("read_file returned None")
 
-                if file_content is None:
-                    callbacks.on_log(
-                        f"Cannot read {match.file_path} (partition {partition_index})",
-                        "warning",
-                    )
-                    manifest["files"].append({
-                        "logical_path": match.file_path,
-                        "partition_index": partition_index,
-                        "copy_status": "error",
-                        "error_message": "read_file returned None",
-                    })
-                    continue
+                        md5 = hashlib.md5(file_content).hexdigest()
+                        sha256 = hashlib.sha256(file_content).hexdigest()
 
-                md5 = hashlib.md5(file_content).hexdigest()
-                sha256 = hashlib.sha256(file_content).hexdigest()
+                        safe_name = f"debug_p{partition_index}_{md5[:8]}.log"
+                        dest = output_dir / safe_name
+                        dest.write_bytes(file_content)
+                    except Exception as exc:
+                        LOGGER.warning("Failed to extract %s: %s", match.file_path, exc, exc_info=True)
+                        manifest["files"].append({
+                            "logical_path": match.file_path,
+                            "partition_index": partition_index,
+                            "copy_status": "error",
+                            "error_message": str(exc),
+                        })
+                        record_failed_copy(manifest, callbacks, match.file_path, partition_index, exc)
+                        continue
+            except PartitionUnavailable as exc:
+                skip_reasons[partition_index] = exc.reason
+                skipped_by_partition[partition_index] = [match.file_path]
+                continue
 
-                safe_name = f"debug_p{partition_index}_{md5[:8]}.log"
-                dest = output_dir / safe_name
-                dest.write_bytes(file_content)
+            manifest["files"].append({
+                "logical_path": match.file_path,
+                "extracted_path": str(dest),
+                "filename": safe_name,
+                "artifact_type": "debug_log",
+                "partition_index": partition_index,
+                "file_size_bytes": len(file_content),
+                "md5": md5,
+                "sha256": sha256,
+                "copy_status": "ok",
+            })
+            copied += 1
+            callbacks.on_log(
+                f"Copied {match.file_path} ({len(file_content):,} bytes)", "info"
+            )
 
-                manifest["files"].append({
-                    "logical_path": match.file_path,
-                    "extracted_path": str(dest),
-                    "filename": safe_name,
-                    "artifact_type": "debug_log",
-                    "partition_index": partition_index,
-                    "file_size_bytes": len(file_content),
-                    "md5": md5,
-                    "sha256": sha256,
-                    "copy_status": "ok",
-                })
-                copied += 1
-                callbacks.on_log(
-                    f"Copied {match.file_path} ({len(file_content):,} bytes)", "info"
-                )
-
-            except Exception as exc:
-                error_msg = f"Failed to extract {match.file_path}: {exc}"
-                LOGGER.warning(error_msg, exc_info=True)
-                callbacks.on_log(error_msg, "error")
-                manifest["files"].append({
-                    "logical_path": match.file_path,
-                    "partition_index": partition_index,
-                    "copy_status": "error",
-                    "error_message": str(exc),
-                })
+        for skipped_partition, skipped_paths in skipped_by_partition.items():
+            record_skipped_partition(
+                manifest, callbacks, skipped_partition, skipped_paths,
+                skip_reasons[skipped_partition], "debug.log file",
+            )
 
         callbacks.on_log(f"Extraction complete: {copied} file(s) copied", "info")
         self._write_manifest(output_dir, manifest)

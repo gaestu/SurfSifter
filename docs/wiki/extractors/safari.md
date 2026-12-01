@@ -47,7 +47,7 @@ Source: `src/extractors/browser/safari/`
 ### SafariCacheExtractor
 - Purpose: Extract Safari Cache.db and cached response bodies from multiple cache storage locations (EXPERIMENTAL).
 - Extraction (source): Cache.db (plus WAL/journal/shm companions), fsCachedData/ blobs, WebKitCache/Version */Blobs/*, WebKitCache/Version */Records/*/*/*, WebKit/NetworkCache/, and WebKit/CacheStorage/ discovered under Safari cache roots.
-- Extraction (behavior): Groups cache files by root directory; classifies files by type (cache_db, fscached_data, webkit_cache, cache_storage); generates group IDs via SHA1 hash of cache root for correlation.
+- Extraction (behavior): Groups cache files by partition and root directory (the same cache folder on two partitions gives two groups and two output folders; each group is read from its own partition); classifies files by type (cache_db, fscached_data, webkit_cache, cache_storage); generates group IDs via SHA1 hash of cache root for correlation.
 - Ingestion (transform + store): Registers extracted files in browser_inventory with artifact type classification and group IDs.
 - Outputs: manifest.json plus copied Cache.db files, fsCachedData blobs, and WebKit cache entries.
 - Notes: Multi-partition support via file_list discovery; companion files (WAL, SHM, journal) automatically collected.

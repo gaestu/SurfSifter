@@ -93,7 +93,7 @@ Source: `src/extractors/browser/ie_legacy/`
 - Extraction (source): container.dat in Microsoft.MicrosoftEdge_* UWP paths (including Windows.old); skips zero-size files and copies readable files with hashes.
 - Ingestion (transform + store): ESEReader parses tables with URL/cookie/storage columns; inserts browser_history, urls, cookies (metadata only), and local_storage; cache containers are skipped.
 - Outputs: Copied container.dat files, manifest.json, extracted_files audit; database rows as above.
-- Special behavior: container_type inferred from path (history/cookies/cache/domstore); unreadable sparse files marked failed with notes.
+- Special behavior: container_type inferred from path (history/cookies/cache/domstore); unreadable sparse files marked failed with notes. Files that cannot be read make the run end `partial`, also when no file could be read (before, `error`).
 - Notes: Requires ESE parsing library; cookies stored with note "container_dat_metadata:url_reference_only".
 
 ### EdgeReadingListExtractor

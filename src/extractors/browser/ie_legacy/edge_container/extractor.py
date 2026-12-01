@@ -44,9 +44,9 @@ from ...._shared.file_list_discovery import (
     require_file_list,
     FileListError,
     abort_on_file_list_error,
-    get_ewf_paths_from_evidence_fs,
-    open_partition_for_extraction,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from .._patterns import (
@@ -264,25 +264,14 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_files), "Extracting container files")
             LOGGER.info("Starting extraction of %d container.dat files", len(all_files))
 
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            LOGGER.debug("EWF paths for extraction: %s", ewf_paths)
             file_index = 0
             extraction_start = time.monotonic()
 
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
                 current_partition = getattr(evidence_fs, 'partition_index', 0)
-
-                # Files of a partition that cannot be opened are not copied (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                if skip_reason:
-                    record_skipped_partition(
-                        manifest_data, callbacks, partition_index,
-                        [file_info["logical_path"] for file_info in partition_files],
-                        skip_reason, "container file",
-                    )
-                    file_index += len(partition_files)
-                    continue
 
                 LOGGER.info(
                     "Opening partition %d for extraction (%d files), current=%d",
@@ -290,24 +279,13 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                 )
                 partition_start = time.monotonic()
 
-                fs_ctx = (
-                    open_partition_for_extraction(evidence_fs, None)
-                    if (partition_index == current_partition or ewf_paths is None)
-                    else open_partition_for_extraction(ewf_paths, partition_index)
-                )
-
                 try:
-                    LOGGER.debug("Entering partition context manager")
-                    with fs_ctx as fs_to_use:
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
                         open_elapsed = time.monotonic() - partition_start
                         LOGGER.info(
                             "Partition %d opened in %.2fs, fs_to_use=%s",
-                            partition_index, open_elapsed, type(fs_to_use).__name__ if fs_to_use else None
+                            partition_index, open_elapsed, type(fs_to_use).__name__
                         )
-
-                        if fs_to_use is None:
-                            callbacks.on_log(f"Failed to open partition {partition_index}", "warning")
-                            continue
 
                         for file_info in partition_files:
                             if callbacks.is_cancelled():
@@ -322,9 +300,22 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
                             # _extract_file handles read errors gracefully
                             file_start = time.monotonic()
-                            result = self._extract_file(
-                                fs_to_use, file_info, output_dir, callbacks
-                            )
+                            try:
+                                result = self._extract_file(
+                                    fs_to_use, file_info, output_dir, callbacks
+                                )
+                            except Exception as e:
+                                LOGGER.error(
+                                    "Failed to extract %s: %s", file_info["logical_path"], e,
+                                    exc_info=True,
+                                )
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                                continue
                             file_elapsed = time.monotonic() - file_start
 
                             LOGGER.debug(
@@ -334,9 +325,21 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                                 result.get('copy_status', 'unknown')
                             )
                             manifest_data["files"].append(result)
+                            if result.get("copy_status") != "ok":
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, result.get("error"),
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
 
-                except Exception as e:
-                    LOGGER.error("Failed to open partition %d: %s", partition_index, e, exc_info=True)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        exc.reason, "container file",
+                    )
+                    file_index += len(partition_files)
 
             total_elapsed = time.monotonic() - extraction_start
             LOGGER.info(
@@ -348,16 +351,12 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         successful_files = [f for f in manifest_data["files"] if f.get("copy_status") == "ok"]
         failed_files = [f for f in manifest_data["files"] if f.get("copy_status") == "failed"]
 
+        # A file that cannot be copied makes the run partial (#90): see
+        # record_failed_copy above
         if failed_files:
             manifest_data["notes"].append(
                 f"{len(failed_files)} file(s) found but unreadable (sparse/deleted)"
             )
-
-        if manifest_data["status"] != "cancelled":
-            if failed_files and not successful_files:
-                manifest_data["status"] = "error"
-            elif failed_files and successful_files:
-                manifest_data["status"] = "partial"
 
         # Finish statistics
         if collector:

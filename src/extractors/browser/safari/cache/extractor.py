@@ -16,10 +16,10 @@ from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
     record_skipped_partition,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -171,74 +171,86 @@ class SafariCacheExtractor(BaseExtractor):
         manifest_data["multi_partition"] = len(files_by_partition) > 1
         manifest_data["partitions_scanned"] = sorted(files_by_partition.keys())
 
-        # Files of a partition that cannot be opened are not copied (#79).
-        # They are taken out before grouping, because the groups below are
-        # looked up by path only.
-        for part_idx in sorted(files_by_partition):
-            skip_reason = unreadable_partition_reason(evidence_fs, part_idx)
-            if skip_reason:
-                record_skipped_partition(
-                    manifest_data, callbacks, part_idx,
-                    [f["logical_path"] for f in files_by_partition[part_idx]],
-                    skip_reason, "cache file",
-                )
-                del files_by_partition[part_idx]
+        # A cache is grouped by its Cache.db folder, with the files of the
+        # same partition only: every file is read from the partition the file
+        # list gives for it (#111).
+        paths_by_partition: Dict[int, List[str]] = {
+            part_idx: [f["logical_path"] for f in file_list]
+            for part_idx, file_list in files_by_partition.items()
+        }
+        cache_dbs = sorted(
+            (path, part_idx)
+            for part_idx, paths in paths_by_partition.items()
+            for path in paths
+            if Path(path).name == "Cache.db"
+        )
 
-        # Flatten for grouping — cache groups by Cache.db root
-        all_discovered = []
-        for part_idx, file_list in files_by_partition.items():
-            for f in file_list:
-                all_discovered.append((part_idx, f["logical_path"]))
-
-        discovered_paths = [path for _, path in all_discovered]
-        cache_db_paths = sorted(p for p in discovered_paths if Path(p).name == "Cache.db")
-
-        if not cache_db_paths:
-            # After a skip above, the status and the note are already set
-            if manifest_data["status"] == "ok":
-                manifest_data["status"] = "skipped"
-                manifest_data["notes"].append("No Safari Cache.db files found")
+        if not cache_dbs:
+            manifest_data["status"] = "skipped"
+            manifest_data["notes"].append("No Safari Cache.db files found")
         else:
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, "partition_index", 0)
+            path_to_inode: Dict[tuple, Optional[int]] = {
+                (part_idx, f["logical_path"]): f.get("inode")
+                for part_idx, file_list in files_by_partition.items()
+                for f in file_list
+            }
+            # A Cache.db folder found on more than one partition gets a group
+            # per partition; otherwise the group id is that of the folder alone.
+            root_partitions: Dict[str, set] = {}
+            for cache_db_path, part_idx in cache_dbs:
+                root_partitions.setdefault(str(Path(cache_db_path).parent), set()).add(part_idx)
 
-            # Build partition lookup for each path
-            path_to_partition: Dict[str, int] = {}
-            path_to_inode: Dict[str, Optional[int]] = {}
-            for part_idx, file_list in files_by_partition.items():
-                for f in file_list:
-                    path_to_partition[f["logical_path"]] = part_idx
-                    path_to_inode[f["logical_path"]] = f.get("inode")
-
-            for cache_db_path in cache_db_paths:
+            for cache_db_path, partition_idx in cache_dbs:
                 if callbacks.is_cancelled():
                     manifest_data["status"] = "cancelled"
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
                 cache_root = str(Path(cache_db_path).parent)
-                group_id = hashlib.sha1(cache_root.encode("utf-8", errors="ignore")).hexdigest()[:12]
-                group_dir = run_dir / f"cache_{group_id}"
-                group_dir.mkdir(parents=True, exist_ok=True)
+                group_key = cache_root
+                if len(root_partitions[cache_root]) > 1:
+                    group_key = f"p{partition_idx}:{cache_root}"
+                group_id = hashlib.sha1(group_key.encode("utf-8", errors="ignore")).hexdigest()[:12]
 
-                group_paths = self._collect_group_paths(cache_db_path, discovered_paths)
-                partition_idx = path_to_partition.get(cache_db_path, current_partition)
+                partition_paths = paths_by_partition[partition_idx]
+                listed_paths = set(partition_paths)
+                group_paths = self._collect_group_paths(cache_db_path, partition_paths)
 
-                if ewf_paths is not None and partition_idx != current_partition:
-                    ctx = open_partition_for_extraction(ewf_paths, partition_idx)
-                else:
-                    ctx = open_partition_for_extraction(evidence_fs, None)
-
-                with ctx as fs_to_use:
-                    for source_path in sorted(group_paths):
-                        file_info = self._extract_file(fs_to_use, source_path, group_dir, run_dir)
-                        if file_info:
-                            file_info["group_id"] = group_id
-                            file_info["partition_index"] = partition_idx
-                            inode = path_to_inode.get(source_path)
-                            if inode:
-                                file_info["inode"] = inode
-                            manifest_data["files"].append(file_info)
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        group_dir = run_dir / f"cache_{group_id}"
+                        group_dir.mkdir(parents=True, exist_ok=True)
+                        for source_path in sorted(group_paths):
+                            try:
+                                file_info = self._extract_file(fs_to_use, source_path, group_dir, run_dir)
+                            except Exception as exc:
+                                # Companion files without a file list row are
+                                # only tried; a listed file that cannot be
+                                # copied leaves the run partial (#90).
+                                if source_path in listed_paths:
+                                    record_failed_copy(
+                                        manifest_data, callbacks, source_path,
+                                        partition_idx, exc,
+                                    )
+                                else:
+                                    LOGGER.debug(
+                                        "Safari cache companion %s not copied: %s",
+                                        source_path, exc,
+                                    )
+                                continue
+                            if file_info:
+                                file_info["group_id"] = group_id
+                                file_info["partition_index"] = partition_idx
+                                inode = path_to_inode.get((partition_idx, source_path))
+                                if inode:
+                                    file_info["inode"] = inode
+                                manifest_data["files"].append(file_info)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [path for path in group_paths if path in listed_paths],
+                        exc.reason, "cache file",
+                    )
 
         manifest_path = run_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest_data, indent=2))
@@ -332,42 +344,41 @@ class SafariCacheExtractor(BaseExtractor):
         group_dir: Path,
         run_dir: Path,
     ) -> Optional[Dict[str, Any]]:
-        try:
-            content = evidence_fs.read_file(source_path)
-        except Exception:
+        """
+        Copy one cache file.
+
+        Raises if the file cannot be read or written; returns None for a file
+        that is not of a cache type.
+        """
+        content = evidence_fs.read_file(source_path)
+
+        source_name = Path(source_path).name
+        normalized = source_path.replace("\\", "/")
+        artifact_type, rel_dest = self._classify_cache_file(normalized, source_name, source_path)
+        if artifact_type is None or rel_dest is None:
             return None
 
-        try:
-            source_name = Path(source_path).name
-            normalized = source_path.replace("\\", "/")
-            artifact_type, rel_dest = self._classify_cache_file(normalized, source_name, source_path)
-            if artifact_type is None or rel_dest is None:
-                return None
+        dest_path = group_dir / rel_dest
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(content)
 
-            dest_path = group_dir / rel_dest
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(content)
-
-            md5 = hashlib.md5(content).hexdigest()
-            sha256 = hashlib.sha256(content).hexdigest()
-            user = extract_user_from_path(source_path) or "unknown"
-            extracted_path = str(dest_path.relative_to(run_dir.parent))
-            return {
-                "local_path": str(dest_path),
-                "extracted_path": extracted_path,
-                "source_path": source_path,
-                "artifact_type": artifact_type,
-                "browser": "safari",
-                "user": user,
-                "md5": md5,
-                "sha256": sha256,
-                "size_bytes": len(content),
-                "partition_index": None,
-                "fs_type": None,
-            }
-        except Exception as exc:
-            LOGGER.debug("Failed to extract Safari cache file %s: %s", source_path, exc)
-            return None
+        md5 = hashlib.md5(content).hexdigest()
+        sha256 = hashlib.sha256(content).hexdigest()
+        user = extract_user_from_path(source_path) or "unknown"
+        extracted_path = str(dest_path.relative_to(run_dir.parent))
+        return {
+            "local_path": str(dest_path),
+            "extracted_path": extracted_path,
+            "source_path": source_path,
+            "artifact_type": artifact_type,
+            "browser": "safari",
+            "user": user,
+            "md5": md5,
+            "sha256": sha256,
+            "size_bytes": len(content),
+            "partition_index": None,
+            "fs_type": None,
+        }
 
     @staticmethod
     def _classify_cache_file(

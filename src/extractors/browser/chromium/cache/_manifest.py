@@ -71,6 +71,8 @@ def write_final_manifest(
     extraction_tool: str,
     e01_context: Dict[str, Any],
     config: Dict[str, Any],
+    skipped_files: Optional[List[Dict[str, Any]]] = None,
+    failed_files: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """
     Write final manifest.json with all extraction metadata.
@@ -87,6 +89,10 @@ def write_final_manifest(
         extraction_tool: Tool version string
         e01_context: E01 image context (path, partition, fs_type)
         config: Extraction configuration
+        skipped_files: Files of partitions that could not be read (#90,
+            #111); written only if there are any
+        failed_files: Files that were found but could not be copied (#111);
+            written only if there are any
     """
     manifest = {
         "version": "1.0",
@@ -104,6 +110,10 @@ def write_final_manifest(
         "status": status,
         "notes": notes,
     }
+    if skipped_files:
+        manifest["skipped_files"] = skipped_files
+    if failed_files:
+        manifest["failed_files"] = failed_files
 
     manifest_path = run_output / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2))

@@ -36,10 +36,10 @@ from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
     record_skipped_partition,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
 )
 from .._patterns import extract_user_from_path
 from ._discovery import discover_storage_files, extract_storage_file
@@ -252,55 +252,54 @@ class SafariStorageExtractor(BaseExtractor):
                 f"Extracting {len(all_locations)} Safari storage files"
             )
 
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, "partition_index", 0)
-            multi = len(files_by_partition) > 1
-
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
 
-                # Files of a partition that cannot be opened are not copied (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
-                if skip_reason:
+                # Every file is read from the partition the file list gives
+                # for it. A partition that cannot be read is skipped (#79, #111).
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        for loc in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append(
+                                    "Extraction cancelled by user"
+                                )
+                                break
+
+                            try:
+                                extracted = extract_storage_file(
+                                    fs_to_use, loc, output_dir, callbacks
+                                )
+                                manifest_data["storage_locations"].append(extracted)
+                                if extracted.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, loc["logical_path"],
+                                        partition_idx, extracted.get("error_message"),
+                                    )
+                                    if collector:
+                                        collector.report_failed(
+                                            evidence_id, self.metadata.name, files=1
+                                        )
+
+                            except Exception as e:
+                                error_msg = (
+                                    f"Failed to extract {loc.get('storage_type', '?')} "
+                                    f"from {loc.get('logical_path', '?')}: {e}"
+                                )
+                                LOGGER.warning(error_msg)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if collector:
+                                    collector.report_failed(
+                                        evidence_id, self.metadata.name, files=1
+                                    )
+                except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_idx,
                         [loc["logical_path"] for loc in partition_files],
-                        skip_reason, "storage file",
+                        exc.reason, "storage file",
                     )
-                    continue
-
-                if ewf_paths is not None and partition_idx != current_partition:
-                    ctx = open_partition_for_extraction(ewf_paths, partition_idx)
-                else:
-                    ctx = open_partition_for_extraction(evidence_fs, None)
-
-                with ctx as fs_to_use:
-                    for loc in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append(
-                                "Extraction cancelled by user"
-                            )
-                            break
-
-                        try:
-                            extracted = extract_storage_file(
-                                fs_to_use, loc, output_dir, callbacks
-                            )
-                            manifest_data["storage_locations"].append(extracted)
-
-                        except Exception as e:
-                            error_msg = (
-                                f"Failed to extract {loc.get('storage_type', '?')} "
-                                f"from {loc.get('logical_path', '?')}: {e}"
-                            )
-                            LOGGER.warning(error_msg)
-                            manifest_data["notes"].append(error_msg)
-                            manifest_data["status"] = "partial"
-                            if collector:
-                                collector.report_failed(
-                                    evidence_id, self.metadata.name, files=1
-                                )
 
             if collector:
                 status = (

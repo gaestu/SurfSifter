@@ -40,8 +40,8 @@ from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
     record_skipped_partition,
     FileListError,
     abort_on_file_list_error,
@@ -264,88 +264,52 @@ class FirefoxHistoryExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_history_files), "Extracting history databases")
 
-            # Get EWF paths for opening other partitions
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
             file_index = 0
 
-            # Process each partition
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
-
-                # Evidence without EWF paths is one filesystem: files that the
-                # file list gives for another partition are not read (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                if skip_reason:
-                    if partition_files:
-                        record_skipped_partition(
-                            manifest_data, callbacks, partition_index,
-                            [f["logical_path"] for f in partition_files],
-                            skip_reason, "history database",
-                        )
-                        file_index += len(partition_files)
+                if not partition_files:
                     continue
 
-                # Determine which filesystem to use
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-
-                if partition_index == current_partition or ewf_paths is None:
-                    # Use existing filesystem handle
-                    fs_to_use = evidence_fs
-                    need_close = False
-                else:
-                    # Open partition-specific filesystem
-                    try:
-                        from core.evidence_fs import open_ewf_partition
-                        fs_to_use = open_ewf_partition(ewf_paths, partition_index=partition_index)
-                        need_close = True
-                        callbacks.on_log(f"Opened partition {partition_index} for extraction", "info")
-                    except Exception as e:
-                        callbacks.on_log(
-                            f"Failed to open partition {partition_index}: {e}",
-                            "error"
-                        )
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
-                        continue
-
                 try:
-                    for file_info in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
+                        for file_info in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                        try:
-                            callbacks.on_progress(
-                                file_index + 1, len(all_history_files),
-                                f"Copying {file_info['browser']} history (partition {partition_index})"
-                            )
+                            try:
+                                callbacks.on_progress(
+                                    file_index + 1, len(all_history_files),
+                                    f"Copying {file_info['browser']} history (partition {partition_index})"
+                                )
 
-                            extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
-                            extracted["partition_index"] = partition_index
-                            manifest_data["files"].append(extracted)
-                            file_index += 1
+                                extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
+                                extracted["partition_index"] = partition_index
+                                manifest_data["files"].append(extracted)
+                                file_index += 1
 
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            manifest_data["status"] = "partial"
-                            if collector:
-                                collector.report_failed(evidence_id, self.metadata.name, files=1)
-                            file_index += 1
+                            except Exception as e:
+                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                                file_index += 1
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in partition_files],
+                        exc.reason, "history database",
+                    )
+                    file_index += len(partition_files)
 
-                    if callbacks.is_cancelled():
-                        break
-
-                finally:
-                    # Close partition handle if we opened it
-                    if need_close and fs_to_use is not None:
-                        try:
-                            close_method = getattr(fs_to_use, 'close', None)
-                            if close_method and callable(close_method):
-                                close_method()
-                        except Exception as e:
-                            LOGGER.debug("Error closing partition %d handle: %s", partition_index, e)
+                if callbacks.is_cancelled():
+                    break
 
         # Finish statistics
         if collector:

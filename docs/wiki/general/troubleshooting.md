@@ -72,4 +72,9 @@
 - Both rows use the same evidence folder (`evidences/<label>/`) and the same evidence database. **Remove Evidence** deletes that folder, so removing either row also deletes the results of the other one. The two rows look the same in the Remove Evidence dialog.
 - To fix it, first copy the whole case folder and keep the copy: **Remove Evidence** deletes the evidence folder of both rows, including their run records (the process log in the evidence database), and the evidence log of each removed row (`logs/evidence_<id>.log`). Then use **Remove Evidence** on both rows, add the image again and run the extractions again.
 
+**Symptom:** An extractor ends with `PARTIAL` (Audit → Statistics), and `manifest.json` has a note `Skipped N … on partition P: …` or `Failed to copy …`.
+- `Skipped`: the partition that the file list gives for these files could not be opened, or opened as another partition. The files are listed under `skipped_files` in `manifest.json`, with the reason; nothing was read from another partition in their place. The files of the other partitions were extracted.
+- `Failed to copy`: the file is in the file list but could not be read on its partition. Where many files fail on one partition (Chromium Cache, Chromium Extensions, Firefox Cache, Filesystem Images), there is one note with the count and the files are under `failed_files`.
+- Check the partition (File List row in the Extraction tab, `partitions` in the `manifest.json` of File List). See Workflow and Behavior → Partitions.
+
 If you still get errors, capture the logs from your case directory and open an issue with the steps to reproduce.

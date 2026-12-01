@@ -579,7 +579,6 @@ class TestExtractorMultiPartitionSupport:
 
     def test_history_extraction_multi_partition_manifest(self):
         """History extraction should write multi_partition metadata to manifest."""
-        from contextlib import contextmanager
         from extractors.browser.safari.history import SafariHistoryExtractor
 
         extractor = SafariHistoryExtractor()
@@ -625,18 +624,22 @@ class TestExtractorMultiPartitionSupport:
         import json
         import tempfile
 
-        # Mock open_partition_for_extraction to avoid real EWF file access
-        @contextmanager
-        def _mock_open_partition(fs_or_paths, partition_index=None):
-            yield evidence_fs
+        # Partition 3 is opened from the EWF paths: a filesystem of its own
+        # (open_ewf_partition is mocked to avoid real EWF file access)
+        partition_3_fs = MagicMock()
+        partition_3_fs.partition_index = 3
+        partition_3_fs.fs_type = "hfs+"
+        partition_3_fs.read_file.return_value = b"SQLite format 3\x00"
 
         with tempfile.TemporaryDirectory() as td:
             output_dir = Path(td) / "output"
             with patch(
-                "extractors.browser.safari.history.extractor.open_partition_for_extraction",
-                side_effect=_mock_open_partition,
-            ):
+                "core.evidence_fs.open_ewf_partition",
+                return_value=partition_3_fs,
+            ) as open_partition:
                 extractor.run_extraction(evidence_fs, output_dir, config, callbacks)
+            open_partition.assert_called_once()
+            assert open_partition.call_args.kwargs["partition_index"] == 3
 
             manifest_path = output_dir / "manifest.json"
             assert manifest_path.exists()

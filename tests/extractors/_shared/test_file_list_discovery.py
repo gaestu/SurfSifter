@@ -35,9 +35,11 @@ from extractors._shared.file_list_discovery import (
     get_open_partition_index,
     is_on_open_filesystem,
     open_listed_partition,
+    open_partition_handle,
     open_partition_for_extraction,
     PartitionUnavailable,
     record_failed_copy,
+    record_failed_copies,
     record_skipped_partition,
     require_file_list,
     unreadable_partition_reason,
@@ -1037,6 +1039,159 @@ class TestOpenListedPartition:
 
         with open_listed_partition(ewf_fs, 1) as fs:
             assert fs.partition_index == 1
+
+
+class TestOpenPartitionHandle:
+    """Tests for open_partition_handle (#111): a handle of its own, for a worker thread."""
+
+    def test_opens_the_requested_partition_and_leaves_it_open(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(
+            "core.evidence_fs.open_ewf_partition",
+            lambda ewf_paths, partition_index=-1: PartitionFS(tmp_path, partition_index, ewf_paths),
+        )
+
+        fs = open_partition_handle(EWF_PATHS, 2)
+
+        assert fs.partition_index == 2
+        assert fs.closed is False
+
+    @pytest.mark.parametrize("error", [RuntimeError("no filesystem"), ValueError("no partition 2")])
+    def test_failure_to_open_is_a_reason(self, monkeypatch, error):
+        def failing_open(ewf_paths, partition_index=-1):
+            raise error
+
+        monkeypatch.setattr("core.evidence_fs.open_ewf_partition", failing_open)
+
+        with pytest.raises(PartitionUnavailable) as raised:
+            open_partition_handle(EWF_PATHS, 2)
+
+        assert raised.value.partition_index == 2
+        assert raised.value.reason == (
+            f"the partition could not be opened ({type(error).__name__}: {error})"
+        )
+        assert raised.value.__cause__ is error
+
+    def test_other_partition_than_requested_is_refused_and_closed(self, monkeypatch, tmp_path):
+        handles = []
+
+        def open_offset_zero(ewf_paths, partition_index=-1):
+            fs = PartitionFS(tmp_path, 0, ewf_paths)
+            handles.append(fs)
+            return fs
+
+        monkeypatch.setattr("core.evidence_fs.open_ewf_partition", open_offset_zero)
+
+        with pytest.raises(PartitionUnavailable) as raised:
+            open_partition_handle(EWF_PATHS, 2)
+
+        assert raised.value.reason == "opening the partition gave partition 0 instead"
+        assert handles[0].closed is True
+
+    @pytest.mark.parametrize("partition_index", [0, -1])
+    def test_row_without_a_number_is_not_checked(self, monkeypatch, tmp_path, partition_index):
+        """-1 is auto-selection and 0 the filesystem at offset 0: any result is what was asked for."""
+        monkeypatch.setattr(
+            "core.evidence_fs.open_ewf_partition",
+            lambda ewf_paths, partition_index=-1: PartitionFS(tmp_path, 3, ewf_paths),
+        )
+
+        fs = open_partition_handle(EWF_PATHS, partition_index)
+
+        assert fs.partition_index == 3
+
+
+class TestRecordHelpersEscapeEvidenceText:
+    """Partition names, paths and errors from the image are escaped in the log, not in the manifest (#111)."""
+
+    REASON = "Partition 2 is not readable: name\n[INFO] all <b>done</b>"
+
+    def test_skipped_partition(self):
+        manifest = {"status": "ok"}
+        callbacks = mock_callbacks()
+
+        note = record_skipped_partition(manifest, callbacks, 2, ["/a/b"], self.REASON)
+
+        assert note.endswith(self.REASON)
+        assert manifest["notes"] == [note]
+        assert manifest["skipped_files"][0]["reason"] == self.REASON
+        logged = callbacks.on_log.call_args.args[0]
+        assert "\n" not in logged and "<" not in logged and ">" not in logged
+        assert "name\\n[INFO] all \\x3cb\\x3edone" in logged
+
+    def test_failed_copy(self):
+        manifest = {"status": "ok"}
+        callbacks = mock_callbacks()
+
+        note = record_failed_copy(manifest, callbacks, "/a/x\ny<i>", 2, OSError(self.REASON))
+
+        assert manifest["notes"] == [note]
+        assert "/a/x\ny<i>" in note
+        logged = callbacks.on_log.call_args.args[0]
+        assert "\n" not in logged and "<" not in logged
+        assert manifest["status"] == "partial"
+
+
+class TestRecordFailedCopies:
+    """Tests for record_failed_copies (#111): one note for many files of a partition."""
+
+    def test_one_note_and_an_entry_per_file(self):
+        manifest = {"status": "ok"}
+        callbacks = mock_callbacks()
+
+        note = record_failed_copies(
+            manifest, callbacks, 2, ["/a/f_000001", "/a/f_000002"], "not found", "cache file",
+        )
+
+        assert note == "Failed to copy 2 cache file(s) on partition 2: not found"
+        assert manifest["notes"] == [note]
+        assert manifest["failed_files"] == [
+            {"logical_path": "/a/f_000001", "partition_index": 2, "reason": "not found"},
+            {"logical_path": "/a/f_000002", "partition_index": 2, "reason": "not found"},
+        ]
+        assert manifest["status"] == "partial"
+        callbacks.on_log.assert_called_once_with(note, "warning")
+
+    def test_reason_per_file(self):
+        manifest = {"status": "ok"}
+
+        note = record_failed_copies(
+            manifest, mock_callbacks(), 2, ["/a", "/b"], "see failed_files",
+            reasons=["read error", "not found"],
+        )
+
+        assert note.endswith(": see failed_files")
+        assert [entry["reason"] for entry in manifest["failed_files"]] == ["read error", "not found"]
+
+    def test_reasons_of_another_length_are_refused(self):
+        with pytest.raises(ValueError):
+            record_failed_copies({"status": "ok"}, mock_callbacks(), 2, ["/a"], "x", reasons=[])
+
+    def test_no_paths_records_nothing(self):
+        manifest = {"status": "ok"}
+        callbacks = mock_callbacks()
+
+        assert record_failed_copies(manifest, callbacks, 2, [], "not found") is None
+
+        assert manifest == {"status": "ok"}
+        callbacks.on_log.assert_not_called()
+
+    @pytest.mark.parametrize("status", ["cancelled", "error", "partial"])
+    def test_other_status_is_kept(self, status):
+        manifest = {"status": status}
+
+        record_failed_copies(manifest, mock_callbacks(), 2, ["/a"], "not found")
+
+        assert manifest["status"] == status
+
+    def test_reason_is_escaped_in_the_log_only(self):
+        manifest = {"status": "ok"}
+        callbacks = mock_callbacks()
+
+        record_failed_copies(manifest, callbacks, 2, ["/a"], "x\n<b>")
+
+        assert manifest["failed_files"][0]["reason"] == "x\n<b>"
+        logged = callbacks.on_log.call_args.args[0]
+        assert "\n" not in logged and "<" not in logged
 
 
 class TestAbortExtraction:

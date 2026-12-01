@@ -45,11 +45,11 @@ from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
     discover_from_file_list,
-    get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
-    open_partition_for_extraction,
+    open_listed_partition,
+    PartitionUnavailable,
     require_file_list,
-    unreadable_partition_reason,
+    record_failed_copy,
     record_skipped_partition,
 )
 from .._parsers import detect_browser_from_path, extract_profile_from_path
@@ -235,27 +235,11 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(ts_files), "Copying TransportSecurity files")
 
-            # Get EWF paths for multi-partition extraction
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-
-            # Files of a partition that cannot be opened are not copied (#79).
-            # One record per partition.
-            skipped_by_partition: Dict[int, List[str]] = {}
-            skip_reasons: Dict[int, str] = {}
-            for file_info in ts_files:
-                skip_reason = unreadable_partition_reason(
-                    evidence_fs, file_info.get("partition_index")
-                )
-                if skip_reason:
-                    skipped_by_partition.setdefault(
-                        file_info["partition_index"], []
-                    ).append(file_info["logical_path"])
-                    skip_reasons[file_info["partition_index"]] = skip_reason
-            for skipped_partition, skipped_paths in skipped_by_partition.items():
-                record_skipped_partition(
-                    manifest_data, callbacks, skipped_partition, skipped_paths,
-                    skip_reasons[skipped_partition], "TransportSecurity file",
-                )
+            # Every file is read from the partition the file list gives for
+            # it; the files of a partition that cannot be read are skipped,
+            # with one record per partition (#79, #90, #111)
+            skipped_by_partition: Dict[Optional[int], List[str]] = {}
+            skip_reasons: Dict[Optional[int], str] = {}
 
             for i, file_info in enumerate(ts_files):
                 if callbacks.is_cancelled():
@@ -263,32 +247,47 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
-                if file_info.get("partition_index") in skipped_by_partition:
+                partition_idx = file_info.get("partition_index")
+                if partition_idx in skip_reasons:
+                    skipped_by_partition[partition_idx].append(file_info["logical_path"])
                     continue
 
+                callbacks.on_progress(
+                    i + 1, len(ts_files), f"Copying {file_info['browser']} HSTS data"
+                )
+
                 try:
-                    callbacks.on_progress(
-                        i + 1, len(ts_files), f"Copying {file_info['browser']} HSTS data"
+                    with open_listed_partition(evidence_fs, partition_idx) as fs:
+                        try:
+                            extracted_file = self._extract_file(fs, file_info, output_dir, callbacks)
+                        except Exception as e:
+                            LOGGER.error("Failed to extract %s: %s", file_info["logical_path"], e, exc_info=True)
+                            record_failed_copy(
+                                manifest_data, callbacks, file_info["logical_path"],
+                                partition_idx, e,
+                            )
+                            if stats:
+                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+                            continue
+                except PartitionUnavailable as exc:
+                    skip_reasons[partition_idx] = exc.reason
+                    skipped_by_partition[partition_idx] = [file_info["logical_path"]]
+                    continue
+
+                manifest_data["files"].append(extracted_file)
+                if extracted_file.get("copy_status") == "error":
+                    record_failed_copy(
+                        manifest_data, callbacks, file_info["logical_path"],
+                        partition_idx, extracted_file.get("error_message"),
                     )
-
-                    partition_idx = file_info.get("partition_index")
-
-                    # Open appropriate partition for extraction; evidence
-                    # without EWF paths is read from the open filesystem
-                    with open_partition_for_extraction(
-                        ewf_paths if ewf_paths and partition_idx is not None else evidence_fs,
-                        partition_idx if ewf_paths else None,
-                    ) as fs:
-                        extracted_file = self._extract_file(fs, file_info, output_dir, callbacks)
-
-                    manifest_data["files"].append(extracted_file)
-
-                except Exception as e:
-                    error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                    LOGGER.error(error_msg, exc_info=True)
-                    manifest_data["notes"].append(error_msg)
                     if stats:
                         stats.report_failed(evidence_id, self.metadata.name, files=1)
+
+            for skipped_partition, skipped_paths in skipped_by_partition.items():
+                record_skipped_partition(
+                    manifest_data, callbacks, skipped_partition, skipped_paths,
+                    skip_reasons[skipped_partition], "TransportSecurity file",
+                )
 
         # Finish statistics (once, at the end)
         if stats:

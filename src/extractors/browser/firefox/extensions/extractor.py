@@ -66,10 +66,9 @@ from ...._shared.known_extensions import load_known_extensions, match_known_exte
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    is_on_open_filesystem,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
     FileListError,
     abort_on_file_list_error,
@@ -267,8 +266,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 f"Found {total_files} file(s) on {len(manifest_data['partitions_with_artifacts'])} partition(s)"
             )
 
-            # Extract files from each partition
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             progress = 0
             callbacks.on_progress(0, total_files, "Extracting extension files")
 
@@ -280,48 +279,24 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 if not json_files and not xpi_files:
                     continue
 
-                # Evidence without EWF paths is one filesystem: files that the
-                # file list gives for another partition are not read (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                if skip_reason:
-                    record_skipped_partition(
-                        manifest_data, callbacks, partition_index,
-                        [f["logical_path"] for f in json_files + xpi_files],
-                        skip_reason, "extension file",
-                    )
-                    progress += len(json_files) + len(xpi_files)
-                    continue
-
                 callbacks.on_log(
                     f"Processing partition {partition_index}: {len(json_files)} JSON, {len(xpi_files)} XPI"
                 )
 
-                # Determine how to access this partition
-                if is_on_open_filesystem(evidence_fs, partition_index):
-                    fs_to_use = evidence_fs
-                    need_close = False
-                elif ewf_paths:
-                    fs_to_use = None
-                    need_close = True
-                else:
-                    callbacks.on_log(
-                        f"Cannot access partition {partition_index} - skipping",
-                        "warning"
-                    )
-                    continue
-
                 try:
-                    if need_close:
-                        with open_partition_for_extraction(ewf_paths, partition_index) as fs:
-                            progress = self._extract_partition_files(
-                                fs, json_files, xpi_files, output_dir, callbacks,
-                                manifest_data, progress, total_files
-                            )
-                    else:
+                    with open_listed_partition(evidence_fs, partition_index) as fs:
                         progress = self._extract_partition_files(
-                            fs_to_use, json_files, xpi_files, output_dir, callbacks,
-                            manifest_data, progress, total_files
+                            fs, json_files, xpi_files, output_dir, callbacks,
+                            manifest_data, progress, total_files,
+                            stats=stats, evidence_id=evidence_id,
                         )
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in json_files + xpi_files],
+                        exc.reason, "extension file",
+                    )
+                    progress += len(json_files) + len(xpi_files)
                 except Exception as e:
                     error_msg = f"Failed to process partition {partition_index}: {e}"
                     LOGGER.error(error_msg, exc_info=True)
@@ -718,10 +693,16 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         manifest_data: Dict,
         progress: int,
-        total_files: int
+        total_files: int,
+        *,
+        stats=None,
+        evidence_id: Optional[int] = None,
     ) -> int:
         """
         Extract files from a single partition.
+
+        A file that cannot be copied keeps its manifest entry
+        (``copy_status: error``) and makes the run ``partial`` (#90).
 
         Args:
             evidence_fs: Filesystem for this partition
@@ -748,6 +729,13 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             try:
                 extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
                 manifest_data["files"].append(extracted)
+                if extracted.get("copy_status") == "error":
+                    record_failed_copy(
+                        manifest_data, callbacks, file_info["logical_path"],
+                        file_info.get("partition_index"), extracted.get("error_message"),
+                    )
+                    if stats:
+                        stats.report_failed(evidence_id, self.metadata.name, files=1)
             except Exception as e:
                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
@@ -766,6 +754,13 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             try:
                 extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
                 manifest_data["xpi_files"].append(extracted)
+                if extracted.get("copy_status") == "error":
+                    record_failed_copy(
+                        manifest_data, callbacks, file_info["logical_path"],
+                        file_info.get("partition_index"), extracted.get("error_message"),
+                    )
+                    if stats:
+                        stats.report_failed(evidence_id, self.metadata.name, files=1)
             except Exception as e:
                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)

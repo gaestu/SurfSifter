@@ -54,12 +54,14 @@ import fnmatch
 import json
 import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
 from core.logging import get_logger
+from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
 
 if TYPE_CHECKING:
     from core.evidence_fs import PyEwfTskFS
@@ -79,7 +81,10 @@ __all__ = [
     "unreadable_partition_reason",
     "record_skipped_partition",
     "record_failed_copy",
+    "record_failed_copies",
     "open_listed_partition",
+    "open_partition_handle",
+    "close_partition_handle",
     "PartitionUnavailable",
     "NO_EWF_PATHS_REASON",
     "check_file_list_available",
@@ -95,6 +100,9 @@ __all__ = [
 
 # Under the application logger, so that a failed query reaches processing.log
 LOGGER = get_logger("extractors._shared.file_list_discovery")
+
+# Serialises open_partition_handle (worker threads open partitions with it)
+_OPEN_HANDLE_LOCK = threading.Lock()
 
 # Largest number of patterns (file name and path patterns together) in one
 # query. SQLite fails with "Expression tree is too large" at a depth of 1000,
@@ -761,8 +769,13 @@ def record_skipped_partition(
     note = (
         f"Skipped {len(paths)} {artifact}(s) on partition {partition_index}: {reason}"
     )
-    callbacks.on_log(note, "warning")
-    LOGGER.warning(note)
+    # The reason can hold a partition name from the disk (#111)
+    log_line = (
+        f"Skipped {len(paths)} {artifact}(s) on partition {partition_index}: "
+        f"{log_safe(reason, EVIDENCE_TEXT_LIMIT)}"
+    )
+    callbacks.on_log(log_line, "warning")
+    LOGGER.warning(log_line)
 
     manifest_data.setdefault("notes", []).append(note)
     skipped_files = manifest_data.setdefault("skipped_files", [])
@@ -804,9 +817,69 @@ def record_failed_copy(
         The note
     """
     note = f"Failed to copy {path} (partition {partition_index}): {error}"
-    callbacks.on_log(note, "warning")
-    LOGGER.warning(note)
+    # Path and error text come from the evidence (#111)
+    log_line = (
+        f"Failed to copy {log_safe(path, EVIDENCE_TEXT_LIMIT)} (partition {partition_index}): "
+        f"{log_safe(error, EVIDENCE_TEXT_LIMIT)}"
+    )
+    callbacks.on_log(log_line, "warning")
+    LOGGER.warning(log_line)
     manifest_data.setdefault("notes", []).append(note)
+    if manifest_data.get("status") == "ok":
+        manifest_data["status"] = "partial"
+    return note
+
+
+def record_failed_copies(
+    manifest_data: Dict[str, Any],
+    callbacks,
+    partition_index: Optional[int],
+    paths: Sequence[str],
+    reason: str,
+    artifact: str = "file",
+    reasons: Optional[Sequence[str]] = None,
+) -> Optional[str]:
+    """
+    Record that several files found through the file list on one partition
+    could not be copied, with one note for the partition.
+
+    Like ``record_failed_copy``, but with one note for all of them, so that a
+    partition with thousands of such files does not give thousands of notes:
+
+    - a warning in the run log and a note with the number of files;
+    - one ``failed_files`` entry per path (``logical_path``,
+      ``partition_index``, ``reason``); ``reasons``, if given, has the reason
+      of each path (same length as ``paths``), and ``reason`` is then the
+      text of the note;
+    - status ``partial``, if the status was ``ok``.
+
+    The caller reports the count to the statistics.
+
+    Returns:
+        The note, or None if there are no paths
+    """
+    if not paths:
+        return None
+    if reasons is not None and len(reasons) != len(paths):
+        raise ValueError("reasons must have one entry per path")
+    note = (
+        f"Failed to copy {len(paths)} {artifact}(s) on partition {partition_index}: {reason}"
+    )
+    log_line = (
+        f"Failed to copy {len(paths)} {artifact}(s) on partition {partition_index}: "
+        f"{log_safe(reason, EVIDENCE_TEXT_LIMIT)}"
+    )
+    callbacks.on_log(log_line, "warning")
+    LOGGER.warning(log_line)
+
+    manifest_data.setdefault("notes", []).append(note)
+    failed_files = manifest_data.setdefault("failed_files", [])
+    for index, path in enumerate(paths):
+        failed_files.append({
+            "logical_path": path,
+            "partition_index": partition_index,
+            "reason": reasons[index] if reasons is not None else reason,
+        })
     if manifest_data.get("status") == "ok":
         manifest_data["status"] = "partial"
     return note
@@ -1002,11 +1075,35 @@ def open_listed_partition(evidence_fs, partition_index: Optional[int]) -> Iterat
     if reason:
         raise PartitionUnavailable(partition_index, reason)
 
+    fs = open_partition_handle(get_ewf_paths_from_evidence_fs(evidence_fs), partition_index)
+    LOGGER.debug("Opened partition %s for extraction", partition_index)
+    try:
+        yield fs
+    finally:
+        close_partition_handle(fs, partition_index)
+
+
+def open_partition_handle(ewf_paths, partition_index: Optional[int]):
+    """
+    Open a partition of an EWF image as a new filesystem handle, and check
+    that it is the partition that was asked for.
+
+    For code that needs a handle of its own, such as a worker thread. Other
+    callers use ``open_listed_partition``, which also reads the open
+    partition's files from the open filesystem. The caller closes the handle.
+
+    Raises:
+        PartitionUnavailable: opening the partition failed, or it gave another
+            partition (``PyEwfTskFS`` falls back to a filesystem at offset 0
+            and then reports partition 0). No handle is left open.
+    """
     from core.evidence_fs import open_ewf_partition
 
-    ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
     try:
-        fs = open_ewf_partition(ewf_paths, partition_index=partition_index)
+        # One open at a time: it parses the partition table with pyewf /
+        # pytsk3, which are not safe to use from several threads
+        with _OPEN_HANDLE_LOCK:
+            fs = open_ewf_partition(ewf_paths, partition_index=partition_index)
     except Exception as exc:
         raise PartitionUnavailable(
             partition_index,
@@ -1021,21 +1118,17 @@ def open_listed_partition(evidence_fs, partition_index: Optional[int]) -> Iterat
         and isinstance(opened_index, int) and not isinstance(opened_index, bool)
         and opened_index != partition_index
     ):
-        _close_partition_handle(fs, partition_index)
+        close_partition_handle(fs, partition_index)
         raise PartitionUnavailable(
             partition_index,
             f"opening the partition gave partition {opened_index} instead",
         )
-
-    LOGGER.debug("Opened partition %s for extraction", partition_index)
-    try:
-        yield fs
-    finally:
-        _close_partition_handle(fs, partition_index)
+    return fs
 
 
-def _close_partition_handle(fs, partition_index: Optional[int]) -> None:
-    """Close a partition handle that was opened for extraction; errors are only logged."""
+def close_partition_handle(fs, partition_index: Optional[int]) -> None:
+    """Close a partition handle that was opened for extraction (for example by
+    ``open_partition_handle``); errors are only logged."""
     close_method = getattr(fs, "close", None)
     if callable(close_method):
         try:
@@ -1112,7 +1205,7 @@ def open_partition_for_extraction(
         yield fs
     finally:
         if fs is not None:
-            _close_partition_handle(fs, partition_index)
+            close_partition_handle(fs, partition_index)
 
 
 def check_file_list_available(

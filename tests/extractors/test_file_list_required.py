@@ -33,6 +33,7 @@ from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     OWN_CONNECTION,
     FileListFailure,
+    ARTIFACT_PATHS,
     PartitionFS,
     add_to_file_list,
     file_list_extractor_names,
@@ -64,96 +65,6 @@ _SEARCH_ANNOUNCEMENT = re.compile(
     r"|scanning (the )?(filesystem|partition)",
     re.IGNORECASE,
 )
-
-_CHROME = "Users/A/AppData/Local/Google/Chrome/User Data"
-_EDGE = "Users/A/AppData/Local/Microsoft/Edge/User Data"
-_FIREFOX = "Users/A/AppData/Roaming/Mozilla/Firefox/Profiles/abcd1234.default-release"
-_FIREFOX_LOCAL = "Users/A/AppData/Local/Mozilla/Firefox/Profiles/abcd1234.default-release"
-_TOR = "Users/A/Desktop/Tor Browser/Browser/TorBrowser/Data"
-_IE = "Users/A/AppData/Local/Microsoft/Windows"
-_EDGE_LEGACY = "Users/A/AppData/Local/Packages/Microsoft.MicrosoftEdge_8wekyb3d8bbwe"
-_SAFARI = "Users/a/Library"
-
-# Artifacts of every browser family on the open partition. A search of the
-# open filesystem would find them.
-ARTIFACTS_ON_OPEN_PARTITION = [
-    # Chromium
-    f"{_CHROME}/Local State",
-    f"{_CHROME}/Default/History",
-    f"{_CHROME}/Default/Cookies",
-    f"{_CHROME}/Default/Network/Cookies",
-    f"{_CHROME}/Default/Bookmarks",
-    f"{_CHROME}/Default/Web Data",
-    f"{_CHROME}/Default/Login Data",
-    f"{_CHROME}/Default/Preferences",
-    f"{_CHROME}/Default/Secure Preferences",
-    f"{_CHROME}/Default/Favicons",
-    f"{_CHROME}/Default/Top Sites",
-    f"{_CHROME}/Default/TransportSecurity",
-    f"{_CHROME}/Default/Network/TransportSecurity",
-    f"{_CHROME}/Default/Media History",
-    f"{_CHROME}/Default/Sessions/Session_13300000000000000",
-    f"{_CHROME}/Default/Sessions/Tabs_13300000000000000",
-    f"{_CHROME}/Default/Current Session",
-    f"{_CHROME}/Default/Local Storage/leveldb/000003.log",
-    f"{_CHROME}/Default/Session Storage/000003.log",
-    f"{_CHROME}/Default/IndexedDB/https_example.com_0.indexeddb.leveldb/000003.log",
-    f"{_CHROME}/Default/Sync Data/LevelDB/000003.log",
-    f"{_CHROME}/Default/Cache/Cache_Data/index",
-    f"{_CHROME}/Default/Cache/Cache_Data/data_0",
-    f"{_CHROME}/Default/Service Worker/CacheStorage/abc/def/index",
-    f"{_CHROME}/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/1.0_0/manifest.json",
-    f"{_EDGE}/Default/History",
-    f"{_EDGE}/Default/Network/Cookies",
-    # Firefox and Tor
-    f"{_FIREFOX}/places.sqlite",
-    f"{_FIREFOX}/cookies.sqlite",
-    f"{_FIREFOX}/formhistory.sqlite",
-    f"{_FIREFOX}/logins.json",
-    f"{_FIREFOX}/key4.db",
-    f"{_FIREFOX}/permissions.sqlite",
-    f"{_FIREFOX}/content-prefs.sqlite",
-    f"{_FIREFOX}/favicons.sqlite",
-    f"{_FIREFOX}/sessionstore.jsonlz4",
-    f"{_FIREFOX}/sessionstore-backups/recovery.jsonlz4",
-    f"{_FIREFOX}/extensions.json",
-    f"{_FIREFOX}/addons.json",
-    f"{_FIREFOX}/prefs.js",
-    f"{_FIREFOX}/signedInUser.json",
-    f"{_FIREFOX}/SiteSecurityServiceState.txt",
-    f"{_FIREFOX}/webappsstore.sqlite",
-    f"{_FIREFOX}/storage/default/https+++example.com/ls/data.sqlite",
-    f"{_FIREFOX_LOCAL}/cache2/entries/0123456789ABCDEF0123456789ABCDEF01234567",
-    f"{_TOR}/Tor/torrc",
-    f"{_TOR}/Tor/state",
-    f"{_TOR}/Browser/profile.default/places.sqlite",
-    # IE / Edge Legacy
-    f"{_IE}/WebCache/WebCacheV01.dat",
-    f"{_IE}/History/History.IE5/index.dat",
-    f"{_IE}/INetCookies/ABCDEFGH.cookie",
-    "Users/A/Favorites/Example.url",
-    "Users/A/NTUSER.DAT",
-    f"{_EDGE_LEGACY}/AC/MicrosoftEdge/User/Default/DataStore/Data/nouser1/120712-0049/DBStore/spartan.edb",
-    f"{_EDGE_LEGACY}/AC/MicrosoftEdge/User/Default/Recovery/Active/{{11111111-2222-3333-4444-555555555555}}.dat",
-    f"{_EDGE_LEGACY}/AC/#!001/MicrosoftEdge/User/Default/DOMStore/ABCDEFGH/example[1].xml",
-    # Safari
-    f"{_SAFARI}/Safari/History.db",
-    f"{_SAFARI}/Safari/Bookmarks.plist",
-    f"{_SAFARI}/Safari/Downloads.plist",
-    f"{_SAFARI}/Safari/TopSites.plist",
-    f"{_SAFARI}/Safari/LastSession.plist",
-    f"{_SAFARI}/Safari/Extensions/Extensions.plist",
-    f"{_SAFARI}/Safari/Favicon Cache/favicons.db",
-    f"{_SAFARI}/Safari/LocalStorage/https_example.com_0.localstorage",
-    f"{_SAFARI}/Cookies/Cookies.binarycookies",
-    f"{_SAFARI}/Caches/com.apple.Safari/Cache.db",
-    # Jump Lists and Recent Items
-    "Users/A/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/5f7b5f1e01b83767.automaticDestinations-ms",
-    "Users/A/AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations/5f7b5f1e01b83767.customDestinations-ms",
-    "Users/A/AppData/Roaming/Microsoft/Windows/Recent/report.lnk",
-    "Users/A/Desktop/Example.lnk",
-]
-
 
 def _empty_file_list(tmp_path, evidence_db, evidence_id):  # noqa: ARG001
     """An E01 image whose file list has no rows (File List did not run)."""
@@ -190,7 +101,8 @@ def open_partition(tmp_path):
     """Folder of the open partition, with artifacts of every browser family."""
     root = tmp_path / "partition1"
     root.mkdir()
-    for rel_path in ARTIFACTS_ON_OPEN_PARTITION:
+    # Artifacts of every family on the open partition: a search would find them
+    for rel_path in ARTIFACT_PATHS:
         write_file(root, rel_path, b"")
     return root
 

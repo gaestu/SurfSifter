@@ -139,7 +139,8 @@ class TestSyncData:
         """The same setup without the failure: the file is found and read."""
         list_and_write(evidence_db, case_context.evidence_id, partition, f"{PROFILE}/signedInUser.json")
         conn = QueryRecorder(evidence_db)
-        # Sync Data opens the partition of a listed file from the EWF paths
+        # The file is on the open partition: it is read from the open
+        # filesystem, the partition is not opened again (#111)
         opened = patch_open_ewf_partition(monkeypatch, {1: partition.mount_point})
 
         ok, manifest, callbacks = run(
@@ -150,7 +151,8 @@ class TestSyncData:
         assert ok is True
         assert manifest["status"] != "error"
         assert [entry["logical_path"] for entry in manifest["files"]] == [f"/{PROFILE}/signedInUser.json"]
-        assert opened[1].read_paths == [f"/{PROFILE}/signedInUser.json"]
+        assert partition.read_paths == [f"/{PROFILE}/signedInUser.json"]
+        assert opened == {}
         callbacks.on_error.assert_not_called()
 
 

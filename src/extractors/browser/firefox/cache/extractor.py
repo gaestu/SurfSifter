@@ -49,8 +49,10 @@ from ...._shared.file_list_discovery import (
     FileListQueryError,
     file_list_error_message,
     file_list_error_title,
+    is_on_open_filesystem,
     require_file_list,
     unreadable_partition_reason,
+    record_failed_copies,
     record_skipped_partition,
 )
 
@@ -59,6 +61,8 @@ from .parser import parse_cache2_entry, Cache2ParseResult
 from .manifest import ManifestWriter, create_extraction_summary, load_manifest
 from .strategies import (
     CHUNK_SIZE,
+    NO_INODE_REASON,
+    UNKNOWN_OFFSET_REASON,
     ExtractionResult,
     DiscoveredFile,
     ExtractionContext,
@@ -81,6 +85,12 @@ LOGGER = get_logger("extractors.cache_firefox")
 # Configuration Constants
 DEFAULT_WORKERS = min(12, os.cpu_count() or 4)
 MAX_WORKERS = 16
+
+# Why the files of another partition are not read without icat (#111)
+OPEN_PARTITION_ONLY_REASON = (
+    "only the open partition is read without SleuthKit icat "
+    "(icat is not available, or the file list has no inodes for most cache files)"
+)
 
 
 class CacheFirefoxExtractor(BaseExtractor):
@@ -344,45 +354,93 @@ class CacheFirefoxExtractor(BaseExtractor):
         strategy = self._select_strategy(evidence_fs, discovered_files, worker_count)
         callbacks.on_log(f"Using extraction strategy: {strategy.name}")
 
-        # For non-icat strategies, filter to only files from the current partition
-        # Sequential/concurrent use a single EvidenceFS handle bound to one partition
         files_to_extract = discovered_files
-        if strategy.name != "icat":
-            current_partition = getattr(evidence_fs, '_partition_index', None)
-            if current_partition is not None:
-                files_to_extract = [
-                    f for f in discovered_files
-                    if f.partition_index is None or f.partition_index == current_partition
-                ]
-                if len(files_to_extract) < len(discovered_files):
-                    skipped = len(discovered_files) - len(files_to_extract)
-                    callbacks.on_log(
-                        f"Filtered {skipped} files from other partitions "
-                        f"(current partition: {current_partition})",
-                        level="info"
-                    )
+        # Files that are not read are collected here for the final manifest:
+        # a note per partition, the files under skipped_files, status partial.
+        skip_record: Dict[str, Any] = {"status": "ok"}
+
+        def skip_partitions(partitions, reason: str) -> None:
+            nonlocal files_to_extract
+            for partition_index in partitions:
+                record_skipped_partition(
+                    skip_record, callbacks, partition_index,
+                    [f.path for f in files_to_extract if f.partition_index == partition_index],
+                    reason, "cache file",
+                )
+            files_to_extract = [f for f in files_to_extract if f.partition_index not in partitions]
 
         # Evidence without EWF paths is one filesystem: files that the file
-        # list gives for another partition are not read (#79). The skipped
-        # files are collected here for the final manifest.
-        skip_record: Dict[str, Any] = {"status": "ok"}
+        # list gives for another partition are not read (#79).
         listed_partitions = sorted(
             {f.partition_index for f in files_to_extract if f.partition_index is not None}
         )
         for partition_index in listed_partitions:
             skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
             if skip_reason:
-                record_skipped_partition(
-                    skip_record, callbacks, partition_index,
-                    [f.path for f in files_to_extract if f.partition_index == partition_index],
-                    skip_reason, "cache file",
-                )
-                files_to_extract = [
-                    f for f in files_to_extract if f.partition_index != partition_index
+                skip_partitions([partition_index], skip_reason)
+
+        # Files without an inode that icat cannot read: the open partition's
+        # are read through the open filesystem, the others are recorded
+        # as failed (#111)
+        without_inode_on_open: List[DiscoveredFile] = []
+        without_inode_failed = 0
+        if strategy.name == "icat":
+            without_inode = [f for f in files_to_extract if f.inode is None]
+            if without_inode:
+                files_to_extract = [f for f in files_to_extract if f.inode is not None]
+                without_inode_on_open = [
+                    f for f in without_inode
+                    if is_on_open_filesystem(evidence_fs, f.partition_index)
                 ]
+                not_readable: Dict[Optional[int], List[str]] = {}
+                for f in without_inode:
+                    if not is_on_open_filesystem(evidence_fs, f.partition_index):
+                        not_readable.setdefault(f.partition_index, []).append(f.path)
+                for partition_index, paths in not_readable.items():
+                    record_failed_copies(
+                        skip_record, callbacks, partition_index, paths,
+                        NO_INODE_REASON, "cache file",
+                    )
+                    without_inode_failed += len(paths)
+                if without_inode_failed and stats_collector:
+                    stats_collector.report_failed(
+                        evidence_id, self.metadata.name, files=without_inode_failed
+                    )
+
+            # icat reads the image at the offset of the partition. Offset 0
+            # is the start of the disk: a partition whose offset is not known
+            # is skipped, not read there (#111).
+            skip_partitions(
+                strategy.unknown_offset_partitions(files_to_extract, evidence_fs),
+                UNKNOWN_OFFSET_REASON,
+            )
+        else:
+            # Sequential and concurrent extraction read through one EvidenceFS
+            # handle bound to the open partition: the files of other
+            # partitions are skipped (#111).
+            current_partition = getattr(evidence_fs, '_partition_index', None)
+            if current_partition is not None:
+                skip_partitions(
+                    sorted({
+                        f.partition_index for f in files_to_extract
+                        if f.partition_index is not None
+                        and f.partition_index != current_partition
+                    }),
+                    OPEN_PARTITION_ONLY_REASON,
+                )
 
         try:
             extracted, errors = strategy.run(files_to_extract, context)
+            if without_inode_on_open and not callbacks.is_cancelled():
+                callbacks.on_log(
+                    f"Reading {len(without_inode_on_open)} cache file(s) without an inode "
+                    "from the open partition"
+                )
+                more_extracted, more_errors = SequentialExtractionStrategy().run(
+                    without_inode_on_open, context
+                )
+                extracted += more_extracted
+                errors += more_errors
         except Exception as e:
             LOGGER.error("Extraction failed: %s", e, exc_info=True)
             callbacks.on_log(f"Extraction error: {e}", level="error")
@@ -398,12 +456,27 @@ class CacheFirefoxExtractor(BaseExtractor):
             extraction_mode=strategy.name,
             total_discovered=len(discovered_files),
             total_extracted=extracted,
-            total_errors=errors,
+            total_errors=errors + without_inode_failed,
             duration_seconds=duration,
             hash_mode=hash_mode,
             status="ok",
         )
-        # Adds notes, skipped_files and status "partial" if a partition was skipped
+        # A cache file that could not be copied leaves the run partial (#90,
+        # #111): one note with the count. Files the strategy tried have their
+        # manifest entry with the error. Files without an inode that icat
+        # cannot read have their own note and failed_files entries, and were
+        # reported to the statistics above.
+        if errors:
+            note = f"Failed to copy {errors} cache file(s); their entries under files give the error"
+            callbacks.on_log(note, "warning")
+            LOGGER.warning(note)
+            skip_record.setdefault("notes", []).append(note)
+            if skip_record["status"] == "ok":
+                skip_record["status"] = "partial"
+            if stats_collector:
+                stats_collector.report_failed(evidence_id, self.metadata.name, files=errors)
+        # Adds notes, skipped_files, failed_files and status "partial" if a
+        # partition was skipped or a file could not be copied
         summary.update(skip_record)
         manifest_path = manifest_writer.finalize(summary)
 
@@ -435,7 +508,7 @@ class CacheFirefoxExtractor(BaseExtractor):
                 status="success" if skip_record["status"] == "ok" else "partial",
             )
 
-        return extracted > 0 or errors == 0
+        return extracted > 0 or (errors + without_inode_failed) == 0
 
     def _discover_cache_files(
         self,

@@ -47,6 +47,11 @@ from core.database import (
     delete_extracted_files_by_run,
 )
 from extractors._shared.carving.processor import ParallelImageProcessor
+from extractors._shared.file_list_discovery import (
+    PartitionUnavailable,
+    open_listed_partition,
+    record_skipped_partition,
+)
 from core.statistics_collector import StatisticsCollector
 
 LOGGER = get_logger("extractors.filesystem_images")
@@ -979,7 +984,21 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Phase 2: Extraction
         # Check if we can AND should use parallel extraction
         # Conditions: PyEwfTskFS only + parallel not disabled via config/env
-        from core.evidence_fs import open_ewf_partition
+
+        # Images that could not be copied, for the manifest (#111)
+        task_partitions = {
+            id(task): part_idx
+            for part_idx, part_tasks in tasks_by_partition.items()
+            for task in part_tasks
+        }
+
+        def failed_entry(task: ExtractionTask, error: Any) -> Dict[str, Any]:
+            return {
+                "logical_path": task.fs_path,
+                "partition_index": task_partitions.get(id(task)),
+                "inode": task.inode,
+                "reason": str(error),
+            }
 
         # Calculate effective max_workers
         max_workers = parallel_workers or parallel_cfg.max_workers
@@ -999,6 +1018,7 @@ class FilesystemImagesExtractor(BaseExtractor):
             int,
             bool,
             int,
+            List[Dict[str, Any]],
         ]:
             label_suffix = f" ({label})" if label else ""
             can_parallel = isinstance(batch_fs, PyEwfTskFS) and parallel_cfg.enable_parallel
@@ -1054,6 +1074,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                 )
 
                 files_manifest: List[Dict[str, Any]] = []
+                failed: List[Dict[str, Any]] = []
                 for result in summary.results:
                     if result.success:
                         entry = {
@@ -1083,6 +1104,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                             f"Error: {result.task.fs_path} - {result.error}",
                             level="warning",
                         )
+                        failed.append(failed_entry(result.task, result.error))
 
                 if summary.used_parallel:
                     elapsed = time.monotonic() - start_time
@@ -1111,6 +1133,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                     summary.used_parallel,
                     summary.signature_mismatches,
                     summary.sparse_count,
+                    failed,
                 )
 
             if not parallel_cfg.enable_parallel and isinstance(batch_fs, PyEwfTskFS):
@@ -1120,6 +1143,7 @@ class FilesystemImagesExtractor(BaseExtractor):
             callbacks.on_step(f"Phase 2: Sequential extraction{label_suffix}...")
 
             files_manifest: List[Dict[str, Any]] = []
+            failed: List[Dict[str, Any]] = []
             total_bytes = 0
             error_count = 0
             signature_mismatches = 0
@@ -1290,6 +1314,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                     error_count += 1
                     LOGGER.warning("Error extracting %s: %s", task.fs_path, e)
                     callbacks.on_log(f"Error: {task.fs_path} - {e}", level="warning")
+                    failed.append(failed_entry(task, e))
 
             return (
                 files_manifest,
@@ -1300,6 +1325,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                 False,
                 signature_mismatches,
                 sparse_count,
+                failed,
             )
 
         # Track actual extraction mode for manifest
@@ -1311,6 +1337,9 @@ class FilesystemImagesExtractor(BaseExtractor):
         total_bytes = 0
         error_count = 0
         files_manifest: List[Dict[str, Any]] = []
+        failed_files: List[Dict[str, Any]] = []
+        # Notes and skipped_files of partitions that cannot be read (#111)
+        partition_record: Dict[str, Any] = {"status": "ok"}
 
         if used_file_list and isinstance(evidence_fs, PyEwfTskFS) and tasks_by_partition:
             partition_keys = sorted(tasks_by_partition.keys())
@@ -1326,54 +1355,44 @@ class FilesystemImagesExtractor(BaseExtractor):
                 if use_partition_prefix:
                     path_prefix = "partition_auto" if partition_index == -1 else f"partition_{partition_index}"
 
-                # Track whether we need to close batch_fs (only if we opened it)
-                should_close_batch_fs = False
-                batch_fs = None
-
-                if partition_index == evidence_fs.partition_index:
-                    batch_fs = evidence_fs
-                else:
-                    try:
-                        batch_fs = open_ewf_partition(
-                            evidence_fs.ewf_paths,
-                            partition_index=partition_index,
-                        )
-                        should_close_batch_fs = True
-                    except Exception as exc:
-                        callbacks.on_log(f"Failed to open {label}: {exc}", level="warning")
-                        error_count += len(batch_tasks)
-                        continue
-
+                # The images are read from the partition the file list gives
+                # for them; the open partition is read through evidence_fs.
+                # A partition that cannot be opened, or that opens as another
+                # one, is skipped (#111). Handles opened for other partitions
+                # are closed on exit.
                 try:
-                    (
-                        batch_manifest,
-                        batch_bytes,
-                        batch_errors,
-                        batch_cancelled,
-                        batch_workers,
-                        batch_used_parallel,
-                        batch_mismatches,
-                        batch_sparse,
-                    ) = extract_task_batch(batch_fs, batch_tasks, label, path_prefix)
+                    with open_listed_partition(evidence_fs, partition_index) as batch_fs:
+                        (
+                            batch_manifest,
+                            batch_bytes,
+                            batch_errors,
+                            batch_cancelled,
+                            batch_workers,
+                            batch_used_parallel,
+                            batch_mismatches,
+                            batch_sparse,
+                            batch_failed,
+                        ) = extract_task_batch(batch_fs, batch_tasks, label, path_prefix)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        partition_record, callbacks, partition_index,
+                        [task.fs_path for task in batch_tasks],
+                        exc.reason, "image",
+                    )
+                    continue
 
-                    files_manifest.extend(batch_manifest)
-                    total_bytes += batch_bytes
-                    error_count += batch_errors
-                    signature_mismatches += batch_mismatches
-                    sparse_count += batch_sparse
-                    used_parallel = used_parallel or batch_used_parallel
-                    effective_workers = max(effective_workers, batch_workers)
+                files_manifest.extend(batch_manifest)
+                failed_files.extend(batch_failed)
+                total_bytes += batch_bytes
+                error_count += batch_errors
+                signature_mismatches += batch_mismatches
+                sparse_count += batch_sparse
+                used_parallel = used_parallel or batch_used_parallel
+                effective_workers = max(effective_workers, batch_workers)
 
-                    if batch_cancelled:
-                        extraction_cancelled = True
-                        break
-                finally:
-                    # Close handles opened for other partitions to avoid leaks
-                    if should_close_batch_fs and batch_fs is not None:
-                        try:
-                            batch_fs.close()
-                        except Exception as close_exc:
-                            LOGGER.debug("Error closing partition handle: %s", close_exc)
+                if batch_cancelled:
+                    extraction_cancelled = True
+                    break
         else:
             (
                 files_manifest,
@@ -1384,7 +1403,24 @@ class FilesystemImagesExtractor(BaseExtractor):
                 used_parallel,
                 signature_mismatches,
                 sparse_count,
+                failed_files,
             ) = extract_task_batch(evidence_fs, tasks, None, None)
+
+        # An image that could not be copied leaves the run partial (#90,
+        # #111): one note with the count, the images under failed_files.
+        if error_count:
+            note = f"Failed to copy {error_count} image(s); they are listed under failed_files"
+            callbacks.on_log(note, level="warning")
+            LOGGER.warning(note)
+            partition_record.setdefault("notes", []).append(note)
+            if partition_record["status"] == "ok":
+                partition_record["status"] = "partial"
+            if stats:
+                stats.report_failed(evidence_id, self.metadata.name, files=error_count)
+        if extraction_cancelled:
+            run_status = "cancelled"
+        else:
+            run_status = partition_record["status"]
 
         # Write manifest - ALWAYS write even on cancellation for auditability
         # The manifest accurately records what was actually extracted
@@ -1398,8 +1434,9 @@ class FilesystemImagesExtractor(BaseExtractor):
             "error_count": error_count,
             "was_cancelled": extraction_cancelled,
             # Same outcome as the statistics; a cancelled run is not reused
-            # or ingested (#96)
-            "status": "cancelled" if extraction_cancelled else "ok",
+            # or ingested (#96). "partial" if a partition was skipped or an
+            # image could not be copied (#111).
+            "status": run_status,
             # Audit fields - record what actually happened
             "extraction_mode": {
                 "used_parallel": used_parallel,
@@ -1428,6 +1465,12 @@ class FilesystemImagesExtractor(BaseExtractor):
             },
             "files": files_manifest,
         }
+        if partition_record.get("notes"):
+            manifest_data["notes"] = partition_record["notes"]
+        if partition_record.get("skipped_files"):
+            manifest_data["skipped_files"] = partition_record["skipped_files"]
+        if failed_files:
+            manifest_data["failed_files"] = failed_files
 
         manifest_path = output_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
@@ -1461,7 +1504,10 @@ class FilesystemImagesExtractor(BaseExtractor):
         )
 
         if stats:
-            stats.finish_run(evidence_id, self.metadata.name, "success")
+            stats.finish_run(
+                evidence_id, self.metadata.name,
+                "success" if run_status == "ok" else run_status,
+            )
         return True
 
     def run_ingestion(

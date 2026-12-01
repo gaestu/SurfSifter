@@ -51,9 +51,9 @@ from .._patterns import (
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
     require_file_list,
     FileListError,
@@ -224,34 +224,16 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             manifest_data["notes"].append("No Firefox favicon databases found")
             LOGGER.info("No Firefox favicon databases found")
         else:
-            # Get EWF paths for multi-partition extraction
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
             for partition_index, file_list in files_by_partition.items():
                 if callbacks.is_cancelled():
                     manifest_data["status"] = "cancelled"
                     break
 
-                # Evidence without EWF paths is one filesystem: files that the
-                # file list gives for another partition are not read (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                if skip_reason:
-                    record_skipped_partition(
-                        manifest_data, callbacks, partition_index,
-                        [f["logical_path"] for f in file_list],
-                        skip_reason, "favicon database",
-                    )
-                    file_index += len(file_list)
-                    continue
-
-                # Open partition for extraction. Without EWF paths the
-                # remaining files are on the open filesystem.
                 try:
-                    with open_partition_for_extraction(
-                        ewf_paths if ewf_paths else evidence_fs,
-                        partition_index if ewf_paths else None,
-                    ) as part_fs:
+                    with open_listed_partition(evidence_fs, partition_index) as part_fs:
                         for file_info in file_list:
                             if callbacks.is_cancelled():
                                 break
@@ -263,17 +245,27 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                                 extracted = self._copy_database(
                                     part_fs, file_info, output_dir, callbacks
                                 )
-                                if extracted:
-                                    manifest_data["files"].append(extracted)
-                                    callbacks.on_log(
-                                        f"Copied {file_info['browser']} favicons: {file_info['logical_path']}", "info"
-                                    )
+                                if not extracted:
+                                    raise RuntimeError("the copy could not be written")
+                                manifest_data["files"].append(extracted)
+                                callbacks.on_log(
+                                    f"Copied {file_info['browser']} favicons: {file_info['logical_path']}", "info"
+                                )
                             except Exception as e:
                                 LOGGER.debug("Failed to copy %s: %s", file_info['logical_path'], e)
-
-                except Exception as e:
-                    LOGGER.error("Failed to open partition %d: %s", partition_index, e)
-                    manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in file_list],
+                        exc.reason, "favicon database",
+                    )
+                    file_index += len(file_list)
 
         # Write manifest
         callbacks.on_step("Writing manifest")
@@ -536,14 +528,15 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks
     ) -> Optional[Dict]:
-        """Copy a single database file and its journal files."""
-        try:
-            source_path = file_info["logical_path"]
-            content = evidence_fs.read_file(source_path)
-            return self._copy_database_from_content(file_info, content, output_dir, callbacks)
-        except Exception as e:
-            LOGGER.error("Failed to copy %s: %s", file_info.get("logical_path"), e)
-            return None
+        """
+        Copy a single database file and its journal files.
+
+        Raises the error of a file that cannot be read: the caller records
+        the failed copy (#90).
+        """
+        source_path = file_info["logical_path"]
+        content = evidence_fs.read_file(source_path)
+        return self._copy_database_from_content(file_info, content, output_dir, callbacks)
 
     def _copy_database_from_content(
         self,

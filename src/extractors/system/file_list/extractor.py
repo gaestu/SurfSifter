@@ -19,8 +19,8 @@ from .sleuthkit_utils import (
     SLEUTHKIT_REQUIRED_TITLE,
     first_error_line,
     get_sleuthkit_bin,
-    log_safe,
 )
+from ..._shared.log_text import log_safe
 from .run_status import incomplete_text, partitions_with_missing_entries
 from .ui import FileListStatusWidget
 

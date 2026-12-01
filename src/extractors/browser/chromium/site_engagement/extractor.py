@@ -40,8 +40,9 @@ from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
     glob_to_sql_like,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from ...._shared.timestamps import webkit_to_datetime
@@ -215,76 +216,55 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, total_files, "Copying Preferences files")
 
-            # Get EWF paths for opening other partitions
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, 'partition_index', 0)
-
+            # Every file is read from the partition the file list gives for
+            # it; a partition that cannot be read is skipped (#79, #90, #111)
             file_index = 0
             for partition_index, files in files_by_partition.items():
-                # Files of a partition that cannot be opened are not copied (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-                if skip_reason:
+                try:
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
+                        for file_info in files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
+
+                            file_index += 1
+                            callbacks.on_progress(
+                                file_index, total_files,
+                                f"Copying {file_info['browser']} Preferences"
+                            )
+
+                            try:
+                                extracted_file = self._extract_file(
+                                    fs_to_use,
+                                    file_info,
+                                    output_dir,
+                                    callbacks,
+                                )
+                                manifest_data["files"].append(extracted_file)
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+
+                            except Exception as e:
+                                LOGGER.error("Failed to extract %s: %s", file_info["logical_path"], e, exc_info=True)
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_index,
                         [file_info["logical_path"] for file_info in files],
-                        skip_reason, "Preferences file",
+                        exc.reason, "Preferences file",
                     )
                     file_index += len(files)
-                    continue
-
-                # Determine which filesystem to use
-                if partition_index is None or partition_index == current_partition or ewf_paths is None:
-                    # Use existing filesystem handle
-                    fs_to_use = evidence_fs
-                    need_close = False
-                else:
-                    # Open partition-specific filesystem
-                    try:
-                        from core.evidence_fs import open_ewf_partition
-                        fs_to_use = open_ewf_partition(ewf_paths, partition_index=partition_index)
-                        need_close = True
-                        callbacks.on_log(f"Opened partition {partition_index} for extraction", "info")
-                    except Exception as e:
-                        LOGGER.warning("Cannot open partition %s: %s", partition_index, e)
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
-                        continue
-
-                try:
-                    for file_info in files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-
-                        file_index += 1
-                        callbacks.on_progress(
-                            file_index, total_files,
-                            f"Copying {file_info['browser']} Preferences"
-                        )
-
-                        try:
-                            extracted_file = self._extract_file(
-                                fs_to_use,
-                                file_info,
-                                output_dir,
-                                callbacks,
-                            )
-                            manifest_data["files"].append(extracted_file)
-
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            if stats:
-                                stats.report_failed(evidence_id, self.metadata.name, files=1)
-                finally:
-                    if need_close and fs_to_use is not None:
-                        try:
-                            close_method = getattr(fs_to_use, 'close', None)
-                            if close_method and callable(close_method):
-                                close_method()
-                        except Exception as e:
-                            LOGGER.debug("Error closing partition %s handle: %s", partition_index, e)
 
                 if callbacks.is_cancelled():
                     break

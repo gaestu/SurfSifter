@@ -38,9 +38,9 @@ from ...._shared.file_list_discovery import (
     require_file_list,
     FileListError,
     abort_on_file_list_error,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
 )
 from .._patterns import (
@@ -244,10 +244,6 @@ class IEDOMStorageExtractor(BaseExtractor):
 
         partitions_with_artifacts = set()
 
-        # Get EWF paths for multi-partition extraction
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-        current_partition = getattr(evidence_fs, 'partition_index', 0)
-
         # Group files by partition to avoid reopening partitions repeatedly
         files_by_partition: Dict[int, List[Dict]] = {}
         for file_info in discovered_files:
@@ -257,35 +253,11 @@ class IEDOMStorageExtractor(BaseExtractor):
         total_files = len(discovered_files)
         file_index = 0
 
+        # Every file is read from the partition the file list gives for it.
+        # A partition that cannot be read is skipped (#79, #90, #111).
         for partition_index in sorted(files_by_partition.keys()):
-            # Files of a partition that cannot be opened are not copied (#79)
-            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-            if skip_reason:
-                record_skipped_partition(
-                    manifest_data, callbacks, partition_index,
-                    [
-                        file_info.get("logical_path", "")
-                        for file_info in files_by_partition[partition_index]
-                    ],
-                    skip_reason, "DOMStore file",
-                )
-                file_index += len(files_by_partition[partition_index])
-                continue
-
-            fs_ctx = (
-                open_partition_for_extraction(evidence_fs, None)
-                if (partition_index == current_partition or ewf_paths is None)
-                else open_partition_for_extraction(ewf_paths, partition_index)
-            )
-
             try:
-                with fs_ctx as fs_to_use:
-                    if fs_to_use is None:
-                        msg = f"Failed to open partition {partition_index}; skipping"
-                        callbacks.on_log(msg, "warning")
-                        manifest_data["notes"].append(msg)
-                        continue
-
+                with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
                     for file_info in files_by_partition[partition_index]:
                         if callbacks.is_cancelled():
                             manifest_data["status"] = "cancelled"
@@ -328,12 +300,22 @@ class IEDOMStorageExtractor(BaseExtractor):
                             error_msg = f"Failed to extract {file_info.get('logical_path', 'unknown')}: {e}"
                             LOGGER.error(error_msg, exc_info=True)
                             callbacks.on_error(error_msg, "")
-                            manifest_data["notes"].append(error_msg)
-            except Exception as e:
-                error_msg = f"Failed to open partition {partition_index}: {e}"
-                LOGGER.error(error_msg, exc_info=True)
-                callbacks.on_log(error_msg, "warning")
-                manifest_data["notes"].append(error_msg)
+                            record_failed_copy(
+                                manifest_data, callbacks, file_info.get("logical_path", ""),
+                                partition_index, e,
+                            )
+                            if collector:
+                                collector.report_failed(evidence_id, self.metadata.name, files=1)
+            except PartitionUnavailable as exc:
+                record_skipped_partition(
+                    manifest_data, callbacks, partition_index,
+                    [
+                        file_info.get("logical_path", "")
+                        for file_info in files_by_partition[partition_index]
+                    ],
+                    exc.reason, "DOMStore file",
+                )
+                file_index += len(files_by_partition[partition_index])
 
         manifest_data["partitions_with_artifacts"] = sorted(partitions_with_artifacts)
 

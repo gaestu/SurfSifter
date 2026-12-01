@@ -25,10 +25,10 @@ from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
     record_skipped_partition,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
 )
 from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path
@@ -201,51 +201,46 @@ class SafariSessionsExtractor(BaseExtractor):
         else:
             callbacks.on_step(f"Extracting {total_discovered} Safari session files")
 
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, "partition_index", 0)
             multi = len(files_by_partition) > 1
 
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
 
-                # Files of a partition that cannot be opened are not copied (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
-                if skip_reason:
+                # Every file is read from the partition the file list gives
+                # for it. A partition that cannot be read is skipped (#79, #111).
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        for file_data in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
+
+                            try:
+                                path_str = file_data["logical_path"]
+                                file_info = self._extract_file(
+                                    fs_to_use, path_str, files_dir,
+                                    partition_index=partition_idx if multi else None,
+                                )
+                                if file_info:
+                                    file_info["partition_index"] = partition_idx
+                                    if file_data.get("inode"):
+                                        file_info["inode"] = file_data["inode"]
+                                    manifest_data["files"].append(file_info)
+                                    callbacks.on_log(f"Copied: {path_str}", "info")
+                            except Exception as e:
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_data["logical_path"],
+                                    partition_idx, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_idx,
                         [file_data["logical_path"] for file_data in partition_files],
-                        skip_reason, "session file",
+                        exc.reason, "session file",
                     )
-                    continue
-
-                if ewf_paths is not None and partition_idx != current_partition:
-                    ctx = open_partition_for_extraction(ewf_paths, partition_idx)
-                else:
-                    ctx = open_partition_for_extraction(evidence_fs, None)
-
-                with ctx as fs_to_use:
-                    for file_data in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-
-                        try:
-                            path_str = file_data["logical_path"]
-                            file_info = self._extract_file(
-                                fs_to_use, path_str, files_dir,
-                                partition_index=partition_idx if multi else None,
-                            )
-                            if file_info:
-                                file_info["partition_index"] = partition_idx
-                                if file_data.get("inode"):
-                                    file_info["inode"] = file_data["inode"]
-                                manifest_data["files"].append(file_info)
-                                callbacks.on_log(f"Copied: {path_str}", "info")
-                        except Exception as e:
-                            LOGGER.warning("Failed to extract %s: %s", file_data.get("logical_path", "?"), e)
-                            if collector:
-                                collector.report_failed(evidence_id, self.metadata.name, files=1)
 
             if collector:
                 status = "success" if manifest_data["status"] == "ok" else manifest_data["status"]
@@ -579,50 +574,45 @@ class SafariSessionsExtractor(BaseExtractor):
         path_str: str,
         output_dir: Path,
         partition_index: Optional[int] = None,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Dict[str, Any]:
         """Extract a single Safari session file from evidence."""
-        try:
-            content = evidence_fs.read_file(path_str)
+        content = evidence_fs.read_file(path_str)
 
-            original_name = Path(path_str).name
-            original_lower = original_name.lower()
+        original_name = Path(path_str).name
+        original_lower = original_name.lower()
 
-            if original_lower == "lastsession.plist":
-                artifact_type = "last_session"
-            elif original_lower == "recentlyclosedtabs.plist":
-                artifact_type = "recently_closed_tabs"
-            else:
-                artifact_type = "session_other"
+        if original_lower == "lastsession.plist":
+            artifact_type = "last_session"
+        elif original_lower == "recentlyclosedtabs.plist":
+            artifact_type = "recently_closed_tabs"
+        else:
+            artifact_type = "session_other"
 
-            user = extract_user_from_path(path_str) or "unknown"
-            path_hash = hashlib.sha256(path_str.encode("utf-8", errors="ignore")).hexdigest()[:8]
-            if partition_index is not None:
-                safe_name = f"safari_{user}_p{partition_index}_{path_hash}_{original_name}"
-            else:
-                safe_name = f"safari_{user}_{path_hash}_{original_name}"
+        user = extract_user_from_path(path_str) or "unknown"
+        path_hash = hashlib.sha256(path_str.encode("utf-8", errors="ignore")).hexdigest()[:8]
+        if partition_index is not None:
+            safe_name = f"safari_{user}_p{partition_index}_{path_hash}_{original_name}"
+        else:
+            safe_name = f"safari_{user}_{path_hash}_{original_name}"
 
-            dest_path = output_dir / safe_name
-            dest_path.write_bytes(content)
+        dest_path = output_dir / safe_name
+        dest_path.write_bytes(content)
 
-            md5 = hashlib.md5(content).hexdigest()
-            sha256 = hashlib.sha256(content).hexdigest()
+        md5 = hashlib.md5(content).hexdigest()
+        sha256 = hashlib.sha256(content).hexdigest()
 
-            return {
-                "local_path": str(dest_path),
-                "source_path": path_str,
-                "artifact_type": artifact_type,
-                "browser": "safari",
-                "user": user,
-                "md5": md5,
-                "sha256": sha256,
-                "size_bytes": len(content),
-                "partition_index": getattr(evidence_fs, "partition_index", None),
-                "fs_type": getattr(evidence_fs, "fs_type", None),
-            }
-
-        except Exception as e:
-            LOGGER.debug("Failed to extract %s: %s", path_str, e)
-            return None
+        return {
+            "local_path": str(dest_path),
+            "source_path": path_str,
+            "artifact_type": artifact_type,
+            "browser": "safari",
+            "user": user,
+            "md5": md5,
+            "sha256": sha256,
+            "size_bytes": len(content),
+            "partition_index": getattr(evidence_fs, "partition_index", None),
+            "fs_type": getattr(evidence_fs, "fs_type", None),
+        }
 
     def _build_tab_id_map(
         self,

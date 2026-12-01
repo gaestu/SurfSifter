@@ -30,10 +30,10 @@ from extractors._shared.extraction_warnings import (
 from extractors._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
     record_skipped_partition,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
 )
 from extractors._shared.known_extensions import load_known_extensions, match_known_extension
 from extractors._shared.risk_classifier import calculate_risk_level
@@ -219,59 +219,72 @@ class SafariExtensionsExtractor(BaseExtractor):
             manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Safari extension files found")
         else:
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, "partition_index", 0)
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #111).
 
             # --- Copy legacy extension files ---
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
                 multi = len(all_partitions) > 1
 
-                # Files of a partition that cannot be opened are not copied (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
-                if skip_reason:
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        for file_data in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
+
+                            source_path = file_data["logical_path"]
+                            artifact_type = self._classify_legacy_artifact(source_path)
+
+                            file_info = self._copy_listed_file(
+                                fs_to_use, source_path, partition_idx, run_dir, output_dir,
+                                manifest_data, callbacks, collector, evidence_id,
+                                multi=multi, artifact_type=artifact_type,
+                            )
+                            if file_info:
+                                if file_data.get("inode"):
+                                    file_info["inode"] = file_data["inode"]
+                                manifest_data["files"].append(file_info)
+                                callbacks.on_log(f"Copied: {source_path}", "info")
+                except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_idx,
                         [file_data["logical_path"] for file_data in partition_files],
-                        skip_reason, "extension file",
+                        exc.reason, "extension file",
                     )
-                    continue
-
-                if ewf_paths is not None and partition_idx != current_partition:
-                    ctx = open_partition_for_extraction(ewf_paths, partition_idx)
-                else:
-                    ctx = open_partition_for_extraction(evidence_fs, None)
-
-                with ctx as fs_to_use:
-                    for file_data in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-
-                        source_path = file_data["logical_path"]
-                        artifact_type = self._classify_legacy_artifact(source_path)
-
-                        file_info = self._extract_file(
-                            fs_to_use, source_path, run_dir, output_dir,
-                            partition_index=partition_idx if multi else None,
-                            artifact_type=artifact_type,
-                        )
-                        if file_info:
-                            file_info["partition_index"] = partition_idx
-                            if file_data.get("inode"):
-                                file_info["inode"] = file_data["inode"]
-                            manifest_data["files"].append(file_info)
-                            callbacks.on_log(f"Copied: {source_path}", "info")
 
             # --- Copy app extension files ---
             for partition_idx in sorted(appex_by_partition.keys()):
                 bundles = appex_by_partition[partition_idx]
                 multi = len(all_partitions) > 1
 
-                # Files of a partition that cannot be opened are not copied (#79)
-                skip_reason = unreadable_partition_reason(evidence_fs, partition_idx)
-                if skip_reason:
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        for bundle in bundles:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
+
+                            # Copy Info.plist, and manifest.json if present
+                            for path, artifact_type in (
+                                (bundle["info_plist_path"], "appex_info_plist"),
+                                (bundle.get("manifest_json_path"), "appex_manifest_json"),
+                            ):
+                                if not path:
+                                    continue
+                                file_info = self._copy_listed_file(
+                                    fs_to_use, path, partition_idx, run_dir, output_dir,
+                                    manifest_data, callbacks, collector, evidence_id,
+                                    multi=multi, artifact_type=artifact_type,
+                                )
+                                if file_info:
+                                    file_info["bundle_path"] = bundle["bundle_path"]
+                                    manifest_data["files"].append(file_info)
+                                    callbacks.on_log(f"Copied: {path}", "info")
+                except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_idx,
                         [
@@ -283,49 +296,8 @@ class SafariExtensionsExtractor(BaseExtractor):
                             )
                             if path
                         ],
-                        skip_reason, "app extension file",
+                        exc.reason, "app extension file",
                     )
-                    continue
-
-                if ewf_paths is not None and partition_idx != current_partition:
-                    ctx = open_partition_for_extraction(ewf_paths, partition_idx)
-                else:
-                    ctx = open_partition_for_extraction(evidence_fs, None)
-
-                with ctx as fs_to_use:
-                    for bundle in bundles:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-
-                        # Copy Info.plist
-                        info_path = bundle["info_plist_path"]
-                        if info_path:
-                            file_info = self._extract_file(
-                                fs_to_use, info_path, run_dir, output_dir,
-                                partition_index=partition_idx if multi else None,
-                                artifact_type="appex_info_plist",
-                            )
-                            if file_info:
-                                file_info["partition_index"] = partition_idx
-                                file_info["bundle_path"] = bundle["bundle_path"]
-                                manifest_data["files"].append(file_info)
-                                callbacks.on_log(f"Copied: {info_path}", "info")
-
-                        # Copy manifest.json if present
-                        manifest_json_path = bundle.get("manifest_json_path")
-                        if manifest_json_path:
-                            file_info = self._extract_file(
-                                fs_to_use, manifest_json_path, run_dir, output_dir,
-                                partition_index=partition_idx if multi else None,
-                                artifact_type="appex_manifest_json",
-                            )
-                            if file_info:
-                                file_info["partition_index"] = partition_idx
-                                file_info["bundle_path"] = bundle["bundle_path"]
-                                manifest_data["files"].append(file_info)
-                                callbacks.on_log(f"Copied: {manifest_json_path}", "info")
 
         manifest_path = run_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest_data, indent=2))
@@ -812,6 +784,41 @@ class SafariExtensionsExtractor(BaseExtractor):
     #  File extraction helper
     # ------------------------------------------------------------------ #
 
+    def _copy_listed_file(
+        self,
+        fs_to_use,
+        source_path: str,
+        partition_idx: int,
+        run_dir: Path,
+        output_dir: Path,
+        manifest_data: Dict[str, Any],
+        callbacks: ExtractorCallbacks,
+        collector,
+        evidence_id: int,
+        *,
+        multi: bool,
+        artifact_type: str,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Copy one file that the file list gives on ``partition_idx``.
+
+        Returns the file info, or None after recording a failed copy: a
+        listed file that cannot be read leaves the run ``partial`` (#90).
+        """
+        try:
+            file_info = self._extract_file(
+                fs_to_use, source_path, run_dir, output_dir,
+                partition_index=partition_idx if multi else None,
+                artifact_type=artifact_type,
+            )
+        except Exception as exc:
+            record_failed_copy(manifest_data, callbacks, source_path, partition_idx, exc)
+            if collector:
+                collector.report_failed(evidence_id, self.metadata.name, files=1)
+            return None
+        file_info["partition_index"] = partition_idx
+        return file_info
+
     def _extract_file(
         self,
         evidence_fs,
@@ -820,11 +827,8 @@ class SafariExtensionsExtractor(BaseExtractor):
         output_dir: Path,
         partition_index: Optional[int] = None,
         artifact_type: str = "extensions_unknown",
-    ) -> Optional[Dict[str, Any]]:
-        try:
-            content = evidence_fs.read_file(source_path)
-        except Exception:
-            return None
+    ) -> Dict[str, Any]:
+        content = evidence_fs.read_file(source_path)
 
         user = extract_user_from_path(source_path) or "unknown"
         profile = self._extract_profile(source_path, user=user)

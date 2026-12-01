@@ -35,8 +35,8 @@ from .sleuthkit_utils import (
     first_error_line,
     get_sleuthkit_bin,
     get_sleuthkit_version,
-    log_safe,
 )
+from ..._shared.log_text import log_safe
 from core.evidence_fs import list_ewf_partitions, pytsk3_sleuthkit_version
 from core.subprocess_env import clean_subprocess_env
 

@@ -53,9 +53,10 @@ from ...._shared.file_list_discovery import (
     abort_on_file_list_error,
     require_file_list,
     glob_to_sql_like,
-    open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
-    unreadable_partition_reason,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copies,
     record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS
@@ -249,56 +250,62 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         searched_open_filesystem = False
 
         for partition_index in partitions:
-            # A partition that cannot be opened is not searched (#79)
-            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
-            if skip_reason:
+            # A partition that cannot be read is not searched (#79, #90, #111)
+            try:
+                with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                    if not ewf_paths:
+                        searched_open_filesystem = True
+
+                    partition_embedded_roots = (
+                        get_embedded_root_paths(embedded_roots_all, partition_index)
+                        if embedded_roots_all
+                        else None
+                    )
+
+                    callbacks.on_step("Parsing Preferences files for extension state")
+                    pref_result = parse_all_preferences(
+                        partition_fs,
+                        browsers_to_search,
+                        output_dir,
+                        callbacks,
+                        embedded_roots=partition_embedded_roots,
+                        warning_collector=warning_collector,
+                    )
+                    preferences_data["extensions"].update(pref_result.get("extensions", {}))
+                    preferences_data["files_parsed"].extend(pref_result.get("files_parsed", []))
+
+                    callbacks.on_step("Scanning for browser extension manifests")
+                    partition_extensions = discover_extensions(
+                        partition_fs,
+                        browsers_to_search,
+                        callbacks,
+                        embedded_roots=partition_embedded_roots,
+                        warning_collector=warning_collector,
+                    )
+                    for ext in partition_extensions:
+                        ext["partition_index"] = partition_index
+                    extensions.extend(partition_extensions)
+
+                    if not pref_result.get("files_parsed") and not partition_extensions:
+                        # The file list gives extension files on the
+                        # partition, but none of them was found (#90)
+                        missing = paths_by_partition.get(partition_index, [])
+                        record_failed_copies(
+                            manifest_data, callbacks, partition_index, missing,
+                            "the file was not found on the partition or could not be read",
+                            "extension file",
+                        )
+                        if stats and missing:
+                            stats.report_failed(
+                                evidence_id, self.metadata.name, files=len(missing)
+                            )
+            except PartitionUnavailable as exc:
                 record_skipped_partition(
                     manifest_data, callbacks, partition_index,
                     paths_by_partition.get(partition_index, []),
-                    skip_reason, "extension file",
+                    exc.reason, "extension file",
                 )
                 skipped_a_partition = True
-                continue
-            if not ewf_paths:
-                searched_open_filesystem = True
-
-            # Evidence without EWF paths is read from the open filesystem
-            with open_partition_for_extraction(
-                ewf_paths if ewf_paths else evidence_fs,
-                partition_index if ewf_paths else None,
-            ) as partition_fs:
-                if partition_fs is None:
-                    continue
-
-                partition_embedded_roots = (
-                    get_embedded_root_paths(embedded_roots_all, partition_index)
-                    if embedded_roots_all
-                    else None
-                )
-
-                callbacks.on_step("Parsing Preferences files for extension state")
-                pref_result = parse_all_preferences(
-                    partition_fs,
-                    browsers_to_search,
-                    output_dir,
-                    callbacks,
-                    embedded_roots=partition_embedded_roots,
-                    warning_collector=warning_collector,
-                )
-                preferences_data["extensions"].update(pref_result.get("extensions", {}))
-                preferences_data["files_parsed"].extend(pref_result.get("files_parsed", []))
-
-                callbacks.on_step("Scanning for browser extension manifests")
-                partition_extensions = discover_extensions(
-                    partition_fs,
-                    browsers_to_search,
-                    callbacks,
-                    embedded_roots=partition_embedded_roots,
-                    warning_collector=warning_collector,
-                )
-                for ext in partition_extensions:
-                    ext["partition_index"] = partition_index
-                extensions.extend(partition_extensions)
 
         if skipped_a_partition and searched_open_filesystem:
             # The file list only selects the filesystems to search. The search
@@ -351,6 +358,11 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(extensions), "Processing extensions")
 
+            # Extensions of a partition that cannot be read now are skipped,
+            # with one record per partition (#90, #111)
+            skipped_extensions: Dict[Optional[int], List[str]] = {}
+            skip_reasons: Dict[Optional[int], str] = {}
+
             for i, ext_info in enumerate(extensions):
                 if callbacks.is_cancelled():
                     manifest_data["status"] = "cancelled"
@@ -361,22 +373,24 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
                     # Copy manifest and calculate hashes
                     ext_partition_index = ext_info.get("partition_index")
-                    with open_partition_for_extraction(
-                        ewf_paths if ewf_paths else evidence_fs,
-                        ext_partition_index if ewf_paths else None,
-                    ) as ext_fs:
-                        if ext_fs is None:
-                            raise RuntimeError(f"Cannot open partition {ext_partition_index}")
+                    if ext_partition_index in skip_reasons:
+                        skipped_extensions[ext_partition_index].append(ext_info.get("source_path"))
+                        continue
+                    try:
+                        with open_listed_partition(evidence_fs, ext_partition_index) as ext_fs:
+                            ext_info = extract_extension_manifest(ext_fs, ext_info, output_dir)
 
-                        ext_info = extract_extension_manifest(ext_fs, ext_info, output_dir)
-
-                        # Extract script files
-                        ext_output_dir = ext_info.pop("_output_dir", None)
-                        if ext_output_dir:
-                            extracted_scripts = extract_extension_scripts(
-                                ext_fs, ext_info, ext_output_dir, callbacks
-                            )
-                            ext_info["extracted_scripts"] = extracted_scripts
+                            # Extract script files
+                            ext_output_dir = ext_info.pop("_output_dir", None)
+                            if ext_output_dir:
+                                extracted_scripts = extract_extension_scripts(
+                                    ext_fs, ext_info, ext_output_dir, callbacks
+                                )
+                                ext_info["extracted_scripts"] = extracted_scripts
+                    except PartitionUnavailable as exc:
+                        skip_reasons[ext_partition_index] = exc.reason
+                        skipped_extensions[ext_partition_index] = [ext_info.get("source_path")]
+                        continue
 
                     manifest_data["extensions"].append(ext_info)
                     if ext_info.get("file_path"):
@@ -402,6 +416,12 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     LOGGER.error(error_msg, exc_info=True)
                     manifest_data["notes"].append(error_msg)
                     manifest_data["status"] = "partial"
+
+            for skipped_partition, skipped_paths in skipped_extensions.items():
+                record_skipped_partition(
+                    manifest_data, callbacks, skipped_partition, skipped_paths,
+                    skip_reasons[skipped_partition], "extension",
+                )
 
         # Discover unsupported Chromium artifacts
         if evidence_conn is not None:
