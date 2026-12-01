@@ -512,7 +512,9 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             FileListQueryError: If a file_list query failed
         """
         copied_files = []
-        copied_paths: set[str] = set()
+        # Keyed by partition and path: the same path on two partitions is
+        # two databases, and each is copied (#112)
+        copied_paths: set[tuple[int, str]] = set()
 
         filename_patterns = ["Favicons"] if artifact_type == "favicons" else ["Top Sites"]
 
@@ -536,7 +538,9 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             path_patterns=sorted(path_patterns) if path_patterns else None,
         )
 
-        for partition_index, matches in result.matches_by_partition.items():
+        # Lowest partition first: the order of the manifest and of ingestion
+        # does not depend on the order of the file list query (#112)
+        for partition_index, matches in sorted(result.matches_by_partition.items()):
             # The databases to copy: no journal files, selected browsers only
             embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
             databases: List[tuple] = []
@@ -557,7 +561,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             try:
                 with open_listed_partition(evidence_fs, partition_index) as partition_fs:
                     for path_str, browser in databases:
-                        if path_str in copied_paths:
+                        if (partition_index, path_str) in copied_paths:
                             continue
 
                         file_info = self._copy_database(
@@ -570,7 +574,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                             partition_index=partition_index,
                         )
                         if file_info:
-                            copied_paths.add(path_str)
+                            copied_paths.add((partition_index, path_str))
                             copied_files.append(file_info)
                             callbacks.on_log(
                                 f"Copied {file_info['browser']} {artifact_type} (partition {partition_index}): {path_str}",

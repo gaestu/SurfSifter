@@ -50,7 +50,10 @@ def insert_favicon(
     """
     Insert a single favicon entry.
 
-    Favicons are deduplicated by SHA256 hash within each evidence/browser.
+    Favicons are deduplicated by SHA256 hash within each source database:
+    evidence, browser, source path and partition (index
+    idx_favicons_dedup_source, #112). The same icon in another database, for
+    example the same path on another partition, gets a row of its own.
     Icon data is stored on disk only (not in DB) - use extracted_path for location.
 
     Args:
@@ -93,12 +96,24 @@ def insert_favicon(
     }
     insert_row(conn, TABLE_SCHEMAS["favicons"], evidence_id, record)
 
-    # Return the ID (may be existing row if deduplicated by sha256)
+    # Return the ID (may be existing row if deduplicated by sha256). The
+    # lookup uses the key of idx_favicons_dedup_source, so the row is the one
+    # of this source database and never one of another browser, path or
+    # partition (#112).
     sha256 = kwargs.get("icon_sha256")
     if sha256:
+        partition_index = record["partition_index"]
         row = conn.execute(
-            "SELECT id FROM favicons WHERE evidence_id = ? AND icon_sha256 = ?",
-            (evidence_id, sha256)
+            "SELECT id FROM favicons WHERE evidence_id = ? AND browser = ?"
+            " AND source_path = ? AND COALESCE(partition_index, -1) = ?"
+            " AND icon_sha256 = ?",
+            (
+                evidence_id,
+                browser,
+                record["source_path"],
+                -1 if partition_index is None else partition_index,
+                sha256,
+            ),
         ).fetchone()
         return row[0] if row else conn.execute("SELECT last_insert_rowid()").fetchone()[0]
     return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
