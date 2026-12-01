@@ -23,6 +23,8 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     unreadable_partition_reason,
@@ -170,11 +172,18 @@ class SafariSessionsExtractor(BaseExtractor):
         callbacks.on_step("Discovering Safari session files")
         evidence_conn = config.get("evidence_conn")
 
-        files_by_partition = discover_safari_files(
-            evidence_conn, evidence_id,
-            artifact_names=["sessions", "recently_closed_tabs"],
-            callbacks=callbacks,
-        )
+        try:
+            files_by_partition = discover_safari_files(
+                evidence_conn, evidence_id,
+                artifact_names=["sessions", "recently_closed_tabs"],
+                callbacks=callbacks,
+            )
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "Safari session files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
         if not files_by_partition:
             files_by_partition = discover_safari_files_fallback(
                 evidence_fs,

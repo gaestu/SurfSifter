@@ -36,6 +36,8 @@ from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     check_file_list_available,
+    FileListQueryError,
+    abort_on_file_list_error,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     unreadable_partition_reason,
@@ -210,7 +212,14 @@ class IEDOMStorageExtractor(BaseExtractor):
             (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
             return False
 
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+        try:
+            available, count = check_file_list_available(evidence_conn, evidence_id)
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "DOMStore files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
         if not available:
             error_msg = (
                 "file_list is empty/unavailable for this evidence; cannot run DOM Storage "
@@ -228,11 +237,18 @@ class IEDOMStorageExtractor(BaseExtractor):
 
         callbacks.on_step(f"Using file_list index for discovery ({count:,} files indexed)")
         include_deleted = config.get("include_deleted", False)
-        result = discover_from_file_list(
-            evidence_conn, evidence_id,
-            path_patterns=patterns,
-            exclude_deleted=not include_deleted,
-        )
+        try:
+            result = discover_from_file_list(
+                evidence_conn, evidence_id,
+                path_patterns=patterns,
+                exclude_deleted=not include_deleted,
+            )
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "DOMStore files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
         # Convert FileListMatch objects to expected dict format
         discovered_files = [
             {

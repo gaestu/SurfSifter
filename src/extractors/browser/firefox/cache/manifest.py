@@ -210,12 +210,13 @@ class ManifestWriter:
 
         return manifest_path
 
-    def write_partial(self, status: str = "in_progress") -> Path:
+    def write_partial(self, status: str = "in_progress", notes: Optional[List[str]] = None) -> Path:
         """
         Write partial manifest for mid-extraction resume.
 
         Args:
             status: Status string (e.g., "in_progress", "cancelled")
+            notes: Why the run ended this way; written as ``notes`` if given
 
         Returns:
             Path to partial manifest (uses manifest.partial.json to not block ingestion)
@@ -232,6 +233,8 @@ class ManifestWriter:
             "status": status,
             "partial": True,
         }
+        if notes:
+            manifest["notes"] = list(notes)
 
         # Collect entries so far
         entries = list(self._load_part_files())

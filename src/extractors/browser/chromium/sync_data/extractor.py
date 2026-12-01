@@ -58,6 +58,8 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     discover_from_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -213,9 +215,16 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
         # Discover Preferences files (multi-partition aware)
         if evidence_conn:
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_conn, evidence_id, browsers_to_search, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "Preferences files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
             ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
         else:
             files_by_partition = {
@@ -626,6 +635,9 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
         Returns:
             Dictionary mapping partition_index -> list of file info dicts
+
+        Raises:
+            FileListQueryError: If the file_list query failed
         """
         files_by_partition: Dict[Optional[int], List[Dict]] = {}
 
@@ -695,6 +707,9 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "info"
                     )
 
+        except FileListQueryError:
+            # Which Preferences files exist is unknown; the run ends with an error
+            raise
         except Exception as e:
             LOGGER.error("Multi-partition discovery failed: %s", e, exc_info=True)
             callbacks.on_log(f"Multi-partition discovery failed: {e}", "warning")

@@ -488,7 +488,6 @@ def test_rows_of_the_removed_csv_import_are_kept_and_read_as_before(
         evidence_conn, case_context.evidence_id, filename_patterns=["cookies.sqlite"]
     )
 
-    assert found.error is None
     assert found.total_matches == 2
     # A row without a number is reported as 0
     assert found.partitions_with_matches == [0, 2]

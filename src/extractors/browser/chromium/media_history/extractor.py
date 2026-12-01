@@ -53,6 +53,8 @@ from .._parsers import (
 )
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     discover_from_file_list,
     check_file_list_available,
     get_ewf_paths_from_evidence_fs,
@@ -224,9 +226,16 @@ class MediaHistoryExtractor(BaseExtractor):
 
         if evidence_conn is not None:
             # Multi-partition discovery via file_list
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "media history databases", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
         else:
             # Single partition fallback
             callbacks.on_log(

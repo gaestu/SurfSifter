@@ -49,6 +49,8 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     check_file_list_available,
     glob_to_sql_like,
     open_partition_for_extraction,
@@ -228,13 +230,20 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         # File list paths that select each partition, for the skip record
         paths_by_partition: Dict[Optional[int], List[str]] = {}
         if evidence_conn is not None:
-            partitions = self._discover_relevant_partitions(
-                evidence_conn, evidence_id, browsers_to_search,
-                paths_by_partition=paths_by_partition,
-            )
-            if not partitions:
-                partitions = [None]
-            embedded_roots_all = discover_embedded_roots(evidence_conn, evidence_id)
+            try:
+                partitions = self._discover_relevant_partitions(
+                    evidence_conn, evidence_id, browsers_to_search,
+                    paths_by_partition=paths_by_partition,
+                )
+                if not partitions:
+                    partitions = [None]
+                embedded_roots_all = discover_embedded_roots(evidence_conn, evidence_id)
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "extension files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
 
         preferences_data = {"extensions": {}, "files_parsed": []}
         extensions: List[Dict[str, Any]] = []

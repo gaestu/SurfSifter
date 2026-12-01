@@ -52,6 +52,8 @@ from ...._shared.file_list_discovery import (
     glob_to_sql_like,
     unreadable_partition_reason,
     record_skipped_partition,
+    FileListQueryError,
+    abort_on_file_list_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
@@ -201,9 +203,16 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
         # Discover files using multi-partition discovery (always enabled)
         if evidence_conn:
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_conn, evidence_id, browsers_to_search, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "sync data files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
             ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
         else:
             # Fallback to single-partition filesystem walk
@@ -711,6 +720,9 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                         "info"
                     )
 
+        except FileListQueryError:
+            # A database error: which files exist is unknown; the run ends
+            raise
         except Exception as e:
             LOGGER.error("Multi-partition discovery failed: %s", e, exc_info=True)
             callbacks.on_log(f"Multi-partition discovery failed: {e}", "warning")

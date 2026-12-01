@@ -44,6 +44,8 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     discover_from_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -195,7 +197,13 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             self._write_manifest(output_dir, manifest)
             return False
 
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+        try:
+            available, count = check_file_list_available(evidence_conn, evidence_id)
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "embedded Chromium roots", manifest, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+            )
         if not available:
             callbacks.on_log(
                 "file_list is empty — run File List extractor first", "warning"
@@ -207,7 +215,13 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
 
         callbacks.on_log(f"file_list contains {count:,} records", "info")
 
-        embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
+        try:
+            embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "embedded Chromium roots", manifest, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+            )
         if not embedded_roots:
             callbacks.on_log("No embedded Chromium roots detected", "info")
             manifest["notes"].append("No embedded Chromium roots found")
@@ -254,13 +268,19 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                     seen_patterns.add(pat)
                     root_path_patterns.append(pat)
 
-        result = discover_from_file_list(
-            evidence_conn,
-            evidence_id,
-            filename_patterns=["debug.log"],
-            path_patterns=root_path_patterns,
-            exclude_deleted=True,
-        )
+        try:
+            result = discover_from_file_list(
+                evidence_conn,
+                evidence_id,
+                filename_patterns=["debug.log"],
+                path_patterns=root_path_patterns,
+                exclude_deleted=True,
+            )
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "debug.log files", manifest, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+            )
 
         if result.is_empty:
             callbacks.on_log("No debug.log found near embedded roots", "info")

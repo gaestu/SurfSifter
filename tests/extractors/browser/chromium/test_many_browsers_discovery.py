@@ -15,7 +15,6 @@ import pytest
 
 from extractors._shared import file_list_discovery as discovery_module
 from extractors._shared.file_list_discovery import (
-    FileListDiscoveryResult,
     FileListQueryError,
     MAX_PATTERNS_PER_QUERY,
     discover_from_file_list,
@@ -74,7 +73,7 @@ def opened_partitions(monkeypatch, roots):
 
 
 def failed_discovery(*args, **kwargs):
-    return FileListDiscoveryResult(error="database is locked"), []
+    raise FileListQueryError("database is locked")
 
 
 class TestPatternCounts:
@@ -92,9 +91,10 @@ class TestPatternCounts:
         if not patterns:
             pytest.skip(f"no path patterns for {artifact}")
 
+        # A query that SQLite rejects raises FileListQueryError
         result = discover_from_file_list(evidence_db, case_context.evidence_id, path_patterns=patterns)
 
-        assert result.error is None
+        assert result.is_empty
 
 
 class TestSameResultInOneOrSeveralQueries:
@@ -127,7 +127,6 @@ class TestSameResultInOneOrSeveralQueries:
             result = discover_from_file_list(
                 recorder, case_context.evidence_id, filename_patterns=names, path_patterns=patterns
             )
-            assert result.error is None
             return result, len(recorder.queries)
 
         single, single_queries = run(10_000)
@@ -162,11 +161,10 @@ class TestNumberOfQueries:
         })
         recorder = QueryRecorder(evidence_db)
 
-        result = discover_from_file_list(
+        discover_from_file_list(
             recorder, case_context.evidence_id, filename_patterns=names, path_patterns=patterns
         )
 
-        assert result.error is None
         assert len(recorder.queries) == queries
 
 
@@ -221,8 +219,9 @@ class TestSessionsAllBrowsers:
         assert ok is False
         assert manifest["status"] == "error"
         assert manifest["files"] == []
-        assert len(manifest["notes"]) == 1
-        assert "database is locked" in manifest["notes"][0]
+        assert manifest["notes"] == [
+            "File list discovery for session files failed (database error): database is locked"
+        ]
         callbacks.on_error.assert_called_once()
         assert callbacks.on_error.call_args.args[1] == manifest["notes"][0]
         assert fs.scanned_patterns == []
@@ -431,7 +430,7 @@ class TestCacheAllBrowsers:
         assert ok is False
         manifest = json.loads(next(output_dir.glob("*/manifest.json")).read_text())
         assert manifest["status"] == "error"
-        assert "database is locked" in manifest["notes"][0]
+        assert "(database error): database is locked" in manifest["notes"][0]
         assert fs.scanned_patterns == []
 
         can_ingest, reason = CacheSimpleExtractor().can_run_ingestion(output_dir)
@@ -479,8 +478,9 @@ class TestCacheAllBrowsers:
         manifest = json.loads(manifests[0].read_text())
         assert manifest["status"] == "error"
         assert manifest["files"] == []
-        assert len(manifest["notes"]) == 1
-        assert "database is locked" in manifest["notes"][0]
+        assert manifest["notes"] == [
+            "File list discovery for cache directories failed (database error): database is locked"
+        ]
         callbacks.on_error.assert_called_once()
         assert callbacks.on_error.call_args.args[1] == manifest["notes"][0]
         assert fs.scanned_patterns == []

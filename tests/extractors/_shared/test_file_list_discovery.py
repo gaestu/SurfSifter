@@ -3,6 +3,8 @@ Tests for file_list_discovery module.
 
 Tests multi-partition discovery functionality using file_list table.
 """
+import json
+import logging
 import sqlite3
 import pytest
 from pathlib import Path
@@ -11,10 +13,15 @@ from unittest.mock import MagicMock, patch
 from core.evidence_fs import MountedFS
 from tests.fixtures.file_list_discovery import EWF_PATHS, PartitionFS, QueryRecorder, mock_callbacks
 from extractors._shared.file_list_discovery import (
+    FILE_LIST_ERROR_TITLE,
     MAX_PATTERNS_PER_QUERY,
     NO_EWF_PATHS_REASON,
     FileListMatch,
     FileListDiscoveryResult,
+    FileListQueryError,
+    abort_extraction,
+    abort_on_file_list_error,
+    file_list_error_message,
     discover_from_file_list,
     glob_to_sql_like,
     check_file_list_available,
@@ -117,6 +124,23 @@ def populated_db(evidence_db):
     evidence_db.commit()
 
     return evidence_db
+
+
+@pytest.fixture
+def locked_db(populated_db):
+    """A second connection to the populated database, locked out by a third.
+
+    The database uses a rollback journal, where an exclusive transaction also
+    blocks readers. ``timeout=0`` makes the reader fail at once.
+    """
+    path = populated_db.execute("PRAGMA database_list").fetchone()[2]
+    blocker = sqlite3.connect(path, isolation_level=None)
+    blocker.execute("BEGIN EXCLUSIVE")
+    reader = sqlite3.connect(path, timeout=0)
+    yield reader
+    reader.close()
+    blocker.execute("ROLLBACK")
+    blocker.close()
 
 
 @pytest.fixture
@@ -407,19 +431,23 @@ class TestDiscoverFromFileList:
         )
 
         assert result.is_empty
-        assert result.error is None
 
-    def test_failed_query_sets_error(self):
-        """A failed query is empty but can be told apart from "no match"."""
+    def test_failed_query_raises(self, caplog):
+        """A failed query is not an empty result: it raises, and it is logged (#97)."""
         conn = sqlite3.connect(":memory:")  # no file_list table
         try:
-            result = discover_from_file_list(conn, 1, filename_patterns=["History"])
+            with caplog.at_level(logging.ERROR), pytest.raises(FileListQueryError) as raised:
+                discover_from_file_list(conn, 1, filename_patterns=["History"])
         finally:
             conn.close()
 
-        assert result.is_empty
-        assert result.error is not None
-        assert "file_list" in result.error
+        assert str(raised.value) == "no such table: file_list"
+        assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+        assert "file_list query failed: no such table: file_list" in caplog.text
+
+    def test_query_on_a_locked_database_raises(self, locked_db):
+        with pytest.raises(FileListQueryError, match="database is locked"):
+            discover_from_file_list(locked_db, 1, filename_patterns=["History"])
 
     def test_ntfs_mft_inode_format(self, ntfs_inode_db):
         """
@@ -480,7 +508,6 @@ class TestManyPatterns:
 
         result = discover_from_file_list(evidence_db, 1, filename_patterns=["History"], path_patterns=patterns)
 
-        assert result.error is None
         assert result.total_matches == 1
         assert result.matches_by_partition[2][0].file_path == "/Users/a/Chrome/Default/History"
 
@@ -526,20 +553,18 @@ class TestManyPatterns:
             evidence_db, 1, filename_patterns=names, path_patterns=["%/Chrome/%"]
         )
 
-        assert result.error is None
         assert [m.file_name for m in result.get_all_matches()] == ["History"]
 
     def test_failed_query_gives_no_partial_result(self, evidence_db):
+        """The first query has a match; the failure of the second is not hidden by it."""
         _add_files(evidence_db, [("/a/early-pattern/two", 1)])
         patterns = ["%/early-pattern/%"] + _filler_patterns(MAX_PATTERNS_PER_QUERY)
         conn = QueryRecorder(evidence_db, fail_on_query=2)
 
-        result = discover_from_file_list(conn, 1, path_patterns=patterns)
+        with pytest.raises(FileListQueryError, match="database is locked"):
+            discover_from_file_list(conn, 1, path_patterns=patterns)
 
         assert len(conn.queries) == 2
-        assert result.error == "database is locked"
-        assert result.is_empty
-        assert result.matches_by_partition == {}
 
     def test_partition_filter_applies_to_every_query(self, evidence_db):
         _add_files(evidence_db, [("/x/late-pattern/one", 1), ("/x/late-pattern/two", 2)])
@@ -567,6 +592,50 @@ class TestCheckFileListAvailable:
     def test_populated_database(self, populated_db):
         """Returns True for populated file_list."""
         available, count = check_file_list_available(populated_db, 1)
+        assert available is True
+        assert count > 0
+
+    def test_other_evidence_has_no_file_list(self, populated_db):
+        """No rows for this evidence is "no file list", not an error."""
+        assert check_file_list_available(populated_db, 999) == (False, 0)
+
+    def test_missing_table_raises(self, caplog):
+        """A database without the table is an error, not "no file list" (#97)."""
+        conn = sqlite3.connect(":memory:")
+        try:
+            with caplog.at_level(logging.ERROR), pytest.raises(FileListQueryError) as raised:
+                check_file_list_available(conn, 1)
+        finally:
+            conn.close()
+
+        assert str(raised.value) == "no such table: file_list"
+        assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+        assert "file_list availability check failed: no such table: file_list" in caplog.text
+
+    def test_locked_database_raises(self, locked_db, caplog):
+        """The file list has a row, but another connection holds the database (#97)."""
+        with caplog.at_level(logging.ERROR), pytest.raises(FileListQueryError) as raised:
+            check_file_list_available(locked_db, 1)
+
+        assert str(raised.value) == "database is locked"
+        assert "file_list availability check failed: database is locked" in caplog.text
+
+    def test_available_again_after_the_lock_is_released(self, populated_db):
+        """The error is the lock, not the data: the same check succeeds afterwards."""
+        path = populated_db.execute("PRAGMA database_list").fetchone()[2]
+        blocker = sqlite3.connect(path, isolation_level=None)
+        reader = sqlite3.connect(path, timeout=0)
+        try:
+            blocker.execute("BEGIN EXCLUSIVE")
+            with pytest.raises(FileListQueryError):
+                check_file_list_available(reader, 1)
+            blocker.execute("ROLLBACK")
+
+            available, count = check_file_list_available(reader, 1)
+        finally:
+            reader.close()
+            blocker.close()
+
         assert available is True
         assert count > 0
 
@@ -873,6 +942,94 @@ class TestOpenListedPartition:
 
         with open_listed_partition(ewf_fs, 1) as fs:
             assert fs.partition_index == 1
+
+
+class TestAbortExtraction:
+    """Tests for abort_extraction and abort_on_file_list_error (#97)."""
+
+    def _manifest(self):
+        return {"extractor": "x", "run_id": "run-1", "status": "ok", "notes": ["earlier note"], "files": []}
+
+    def test_run_log_manifest_and_statistics(self, tmp_path):
+        manifest = self._manifest()
+        callbacks = mock_callbacks()
+        collector = MagicMock()
+
+        result = abort_extraction(
+            manifest, tmp_path, callbacks,
+            extractor_name="x", evidence_id=7, error="Title", message="what failed",
+            collector=collector,
+        )
+
+        assert result is False
+        callbacks.on_error.assert_called_once_with("Title", "what failed")
+        assert manifest["status"] == "error"
+        assert manifest["notes"] == ["earlier note", "what failed"]
+        assert json.loads((tmp_path / "manifest.json").read_text()) == manifest
+        collector.finish_run.assert_called_once_with(7, "x", status="error")
+
+    def test_without_collector_and_without_notes(self, tmp_path):
+        """An extractor without statistics, and a manifest that has no notes yet."""
+        manifest = {"status": "ok"}
+
+        result = abort_extraction(
+            manifest, tmp_path, mock_callbacks(),
+            extractor_name="x", evidence_id=1, error="Title", message="what failed",
+        )
+
+        assert result is False
+        assert json.loads((tmp_path / "manifest.json").read_text()) == {
+            "status": "error", "notes": ["what failed"],
+        }
+
+    def test_manifest_in_a_run_folder(self, tmp_path):
+        """The run folder may not exist yet when discovery fails."""
+        manifest_path = tmp_path / "run-1" / "manifest.json"
+
+        abort_extraction(
+            self._manifest(), tmp_path, mock_callbacks(),
+            extractor_name="x", evidence_id=1, error="Title", message="what failed",
+            manifest_path=manifest_path,
+        )
+
+        assert json.loads(manifest_path.read_text())["status"] == "error"
+        assert not (tmp_path / "manifest.json").exists()
+
+    def test_statistics_run_is_finished_if_the_manifest_cannot_be_written(self, tmp_path):
+        """The output folder is a file: the error surfaces, the run does not stay open."""
+        blocked = tmp_path / "output"
+        blocked.write_text("not a folder")
+        callbacks = mock_callbacks()
+        collector = MagicMock()
+
+        with pytest.raises(OSError):
+            abort_extraction(
+                self._manifest(), blocked, callbacks,
+                extractor_name="x", evidence_id=7, error="Title", message="what failed",
+                collector=collector,
+            )
+
+        callbacks.on_error.assert_called_once_with("Title", "what failed")
+        collector.finish_run.assert_called_once_with(7, "x", status="error")
+
+    def test_file_list_error_names_the_database_error(self, tmp_path):
+        manifest = self._manifest()
+        callbacks = mock_callbacks()
+        collector = MagicMock()
+
+        result = abort_on_file_list_error(
+            FileListQueryError("database is locked"), "history databases",
+            manifest, tmp_path, callbacks,
+            extractor_name="x", evidence_id=7, collector=collector,
+        )
+
+        message = "File list discovery for history databases failed (database error): database is locked"
+        assert result is False
+        assert file_list_error_message(FileListQueryError("database is locked"), "history databases") == message
+        callbacks.on_error.assert_called_once_with(FILE_LIST_ERROR_TITLE, message)
+        assert manifest["notes"][-1] == message
+        assert json.loads((tmp_path / "manifest.json").read_text())["status"] == "error"
+        collector.finish_run.assert_called_once_with(7, "x", status="error")
 
 
 class TestRecordFailedCopy:

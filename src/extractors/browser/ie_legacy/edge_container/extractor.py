@@ -42,6 +42,8 @@ from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     check_file_list_available,
+    FileListQueryError,
+    abort_on_file_list_error,
     get_ewf_paths_from_evidence_fs,
     open_partition_for_extraction,
     unreadable_partition_reason,
@@ -226,7 +228,14 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
             (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
             return False
 
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+        try:
+            available, count = check_file_list_available(evidence_conn, evidence_id)
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "Legacy Edge container.dat files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
         if not available:
             error_msg = (
                 "file_list is empty/unavailable for this evidence; cannot run Legacy Edge "
@@ -243,9 +252,16 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
             return False
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
-        files_by_partition, skipped_zero_size = self._discover_files_multi_partition(
-            evidence_conn, evidence_id, callbacks
-        )
+        try:
+            files_by_partition, skipped_zero_size = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, callbacks
+            )
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "Legacy Edge container.dat files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         # Flatten for counting
         all_files = []

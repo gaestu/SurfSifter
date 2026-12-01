@@ -43,6 +43,8 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     discover_from_file_list,
     check_file_list_available,
     glob_to_sql_like,
@@ -228,9 +230,16 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
         if evidence_conn is not None:
             # Use file_list discovery for multi-partition support
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_conn, evidence_id, browsers, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "cookie databases", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
         else:
             # Single partition fallback
             files_by_partition = {

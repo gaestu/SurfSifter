@@ -23,6 +23,8 @@ from core.database import (
 from core.logging import get_logger
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     unreadable_partition_reason,
@@ -151,11 +153,19 @@ class SafariTopSitesExtractor(BaseExtractor):
         callbacks.on_step("Discovering Safari top sites artifacts")
         # Multi-partition discovery with fallback to filesystem iteration
         evidence_conn = config.get("evidence_conn")
-        files_by_partition = discover_safari_files(
-            evidence_conn, evidence_id,
-            artifact_names=["top_sites"],
-            callbacks=callbacks,
-        )
+        try:
+            files_by_partition = discover_safari_files(
+                evidence_conn, evidence_id,
+                artifact_names=["top_sites"],
+                callbacks=callbacks,
+            )
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "Safari top sites artifacts", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+                manifest_path=run_dir / "manifest.json",
+            )
         if not files_by_partition:
             files_by_partition = discover_safari_files_fallback(
                 evidence_fs, artifact_names=["top_sites"], callbacks=callbacks,

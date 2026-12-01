@@ -55,6 +55,8 @@ from extractors._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     check_file_list_available,
+    FileListQueryError,
+    abort_on_file_list_error,
     unreadable_partition_reason,
     record_skipped_partition,
 )
@@ -326,6 +328,9 @@ class SystemJumpListsExtractor(BaseExtractor):
         success = False
         status = "failed"
         file_count = 0
+        # Set when a file_list query failed: the run is then ended by
+        # abort_on_file_list_error, not by the finally block below
+        file_list_failed = False
 
         try:
             callbacks.on_step("Scanning for Jump List files")
@@ -333,11 +338,19 @@ class SystemJumpListsExtractor(BaseExtractor):
             # Get evidence_conn for file_list discovery (multi-partition support)
             evidence_conn = config.get("evidence_conn")
             
-            jumplist_files = self._discover_jumplist_files(
-                evidence_fs, callbacks,
-                evidence_conn=evidence_conn,
-                evidence_id=evidence_id,
-            )
+            try:
+                jumplist_files = self._discover_jumplist_files(
+                    evidence_fs, callbacks,
+                    evidence_conn=evidence_conn,
+                    evidence_id=evidence_id,
+                )
+            except FileListQueryError as exc:
+                file_list_failed = True
+                return abort_on_file_list_error(
+                    exc, "Jump List files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
 
             if not jumplist_files:
                 manifest_data["status"] = "skipped"
@@ -439,26 +452,29 @@ class SystemJumpListsExtractor(BaseExtractor):
             raise
 
         finally:
-            # Always write manifest
-            callbacks.on_step("Writing manifest")
-            manifest_path = output_dir / "manifest.json"
-            manifest_path.write_text(json.dumps(manifest_data, indent=2))
+            # After a failed file_list query the manifest is written and the
+            # statistics run is finished already (abort_on_file_list_error)
+            if not file_list_failed:
+                # Always write manifest
+                callbacks.on_step("Writing manifest")
+                manifest_path = output_dir / "manifest.json"
+                manifest_path.write_text(json.dumps(manifest_data, indent=2))
 
-            # Record extracted files to audit table
-            from extractors._shared.extracted_files_audit import record_browser_files
-            record_browser_files(
-                evidence_conn=config.get("evidence_conn"),
-                evidence_id=evidence_id,
-                run_id=run_id,
-                extractor_name=self.metadata.name,
-                extractor_version=self.metadata.version,
-                manifest_data=manifest_data,
-                callbacks=callbacks,
-            )
+                # Record extracted files to audit table
+                from extractors._shared.extracted_files_audit import record_browser_files
+                record_browser_files(
+                    evidence_conn=config.get("evidence_conn"),
+                    evidence_id=evidence_id,
+                    run_id=run_id,
+                    extractor_name=self.metadata.name,
+                    extractor_version=self.metadata.version,
+                    manifest_data=manifest_data,
+                    callbacks=callbacks,
+                )
 
-            if stats:
-                stats.report_discovered(evidence_id, self.metadata.name, files=file_count)
-                stats.finish_run(evidence_id, self.metadata.name, status)
+                if stats:
+                    stats.report_discovered(evidence_id, self.metadata.name, files=file_count)
+                    stats.finish_run(evidence_id, self.metadata.name, status)
 
     def run_ingestion(
         self,
@@ -733,6 +749,10 @@ class SystemJumpListsExtractor(BaseExtractor):
         Returns:
             List of file info dicts with logical_path, filename, appid, user, 
             source_type, and partition_index.
+
+        Raises:
+            FileListQueryError: If a file_list query fails (database error).
+                The filesystem is not scanned in its place.
         """
         jumplist_files = []
         seen_paths = set()  # Deduplicate across patterns
@@ -747,6 +767,9 @@ class SystemJumpListsExtractor(BaseExtractor):
                     use_file_list = True
                 else:
                     callbacks.on_log("file_list empty, using filesystem scan", "info")
+            except FileListQueryError:
+                # A database error is not "no file list": no filesystem scan
+                raise
             except Exception as e:
                 LOGGER.debug("file_list check failed: %s", e)
         
@@ -789,6 +812,9 @@ class SystemJumpListsExtractor(BaseExtractor):
                         
                         callbacks.on_log(f"Found {source_type}: {filename}", "debug")
                         
+                except FileListQueryError:
+                    # The files of this source type are unknown: end the run
+                    raise
                 except Exception as e:
                     LOGGER.debug("file_list query for %s failed: %s", source_type, e)
             

@@ -56,6 +56,8 @@ from ...._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     unreadable_partition_reason,
     record_skipped_partition,
+    FileListQueryError,
+    abort_on_file_list_error,
 )
 from ._schemas import (
     KNOWN_FAVICONS_TABLES,
@@ -200,9 +202,16 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         callbacks.on_step("Scanning for favicon databases")
 
         # Discover favicon databases using file_list for multi-partition support
-        files_by_partition = self._discover_via_file_list(
-            evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
-        )
+        try:
+            files_by_partition = self._discover_via_file_list(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+            )
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "favicon databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         if not files_by_partition:
             # Fallback to filesystem scan if file_list is empty

@@ -48,6 +48,8 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
+    FileListQueryError,
+    abort_on_file_list_error,
 )
 from .._patterns import FIREFOX_BROWSERS
 from .widget import FirefoxStorageWidget
@@ -198,14 +200,21 @@ class FirefoxStorageExtractor(BaseExtractor):
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
         # Multi-partition discovery using file_list SQL queries
-        files_by_partition = discover_storage_multi_partition(
-            evidence_conn=evidence_conn,
-            evidence_id=evidence_id,
-            evidence_fs=evidence_fs,
-            browsers=browsers_to_search,
-            config=config,
-            callbacks=callbacks,
-        )
+        try:
+            files_by_partition = discover_storage_multi_partition(
+                evidence_conn=evidence_conn,
+                evidence_id=evidence_id,
+                evidence_fs=evidence_fs,
+                browsers=browsers_to_search,
+                config=config,
+                callbacks=callbacks,
+            )
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "storage files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         # Flatten locations for extraction
         all_locations = []

@@ -42,6 +42,8 @@ from ...._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     unreadable_partition_reason,
     record_skipped_partition,
+    FileListQueryError,
+    abort_on_file_list_error,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -232,17 +234,24 @@ class FirefoxCookiesExtractor(BaseExtractor):
         used_file_list = False
 
         if evidence_conn:
-            # Check if file_list is available for fast discovery
-            available, count = check_file_list_available(evidence_conn, evidence_id)
+            try:
+                # Check if file_list is available for fast discovery
+                available, count = check_file_list_available(evidence_conn, evidence_id)
 
-            if available:
-                callbacks.on_log(f"Using file_list index for discovery ({count:,} files indexed)", "info")
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_conn, evidence_id, browsers, callbacks
+                if available:
+                    callbacks.on_log(f"Using file_list index for discovery ({count:,} files indexed)", "info")
+                    files_by_partition = self._discover_files_multi_partition(
+                        evidence_conn, evidence_id, browsers, callbacks
+                    )
+                    used_file_list = True
+                else:
+                    callbacks.on_log("file_list not available - using filesystem scan", "warning")
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "cookie databases", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=collector,
                 )
-                used_file_list = True
-            else:
-                callbacks.on_log("file_list not available - using filesystem scan", "warning")
 
         # Fall back to single-partition filesystem scan if:
         # - file_list was not available, OR

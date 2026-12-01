@@ -71,6 +71,8 @@ from ...._shared.file_list_discovery import (
     is_on_open_filesystem,
     unreadable_partition_reason,
     record_skipped_partition,
+    FileListQueryError,
+    abort_on_file_list_error,
 )
 
 # Import local modules
@@ -229,9 +231,16 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
         # Discover files using multi-partition file_list or fallback to single partition
         if evidence_conn:
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "extension files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
         else:
             # Single partition fallback
             partition_index = getattr(evidence_fs, 'partition_index', 0)

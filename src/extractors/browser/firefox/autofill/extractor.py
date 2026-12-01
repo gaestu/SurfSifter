@@ -49,6 +49,8 @@ from ...._shared.file_list_discovery import (
     unreadable_partition_reason,
     record_skipped_partition,
     check_file_list_available,
+    FileListQueryError,
+    abort_on_file_list_error,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -237,9 +239,16 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
         if evidence_conn is not None:
             # Multi-partition discovery via file_list
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "autofill files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
         else:
             # Single partition fallback
             callbacks.on_log(

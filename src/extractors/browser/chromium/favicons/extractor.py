@@ -36,6 +36,8 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     check_file_list_available,
     glob_to_sql_like,
     open_partition_for_extraction,
@@ -190,37 +192,57 @@ class ChromiumFaviconsExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for favicon databases")
 
-        # Discover and copy favicon databases
-        favicon_dbs = self._discover_and_copy_databases(
-            evidence_fs,
-            output_dir,
-            browsers_to_search,
-            "favicons",
-            callbacks,
-            evidence_conn=evidence_conn,
-            evidence_id=evidence_id,
-            ewf_paths=ewf_paths,
-            manifest_data=manifest_data,
-        )
-        manifest_data["files"].extend(favicon_dbs)
-        favicon_db_count = len(favicon_dbs)
+        try:
+            # Discover and copy favicon databases
+            favicon_dbs = self._discover_and_copy_databases(
+                evidence_fs,
+                output_dir,
+                browsers_to_search,
+                "favicons",
+                callbacks,
+                evidence_conn=evidence_conn,
+                evidence_id=evidence_id,
+                ewf_paths=ewf_paths,
+                manifest_data=manifest_data,
+            )
+            manifest_data["files"].extend(favicon_dbs)
+            favicon_db_count = len(favicon_dbs)
 
-        callbacks.on_step("Scanning for top sites databases")
+            callbacks.on_step("Scanning for top sites databases")
 
-        # Discover and copy top sites databases
-        top_sites_dbs = self._discover_and_copy_databases(
-            evidence_fs,
-            output_dir,
-            browsers_to_search,
-            "top_sites",
-            callbacks,
-            evidence_conn=evidence_conn,
-            evidence_id=evidence_id,
-            ewf_paths=ewf_paths,
-            manifest_data=manifest_data,
-        )
-        manifest_data["files"].extend(top_sites_dbs)
-        top_sites_db_count = len(top_sites_dbs)
+            # Discover and copy top sites databases
+            top_sites_dbs = self._discover_and_copy_databases(
+                evidence_fs,
+                output_dir,
+                browsers_to_search,
+                "top_sites",
+                callbacks,
+                evidence_conn=evidence_conn,
+                evidence_id=evidence_id,
+                ewf_paths=ewf_paths,
+                manifest_data=manifest_data,
+            )
+            manifest_data["files"].extend(top_sites_dbs)
+            top_sites_db_count = len(top_sites_dbs)
+        except FileListQueryError as exc:
+            # Databases copied before the error stay in the manifest, and
+            # they get their audit rows like the files of a complete run
+            if manifest_data["files"]:
+                from extractors._shared.extracted_files_audit import record_browser_files
+                record_browser_files(
+                    evidence_conn=config.get("evidence_conn"),
+                    evidence_id=evidence_id,
+                    run_id=run_id,
+                    extractor_name=self.metadata.name,
+                    extractor_version=self.metadata.version,
+                    manifest_data=manifest_data,
+                    callbacks=callbacks,
+                )
+            return abort_on_file_list_error(
+                exc, "favicon and top sites databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         if not favicon_dbs and not top_sites_dbs:
             # A run that skipped databases of a partition stays partial (#79)

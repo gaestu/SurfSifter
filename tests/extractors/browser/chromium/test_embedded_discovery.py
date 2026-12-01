@@ -4,7 +4,11 @@ import sqlite3
 
 import pytest
 
-from extractors._shared.file_list_discovery import FileListDiscoveryResult, FileListMatch
+from extractors._shared.file_list_discovery import (
+    FileListDiscoveryResult,
+    FileListMatch,
+    FileListQueryError,
+)
 from tests.fixtures.file_list_discovery import QueryRecorder
 from extractors.browser.chromium._embedded_discovery import (
     _detect_signal,
@@ -267,42 +271,48 @@ def test_standard_embedded_unchanged_after_cache_fix(evidence_db):
     assert "history" in ebwebview_roots[0].signals
 
 
-def test_merged_discovery_keeps_a_query_error():
-    """A failed base or embedded query stays visible after the merge."""
+def test_merged_discovery_keeps_matches_and_notes():
     match = FileListMatch(file_path="/a/History", file_name="History", partition_index=1)
     found = FileListDiscoveryResult(
-        matches_by_partition={1: [match]}, total_matches=1, partitions_with_matches=[1]
+        matches_by_partition={1: [match]}, total_matches=1, partitions_with_matches=[1],
+        notes=["first"],
     )
-    failed = FileListDiscoveryResult(error="database is locked")
+    other = FileListDiscoveryResult(notes=["second"])
 
-    assert _merge_discovery_results(found, failed).error == "database is locked"
-    assert _merge_discovery_results(failed, found).error == "database is locked"
-    assert _merge_discovery_results(found, found).error is None
-    assert _merge_discovery_results(found, failed).total_matches == 1
+    merged = _merge_discovery_results(found, other)
+
+    assert merged.total_matches == 1
+    assert merged.notes == ["first", "second"]
 
 
-def test_failed_embedded_root_query_is_reported(evidence_db):
-    """The artifact query works, the query for embedded roots fails."""
+@pytest.mark.parametrize(
+    "failing_query", [1, 2, 3], ids=["artifact-query", "root-query", "embedded-root-query"]
+)
+def test_failed_query_raises(evidence_db, failing_query):
+    """Whichever query fails, the matches of the others are not returned (#97)."""
     _insert_rows(evidence_db, [
         (1, "/Users/a/AppData/Local/Google/Chrome/User Data/Default/History", "History", None, 1, 1, 0, 1),
+        (1, "/ProgramData/App/User Data/Default/History", "History", None, 1, 2, 0, 1),
+        (1, "/ProgramData/App/User Data/Default/Cookies", "Cookies", None, 1, 3, 0, 1),
     ])
-    conn = QueryRecorder(evidence_db, fail_on_query=2)
+    conn = QueryRecorder(evidence_db, fail_on_query=failing_query)
 
-    result, embedded_roots = discover_artifacts_with_embedded_roots(
-        conn,
-        1,
-        artifact="history",
-        filename_patterns=["History"],
-        path_patterns=["%Chrome%User Data%"],
-    )
+    with pytest.raises(FileListQueryError, match="database is locked"):
+        discover_artifacts_with_embedded_roots(
+            conn,
+            1,
+            artifact="history",
+            filename_patterns=["History"],
+            path_patterns=["%Chrome%User Data%"],
+        )
 
-    assert len(conn.queries) == 2
-    assert result.error == "database is locked"
-    assert embedded_roots == []
+    assert len(conn.queries) == failing_query
 
 
-def test_discover_embedded_roots_returns_no_roots_when_the_query_fails(evidence_db):
-    assert discover_embedded_roots(QueryRecorder(evidence_db, fail_on_query=1), 1) == []
+def test_discover_embedded_roots_raises_when_the_query_fails(evidence_db):
+    """No roots found and a failed query are different results (#97)."""
+    with pytest.raises(FileListQueryError, match="database is locked"):
+        discover_embedded_roots(QueryRecorder(evidence_db, fail_on_query=1), 1)
 
 
 def test_root_with_a_path_too_long_for_a_query_is_skipped(evidence_db):
@@ -323,7 +333,6 @@ def test_root_with_a_path_too_long_for_a_query_is_skipped(evidence_db):
     )
 
     assert [root.root_path for root in roots] == [long_root], "the root itself is still discovered"
-    assert result.error is None
     assert len(result.notes) == 1
     assert "too long" in result.notes[0]
     assert [m.file_path for m in result.get_all_matches()] == [

@@ -60,6 +60,7 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     FileListQueryError,
+    abort_on_file_list_error,
     discover_from_file_list,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
@@ -248,18 +249,14 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 files_by_partition, discovery_notes = self._discover_files_multi_partition(
                     evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
                 )
-            except FileListQueryError as e:
+            except FileListQueryError as exc:
                 # Not "no match": which session files exist is unknown, so
                 # the open partition is not searched in their place.
-                error_msg = f"File list discovery for session files failed: {e}"
-                LOGGER.error(error_msg)
-                callbacks.on_error("File list discovery failed", error_msg)
-                manifest_data["status"] = "error"
-                manifest_data["notes"].append(error_msg)
-                (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-                if stats:
-                    stats.finish_run(evidence_id, self.metadata.name, status="error")
-                return False
+                return abort_on_file_list_error(
+                    exc, "session files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
             for note in discovery_notes:
                 # Session files there may be missing
                 callbacks.on_log(note, "warning")
@@ -771,9 +768,6 @@ class ChromiumSessionsExtractor(BaseExtractor):
             ],
             path_patterns=sorted(path_patterns) if path_patterns else None,
         )
-
-        if result.error:
-            raise FileListQueryError(result.error)
 
         result_notes = list(result.notes)
 

@@ -212,23 +212,9 @@ def discover_embedded_roots(evidence_conn, evidence_id: int) -> List[EmbeddedRoo
     - Require at least two distinct signal types for acceptance
     - Exclude candidates that already match known Chromium browser roots
 
-    A failed file_list query gives no roots here. Use
-    discover_embedded_roots_with_error() to learn about the failure.
-    """
-    embedded_roots, _ = discover_embedded_roots_with_error(evidence_conn, evidence_id)
-    return embedded_roots
-
-
-def discover_embedded_roots_with_error(
-    evidence_conn,
-    evidence_id: int,
-) -> Tuple[List[EmbeddedRoot], Optional[str]]:
-    """
-    Discover embedded roots like discover_embedded_roots().
-
-    Returns:
-        Tuple of (embedded roots, error of the file_list query or None).
-        With an error the list is empty, but that does not mean "no roots".
+    Raises:
+        FileListQueryError: If the file_list query fails. An empty list means
+            that no embedded root was found.
     """
     result = discover_from_file_list(
         evidence_conn,
@@ -270,7 +256,7 @@ def discover_embedded_roots_with_error(
         )
 
     embedded_roots.sort(key=lambda item: (item.partition_index is None, item.partition_index, item.root_path))
-    return embedded_roots, result.error
+    return embedded_roots
 
 
 def get_embedded_root_paths(
@@ -311,7 +297,6 @@ def _merge_discovery_results(
         total_matches=total_matches,
         partitions_with_matches=sorted(merged.keys()),
         query_info="merged_embedded_discovery",
-        error=base.error or extra.error,
         notes=base.notes + extra.notes,
     )
 
@@ -329,9 +314,10 @@ def discover_artifacts_with_embedded_roots(
 
     Returns:
         Tuple of (merged FileListDiscoveryResult, discovered embedded roots).
-        If one of the file_list queries failed, the result's ``error`` is set
-        and its matches are incomplete: check ``error`` before using them.
         A root that could not be searched is named in the result's ``notes``.
+
+    Raises:
+        FileListQueryError: If one of the file_list queries fails.
     """
     # For directory-based artifacts, ensure path patterns end with wildcard
     # so they match files inside the directory
@@ -351,10 +337,8 @@ def discover_artifacts_with_embedded_roots(
         exclude_deleted=True,
     )
 
-    embedded_roots, roots_error = discover_embedded_roots_with_error(evidence_conn, evidence_id)
+    embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
     merged_result = base_result
-    if roots_error and not merged_result.error:
-        merged_result = replace(merged_result, error=roots_error)
 
     for root in embedded_roots:
         partition_filter = {root.partition_index} if root.partition_index is not None else None

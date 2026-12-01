@@ -47,6 +47,8 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     check_file_list_available,
     glob_to_sql_like,
     open_partition_for_extraction,
@@ -229,9 +231,16 @@ class ChromiumAutofillExtractor(BaseExtractor):
         ewf_paths = None
 
         if evidence_conn is not None:
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_conn, evidence_id, browsers_to_search, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "autofill databases", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
             ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
         else:
             files_by_partition = {

@@ -42,6 +42,8 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     FileListDiscoveryResult,
+    FileListQueryError,
+    abort_on_file_list_error,
     check_file_list_available,
     discover_from_file_list,
     get_ewf_paths_from_evidence_fs,
@@ -211,13 +213,21 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
 
         if evidence_conn:
             # Forensic workflow: require file_list for efficient discovery
-            file_list_available, file_count = check_file_list_available(evidence_conn, evidence_id)
-            if file_list_available:
-                callbacks.on_log(f"Using file_list discovery ({file_count} files indexed)", "info")
-                ts_files = self._discover_files_multi_partition(
-                    evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+            try:
+                file_list_available, file_count = check_file_list_available(evidence_conn, evidence_id)
+                if file_list_available:
+                    callbacks.on_log(f"Using file_list discovery ({file_count} files indexed)", "info")
+                    ts_files = self._discover_files_multi_partition(
+                        evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                    )
+            except FileListQueryError as exc:
+                # A database error is not a missing file list
+                return abort_on_file_list_error(
+                    exc, "TransportSecurity files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
                 )
-            else:
+            if not file_list_available:
                 # Don't fall back to slow iter_paths on E01 images
                 callbacks.on_error(
                     "File list not populated",

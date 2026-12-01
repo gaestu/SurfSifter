@@ -53,6 +53,9 @@ from ...._shared.file_list_discovery import (
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     NO_EWF_PATHS_REASON,
+    FileListQueryError,
+    abort_extraction,
+    abort_on_file_list_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
@@ -237,20 +240,33 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
         # The file list is the only source for discovery.
-        file_list_available, file_count = (
-            check_file_list_available(evidence_conn, evidence_id)
-            if evidence_conn is not None
-            else (False, 0)
-        )
+        try:
+            file_list_available, file_count = (
+                check_file_list_available(evidence_conn, evidence_id)
+                if evidence_conn is not None
+                else (False, 0)
+            )
+        except FileListQueryError as exc:
+            # A database error is not a missing file list
+            return abort_on_file_list_error(
+                exc, f"{HSTS_FILENAME} files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         if not file_list_available:
-            return self._abort_extraction(
-                "File list required",
-                "No file list for this evidence. Firefox HSTS finds files through the "
-                "file list and does not scan the filesystem. Run the File List extractor first.",
+            return abort_extraction(
                 manifest_data,
                 output_dir,
                 callbacks,
+                extractor_name=self.metadata.name,
+                evidence_id=evidence_id,
+                error="File list required",
+                message=(
+                    "No file list for this evidence. Firefox HSTS finds files through the "
+                    "file list and does not scan the filesystem. Run the File List extractor first."
+                ),
+                collector=stats,
             )
 
         callbacks.on_log(f"Using file list for discovery ({file_count:,} files indexed)", "info")
@@ -267,14 +283,23 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 open_partition,
                 callbacks,
             )
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, f"{HSTS_FILENAME} files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
         except Exception as e:
             LOGGER.error("File list discovery failed: %s", e, exc_info=True)
-            return self._abort_extraction(
-                "File list discovery failed",
-                f"File list discovery for {HSTS_FILENAME} failed: {e}",
+            return abort_extraction(
                 manifest_data,
                 output_dir,
                 callbacks,
+                extractor_name=self.metadata.name,
+                evidence_id=evidence_id,
+                error="File list discovery failed",
+                message=f"File list discovery for {HSTS_FILENAME} failed: {e}",
+                collector=stats,
             )
 
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -560,8 +585,8 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
             partition number).
 
         Raises:
-            RuntimeError: If the file list query failed. An empty dict means
-                the query ran and matched nothing.
+            FileListQueryError: If the file list query failed. An empty dict
+                means the query ran and matched nothing.
         """
         result = discover_from_file_list(
             evidence_conn,
@@ -569,9 +594,6 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
             filename_patterns=[HSTS_FILENAME],
             path_patterns=get_all_patterns("transport_security"),
         )
-
-        if result.error:
-            raise RuntimeError(f"file list query failed: {result.error}")
 
         files_by_partition: Dict[int, List[Dict]] = {}
         seen: set[tuple[int, str]] = set()
@@ -1151,32 +1173,6 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _abort_extraction(
-        self,
-        error: str,
-        error_msg: str,
-        manifest_data: Dict[str, Any],
-        output_dir: Path,
-        callbacks: ExtractorCallbacks,
-    ) -> bool:
-        """End the run with status ``error``: evidence log, manifest note, statistics.
-
-        Returns False, the result of a failed ``run_extraction``.
-        """
-        callbacks.on_error(error, error_msg)
-        LOGGER.error(error_msg)
-        manifest_data["status"] = "error"
-        manifest_data["notes"].append(error_msg)
-
-        manifest_path = output_dir / "manifest.json"
-        manifest_path.write_text(json.dumps(manifest_data, indent=2))
-
-        stats = StatisticsCollector.instance()
-        if stats:
-            stats.finish_run(manifest_data["evidence_id"], self.metadata.name, status="error")
-
-        return False
 
     def _generate_run_id(self) -> str:
         """Generate run ID: ts_firefox_{timestamp}_{uuid4}."""

@@ -21,13 +21,14 @@ from core.database.helpers.extraction_warnings import get_extraction_warnings_by
 from core.database.helpers.hsts import get_hsts_entries
 from core.evidence_fs import MountedFS
 from core.statistics_collector import StatisticsCollector
-from extractors._shared.file_list_discovery import FileListDiscoveryResult
+from extractors._shared.file_list_discovery import FileListQueryError
 from extractors.browser.firefox.transport_security import FirefoxTransportSecurityExtractor
 from extractors.browser.firefox.transport_security import extractor as extractor_module
 from extractors.browser.firefox.transport_security._parsers import parse_transport_security_file
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
+    QueryRecorder,
     add_to_file_list,
     make_partition_roots,
     mock_callbacks,
@@ -45,6 +46,24 @@ TOR_PATH = (
 
 CONTENT_P1 = b"partition-one.example:HSTS\t0\t19000\t1893456000000,1,0\n"
 CONTENT_P2 = b"partition-two.example:HSTS\t0\t19001\t1893456000000,1,1\n"
+
+# What a run without a file list ends with (unchanged by #97)
+FILE_LIST_REQUIRED_MESSAGE = (
+    "No file list for this evidence. Firefox HSTS finds files through the "
+    "file list and does not scan the filesystem. Run the File List extractor first."
+)
+
+
+def locked_file_list(conn):
+    """Connection on which the first query, the check of the file list, fails."""
+    return QueryRecorder(conn, fail_on_query=1, error="database is locked")
+
+
+def without_file_list_table(conn):
+    """The evidence database without its file_list table."""
+    conn.execute("DROP TABLE file_list")
+    conn.commit()
+    return conn
 
 
 @pytest.fixture
@@ -111,11 +130,67 @@ class TestFileListRequired:
         assert ok is False
         assert manifest["status"] == "error"
         assert manifest["files"] == []
-        assert any("File List extractor" in note for note in manifest["notes"])
-        callbacks.on_error.assert_called_once()
-        assert "File List extractor" in callbacks.on_error.call_args.args[1]
+        assert manifest["notes"] == [FILE_LIST_REQUIRED_MESSAGE]
+        callbacks.on_error.assert_called_once_with("File list required", FILE_LIST_REQUIRED_MESSAGE)
         assert fs.scanned_patterns == []
         assert fs.read_paths == []
+
+    def test_empty_file_list_finishes_the_statistics_run_with_error(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context, monkeypatch
+    ):
+        collector = Mock()
+        monkeypatch.setattr(StatisticsCollector, "_instance", collector)
+        fs = PartitionFS(roots[1], 1, EWF_PATHS)
+
+        ok, _ = run_extraction(
+            extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id
+        )
+
+        assert ok is False
+        collector.finish_run.assert_called_once_with(
+            case_context.evidence_id, extractor.metadata.name, status="error"
+        )
+
+    @pytest.mark.parametrize(
+        "break_file_list, sqlite_error",
+        [
+            (locked_file_list, "database is locked"),
+            (without_file_list_table, "no such table: file_list"),
+        ],
+        ids=["locked", "missing-table"],
+    )
+    def test_database_error_in_the_check_is_not_a_missing_file_list(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context, monkeypatch,
+        break_file_list, sqlite_error,
+    ):
+        """Whether there is a file list is unknown: the database error is reported (#97)."""
+        collector = Mock()
+        monkeypatch.setattr(StatisticsCollector, "_instance", collector)
+        write_file(roots[1], HSTS_PATH, CONTENT_P1)
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{HSTS_PATH}", 1)
+        conn = break_file_list(evidence_db)
+        fs = PartitionFS(roots[1], 1, EWF_PATHS)
+
+        ok, manifest = run_extraction(
+            extractor, fs, output_dir, callbacks, conn, case_context.evidence_id
+        )
+
+        message = (
+            "File list discovery for SiteSecurityServiceState.txt files failed "
+            f"(database error): {sqlite_error}"
+        )
+        assert ok is False
+        assert manifest["status"] == "error"
+        assert manifest["files"] == []
+        assert manifest["notes"] == [message]
+        callbacks.on_error.assert_called_once_with("File list discovery failed", message)
+        assert "No file list" not in message
+        assert "File List extractor" not in message
+        assert fs.scanned_patterns == []
+        assert fs.read_paths == []
+        collector.finish_run.assert_called_once_with(
+            case_context.evidence_id, extractor.metadata.name, status="error"
+        )
 
     def test_no_database_connection_is_an_error(self, extractor, roots, output_dir, callbacks):
         write_file(roots[1], HSTS_PATH, CONTENT_P1)
@@ -492,15 +567,24 @@ class TestFailuresAreVisible:
     """Failures reach the evidence log and the manifest."""
 
     @pytest.mark.parametrize(
-        "discovery",
+        "discovery, expected_note",
         [
-            lambda *args, **kwargs: FileListDiscoveryResult(error="no such column: file_name"),
-            Mock(side_effect=TypeError("unexpected keyword argument 'pattern'")),
+            (
+                Mock(side_effect=FileListQueryError("no such column: file_name")),
+                "File list discovery for SiteSecurityServiceState.txt files failed "
+                "(database error): no such column: file_name",
+            ),
+            (
+                Mock(side_effect=TypeError("unexpected keyword argument 'pattern'")),
+                "File list discovery for SiteSecurityServiceState.txt failed: "
+                "unexpected keyword argument 'pattern'",
+            ),
         ],
         ids=["failed-query", "exception"],
     )
     def test_failed_discovery(
-        self, extractor, roots, output_dir, callbacks, evidence_db, case_context, monkeypatch, discovery
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context, monkeypatch,
+        discovery, expected_note,
     ):
         write_file(roots[1], HSTS_PATH, CONTENT_P1)
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{HSTS_PATH}", 1)
@@ -514,10 +598,8 @@ class TestFailuresAreVisible:
         assert ok is False
         assert manifest["status"] == "error"
         assert manifest["files"] == []
-        assert len(manifest["notes"]) == 1
-        assert "discovery" in manifest["notes"][0]
-        callbacks.on_error.assert_called_once()
-        assert callbacks.on_error.call_args.args[1] == manifest["notes"][0]
+        assert manifest["notes"] == [expected_note]
+        callbacks.on_error.assert_called_once_with("File list discovery failed", expected_note)
         assert fs.scanned_patterns == []
 
     def test_file_that_cannot_be_copied(

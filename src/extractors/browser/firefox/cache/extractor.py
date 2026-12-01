@@ -45,6 +45,9 @@ from PySide6.QtWidgets import (
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
+    FILE_LIST_ERROR_TITLE,
+    FileListQueryError,
+    file_list_error_message,
     unreadable_partition_reason,
     record_skipped_partition,
 )
@@ -275,9 +278,20 @@ class CacheFirefoxExtractor(BaseExtractor):
         manifest_writer.begin()
 
         # Discover files
-        discovered_files, discovery_cancelled = self._discover_cache_files(
-            evidence_fs, output_dir, merged_config, callbacks
-        )
+        try:
+            discovered_files, discovery_cancelled = self._discover_cache_files(
+                evidence_fs, output_dir, merged_config, callbacks
+            )
+        except FileListQueryError as e:
+            # A database error is not "no file list" and not "nothing found":
+            # which cache files exist is unknown.
+            error_msg = file_list_error_message(e, "cache files")
+            LOGGER.error(error_msg)
+            callbacks.on_error(FILE_LIST_ERROR_TITLE, error_msg)
+            manifest_writer.write_partial("error", notes=[error_msg])
+            if stats_collector:
+                stats_collector.finish_run(evidence_id, self.metadata.name, status="error")
+            return False
 
         if discovery_cancelled:
             callbacks.on_log("Discovery cancelled", level="warning")
@@ -433,6 +447,10 @@ class CacheFirefoxExtractor(BaseExtractor):
         Requires file_list to be populated (via SleuthKit file list generation).
         This is much faster than filesystem walk and provides inode information
         needed for parallel icat extraction.
+
+        Raises:
+            FileListQueryError: If the case or evidence database cannot be
+                read, or the file_list query fails.
         """
         evidence_id = config.get("evidence_id")
 
@@ -569,7 +587,14 @@ class CacheFirefoxExtractor(BaseExtractor):
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks,
     ) -> tuple[Optional[DatabaseManager], Optional[sqlite3.Connection], Optional[int], Optional[str]]:
-        """Open evidence database connection for file_list queries."""
+        """Open evidence database connection for file_list queries.
+
+        Returns four Nones if there is no case or evidence to open.
+
+        Raises:
+            FileListQueryError: If reading the case database fails with a
+                database error, or the evidence database cannot be opened.
+        """
         evidence_id = config.get("evidence_id")
         evidence_label = config.get("evidence_label")
         case_root = config.get("case_root")
@@ -607,7 +632,8 @@ class CacheFirefoxExtractor(BaseExtractor):
                         evidence_label = label
                         break
             except sqlite3.Error as exc:
-                callbacks.on_log(f"File list lookup failed: {exc}", level="warning")
+                LOGGER.error("Reading the evidences of the case database failed: %s", exc)
+                raise FileListQueryError(str(exc)) from exc
 
         if case_root is None or case_db_path is None:
             return None, None, None, None
@@ -619,8 +645,10 @@ class CacheFirefoxExtractor(BaseExtractor):
             evidence_conn = db_manager.get_evidence_conn(evidence_id, evidence_label)
             return db_manager, evidence_conn, evidence_id, evidence_label
         except Exception as exc:
-            callbacks.on_log(f"File list lookup skipped: {exc}", level="warning")
-            return None, None, None, None
+            # Not "no file list": the database that holds it could not be
+            # opened (SQLite error, failed schema check, unusable label)
+            LOGGER.error("Opening the evidence database failed: %s", exc)
+            raise FileListQueryError(str(exc)) from exc
 
     def run_ingestion(
         self,

@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import fnmatch
 import json
+from unittest.mock import Mock
 
 import pytest
 
-from extractors._shared.file_list_discovery import FileListDiscoveryResult, FileListQueryError
+from extractors._shared.file_list_discovery import FileListQueryError
 from extractors.browser.chromium._patterns import get_all_browsers
 from extractors.browser.chromium.cache import extractor as cache_module
 from extractors.browser.chromium.cache._discovery import (
@@ -175,7 +176,7 @@ class TestDiscoverCachePartitions:
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
         monkeypatch.setattr(
             cache_module, "discover_from_file_list",
-            lambda *args, **kwargs: FileListDiscoveryResult(error="database is locked"),
+            Mock(side_effect=FileListQueryError("database is locked")),
         )
 
         with pytest.raises(FileListQueryError, match="database is locked"):
@@ -262,7 +263,7 @@ class TestCacheStorageRun:
         add_files(evidence_db, case_context.evidence_id, roots[1], STORAGE_CACHE_DIR, STORAGE_FILES, 1)
         monkeypatch.setattr(
             cache_module, "discover_from_file_list",
-            lambda *args, **kwargs: FileListDiscoveryResult(error="database is locked"),
+            Mock(side_effect=FileListQueryError("database is locked")),
         )
         fs = PartitionFS(roots[1], 1, EWF_PATHS)
         output_dir = tmp_path / "output"
@@ -275,5 +276,5 @@ class TestCacheStorageRun:
         manifest = json.loads(next(output_dir.glob("*/manifest.json")).read_text())
         assert manifest["status"] == "error"
         assert manifest["files"] == []
-        assert "database is locked" in manifest["notes"][0]
+        assert "(database error): database is locked" in manifest["notes"][0]
         assert fs.scanned_patterns == []

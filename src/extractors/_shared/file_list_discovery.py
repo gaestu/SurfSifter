@@ -46,6 +46,7 @@ See Also:
 from __future__ import annotations
 
 import fnmatch
+import json
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -74,6 +75,11 @@ __all__ = [
     "open_listed_partition",
     "PartitionUnavailable",
     "NO_EWF_PATHS_REASON",
+    "check_file_list_available",
+    "abort_extraction",
+    "abort_on_file_list_error",
+    "file_list_error_message",
+    "FILE_LIST_ERROR_TITLE",
 ]
 
 # Under the application logger, so that a failed query reaches processing.log
@@ -87,6 +93,9 @@ LOGGER = get_logger("extractors._shared.file_list_discovery")
 # patterns stay one query.
 MAX_PATTERNS_PER_QUERY = 850
 
+# Title of the error a run ends with when a file_list query failed
+FILE_LIST_ERROR_TITLE = "File list discovery failed"
+
 # Why the files of a numbered partition are not copied from evidence that is
 # not an EWF image (directory evidence)
 NO_EWF_PATHS_REASON = "the evidence has no EWF paths, so the partition cannot be opened"
@@ -96,8 +105,15 @@ class FileListQueryError(RuntimeError):
     """
     A file_list query failed, so it is not known which files exist.
 
-    Raised by extractors for a discovery result whose ``error`` is set. It must
-    end the run with an error; it must not be handled like "no match".
+    Raised by ``check_file_list_available`` and ``discover_from_file_list``
+    (and by the helpers built on them) for a database error: a locked
+    database, a missing ``file_list`` table, a query SQLite rejects. The
+    message is the SQLite error. An extractor that opens the evidence
+    database itself raises it too when the database cannot be opened.
+
+    It must end the run with an error (see ``abort_on_file_list_error``). It
+    must not be handled like "no file list" or "no match", and the open
+    partition must not be searched in its place.
     """
 
 
@@ -150,8 +166,6 @@ class FileListDiscoveryResult:
         total_matches: Total number of matches across all partitions
         partitions_with_matches: List of partition indices that have matches
         query_info: Optional info about the query performed (for logging)
-        error: Set when the file_list query failed. The result is then empty,
-            but "no matches" must not be concluded from it.
         notes: Parts of the search that were left out, for the caller to put
             into its run log and manifest. The matches are still valid.
     """
@@ -159,7 +173,6 @@ class FileListDiscoveryResult:
     total_matches: int = 0
     partitions_with_matches: List[int] = field(default_factory=list)
     query_info: Optional[str] = None
-    error: Optional[str] = None
     notes: List[str] = field(default_factory=list)
 
     @property
@@ -351,8 +364,10 @@ def discover_from_file_list(
 
     Returns:
         FileListDiscoveryResult with matches grouped by partition_index.
-        If a query fails, the result is empty and its ``error`` is set: an
-        empty result alone does not mean "no match".
+        An empty result means that no row matches.
+
+    Raises:
+        FileListQueryError: If a query fails. No partial result is returned.
 
     Any number of patterns is accepted. More than MAX_PATTERNS_PER_QUERY file
     name and path patterns together are spread over several queries; a row is
@@ -412,10 +427,7 @@ def discover_from_file_list(
 
     except sqlite3.Error as e:
         LOGGER.error("file_list query failed: %s", e)
-        return FileListDiscoveryResult(
-            query_info=f"Query failed: {e}",
-            error=str(e),
-        )
+        raise FileListQueryError(str(e)) from e
 
     if query_count > 1:
         # Several queries: order by rowid, so that the result does not depend
@@ -744,6 +756,118 @@ def record_failed_copy(
     return note
 
 
+def abort_extraction(
+    manifest_data: Dict[str, Any],
+    output_dir: Path,
+    callbacks,
+    *,
+    extractor_name: str,
+    evidence_id: int,
+    error: str,
+    message: str,
+    collector=None,
+    manifest_path: Optional[Path] = None,
+) -> bool:
+    """
+    End an extraction run with status ``error``.
+
+    Reports the error to the run log (``callbacks.on_error``), sets the
+    manifest status to ``error``, adds the message to the manifest notes,
+    writes the manifest and finishes the statistics run with ``error``.
+
+    Args:
+        manifest_data: Manifest of the run
+        output_dir: Output folder of the run
+        callbacks: Extractor callbacks (``on_error``)
+        extractor_name: Name of the extractor, for the statistics
+        evidence_id: Evidence ID, for the statistics
+        error: Short title of the error
+        message: What failed, for the run log and the manifest
+        collector: Statistics collector the run was started on, or None
+        manifest_path: Where the manifest is written; default
+            ``output_dir / "manifest.json"``
+
+    Returns:
+        False, the result of a failed ``run_extraction``
+    """
+    callbacks.on_error(error, message)
+    LOGGER.error("%s: %s", extractor_name, message)
+
+    manifest_data["status"] = "error"
+    manifest_data.setdefault("notes", []).append(message)
+
+    if manifest_path is None:
+        manifest_path = Path(output_dir) / "manifest.json"
+    try:
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest_data, indent=2, default=str))
+    finally:
+        # Also when the manifest cannot be written: the run must not stay open
+        if collector:
+            collector.finish_run(evidence_id, extractor_name, status="error")
+
+    return False
+
+
+def abort_on_file_list_error(
+    exc: FileListQueryError,
+    artifact: str,
+    manifest_data: Dict[str, Any],
+    output_dir: Path,
+    callbacks,
+    *,
+    extractor_name: str,
+    evidence_id: int,
+    collector=None,
+    manifest_path: Optional[Path] = None,
+) -> bool:
+    """
+    End an extraction run because a file_list query failed.
+
+    The run log and the manifest name the database error, so that it is not
+    taken for a missing file list. See ``abort_extraction`` for what is
+    written.
+
+    Args:
+        exc: The error raised by the file list helper
+        artifact: What was searched, for the message (e.g. "history databases")
+
+    Returns:
+        False, the result of a failed ``run_extraction``
+
+    Example:
+        try:
+            files = self._discover_files_multi_partition(...)
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
+    """
+    return abort_extraction(
+        manifest_data,
+        output_dir,
+        callbacks,
+        extractor_name=extractor_name,
+        evidence_id=evidence_id,
+        error=FILE_LIST_ERROR_TITLE,
+        message=file_list_error_message(exc, artifact),
+        collector=collector,
+        manifest_path=manifest_path,
+    )
+
+
+def file_list_error_message(exc: BaseException, artifact: str) -> str:
+    """
+    Message for a run that ends because a file_list query failed.
+
+    For extractors that write their manifest in their own way and cannot use
+    ``abort_on_file_list_error``.
+    """
+    return f"File list discovery for {artifact} failed (database error): {exc}"
+
+
 class PartitionUnavailable(Exception):
     """
     The files that the file list gives for a partition cannot be read.
@@ -914,7 +1038,13 @@ def check_file_list_available(
         evidence_id: Evidence ID
 
     Returns:
-        Tuple of (is_available, file_count)
+        Tuple of (is_available, file_count). ``(False, 0)`` means that the
+        file list has no rows for this evidence.
+
+    Raises:
+        FileListQueryError: If the query fails (locked database, missing
+            ``file_list`` table). That is not "no file list": whether there
+            is one is unknown.
     """
     try:
         cursor = evidence_conn.execute(
@@ -922,9 +1052,10 @@ def check_file_list_available(
             (evidence_id,),
         )
         count = cursor.fetchone()[0]
-        return count > 0, count
-    except sqlite3.Error:
-        return False, 0
+    except sqlite3.Error as e:
+        LOGGER.error("file_list availability check failed: %s", e)
+        raise FileListQueryError(str(e)) from e
+    return count > 0, count
 
 
 def get_partition_stats(

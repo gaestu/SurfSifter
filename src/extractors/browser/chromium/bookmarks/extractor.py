@@ -39,6 +39,8 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     discover_from_file_list,
     check_file_list_available,
     glob_to_sql_like,
@@ -217,9 +219,16 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         # Scan for bookmark files
         callbacks.on_step("Scanning for Chromium bookmark files")
         if evidence_conn is not None:
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_conn, evidence_id, browsers, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "bookmark files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats_collector,
+                )
             ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
         else:
             files_by_partition = {None: self._discover_files(evidence_fs, browsers, callbacks)}

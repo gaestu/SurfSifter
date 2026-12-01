@@ -48,6 +48,8 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
+    FileListQueryError,
+    abort_on_file_list_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ._patterns import (
@@ -200,9 +202,16 @@ class FirefoxTorStateExtractor(BaseExtractor):
         files_by_partition: Dict[int, List[Dict]] = {}
 
         if evidence_conn is not None:
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_fs, evidence_conn, evidence_id, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "Tor state files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
         else:
             callbacks.on_log(
                 "No evidence_conn, using single partition",
@@ -597,6 +606,9 @@ class FirefoxTorStateExtractor(BaseExtractor):
                         all_nested_results.extend(
                             (partition_idx, m) for m in matches
                         )
+            except FileListQueryError:
+                # A database error: which files exist is unknown; the run ends
+                raise
             except Exception as e:
                 LOGGER.debug("Nested path discovery failed: %s", e)
 
@@ -668,6 +680,10 @@ class FirefoxTorStateExtractor(BaseExtractor):
                     "info"
                 )
 
+        except FileListQueryError:
+            # A database error: the open partition is not searched in place
+            # of the file list; the run ends
+            raise
         except Exception as e:
             LOGGER.warning("file_list discovery failed: %s, falling back", e)
             callbacks.on_log(f"file_list discovery failed: {e}", "warning")

@@ -54,6 +54,10 @@ def discover_storage_files(
     Returns:
         Dict mapping partition_index → list of file-info dicts enriched
         with ``storage_type`` and ``storage_format`` fields.
+
+    Raises:
+        FileListQueryError: If a ``file_list`` query fails (database error).
+            The filesystem walk is not used in its place.
     """
     include_ls = config.get("local_storage", True)
     include_idb = config.get("indexeddb", True)

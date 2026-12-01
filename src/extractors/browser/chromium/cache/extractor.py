@@ -60,9 +60,11 @@ from PySide6.QtWidgets import (
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
+    FILE_LIST_ERROR_TITLE,
     FileListQueryError,
     check_file_list_available,
     discover_from_file_list,
+    file_list_error_message,
     glob_to_sql_like,
     open_partition_for_extraction,
 )
@@ -77,7 +79,7 @@ from .._patterns import (
 )
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    discover_embedded_roots_with_error,
+    discover_embedded_roots,
     get_embedded_root_paths,
 )
 from ....widgets import BrowserConfigWidget
@@ -590,9 +592,7 @@ class CacheSimpleExtractor(BaseExtractor):
         partition_indices: List[Optional[int]] = [None]
         if evidence_conn is not None:
             try:
-                discovered_embedded_roots, roots_error = discover_embedded_roots_with_error(evidence_conn, evidence_id)
-                if roots_error:
-                    raise FileListQueryError(roots_error)
+                discovered_embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
                 partition_indices = self._discover_cache_partitions(
                     evidence_conn=evidence_conn,
                     evidence_id=evidence_id,
@@ -603,9 +603,12 @@ class CacheSimpleExtractor(BaseExtractor):
             except Exception as e:
                 # Not "no match": which partitions hold cache data is unknown,
                 # so the open partition is not searched in their place.
-                error_msg = f"File list discovery for cache directories failed: {e}"
+                if isinstance(e, FileListQueryError):
+                    error_msg = file_list_error_message(e, "cache directories")
+                else:
+                    error_msg = f"File list discovery for cache directories failed: {e}"
                 LOGGER.error(error_msg, exc_info=not isinstance(e, FileListQueryError))
-                callbacks.on_error("File list discovery failed", error_msg)
+                callbacks.on_error(FILE_LIST_ERROR_TITLE, error_msg)
                 if collector:
                     collector.finish_run(evidence_id, self.metadata.name, status="error")
                 # A resumed run keeps its partial manifest, so that it can
@@ -860,9 +863,6 @@ class CacheSimpleExtractor(BaseExtractor):
                     path_patterns=sorted(path_patterns),
                 )
 
-                if result.error:
-                    raise FileListQueryError(result.error)
-
                 partitions.update(result.matches_by_partition.keys())
                 partitions.update(
                     root.partition_index for root in embedded_roots if root.partition_index is not None
@@ -883,9 +883,6 @@ class CacheSimpleExtractor(BaseExtractor):
                     path_patterns=sorted(storage_patterns),
                     exclude_deleted=True,
                 )
-
-                if result.error:
-                    raise FileListQueryError(result.error)
 
                 partitions.update(result.matches_by_partition.keys())
 

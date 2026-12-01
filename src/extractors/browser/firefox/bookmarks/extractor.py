@@ -45,6 +45,8 @@ from ...._shared.file_list_discovery import (
     unreadable_partition_reason,
     record_skipped_partition,
     check_file_list_available,
+    FileListQueryError,
+    abort_on_file_list_error,
 )
 from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -310,9 +312,16 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
         # Discover bookmarks files across all partitions
         callbacks.on_step("Discovering Firefox bookmarks files")
-        files_by_partition = self._discover_files_multi_partition(
-            evidence_fs, evidence_conn, evidence_id, browsers, callbacks
-        )
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_fs, evidence_conn, evidence_id, browsers, callbacks
+            )
+        except FileListQueryError as exc:
+            return abort_on_file_list_error(
+                exc, "bookmark files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())

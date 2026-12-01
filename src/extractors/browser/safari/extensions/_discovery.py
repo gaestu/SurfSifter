@@ -41,6 +41,11 @@ def discover_app_extensions(
         - manifest_json_path: optional path to manifest.json
         - partition_index: partition index
         - user: extracted username
+        Empty when there is no connection, when the file list has no rows
+        for this evidence, or when it has no matches.
+
+    Raises:
+        FileListQueryError: If a file_list query fails (database error).
     """
     if evidence_conn is None:
         return {}

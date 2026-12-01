@@ -7,6 +7,7 @@ Tests cover:
 - discover_safari_files(): file_list query with mocked database
 - discover_safari_files_fallback(): filesystem iteration fallback
 - Multi-partition discovery across partitions
+- A failed file_list query raises FileListQueryError (issue #97)
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from extractors._shared.file_list_discovery import FileListQueryError
 from extractors.browser.safari._discovery import (
     discover_safari_files,
     discover_safari_files_fallback,
@@ -25,6 +27,9 @@ from extractors.browser.safari._discovery import (
     get_safari_path_patterns,
 )
 from extractors.browser.safari._patterns import SAFARI_ARTIFACTS
+from extractors.browser.safari.extensions._discovery import discover_app_extensions
+from extractors.browser.safari.storage._discovery import discover_storage_files
+from tests.fixtures.file_list_discovery import QueryRecorder
 
 
 # =============================================================================
@@ -442,6 +447,86 @@ class TestDiscoverSafariFilesFallback:
         fs = FakeEvidenceFS({})
         result = discover_safari_files_fallback(fs, artifact_names=["nonexistent"])
         assert result == {}
+
+
+# =============================================================================
+# A failed file_list query (issue #97)
+# =============================================================================
+
+
+_HISTORY_ROW = {
+    "evidence_id": 1,
+    "file_path": "/Users/alice/Library/Safari/History.db",
+    "file_name": "History.db",
+    "partition_index": 1,
+}
+
+_APPEX_ROW = {
+    "evidence_id": 1,
+    "file_path": "/Applications/Foo.app/Contents/PlugIns/Bar.appex/Contents/Info.plist",
+    "file_name": "Info.plist",
+    "partition_index": 1,
+}
+
+# Which query fails: the first is the availability check, the second the search
+_FAILING_QUERY = pytest.mark.parametrize("failing_query", [1, 2], ids=["check", "search"])
+
+
+class TestFileListQueryErrors:
+    """A database error is raised; it is not returned as "no file list" or "no match"."""
+
+    @_FAILING_QUERY
+    def test_discover_safari_files_raises_when_database_is_locked(self, failing_query):
+        conn = QueryRecorder(_create_file_list_db([_HISTORY_ROW]), fail_on_query=failing_query)
+        callbacks = MagicMock()
+
+        with pytest.raises(FileListQueryError, match="database is locked"):
+            discover_safari_files(conn, 1, artifact_names=["history"], callbacks=callbacks)
+
+        assert len(conn.queries) == failing_query
+        # Not announced as a missing file list
+        callbacks.on_log.assert_not_called()
+
+    def test_discover_safari_files_raises_when_table_is_missing(self):
+        conn = sqlite3.connect(":memory:")
+
+        with pytest.raises(FileListQueryError, match="no such table: file_list"):
+            discover_safari_files(conn, 1, artifact_names=["history"])
+
+    @_FAILING_QUERY
+    def test_discover_app_extensions_raises_when_database_is_locked(self, failing_query):
+        conn = QueryRecorder(_create_file_list_db([_APPEX_ROW]), fail_on_query=failing_query)
+        callbacks = MagicMock()
+
+        with pytest.raises(FileListQueryError, match="database is locked"):
+            discover_app_extensions(conn, 1, callbacks=callbacks)
+
+        assert len(conn.queries) == failing_query
+        callbacks.on_log.assert_not_called()
+
+    def test_discover_app_extensions_raises_when_table_is_missing(self):
+        conn = sqlite3.connect(":memory:")
+
+        with pytest.raises(FileListQueryError, match="no such table: file_list"):
+            discover_app_extensions(conn, 1)
+
+    def test_app_extensions_are_found_without_a_database_error(self):
+        """Control: the rows of the tests above are found when the queries succeed."""
+        conn = _create_file_list_db([_HISTORY_ROW, _APPEX_ROW])
+
+        assert list(discover_safari_files(conn, 1, artifact_names=["history"])) == [1]
+        assert list(discover_app_extensions(conn, 1)) == [1]
+
+    @_FAILING_QUERY
+    def test_discover_storage_files_does_not_fall_back(self, failing_query):
+        """The error passes through; the open partition is not searched in its place."""
+        conn = QueryRecorder(_create_file_list_db([_HISTORY_ROW]), fail_on_query=failing_query)
+        evidence_fs = MagicMock()
+
+        with pytest.raises(FileListQueryError, match="database is locked"):
+            discover_storage_files(conn, 1, evidence_fs, config={})
+
+        evidence_fs.iter_paths.assert_not_called()
 
 
 # =============================================================================

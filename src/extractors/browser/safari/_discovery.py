@@ -10,14 +10,15 @@ Usage::
 
     from .._discovery import discover_safari_files, discover_safari_files_fallback
 
-    # Multi-partition: queries file_list table
+    # Multi-partition: queries file_list table. A failed query raises
+    # FileListQueryError; the caller ends the run with an error.
     files_by_partition = discover_safari_files(
         evidence_conn, evidence_id,
         artifact_names=["history"],
         callbacks=callbacks,
     )
 
-    # Fallback: single-partition filesystem walk
+    # Fallback: single-partition filesystem walk (no file list, or no match)
     if not files_by_partition:
         files_by_partition = discover_safari_files_fallback(
             evidence_fs, artifact_names=["history"], callbacks=callbacks,
@@ -152,8 +153,13 @@ def discover_safari_files(
         Each dict contains: ``logical_path``, ``file_name``, ``browser``,
         ``user``, ``display_name``, ``partition_index``, ``inode``,
         ``size_bytes``.
-        Returns empty dict when ``file_list`` is unavailable or has no
-        matches.
+        Returns empty dict when there is no connection, when ``file_list``
+        has no rows for this evidence, or when it has no matches.
+
+    Raises:
+        FileListQueryError: If a ``file_list`` query fails (database error).
+            The caller must end the run with an error and must not use
+            :func:`discover_safari_files_fallback` in its place.
     """
     if evidence_conn is None:
         return {}
@@ -225,7 +231,8 @@ def discover_safari_files_fallback(
     """
     Fallback discovery using filesystem iteration (single partition).
 
-    Used when ``file_list`` is unavailable or returns no matches.
+    Used when ``file_list`` has no rows for the evidence or returns no
+    matches; not after a failed ``file_list`` query (``FileListQueryError``).
     Returns results in the same dict format as :func:`discover_safari_files`.
     """
     discovered: List[str] = []

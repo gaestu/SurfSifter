@@ -33,6 +33,8 @@ from ....widgets import BrowserConfigWidget
 from ...._shared.timestamps import webkit_to_iso
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.file_list_discovery import (
+    FileListQueryError,
+    abort_on_file_list_error,
     discover_from_file_list,
     check_file_list_available,
     get_ewf_paths_from_evidence_fs,
@@ -247,9 +249,16 @@ class ChromiumHistoryExtractor(BaseExtractor):
 
         if evidence_conn is not None:
             # Multi-partition discovery via file_list
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers, callbacks
-            )
+            try:
+                files_by_partition = self._discover_files_multi_partition(
+                    evidence_fs, evidence_conn, evidence_id, browsers, callbacks
+                )
+            except FileListQueryError as exc:
+                return abort_on_file_list_error(
+                    exc, "history databases", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=collector,
+                )
         else:
             # Single partition fallback
             callbacks.on_log(
