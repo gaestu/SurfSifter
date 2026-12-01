@@ -13,13 +13,16 @@ its own. What it does with the outcome:
   can be run from the Extraction tab; so does an exception from the tab, which
   must not reach the caller (it would add the evidence a second time);
 - the warning shows its text as plain text, because the error can hold tool
-  output.
+  output;
+- a partial generation (#105) counts as generated and shows a warning
+  ("File list incomplete") naming the partitions from ``manifest.json``.
 
 ``MainWindow._auto_generate_file_list`` is called on a stand-in for the
 window, so no MainWindow is built and no dialog is shown.
 """
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -31,7 +34,7 @@ import app.main as main_module
 import extractors.system.file_list.sleuthkit_generator as generator_module
 import extractors.system.file_list.sleuthkit_utils as sleuthkit_utils
 from app.features.extraction.tab import UnattendedRunOutcome
-from app.main import FILE_LIST_GENERATION_FAILED_TITLE, MainWindow
+from app.main import FILE_LIST_GENERATION_FAILED_TITLE, FILE_LIST_INCOMPLETE_TITLE, MainWindow
 from extractors.system.file_list.sleuthkit_utils import (
     SLEUTHKIT_REQUIRED_DETAILS,
     SLEUTHKIT_REQUIRED_TITLE,
@@ -263,3 +266,56 @@ def test_plain_warning_does_not_render_its_text_as_rich_text(qtbot, monkeypatch)
     assert executed == [
         ("File list generation failed", text, Qt.PlainText, QMessageBox.Warning, QMessageBox.Ok)
     ]
+
+
+# ---------------------------------------------------------------------------
+# A partial generation (#105)
+# ---------------------------------------------------------------------------
+
+def test_partial_generation_is_generated_and_names_the_partitions(
+    tmp_path, window, fls_present, warnings_shown, plain_warnings
+):
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "status": "partial",
+        "incomplete_partitions": [3],
+        "partitions": [
+            {"index": 2, "description": "Microsoft reserved partition", "listed": False},
+            {"index": 3, "description": "<b>Basic data partition</b>", "listed": True},
+        ],
+        "fls_errors": [
+            {"partition": 2, "pass_type": "allocated", "exit_code": 1, "stderr": "Possible encryption"},
+            {"partition": 3, "pass_type": "deleted", "exit_code": 1, "stderr": "Cannot read block 42"},
+        ],
+    }))
+    tab = tab_with_outcome(UnattendedRunOutcome("partial", output_dir=tmp_path))
+
+    returned = MainWindow._auto_generate_file_list(window, tab)
+
+    assert returned is True
+    assert warnings_shown == []  # not the rich-text capable static box
+    assert len(plain_warnings) == 1
+    parent, title, text = plain_warnings[0]
+    assert parent is window
+    assert title == FILE_LIST_INCOMPLETE_TITLE == "File list incomplete"
+    assert (
+        "fls failed on partition 3 (\\x3cb\\x3eBasic data partition\\x3c/b\\x3e): "
+        "deleted pass, exit code 1: Cannot read block 42."
+    ) in text
+    assert "partition 2" not in text
+    assert "log of the evidence" in text
+    window.logger.warning.assert_called_once()
+    window.logger.info.assert_not_called()
+
+
+def test_partial_generation_without_a_readable_manifest_still_warns(
+    tmp_path, window, fls_present, warnings_shown, plain_warnings
+):
+    tab = tab_with_outcome(UnattendedRunOutcome("partial", output_dir=tmp_path))
+
+    returned = MainWindow._auto_generate_file_list(window, tab)
+
+    assert returned is True
+    assert len(plain_warnings) == 1
+    _parent, title, text = plain_warnings[0]
+    assert title == FILE_LIST_INCOMPLETE_TITLE
+    assert "fls failed on a partition." in text

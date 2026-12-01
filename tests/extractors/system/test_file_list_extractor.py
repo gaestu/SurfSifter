@@ -21,6 +21,15 @@ tab and for the automatic generation, which runs this extractor:
 - a failed generation writes ``manifest.json`` with status ``error``; a
   cancelled one writes none.
 
+Status of a run with ``fls`` errors (issue #105):
+
+- an ``fls`` error on a partition that can hold entries ends the run as
+  ``partial`` (statistics and ``manifest.json``, with
+  ``incomplete_partitions``), and a warning names the partition;
+- an error on a partition that pytsk3 could not open and that has no
+  entries (Microsoft reserved) leaves the run ``ok`` / ``success``;
+- a run without errors is unchanged.
+
 No test opens an image or calls ``fls``: the EWF evidence is a ``PyEwfTskFS``
 created without ``__init__``, and the generator is replaced by a stub.
 """
@@ -448,10 +457,14 @@ def test_generation_lists_every_partition_and_logs_fls_errors(
     assert "partition 2" in fls_warnings[0] and "exit code 1" in fls_warnings[0]
     assert "partition 3" in fls_warnings[1] and "exit code 2" in fls_warnings[1]
 
+    # No partition record says that these partitions cannot hold entries:
+    # the run is partial (issue #105)
+    assert manifest["status"] == "partial"
+    assert manifest["incomplete_partitions"] == [2, 3]
     collector.complete_run.assert_called_once_with(
         "file_list",
         context_config["evidence_id"],
-        "success",
+        "partial",
         discovered={"files": 30},
         ingested={"records": 30},
     )
@@ -545,6 +558,8 @@ def test_manifest_records_status_tool_detection_and_partitions(
     assert manifest["source"] == "fls_generation"
     assert manifest["status"] == "ok"
     assert manifest["error"] is None
+    # The reserved partition has no file system: its fls error does not count
+    assert manifest["incomplete_partitions"] == []
     assert manifest["run_id"]
     assert manifest["tools"] == TOOLS
     assert manifest["partition_detection"] == DETECTION
@@ -627,6 +642,10 @@ def test_text_from_the_evidence_is_escaped_in_the_run_log_and_kept_in_the_manife
         "fls warning: partition 2 (allocated) exit code 1: \\x3ci\\x3ecannot\\x3c/i\\x3e read",
         "Partition 2 (\\x3cb\\x3eEFI\\x3c/b\\x3e\\n[file_list] Partition 9 is fine) "
         f"has no entries in the file list: {EMPTY_REASON}",
+        # The partition can be opened, so the run is partial (issue #105)
+        "The file list is incomplete, entries can be missing: fls failed on partition 2 "
+        "(\\x3cb\\x3eEFI\\x3c/b\\x3e\\n[file_list] Partition 9 is fine): "
+        "allocated pass, exit code 1: \\x3ci\\x3ecannot\\x3c/i\\x3e read",
     ]
     for message in callbacks.warnings():
         assert "\n" not in message and "<" not in message
@@ -847,3 +866,210 @@ def test_cancel_request_stops_the_generation_at_the_next_progress_report(
     collector.complete_run.assert_called_once_with(
         "file_list", context_config["evidence_id"], "cancelled"
     )
+
+
+# ---------------------------------------------------------------------------
+# Status of a run with fls errors (issue #105)
+# ---------------------------------------------------------------------------
+
+RESERVED_ERROR = {
+    "partition": 2, "pass_type": "allocated", "exit_code": 1,
+    "stderr": "Possible encryption detected (High entropy (8.00))",
+}
+WINDOWS_ERROR = {
+    "partition": 3, "pass_type": "deleted", "exit_code": 1, "stderr": "Cannot read block 42\nmore",
+}
+
+
+def run_with(extractor, generator_stub, context_config, tmp_path, fls_errors, partitions):
+    """Run the extractor on a generator result; return (returned, manifest, callbacks)."""
+    generator_stub.result = GenerationResult(
+        success=True,
+        total_files=sum(part["entries_added"] for part in partitions),
+        partitions_processed=len(partitions),
+        duration_seconds=0.5,
+        partition_stats={part["index"]: part["entries_added"] for part in partitions},
+        fls_errors=fls_errors,
+        partitions=partitions,
+        tools=TOOLS,
+        partition_detection=DETECTION,
+    )
+    callbacks = RecordingCallbacks()
+    output_dir = tmp_path / "file_list"
+    returned = extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, callbacks)
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    return returned, manifest, callbacks
+
+
+def statistics_status(collector) -> str:
+    collector.complete_run.assert_called_once()
+    return collector.complete_run.call_args.args[2]
+
+
+INCOMPLETE_LINES = "The file list is incomplete"
+
+
+def test_fls_error_on_a_readable_partition_makes_the_run_partial(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    """fls failed in both passes on a partition with a file system: its entries are missing."""
+    error = dict(WINDOWS_ERROR, pass_type="allocated")
+    returned, manifest, callbacks = run_with(
+        extractor, generator_stub, context_config, tmp_path,
+        [error, WINDOWS_ERROR],
+        [
+            partition_record(1, "EFI system partition", 10),
+            partition_record(3, "Basic data partition", 0, "fls failed", fls_failed=True),
+        ],
+    )
+
+    assert returned is True
+    assert callbacks.errors == []
+    assert manifest["status"] == "partial"
+    assert manifest["error"] is None
+    assert manifest["incomplete_partitions"] == [3]
+    assert statistics_status(collector) == "partial"
+    assert callbacks.warnings()[-1] == (
+        "The file list is incomplete, entries can be missing: fls failed on partition 3 "
+        "(Basic data partition): allocated pass, exit code 1: Cannot read block 42; "
+        "deleted pass, exit code 1: Cannot read block 42"
+    )
+
+
+def test_fls_error_on_a_partition_with_entries_makes_the_run_partial(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    """The allocated pass listed entries, the deleted pass failed."""
+    returned, manifest, callbacks = run_with(
+        extractor, generator_stub, context_config, tmp_path,
+        [WINDOWS_ERROR],
+        [
+            partition_record(1, "EFI system partition", 10),
+            partition_record(3, "Basic data partition", 20, fls_failed=True),
+        ],
+    )
+
+    assert returned is True
+    assert manifest["status"] == "partial"
+    assert manifest["incomplete_partitions"] == [3]
+    assert statistics_status(collector) == "partial"
+    assert any(INCOMPLETE_LINES in message for message in callbacks.warnings())
+
+
+def test_fls_error_on_an_unreadable_partition_with_entries_makes_the_run_partial(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    """pytsk3 could not open it, but fls listed entries: some can be missing."""
+    error = dict(WINDOWS_ERROR, partition=2)
+    returned, manifest, _callbacks = run_with(
+        extractor, generator_stub, context_config, tmp_path,
+        [error],
+        [
+            partition_record(1, "EFI system partition", 10),
+            partition_record(2, "", 5, readable=False, fls_failed=True),
+        ],
+    )
+
+    assert returned is True
+    assert manifest["status"] == "partial"
+    assert manifest["incomplete_partitions"] == [2]
+    assert statistics_status(collector) == "partial"
+
+
+def test_fls_error_on_a_partition_without_file_system_keeps_the_run_successful(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    """Microsoft reserved: pytsk3 cannot open it and fls lists nothing; no entry is missing."""
+    returned, manifest, callbacks = run_with(
+        extractor, generator_stub, context_config, tmp_path,
+        [RESERVED_ERROR, dict(RESERVED_ERROR, pass_type="deleted")],
+        [
+            partition_record(1, "EFI system partition", 10),
+            partition_record(2, "Microsoft reserved partition", 0, RESERVED_REASON, readable=False, fls_failed=True),
+            partition_record(3, "Basic data partition", 20),
+        ],
+    )
+
+    assert returned is True
+    assert manifest["status"] == "ok"
+    assert manifest["incomplete_partitions"] == []
+    assert statistics_status(collector) == "success"
+    # The partition is still named in the run log, with the fls error
+    warnings = callbacks.warnings()
+    assert len([message for message in warnings if message.startswith("fls warning: partition 2")]) == 2
+    assert any(message.startswith("Partition 2 (Microsoft reserved partition) has no entries") for message in warnings)
+    assert not any(INCOMPLETE_LINES in message for message in warnings)
+
+
+def test_reserved_and_readable_partition_errors_name_only_the_readable_one(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    returned, manifest, callbacks = run_with(
+        extractor, generator_stub, context_config, tmp_path,
+        [RESERVED_ERROR, WINDOWS_ERROR],
+        [
+            partition_record(1, "EFI system partition", 10),
+            partition_record(2, "Microsoft reserved partition", 0, RESERVED_REASON, readable=False, fls_failed=True),
+            partition_record(3, "Basic data partition", 20, fls_failed=True),
+        ],
+    )
+
+    assert returned is True
+    assert manifest["status"] == "partial"
+    assert manifest["incomplete_partitions"] == [3]
+    assert statistics_status(collector) == "partial"
+    incomplete = [message for message in callbacks.warnings() if INCOMPLETE_LINES in message]
+    assert len(incomplete) == 1
+    assert "partition 3" in incomplete[0] and "partition 2" not in incomplete[0]
+
+
+def test_run_without_fls_errors_is_unchanged(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    returned, manifest, callbacks = run_with(
+        extractor, generator_stub, context_config, tmp_path,
+        [],
+        [
+            partition_record(1, "EFI system partition", 10),
+            partition_record(3, "Basic data partition", 20),
+        ],
+    )
+
+    assert returned is True
+    assert manifest["status"] == "ok"
+    assert manifest["incomplete_partitions"] == []
+    collector.complete_run.assert_called_once_with(
+        "file_list",
+        context_config["evidence_id"],
+        "success",
+        discovered={"files": 30},
+        ingested={"records": 30},
+    )
+    assert callbacks.warnings() == []
+
+
+def test_failed_and_cancelled_runs_name_no_incomplete_partition(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    """The partial rule applies to a run that ended; a failed one stays failed (#104)."""
+    generator_stub.result = GenerationResult(
+        success=False,
+        total_files=0,
+        partitions_processed=1,
+        duration_seconds=0.1,
+        error_message="No partition of the image could be listed. Partition 3: fls failed.",
+        fls_errors=[WINDOWS_ERROR],
+        partitions=[partition_record(3, "Basic data partition", 0, "fls failed", fls_failed=True)],
+        tools=TOOLS,
+        partition_detection=DETECTION,
+    )
+    callbacks = RecordingCallbacks()
+    output_dir = tmp_path / "file_list"
+
+    returned = extractor.run_extraction(fake_ewf_fs(), output_dir, context_config, callbacks)
+
+    assert returned is False
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["status"] == "error"
+    assert manifest["incomplete_partitions"] == []
+    assert statistics_status(collector) == "failed"

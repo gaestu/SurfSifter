@@ -14,6 +14,7 @@ Dialogs and workers extracted to separate modules.
 from __future__ import annotations
 
 import inspect
+import json
 import shutil
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -65,6 +66,22 @@ if TYPE_CHECKING:
 
 LOGGER = get_logger(__name__)
 
+# Extractors whose status widget (get_status_widget) is shown in their card.
+# The other extractors' widgets have never been shown in this tab; they are
+# added once each has been checked (follow-up of issue #105).
+STATUS_ROW_EXTRACTORS = frozenset({"file_list"})
+
+
+def _manifest_status(output_dir: Path) -> Optional[str]:
+    """The "status" of an extractor's manifest.json, or None if it has none."""
+    try:
+        with open(Path(output_dir) / "manifest.json", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    status = manifest.get("status") if isinstance(manifest, dict) else None
+    return status if isinstance(status, str) else None
+
 
 @dataclass(frozen=True)
 class UnattendedRunOutcome:
@@ -72,15 +89,23 @@ class UnattendedRunOutcome:
     Outcome of ExtractionTab.run_extractor_unattended().
 
     Attributes:
-        status: "success", "failed" or "cancelled"
+        status: "success", "partial" (the run ended, its manifest.json says
+            "partial"), "failed" or "cancelled"
         error: What failed, as plain text for the user (empty unless failed)
+        output_dir: Output folder of the run, once it was prepared
     """
     status: str
     error: str = ""
+    output_dir: Optional[Path] = None
 
     @property
     def success(self) -> bool:
-        return self.status == "success"
+        """The run ended without an error (also a partial run)."""
+        return self.status in ("success", "partial")
+
+    @property
+    def partial(self) -> bool:
+        return self.status == "partial"
 
     @property
     def cancelled(self) -> bool:
@@ -155,6 +180,13 @@ class ExtractionTab(QWidget):
 
         # Run status widget tracking (keyed by extractor name)
         self._run_status_widgets: Dict[str, ExtractorRunStatusWidget] = {}
+
+        # Status rows (get_status_widget) of STATUS_ROW_EXTRACTORS: the
+        # layout of the card that holds the row, the row shown, and the rows
+        # to build again at the next refresh (context changed, run ended).
+        self._status_row_layouts: Dict[str, QVBoxLayout] = {}
+        self._status_rows: Dict[str, QWidget] = {}
+        self._stale_status_rows: set = set()
 
         # Run status queries (one process_log query per extractor) wait until
         # the tab is shown (issue #63).
@@ -274,12 +306,20 @@ class ExtractionTab(QWidget):
 
     # ─── Run status (issue #63) ───────────────────────────────────────
 
-    def refresh_status(self) -> None:
+    def refresh_status(self, *, status_rows: bool = False) -> None:
         """Refresh the extractors' run status now if shown, else on next show.
 
         Each refresh queries ``process_log`` once per extractor, so hidden
         tabs (e.g. of other evidences) defer it.
+
+        Args:
+            status_rows: Also build the status rows (get_status_widget) again,
+                after runs that this tab did not finish itself (Run All,
+                case-wide). A row can query a large table (the file list),
+                so it is not built again on every refresh.
         """
+        if status_rows:
+            self._stale_status_rows.update(self._status_row_layouts)
         if self.isVisible():
             self._status_stale = False
             self._refresh_ui()
@@ -689,11 +729,13 @@ class ExtractionTab(QWidget):
         # Show summary
         self._show_run_all_summary(succeeded, skipped, failed, cancelled)
 
-        # Emit data changed and refresh UI if any succeeded
+        # Emit data changed if any succeeded
         if succeeded:
             self.data_changed.emit()
-            # Refresh extractor cards to show updated extraction/ingestion dates
-            self.refresh_status()
+        # Refresh extractor cards to show updated extraction/ingestion dates;
+        # a failed or cancelled run can also have written its manifest, which
+        # the status rows show
+        self.refresh_status(status_rows=True)
 
     def _show_run_all_summary(self, succeeded: list, skipped: list, failed: list, cancelled: bool):
         """Show summary dialog after Run All."""
@@ -862,28 +904,14 @@ class ExtractionTab(QWidget):
         main_layout.addWidget(run_status_widget)
 
         # === Status Row ===
-        if self.current_case and self.current_evidence and self.evidence_conn:
-            try:
-                # Get evidence label and slugify for filesystem-safe folder name
-                evidence_id = self.current_evidence.get("id") if isinstance(self.current_evidence, dict) else self.current_evidence.id
-                evidence_label = self.current_evidence.get("label") if isinstance(self.current_evidence, dict) else getattr(self.current_evidence, "label", None)
-                evidence_slug = slugify_label(evidence_label, evidence_id)
-
-                output_dir = extractor.get_output_dir(
-                    Path(self.current_case.workspace_dir),
-                    evidence_slug
-                )
-                status_widget = extractor.get_status_widget(
-                    self,
-                    output_dir,
-                    self.evidence_conn,
-                    self.evidence_id
-                )
-                if status_widget:
-                    main_layout.addWidget(status_widget)
-            except Exception as e:
-                # Status widget optional - don't fail if it errors
-                pass
+        # The card is built before the case is set: the row is added by
+        # _refresh_status_rows() once the context is there.
+        if meta.name in STATUS_ROW_EXTRACTORS:
+            status_row_layout = QVBoxLayout()
+            status_row_layout.setContentsMargins(0, 0, 0, 0)
+            main_layout.addLayout(status_row_layout)
+            self._status_row_layouts[meta.name] = status_row_layout
+            self._stale_status_rows.add(meta.name)
 
         # === Capabilities Info ===
         caps = []
@@ -1155,7 +1183,9 @@ class ExtractionTab(QWidget):
         self.extraction_finished.emit(extractor.metadata.display_name, bool(success), message)
         self.log_message.emit(self.evidence_id, message)
 
-        # Refresh UI to show updated status
+        # Refresh UI to show updated status (also the extractor's status row)
+        if extractor.metadata.name in self._status_row_layouts:
+            self._stale_status_rows.add(extractor.metadata.name)
         self.refresh_status()
 
         # If this extractor doesn't have a separate ingestion step, it imported data directly
@@ -1317,7 +1347,8 @@ class ExtractionTab(QWidget):
             progress_text: First line of the progress dialog
 
         Returns:
-            UnattendedRunOutcome ("success", "failed" with the error, "cancelled")
+            UnattendedRunOutcome ("success", "partial" when the extractor's
+            manifest.json says so, "failed" with the error, "cancelled")
         """
         def failed(error: str) -> UnattendedRunOutcome:
             LOGGER.warning("Unattended run of %s did not succeed: %s", extractor_name, error)
@@ -1418,7 +1449,10 @@ class ExtractionTab(QWidget):
                         self._on_unattended_run_finished(extractor, worker, False, state)
 
             if state["success"]:
-                return UnattendedRunOutcome("success")
+                # The run ended; its manifest.json says whether it is complete
+                if _manifest_status(prepared.output_dir) == "partial":
+                    return UnattendedRunOutcome("partial", output_dir=prepared.output_dir)
+                return UnattendedRunOutcome("success", output_dir=prepared.output_dir)
 
             error = "\n\n".join(
                 f"{title}\n{details}" if details else title
@@ -1999,6 +2033,8 @@ class ExtractionTab(QWidget):
 
     def _refresh_ui(self):
         """Refresh the UI to update run status widgets with current context."""
+        self._refresh_status_rows()
+
         if not self._run_status_widgets:
             return
 
@@ -2011,6 +2047,58 @@ class ExtractionTab(QWidget):
             )
 
         self.log_message.emit(self.evidence_id, "Run status widgets refreshed")
+
+    def _refresh_status_rows(self) -> None:
+        """
+        Build the stale status rows (get_status_widget) again.
+
+        A row is stale after the case context was set and after a run of its
+        extractor ended. It is built new, with the evidence connection of
+        this thread, so it never keeps a connection or an output folder of an
+        earlier context. Without a case, evidence or evidence database there
+        is no row.
+        """
+        for name in sorted(self._stale_status_rows):
+            layout = self._status_row_layouts.get(name)
+            if layout is None:
+                continue
+            old = self._status_rows.pop(name, None)
+            if old is not None:
+                layout.removeWidget(old)
+                old.deleteLater()
+
+            row = self._build_status_row(name)
+            if row is not None:
+                layout.addWidget(row)
+                self._status_rows[name] = row
+        self._stale_status_rows.clear()
+
+    def _build_status_row(self, extractor_name: str) -> Optional[QWidget]:
+        """The status widget of one extractor for the current context, or None."""
+        extractor = self.registry.get(extractor_name)
+        if extractor is None or not self.db_manager or not self.current_case or not self.current_evidence:
+            return None
+        try:
+            evidence_id = self._evidence_value("id")
+            evidence_label = self._evidence_value("label")
+            if evidence_id is None:
+                return None
+            # Do not create an evidence database just to show its status
+            if self.db_manager.enable_split and not self.db_manager.evidence_db_path(
+                evidence_id, evidence_label, create_dirs=False
+            ).exists():
+                return None
+
+            output_dir = extractor.get_output_dir(
+                Path(self.current_case.workspace_dir),
+                slugify_label(evidence_label, evidence_id),
+            )
+            evidence_conn = self.db_manager.get_evidence_conn(evidence_id, evidence_label)
+            return extractor.get_status_widget(self, output_dir, evidence_conn, evidence_id)
+        except Exception as exc:
+            # The status row is optional: the card works without it
+            LOGGER.warning("Status row of %s not shown: %s", extractor_name, exc)
+            return None
 
     def _get_run_status_for_extractor(self, extractor_name: str) -> Optional[Dict]:
         """
@@ -2107,9 +2195,12 @@ class ExtractionTab(QWidget):
         )
 
         # Refresh the run status with the new context; its process_log
-        # queries wait until the tab is shown (issue #63).
+        # queries wait until the tab is shown (issue #63). The status rows
+        # are built again for the new context.
         if case and evidence:
-            self.refresh_status()
+            self.refresh_status(status_rows=True)
+        else:
+            self._stale_status_rows.update(self._status_row_layouts)
 
     def mount_evidence_filesystem(self):
         """

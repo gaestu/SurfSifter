@@ -35,6 +35,11 @@
 - The dialog gives the error. "No partition of the image could be listed" means that the file list has no entries and `fls` ended with an error; the text names the partitions and the reason for each. "The evidence could not be opened" means that SurfSifter could not open a file system in the image.
 - The run log of the evidence and `manifest.json` in the File List output folder have the details. Run **File List** in the Extraction tab to try again.
 
+**Symptom:** "File list incomplete" after adding an E01 image, or `Last generation: partial` in the File List row of the Extraction tab.
+- `fls` failed on the partitions named there, so entries of those partitions can be missing from the file list, and extractors that use the file list do not find them. **Audit → Statistics** shows the File List run as `PARTIAL`.
+- The run log of the evidence and `manifest.json` in the File List output folder (`incomplete_partitions`, `fls_errors`) have the error text of `fls`. Run **File List** again; if it stays `partial`, treat the files of that partition as not listed.
+- A partition named as not listed (`Partitions: ... not listed: ...`) without a `partial` run is usually one without a file system, such as the Microsoft reserved partition. A BitLocker or damaged partition looks the same, so check such a partition yourself.
+
 **Symptom:** **File List** cannot run: "No file list is available for directory evidence".
 - `fls` reads a disk image, not a folder, so directory evidence has no file list. Extractors that need the file list find nothing there; the others search the folder. See Workflow and Behavior → Partitions.
 

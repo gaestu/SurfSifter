@@ -21,6 +21,7 @@ from .sleuthkit_utils import (
     get_sleuthkit_bin,
     log_safe,
 )
+from .run_status import incomplete_text, partitions_with_missing_entries
 from .ui import FileListStatusWidget
 
 DIRECTORY_EVIDENCE_TITLE = "No file list is available for directory evidence"
@@ -46,6 +47,8 @@ class SystemFileListExtractor(BaseExtractor):
       per row, which the other extractors use to read a file
     - A partition without entries is named in the run log and in
       manifest.json, with the reason
+    - An fls error ends the run as partial, except on a partition that
+      pytsk3 could not open and that has no entries (run_status)
     - The automatic generation when an image is added runs this extractor,
       so both leave the same records (process_log, run log, manifest.json)
     - Directory evidence has no file list: fls reads a disk image, not a folder
@@ -146,9 +149,15 @@ class SystemFileListExtractor(BaseExtractor):
         Requires PyEwfTskFS evidence and fls (bundled or PATH).
 
         manifest.json is written for every generation that got as far as
-        the generator: status "ok", "error" or "cancelled". After a
-        cancellation or an error it names every partition, also the ones
+        the generator: status "ok", "partial", "error" or "cancelled". After
+        a cancellation or an error it names every partition, also the ones
         that were not listed completely.
+
+        A run in which fls failed on a partition that can hold entries ends
+        as "partial" (statistics and manifest.json) and returns True: the
+        file list exists, but entries of that partition can be missing. An
+        fls error on a partition that pytsk3 could not open and that has no
+        entries (e.g. Microsoft reserved) does not count; it stays a warning.
 
         Args:
             evidence_fs: Evidence filesystem (PyEwfTskFS)
@@ -157,7 +166,7 @@ class SystemFileListExtractor(BaseExtractor):
             callbacks: Progress/log callbacks
 
         Returns:
-            True if successful, False otherwise
+            True if the file list was generated (also partial), False otherwise
         """
         from .sleuthkit_generator import SleuthKitFileListGenerator
 
@@ -277,12 +286,21 @@ class SystemFileListExtractor(BaseExtractor):
             "info"
         )
 
-        self._write_manifest(output_dir, run_id, result, "ok")
+        incomplete = partitions_with_missing_entries(result.fls_errors, result.partitions)
+        self._write_manifest(
+            output_dir, run_id, result, "partial" if incomplete else "ok", incomplete
+        )
+        if incomplete:
+            callbacks.on_log(
+                "The file list is incomplete, entries can be missing: fls failed on "
+                + incomplete_text(incomplete, result.partitions, result.fls_errors),
+                "warning"
+            )
 
         # Report completion with file count (fls writes directly to DB, so this is both discovered and ingested)
         if collector and evidence_id:
             collector.complete_run(
-                self.metadata.name, evidence_id, "success",
+                self.metadata.name, evidence_id, "partial" if incomplete else "success",
                 discovered={"files": result.total_files},
                 ingested={"records": result.total_files}
             )
@@ -325,14 +343,23 @@ class SystemFileListExtractor(BaseExtractor):
                 "warning"
             )
 
-    def _write_manifest(self, output_dir: Path, run_id: str, result, status: str) -> None:
+    def _write_manifest(
+        self,
+        output_dir: Path,
+        run_id: str,
+        result,
+        status: str,
+        incomplete_partitions: Optional[list] = None,
+    ) -> None:
         """
         Write manifest.json: what the generation did, per partition.
 
         Records the fls that ran (path and version), how the partitions were
         detected, and for every partition its entries, or the reason it has
-        none or was not listed completely. record_count (the rows this run
-        added) is what a batch run puts into the process_log row.
+        none or was not listed completely. incomplete_partitions names the
+        partitions that make a run partial (fls failed, entries can be
+        missing). record_count (the rows this run added) is what a batch run
+        puts into the process_log row.
         """
         output_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
@@ -346,6 +373,7 @@ class SystemFileListExtractor(BaseExtractor):
             "duration_seconds": result.duration_seconds,
             "partition_stats": result.partition_stats,
             "fls_errors": result.fls_errors,
+            "incomplete_partitions": list(incomplete_partitions or []),
             "tools": result.tools,
             "partition_detection": result.partition_detection,
             "partitions": result.partitions,

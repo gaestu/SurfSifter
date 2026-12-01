@@ -77,6 +77,7 @@ LOGGER = get_logger("app.main")
 _MAX_COORDINATE = 2**20  # far larger than any desktop
 
 FILE_LIST_GENERATION_FAILED_TITLE = "File list generation failed"
+FILE_LIST_INCOMPLETE_TITLE = "File list incomplete"
 
 
 def _show_plain_warning(parent, title: str, text: str) -> None:
@@ -989,9 +990,14 @@ class MainWindow(QMainWindow):
 
     def _on_case_load_progress(self, percent: int, message: str) -> None:
         """Handle progress updates from case loading task."""
-        if self._case_load_progress:
-            self._case_load_progress.setValue(percent)
-            self._case_load_progress.setLabelText(message)
+        progress = self._case_load_progress
+        if progress is None:
+            return
+        # setValue() of a modal dialog processes events: the load result can
+        # be delivered inside it and close the dialog (_case_load_progress is
+        # then None), so the label is set first, on a local reference.
+        progress.setLabelText(message)
+        progress.setValue(percent)
 
     def _on_case_load_cancelled(self) -> None:
         """Handle cancellation of case loading."""
@@ -1307,7 +1313,9 @@ class MainWindow(QMainWindow):
 
         SleuthKit (fls) is required: when it is missing, the user is told and
         no file list is generated. A failed generation is reported in a
-        dialog; a cancelled one is not.
+        dialog; a cancelled one is not. A partial one (fls failed on a
+        partition, entries can be missing; issue #105) is generated, and a
+        dialog names the partitions.
 
         Args:
             extraction_tab: Extraction tab of the evidence (context already
@@ -1316,6 +1324,10 @@ class MainWindow(QMainWindow):
         Returns:
             True if generation succeeded, False otherwise
         """
+        from extractors.system.file_list.run_status import (
+            manifest_incomplete_text,
+            read_manifest,
+        )
         from extractors.system.file_list.sleuthkit_utils import (
             SLEUTHKIT_REQUIRED_DETAILS,
             SLEUTHKIT_REQUIRED_TITLE,
@@ -1361,17 +1373,39 @@ class MainWindow(QMainWindow):
                 ),
             )
             success, cancelled, error = outcome.success, outcome.cancelled, outcome.error
+            partial = outcome.partial
+            output_dir = outcome.output_dir
         except Exception as exc:
             # Report it like a failed generation instead of leaving the
             # evidence without a file list and without a message.
             self.logger.exception("File list generation could not be started")
             success, cancelled, error = False, False, f"{type(exc).__name__}: {exc}"
+            partial, output_dir = False, None
             try:
                 extraction_tab.log_unattended_run(
                     "file_list", f"Automatic run not started: {error}", "warning"
                 )
             except Exception:
                 self.logger.exception("Could not write to the evidence log")
+
+        if success and partial:
+            details = manifest_incomplete_text(
+                read_manifest(output_dir) if output_dir is not None else None
+            )
+            self.logger.warning("Auto-generated file list is incomplete: %s", details or "see the evidence log")
+            _show_plain_warning(
+                self,
+                FILE_LIST_INCOMPLETE_TITLE,
+                "The file list of the evidence that was just added is incomplete: "
+                "fls failed on "
+                + (details or "a partition")
+                + ".\n\n"
+                "Entries of that partition can be missing from the file list, and "
+                "extractors that use the file list do not find them. "
+                "The log of the evidence has the details of this run; "
+                "Audit → Statistics shows the run as partial.",
+            )
+            return True
 
         if success:
             self.logger.info("Auto-generated the file list of the added evidence")
@@ -3213,11 +3247,13 @@ class MainWindow(QMainWindow):
             evidence_tab_widget = self.main_tabs.widget(i)
             if not isinstance(evidence_tab_widget, QTabWidget):
                 continue
-            # Extractor run status: refreshed now if shown, else on next show
+            # Extractor run status: refreshed now if shown, else on next show;
+            # the status rows only of the evidences that were processed
+            processed = evidence_tab_widget.property("evidence_id") in processed_ids
             extraction_tab = evidence_tab_widget.property("extraction_tab")
             if extraction_tab is not None and hasattr(extraction_tab, 'refresh_status'):
-                extraction_tab.refresh_status()
-            if evidence_tab_widget.property("evidence_id") in processed_ids:
+                extraction_tab.refresh_status(status_rows=processed)
+            if processed:
                 self._refresh_evidence_subtabs(evidence_tab_widget)
         self._refresh_counts()
 

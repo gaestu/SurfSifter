@@ -21,6 +21,11 @@ evidence database and audit logger:
   ends;
 - no message box is shown by an unattended run.
 
+Issue #105: a run in which ``fls`` failed on a partition with a file system
+returns ``partial`` (``manifest.json`` status ``partial``); an error on the
+reserved partition alone does not. The File List card has its status row
+once the case is set, built again after a File List run.
+
 No test opens an image or calls the real ``fls``: the evidence is a
 ``PyEwfTskFS`` created without ``__init__``, the partition detection is
 replaced, and ``fls`` is a script (``tests.fixtures.fake_fls``).
@@ -223,8 +228,10 @@ def test_successful_run_writes_process_log_manifest_and_file_list(tab, env, fake
 
     outcome = tab.run_extractor_unattended("file_list", **PROGRESS)
 
-    assert outcome == UnattendedRunOutcome("success")
+    # The fls error on the reserved partition does not make the run partial
+    assert outcome == UnattendedRunOutcome("success", output_dir=env.output_dir)
     assert outcome.success is True and outcome.cancelled is False and outcome.error == ""
+    assert outcome.partial is False
 
     # process_log: one finished row of the extraction
     assert process_log_rows(env) == [("extract:file_list", "file_list", 0, 1, 1)]
@@ -536,3 +543,99 @@ def test_cancel_returns_at_once_and_the_worker_is_cleaned_up(
     # That the run was automatic and that it was cancelled is kept in the case
     assert "Automatic run started (not started by the user)" in evidence_log
     assert "Automatic run cancelled by the user" in evidence_log
+
+
+# ---------------------------------------------------------------------------
+# A partial generation and the status row (issue #105)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def shown_tab(tab, qtbot):
+    """The tab, shown (status rows are built only for a shown tab); hidden again after the test."""
+    tab.show()
+    qtbot.waitExposed(tab)
+    yield tab
+    tab.hide()
+    qtbot.wait(50)  # let deferred deletions of replaced rows run
+
+
+def status_row_text(tab) -> str:
+    from PySide6.QtWidgets import QLabel
+
+    row = tab._status_rows.get("file_list")
+    assert row is not None, "the File List card has no status row"
+    if row.is_loading():  # the entries are counted in the background
+        return ""
+    return "\n".join(label.text() for label in row.findChildren(QLabel))
+
+
+def test_fls_error_on_a_readable_partition_returns_partial(tab, env, fake_fls, three_partitions):
+    fake_fls.set_failure(WINDOWS, stderr="Cannot read block 42")
+    signals = Signals(tab)
+
+    outcome = tab.run_extractor_unattended("file_list", **PROGRESS)
+
+    assert outcome == UnattendedRunOutcome("partial", output_dir=env.output_dir)
+    assert outcome.success is True and outcome.partial is True and outcome.cancelled is False
+
+    manifest = manifest_of(env)
+    assert manifest["status"] == "partial"
+    assert manifest["incomplete_partitions"] == [3]
+    assert file_list_rows(env) == [(1, "/EFI/Boot/bootx64.efi")]
+    # The run ended: exit code 0, like any other extractor that ends partial
+    assert process_log_rows(env) == [("extract:file_list", "file_list", 0, 1, 1)]
+
+    log = env.evidence_log.read_text()
+    assert "The file list is incomplete, entries can be missing: fls failed on partition 3" in log
+    assert "Cannot read block 42" in log
+    assert signals.finished == [("File List", True, "File List extraction completed successfully.")]
+
+
+def test_status_row_shows_the_partitions_and_follows_the_runs(
+    shown_tab, env, qtbot, fake_fls, three_partitions
+):
+    tab = shown_tab
+    # Before a run: the row is there, without a partition line
+    qtbot.waitUntil(lambda: "Database: No entries" in status_row_text(tab), timeout=TIMEOUT_MS)
+    text = status_row_text(tab)
+    assert "Partitions:" not in text
+
+    outcome = tab.run_extractor_unattended("file_list", **PROGRESS)
+    assert outcome.status == "success"
+    qtbot.waitUntil(lambda: "Database: 3 entries" in status_row_text(tab), timeout=TIMEOUT_MS)
+    text = status_row_text(tab)
+    assert "Partitions: 2 of 3 partitions listed; not listed: 2 (Microsoft reserved partition)" in text
+    assert "Last generation:" not in text
+
+    fake_fls.set_failure(WINDOWS, stderr="Cannot read block 42")
+    outcome = tab.run_extractor_unattended("file_list", **PROGRESS)
+    assert outcome.status == "partial"
+    qtbot.waitUntil(lambda: "Last generation: partial" in status_row_text(tab), timeout=TIMEOUT_MS)
+    text = status_row_text(tab)
+    # The entries of partition 3 from the first run are still in the file list
+    assert "Partitions: 2 of 3 partitions listed" in text
+    assert (
+        "Last generation: partial - fls failed on partition 3 (Basic data partition): "
+        "allocated pass, exit code 1: "
+        "Cannot read block 42; deleted pass, exit code 1: Cannot read block 42"
+    ) in text
+
+
+def test_status_row_is_plain_text(shown_tab, env, qtbot, fake_fls, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    monkeypatch.setattr(
+        generator_module, "list_ewf_partitions",
+        lambda ewf_paths: [partition(1, EFI, "<b>EFI</b>"), partition(2, WINDOWS, "<i>Data</i>")],
+    )
+    fake_fls.set_listing(EFI, allocated=["/EFI/Boot/bootx64.efi"])
+    fake_fls.set_failure(WINDOWS, stderr="<u>bad</u>")
+    tab = shown_tab
+
+    assert tab.run_extractor_unattended("file_list", **PROGRESS).status == "partial"
+    qtbot.waitUntil(lambda: "Last generation: partial" in status_row_text(tab), timeout=TIMEOUT_MS)
+
+    labels = tab._status_rows["file_list"].findChildren(QLabel)
+    assert all(label.textFormat() == Qt.PlainText for label in labels)
+    assert "<" not in status_row_text(tab)
