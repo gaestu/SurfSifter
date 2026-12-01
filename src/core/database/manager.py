@@ -141,6 +141,24 @@ CASE_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 EVIDENCE_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations_evidence"
 
 
+# One lock per database file, shared by every DatabaseManager of the process:
+# loaders open their own CaseDataAccess (and so their own DatabaseManager), so
+# a lock per instance would not keep two threads from creating and migrating
+# a new evidence database at the same time (issue #106).
+_OPEN_LOCKS: Dict[str, threading.Lock] = {}
+_OPEN_LOCKS_GUARD = threading.Lock()
+
+
+def _open_lock(path_key: str) -> threading.Lock:
+    """Return the lock that serialises opening the database at ``path_key``."""
+    with _OPEN_LOCKS_GUARD:
+        lock = _OPEN_LOCKS.get(path_key)
+        if lock is None:
+            lock = threading.Lock()
+            _OPEN_LOCKS[path_key] = lock
+        return lock
+
+
 class DatabaseManager:
     """
     Helper responsible for resolving and opening case/evidence databases.
@@ -310,7 +328,6 @@ class DatabaseManager:
         creating excessive file descriptors while maintaining thread safety.
         """
         real_path = path.resolve()
-        db_exists = real_path.exists()
         thread_id = threading.get_ident()
         cache_key = (thread_id, str(real_path))
 
@@ -331,46 +348,18 @@ class DatabaseManager:
                         pass
                     del self._conn_cache[cache_key]
 
-        # Create new connection (outside lock to avoid blocking other threads)
-        if init_case:
-            conn = init_db(self.case_folder, real_path)
-        else:
-            if not real_path.parent.exists():
-                real_path.parent.mkdir(parents=True, exist_ok=True)
-
-            conn = sqlite3.connect(real_path, check_same_thread=False)
-            conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA busy_timeout = 10000;")  # Wait up to 10s for locks
-
-            # Phase 1 performance optimizations for large datasets
-            conn.execute("PRAGMA synchronous = NORMAL;")  # Faster writes, safe for forensic use
-            conn.execute("PRAGMA cache_size = -64000;")  # 64MB cache (default is ~2MB)
-            conn.execute("PRAGMA temp_store = MEMORY;")  # Use RAM for temp tables
-
-            conn.row_factory = sqlite3.Row
-            if db_exists:
-                _assert_evidence_baseline(conn, real_path)
-            migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
-            # Ensure  columns exist (handles v1.8.x upgrade path)
-            _ensure_file_list_partition_columns(conn)
-            # Ensure  columns exist (handles  upgrade path)
-            _ensure_cookies_origin_attributes_columns(conn)
-            # Ensure  columns exist (handles  upgrade path)
-            _ensure_extensions_preferences_columns(conn)
-            # Ensure  columns exist (handles pre- upgrade path)
-            _ensure_jump_list_working_directory_column(conn)
-            # Ensure  columns exist (handles pre- upgrade path)
-            _ensure_browser_history_forensic_columns(conn)
-            # Ensure  columns exist (handles pre- upgrade path)
-            _ensure_autofill_enhancement_columns(conn)
-            # Ensure DPAPI decrypt columns exist (handles pre-DPAPI upgrade path)
-            _ensure_dpapi_decrypt_columns(conn)
-            # Per-phase run outcome in extractor statistics (issue #102)
-            _ensure_extractor_statistics_phase_columns(conn)
-            # URL search index objects (issue #62); never raises, so missing
-            # FTS5 support cannot block opening the case.
-            ensure_url_search_index(conn)
+        # Create the new connection outside the cache lock, but one thread at a
+        # time per database file (issue #106): the existence check, baseline
+        # check, migrations and column upgrades read the schema and then
+        # change it, so two threads opening a new database at the same time
+        # would apply the same migration twice or check a half-migrated
+        # database. A thread that waited finds the finished database and
+        # these steps find nothing left to do.
+        with _open_lock(str(real_path)):
+            if init_case:
+                conn = init_db(self.case_folder, real_path)
+            else:
+                conn = _open_evidence_conn(real_path)
 
         # Cache the connection
         with self._cache_lock:
@@ -386,6 +375,60 @@ class DatabaseManager:
             LOGGER.debug("Cached new connection: %s (total: %d)", cache_key, len(self._conn_cache))
 
         return conn
+
+
+def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
+    """
+    Open an evidence database, creating and migrating it when needed.
+
+    The caller holds the open lock of ``real_path``. A connection whose setup
+    fails is closed before the error is raised.
+    """
+    if not real_path.parent.exists():
+        real_path.parent.mkdir(parents=True, exist_ok=True)
+    db_exists = real_path.exists()
+
+    conn = sqlite3.connect(real_path, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 10000;")  # Wait up to 10s for locks
+
+        # Phase 1 performance optimizations for large datasets
+        conn.execute("PRAGMA synchronous = NORMAL;")  # Faster writes, safe for forensic use
+        conn.execute("PRAGMA cache_size = -64000;")  # 64MB cache (default is ~2MB)
+        conn.execute("PRAGMA temp_store = MEMORY;")  # Use RAM for temp tables
+
+        conn.row_factory = sqlite3.Row
+        if db_exists:
+            _assert_evidence_baseline(conn, real_path)
+        migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
+        # Ensure  columns exist (handles v1.8.x upgrade path)
+        _ensure_file_list_partition_columns(conn)
+        # Ensure  columns exist (handles  upgrade path)
+        _ensure_cookies_origin_attributes_columns(conn)
+        # Ensure  columns exist (handles  upgrade path)
+        _ensure_extensions_preferences_columns(conn)
+        # Ensure  columns exist (handles pre- upgrade path)
+        _ensure_jump_list_working_directory_column(conn)
+        # Ensure  columns exist (handles pre- upgrade path)
+        _ensure_browser_history_forensic_columns(conn)
+        # Ensure  columns exist (handles pre- upgrade path)
+        _ensure_autofill_enhancement_columns(conn)
+        # Ensure DPAPI decrypt columns exist (handles pre-DPAPI upgrade path)
+        _ensure_dpapi_decrypt_columns(conn)
+        # Per-phase run outcome in extractor statistics (issue #102)
+        _ensure_extractor_statistics_phase_columns(conn)
+        # URL search index objects (issue #62); never raises, so missing
+        # FTS5 support cannot block opening the case.
+        ensure_url_search_index(conn)
+    except BaseException:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    return conn
 
 
 def _ensure_file_list_partition_columns(conn: sqlite3.Connection) -> None:

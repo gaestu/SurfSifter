@@ -43,4 +43,14 @@
 - Re-check that the image is not corrupted and all segments are present.
 - Confirm libewf/libtsk are installed correctly on Linux.
 
+**Symptom:** "Evidence Tab Failed" after adding an image.
+- The image was added to the case, but its tab could not be set up. The message names the step that failed and the error.
+- Close and open the case again: the evidence then has its tab. Do not add the image a second time, because a second evidence with the same name would use the same evidence folder.
+- If the message says that the file list was not generated, run **File List** in the Extractors tab of the evidence.
+
+**Symptom:** The same image appears twice in a case, as two evidence tabs with the same name after the case is opened again.
+- Versions before this fix could add an image twice when building its tab failed: they showed "Partition Detection Failed" although the partitions had been detected, and then added the image a second time without partitions. The case audit log has two "evidence added" entries for the image.
+- Both rows use the same evidence folder (`evidences/<label>/`) and the same evidence database. **Remove Evidence** deletes that folder, so removing either row also deletes the results of the other one. The two rows look the same in the Remove Evidence dialog.
+- To fix it, first copy the whole case folder and keep the copy: **Remove Evidence** deletes the evidence folder of both rows, including their run records (the process log in the evidence database), and the evidence log of each removed row (`logs/evidence_<id>.log`). Then use **Remove Evidence** on both rows, add the image again and run the extractions again.
+
 If you still get errors, capture the logs from your case directory and open an issue with the steps to reproduce.

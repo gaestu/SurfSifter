@@ -458,17 +458,58 @@ class MainWindow(QMainWindow):
 
         UI refinements - disk selection in Overview, "Extractors" tab renamed.
         Added defer_load for lazy loading (Phase 3).
+
+        If building fails, the background work that the sub-tabs built so
+        far started is stopped and the widget is discarded before the error
+        is raised again: it is never added to the window, so closing the
+        window would not stop that work (issue #106).
         """
         # Guard: case must be open before building evidence tabs
         assert self.case_path is not None, "case_path must be set before building evidence tabs"
         assert self.case_db_path is not None, "case_db_path must be set before building evidence tabs"
         assert self.db_manager is not None, "db_manager must be set before building evidence tabs"
-        case_path: Path = self.case_path
-        case_db_path: Path = self.case_db_path
-        db_manager: DatabaseManager = self.db_manager
 
         evidence_tabs = QTabWidget()
+        try:
+            self._fill_evidence_tab(
+                evidence_tabs,
+                evidence_id,
+                evidence_label,
+                defer_load,
+                case_path=self.case_path,
+                case_db_path=self.case_db_path,
+                db_manager=self.db_manager,
+            )
+        except Exception:
+            try:
+                log_widget = self._evidence_log_widgets.get(evidence_id)
+                if log_widget is not None and evidence_tabs.isAncestorOf(log_widget):
+                    del self._evidence_log_widgets[evidence_id]
+                self._discard_evidence_tab(evidence_tabs)
+            except Exception:
+                self.logger.exception(
+                    "Could not discard the partly built tab of evidence id=%s", evidence_id
+                )
+            raise
+        return evidence_tabs
 
+    def _discard_evidence_tab(self, evidence_tabs: QWidget) -> None:
+        """Stop the background work of an evidence tab that is not shown and delete it."""
+        self._shutdown_evidence_tab(evidence_tabs)
+        evidence_tabs.deleteLater()
+
+    def _fill_evidence_tab(
+        self,
+        evidence_tabs: QTabWidget,
+        evidence_id: int,
+        evidence_label: str,
+        defer_load: bool,
+        *,
+        case_path: Path,
+        case_db_path: Path,
+        db_manager: DatabaseManager,
+    ) -> None:
+        """Add the sub-tabs of one evidence to ``evidence_tabs`` (see ``_build_evidence_tab``)."""
         # 1. Overview (includes disk/partition selection)
         overview_widget = self._build_overview_tab()
         evidence_tabs.addTab(overview_widget, "Overview")
@@ -639,8 +680,6 @@ class MainWindow(QMainWindow):
         evidence_tabs.currentChanged.connect(
             lambda idx, tabs=evidence_tabs: self._on_evidence_subtab_changed(tabs, idx)
         )
-
-        return evidence_tabs
 
     def _update_case_label(self, case_path: Optional[Path]) -> None:
         if not case_path:
@@ -1450,7 +1489,10 @@ class MainWindow(QMainWindow):
                                               '.e06', '.e07', '.e08', '.e09'}
 
             if is_ewf:
-                # Discover segments and partitions in background thread
+                # Discover segments and partitions in background thread.
+                # Only the partition detection is inside this try: its except
+                # branch reports a failed detection, and the evidence is then
+                # recorded once, with or without partitions (issue #106).
                 try:
                     ewf_segments = find_ewf_segments(path)
 
@@ -1504,112 +1546,53 @@ class MainWindow(QMainWindow):
                     import json
                     partition_info_json = json.dumps(partitions)
 
-                    # Add evidence with all partition data
-                    evidence_id = self._record_evidence(
-                        path,
-                        partition_index=None,  # No specific partition - user will select
-                        partition_info=partition_info_json
-                    )
-
-                    # Use canonical evidence label from the database for filesystem paths/logging
-                    evidence_data = self.case_data.get_evidence(evidence_id) if self.case_data else None
-                    evidence_label = evidence_data.get("label") if evidence_data else path.stem
-
-                    # Create evidence tab (display name keeps original path for clarity)
-                    evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
-                    tab_index = self.main_tabs.addTab(evidence_tab_widget, path.name)
-                    self._evidence_tabs[evidence_id] = tab_index
-
-                    # Initialize extraction tab context (modular extractors)
-                    extraction_tab = evidence_tab_widget.property("extraction_tab")
-                    if extraction_tab and hasattr(extraction_tab, 'set_current_case'):
-                        # Create case object
-                        from types import SimpleNamespace
-                        case = SimpleNamespace(
-                            workspace_dir=str(self.case_path),
-                            database_path=str(self.case_db_path) if self.case_db_path else None
-                        )
-
-                        # Set context for extraction tab
-                        extraction_tab.set_current_case(
-                            case=case,
-                            evidence=evidence_data,
-                            evidence_fs=None,  # Will be set when evidence is mounted
-                            db_manager=self.db_manager,
-                            audit_logger=self.audit_logger
-                        )
-
-                    # Load partition data into Disk tab
-                    if evidence_data and evidence_data.get('partition_info'):
-                        self._load_partition_data_into_tab(evidence_tab_widget, evidence_data)
-
-                    self.logger.info(
-                        "Added E01 evidence with %d partition(s). Use Disk tab to select which to scan.",
-                        len(partitions) if partitions else 0
-                    )
-
                 except Exception as exc:
                     self.logger.exception("Failed to detect partitions")
-                    QMessageBox.warning(
+                    partitions = None
+                    partition_info_json = None
+                    _show_plain_warning(
                         self,
                         "Partition Detection Failed",
                         f"Could not detect partitions: {exc}\n\n"
                         "The evidence will be added without partition selection."
                     )
-                    # Fallback: add without partition info
-                    evidence_id = self._record_evidence(path)
-                    evidence_data = self.case_data.get_evidence(evidence_id) if self.case_data else None
-                    evidence_label = evidence_data.get("label") if evidence_data else path.stem
-                    evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
-                    tab_index = self.main_tabs.addTab(evidence_tab_widget, path.name)
-                    self._evidence_tabs[evidence_id] = tab_index
 
-                    # Initialize extraction tab context
-                    extraction_tab = evidence_tab_widget.property("extraction_tab")
-                    if extraction_tab and hasattr(extraction_tab, 'set_current_case'):
-                        from types import SimpleNamespace
-                        case = SimpleNamespace(
-                            workspace_dir=str(self.case_path),
-                            database_path=str(self.case_db_path) if self.case_db_path else None
-                        )
-                        extraction_tab.set_current_case(
-                            case=case,
-                            evidence=evidence_data,
-                            evidence_fs=None,
-                            db_manager=self.db_manager,
-                            audit_logger=self.audit_logger
-                        )
+                # Add evidence with all partition data (None after a failed
+                # detection). No specific partition: partition_index=None.
+                evidence_id = self._record_new_evidence(path, partition_info_json)
+                if evidence_id is None:
+                    continue
+
+                auto_file_list = self.app_config.extraction.auto_generate_file_list
+                extraction_tab = self._open_new_evidence_tab(
+                    evidence_id,
+                    path,
+                    failure_note=(
+                        "Its file list was not generated: run File List from its "
+                        "Extractors tab after opening the case again."
+                        if auto_file_list else ""
+                    ),
+                )
+                if extraction_tab is None:
+                    continue
+
+                if partitions is not None:
+                    self.logger.info(
+                        "Added E01 evidence with %d partition(s). Use Disk tab to select which to scan.",
+                        len(partitions)
+                    )
 
                 # Auto-generate the file list if enabled, also when the
                 # partition detection above failed (the File List extractor
-                # detects the partitions itself). Outside the try: its
-                # except branch adds the evidence, and must not run twice.
-                if self.app_config.extraction.auto_generate_file_list:
+                # detects the partitions itself).
+                if auto_file_list:
                     self._auto_generate_file_list(extraction_tab)
             else:
                 # Non-E01 file - add directly
-                evidence_id = self._record_evidence(path)
-                evidence_data = self.case_data.get_evidence(evidence_id) if self.case_data else None
-                evidence_label = evidence_data.get("label") if evidence_data else path.stem
-                evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
-                tab_index = self.main_tabs.addTab(evidence_tab_widget, path.name)
-                self._evidence_tabs[evidence_id] = tab_index
-
-                # Initialize extraction tab context
-                extraction_tab = evidence_tab_widget.property("extraction_tab")
-                if extraction_tab and hasattr(extraction_tab, 'set_current_case'):
-                    from types import SimpleNamespace
-                    case = SimpleNamespace(
-                        workspace_dir=str(self.case_path),
-                        database_path=str(self.case_db_path) if self.case_db_path else None
-                    )
-                    extraction_tab.set_current_case(
-                        case=case,
-                        evidence=evidence_data,
-                        evidence_fs=None,
-                        db_manager=self.db_manager,
-                        audit_logger=self.audit_logger
-                    )
+                evidence_id = self._record_new_evidence(path, None)
+                if evidence_id is None:
+                    continue
+                self._open_new_evidence_tab(evidence_id, path)
 
         self.logger.info("Added %d evidence file(s).", len(files))
 
@@ -1622,6 +1605,112 @@ class MainWindow(QMainWindow):
             self.main_tabs.setCurrentIndex(self.main_tabs.count() - 1)
             # Load its Overview even if the index did not change (issue #63).
             self._refresh_counts()
+
+    def _record_new_evidence(self, source_path: Path, partition_info: Optional[str]) -> Optional[int]:
+        """
+        Record a selected image as a new evidence of the case.
+
+        Returns:
+            The evidence id, or None if recording failed (the user is told).
+        """
+        try:
+            return self._record_evidence(
+                source_path,
+                partition_index=None,
+                partition_info=partition_info,
+            )
+        except Exception as exc:
+            self.logger.exception("Failed to add evidence %s", source_path)
+            _show_plain_warning(
+                self,
+                "Adding Evidence Failed",
+                f"Could not add {source_path.name} to the case:\n{exc}",
+            )
+            return None
+
+    def _open_new_evidence_tab(
+        self,
+        evidence_id: int,
+        source_path: Path,
+        *,
+        failure_note: str = "",
+    ) -> Optional[QWidget]:
+        """
+        Build and show the tab of an evidence that was just recorded.
+
+        A failure does not record the evidence again and does not remove it
+        from the case (issue #106): the tab built so far is discarded with
+        its background work, and the message names the step that failed.
+        The tab appears when the case is opened again.
+
+        Args:
+            evidence_id: Id of the recorded evidence
+            source_path: Selected image (its file name is the tab title)
+            failure_note: Extra sentence for the failure message
+
+        Returns:
+            The evidence's Extraction tab, with its context set; None if a
+            step failed.
+        """
+        step = "reading the evidence record"
+        evidence_tab_widget: Optional[QWidget] = None
+        try:
+            # Use canonical evidence label from the database for filesystem paths/logging
+            evidence_data = self.case_data.get_evidence(evidence_id) if self.case_data else None
+            evidence_label = evidence_data.get("label") if evidence_data else source_path.stem
+
+            # Create evidence tab (display name keeps original path for clarity)
+            step = "building the evidence tab"
+            evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
+            step = "showing the evidence tab"
+            tab_index = self.main_tabs.addTab(evidence_tab_widget, source_path.name)
+            self._evidence_tabs[evidence_id] = tab_index
+
+            # Initialize extraction tab context (modular extractors)
+            step = "setting up the Extractors tab"
+            extraction_tab = evidence_tab_widget.property("extraction_tab")
+            if extraction_tab and hasattr(extraction_tab, 'set_current_case'):
+                from types import SimpleNamespace
+                case = SimpleNamespace(
+                    workspace_dir=str(self.case_path),
+                    database_path=str(self.case_db_path) if self.case_db_path else None
+                )
+                extraction_tab.set_current_case(
+                    case=case,
+                    evidence=evidence_data,
+                    evidence_fs=None,  # Will be set when evidence is mounted
+                    db_manager=self.db_manager,
+                    audit_logger=self.audit_logger
+                )
+
+            # Load partition data into Disk tab
+            step = "showing the partitions in the Overview tab"
+            if evidence_data and evidence_data.get('partition_info'):
+                self._load_partition_data_into_tab(evidence_tab_widget, evidence_data)
+            return extraction_tab
+
+        except Exception as exc:
+            self.logger.exception(
+                "Evidence id=%s was added to the case, but %s failed", evidence_id, step
+            )
+            try:
+                if evidence_id in self._evidence_tabs:
+                    self._close_evidence_tab_by_id(evidence_id)
+                    evidence_tab_widget.deleteLater()
+                elif evidence_tab_widget is not None:
+                    self._discard_evidence_tab(evidence_tab_widget)
+                self._evidence_log_widgets.pop(evidence_id, None)
+            except Exception:
+                self.logger.exception("Could not discard the tab of evidence id=%s", evidence_id)
+            text = (
+                f"{source_path.name} was added to the case, but {step} failed:\n{exc}\n\n"
+                "The evidence stays in the case. Its tab appears when the case is "
+                "opened again; do not add the image a second time."
+            )
+            if failure_note:
+                text += f"\n\n{failure_note}"
+            _show_plain_warning(self, "Evidence Tab Failed", text)
+            return None
 
     def _remove_evidence_dialog(self) -> None:
         """

@@ -57,11 +57,19 @@ def init_db(case_folder: Path, db_path: Path) -> sqlite3.Connection:
     # Allow safe close from cleanup threads while DatabaseManager still keeps one
     # connection per thread/path cache entry.
     conn = sqlite3.connect(db_path, check_same_thread=False)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA busy_timeout = 10000;")  # Wait up to 10s for locks
-    conn.row_factory = sqlite3.Row
-    migrate(conn)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 10000;")  # Wait up to 10s for locks
+        conn.row_factory = sqlite3.Row
+        migrate(conn)
+    except BaseException:
+        # Do not leak the connection of a database that failed to open
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
     return conn
 
 
