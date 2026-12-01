@@ -22,7 +22,8 @@ Source: `src/extractors/system/`
 - Ingestion (transform + store): Parses OLE/Custom Jump Lists and LNKs, derives titles/URLs, inserts into `jump_list_entries` and `urls`.
 - Outputs: `manifest.json` plus copied Jump List/LNK files in the extractor output directory.
 - Dependencies: Requires `olefile` for extraction and ingestion; uses AppID registry to classify browser Jump Lists.
-- Partitions: searches only the automatically selected partition. It does not find its files through the file list yet, so it is the one file list extractor that still searches the filesystem and that runs without a file list.
+- Partitions: finds its files through the file list, on every partition the file list covers, and reads each file from its own partition. Without a file list the run stops with `error` ("File list required"); no filesystem is searched (see Workflow and Behavior → Partitions). The file list searches cover `.lnk` files below any `Recent`, `Desktop`, `Quick Launch` and `User Pinned/TaskBar` / `StartMenu` folder, including subfolders, and Jump Lists in `Recent/AutomaticDestinations` and `Recent/CustomDestinations`. A partition that cannot be opened, or a row with a partition number on directory evidence, is skipped and the run ends with `partial`.
+- Output names: `p<partition>_<user>_<hash of the source path>_<file name>`, so the same file on two partitions or for two users gets two copies. `manifest.json` keeps the original file name, the source path and the partition of each file.
 - Notes: Clears prior Jump List entries and related URLs for the evidence before ingestion to avoid duplicates.
 
 ### SystemFileListExtractor
@@ -58,6 +59,6 @@ Source: `src/extractors/system/`
 - Notes: Quarantine events are high-value forensic data showing downloaded files with timestamps and referrer URLs; Spotlight metadata reveals search history; provenance tracking links all indicators to source files.
 
 ## Patterns
-- File/path patterns: Registry hive globs under `Windows/System32/config/*`, `Users/*/NTUSER.DAT`, `Users/*/.../UsrClass.dat`, and legacy `Documents and Settings` paths; Jump Lists under `Users/*/AppData/Roaming/Microsoft/Windows/Recent/{AutomaticDestinations,CustomDestinations}` and `Recent/*.lnk`; DPAPI master keys under `Users/*/AppData/Roaming/Microsoft/Protect/<SID>/<GUID>`; Chromium Local State in browser User Data directories; macOS plists under `/Library/`, `Users/*/Library/Preferences/`, and `System/Library/CoreServices/`.
+- File/path patterns: Registry hive globs under `Windows/System32/config/*`, `Users/*/NTUSER.DAT`, `Users/*/.../UsrClass.dat`, and legacy `Documents and Settings` paths; Jump Lists through file list searches for `*.automaticDestinations-ms` and `*.customDestinations-ms` below `Recent/AutomaticDestinations` and `Recent/CustomDestinations`, and for `*.lnk` below `Recent`, `Desktop`, `Quick Launch` and `User Pinned/{TaskBar,StartMenu}`; DPAPI master keys under `Users/*/AppData/Roaming/Microsoft/Protect/<SID>/<GUID>`; Chromium Local State in browser User Data directories; macOS plists under `/Library/`, `Users/*/Library/Preferences/`, and `System/Library/CoreServices/`.
 - Registry/OS patterns: Rule targets include key paths such as `Microsoft\\Windows NT\\CurrentVersion`, `...\\Run/RunOnce`, `...\\NetworkList\\Profiles`, and `ControlSet001\\...` in SYSTEM/SOFTWARE hives.
 - Notes: Patterns are case-insensitive via explicit glob variants in registry hive scanning; macOS plist discovery uses both absolute and relative path forms for multi-partition support.

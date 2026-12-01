@@ -302,12 +302,22 @@ def _build_filename_clause(
     Build SQL clause for filename matching.
 
     Supports both exact matches and wildcard patterns.
+
+    Raises:
+        ValueError: For a pattern with ``%`` but no ``*`` or ``?``: an SQL
+            ``LIKE`` pattern, which would be compared as an exact name and
+            match nothing (#110).
     """
     if not filename_patterns:
         return ""
 
     clauses = []
     for pattern in filename_patterns:
+        if '%' in pattern and '*' not in pattern and '?' not in pattern:
+            raise ValueError(
+                f"File name pattern {pattern!r} is an SQL LIKE pattern; "
+                "file name patterns are exact names or globs (use '*' and '?')"
+            )
         if '*' in pattern or '?' in pattern:
             # Wildcard pattern - use LIKE
             like_pattern = glob_to_sql_like(pattern)
@@ -411,6 +421,9 @@ def discover_from_file_list(
 
     Raises:
         FileListQueryError: If a query fails. No partial result is returned.
+        ValueError: If a file name pattern is an SQL ``LIKE`` pattern (``%``
+            without ``*`` or ``?``). File name patterns are exact names or
+            globs; such a pattern would match nothing.
 
     Any number of patterns is accepted. More than MAX_PATTERNS_PER_QUERY file
     name and path patterns together are spread over several queries; a row is

@@ -12,9 +12,9 @@ Both must end the run with an error: no filesystem scan, no files of the
 other source types, no exception out of ``run_extraction``, and the statistics
 run finished once.
 
-The controls at the end keep what must not change: an empty file list is
-still followed by the filesystem scan, and any other exception is still
-recorded and re-raised.
+An empty file list ends the run with "File list required" and no
+filesystem scan (#91, #110). Any other exception is still recorded and
+re-raised.
 """
 from __future__ import annotations
 
@@ -26,9 +26,8 @@ import pytest
 from core.statistics_collector import StatisticsCollector
 from extractors._shared.file_list_discovery import (
     FILE_LIST_ERROR_TITLE,
-    FileListDiscoveryResult,
-    FileListMatch,
-    FileListQueryError,
+    FILE_LIST_REQUIRED_MESSAGE,
+    FILE_LIST_REQUIRED_TITLE,
 )
 from extractors.system.jump_lists.extractor import SystemJumpListsExtractor
 from tests.fixtures.file_list_discovery import (
@@ -133,58 +132,23 @@ def test_failed_check_ends_the_run_without_a_filesystem_scan(
 def test_failed_search_ends_the_run_without_a_filesystem_scan(
     case_context, evidence_db, tmp_path, partition, collector, record_browser_files,
 ):
-    """The check finds a file list; one of the searches (one per pattern) then fails."""
+    """The check finds a file list; one of the searches (one per source type) then fails.
+
+    The search for AutomaticDestinations has found its file already. The run
+    must not go on with the files of the other source types.
+    """
     add_to_file_list(evidence_db, case_context.evidence_id, "/" + AUTOMATIC, 1)
     add_to_file_list(evidence_db, case_context.evidence_id, "/" + CUSTOM, 1)
-    # Query 1 is the check, queries 2 and 3 search AutomaticDestinations
-    # (two patterns), query 4 is the first search for CustomDestinations.
-    conn = QueryRecorder(evidence_db, fail_on_query=4)
+    # Query 1 is the check, query 2 searches AutomaticDestinations, query 3
+    # CustomDestinations.
+    conn = QueryRecorder(evidence_db, fail_on_query=3)
 
     ok, manifest, callbacks = _run(
         SystemJumpListsExtractor(), conn, case_context, tmp_path, partition,
     )
 
-    assert len(conn.queries) == 4
+    assert len(conn.queries) == 3
     assert "COUNT(*)" in conn.queries[0]
-    _assert_ended_with_file_list_error(
-        ok, manifest, callbacks, partition, collector, record_browser_files,
-        case_context.evidence_id,
-    )
-
-
-def test_failed_search_for_one_source_type_is_not_a_missing_source_type(
-    case_context, evidence_db, tmp_path, partition, collector, record_browser_files, monkeypatch,
-):
-    """The search for AutomaticDestinations matches, the one for CustomDestinations fails.
-
-    The run used to continue with the files of the other source types and end
-    with ``ok``. The searches are replaced here, so that one of them matches:
-    with a real file list none does at present, because the file name
-    patterns of the extractor ("%.lnk") are SQL LIKE patterns, which
-    ``discover_from_file_list`` compares as exact names.
-    """
-    add_to_file_list(evidence_db, case_context.evidence_id, "/" + AUTOMATIC, 1)
-
-    def search(conn, evidence_id, filename_patterns=None, path_patterns=None, **kwargs):
-        if "CustomDestinations" in path_patterns[0]:
-            raise FileListQueryError("database is locked")
-        if "AutomaticDestinations" in path_patterns[0]:
-            match = FileListMatch(
-                file_path="/" + AUTOMATIC,
-                file_name=AUTOMATIC.rsplit("/", 1)[-1],
-                partition_index=1,
-            )
-            return FileListDiscoveryResult(
-                matches_by_partition={1: [match]}, total_matches=1, partitions_with_matches=[1],
-            )
-        return FileListDiscoveryResult()
-
-    monkeypatch.setattr("extractors.system.jump_lists.extractor.discover_from_file_list", search)
-
-    ok, manifest, callbacks = _run(
-        SystemJumpListsExtractor(), evidence_db, case_context, tmp_path, partition,
-    )
-
     assert any(text.startswith("Found jump_list_automatic") for text in _logged(callbacks))
     _assert_ended_with_file_list_error(
         ok, manifest, callbacks, partition, collector, record_browser_files,
@@ -192,21 +156,24 @@ def test_failed_search_for_one_source_type_is_not_a_missing_source_type(
     )
 
 
-def test_empty_file_list_is_still_followed_by_the_filesystem_scan(
-    case_context, evidence_db, tmp_path, partition, collector,
+def test_empty_file_list_ends_the_run_without_a_filesystem_scan(
+    case_context, evidence_db, tmp_path, partition, collector, record_browser_files,
 ):
+    """Without a file list the run ends with "File list required" (#91, #110)."""
     ok, manifest, callbacks = _run(
         SystemJumpListsExtractor(), evidence_db, case_context, tmp_path, partition,
     )
 
-    assert ok is True
-    assert manifest["status"] == "ok"
-    assert "file_list empty, using filesystem scan" in _logged(callbacks)
-    assert partition.scanned_patterns
-    assert sorted(entry["logical_path"] for entry in manifest["files"]) == [AUTOMATIC, CUSTOM]
-    callbacks.on_error.assert_not_called()
+    assert ok is False
+    assert manifest["status"] == "error"
+    assert manifest["notes"] == [FILE_LIST_REQUIRED_MESSAGE]
+    assert manifest["files"] == []
+    callbacks.on_error.assert_called_once_with(FILE_LIST_REQUIRED_TITLE, FILE_LIST_REQUIRED_MESSAGE)
+    assert partition.scanned_patterns == []
+    assert partition.read_paths == []
+    record_browser_files.assert_not_called()
     collector.finish_run.assert_called_once_with(
-        case_context.evidence_id, "system_jump_lists", "success",
+        case_context.evidence_id, "system_jump_lists", status="error",
     )
 
 

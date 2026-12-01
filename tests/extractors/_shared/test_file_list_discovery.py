@@ -1272,3 +1272,39 @@ class TestIntegrationWithRealDatabase:
 
         assert result.total_matches == 5
         assert 3 in result.partitions_with_matches
+
+
+class TestSqlLikeFileNamePattern:
+    """A file name pattern written as SQL LIKE is rejected (#110).
+
+    ``discover_from_file_list`` compares a file name pattern without ``*`` or
+    ``?`` as an exact name. Jump Lists passed ``%.lnk``, which matched nothing
+    and went unnoticed.
+    """
+
+    @pytest.mark.parametrize("pattern", ["%.lnk", "%.automaticDestinations-ms", "Hist%"])
+    def test_like_pattern_raises_before_any_query(self, evidence_db, pattern):
+        recorder = QueryRecorder(evidence_db)
+
+        with pytest.raises(ValueError, match="SQL LIKE pattern"):
+            discover_from_file_list(recorder, 1, filename_patterns=["History", pattern])
+
+        assert recorder.queries == []
+
+    @pytest.mark.parametrize("pattern", ["*.lnk", "%*.lnk", "data?%"])
+    def test_glob_with_percent_is_accepted(self, evidence_db, pattern):
+        """With ``*`` or ``?`` the pattern is a glob; ``%`` in it is a literal character."""
+        result = discover_from_file_list(evidence_db, 1, filename_patterns=[pattern])
+        assert result.is_empty
+
+    def test_glob_form_of_the_jump_lists_pattern_matches(self, evidence_db):
+        """The glob form of the Jump Lists pattern finds the file."""
+        evidence_db.execute(
+            "INSERT INTO file_list (evidence_id, file_path, file_name, partition_index) "
+            "VALUES (1, '/Users/a/Recent/report.lnk', 'report.lnk', 1)"
+        )
+        evidence_db.commit()
+
+        result = discover_from_file_list(evidence_db, 1, filename_patterns=["*.lnk"])
+
+        assert [m.file_path for m in result.get_all_matches()] == ["/Users/a/Recent/report.lnk"]

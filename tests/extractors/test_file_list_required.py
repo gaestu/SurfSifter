@@ -44,11 +44,8 @@ from tests.fixtures.file_list_discovery import (
 FILE_LIST_EXTRACTORS = list(file_list_extractor_names())
 
 # Extractors that still search the open filesystem, with the issue that
-# changes them. Jump Lists never finds a file through the file list (its file
-# name patterns are compared as exact names), so it cannot require it yet.
-NOT_REQUIRED_YET = {
-    "system_jump_lists": "#110",
-}
+# changes them. Empty since #110 (Jump Lists).
+NOT_REQUIRED_YET: dict[str, str] = {}
 
 # Extractors with their own database connection (OWN_CONNECTION) have their
 # own tests for a missing file list.
@@ -150,6 +147,11 @@ ARTIFACTS_ON_OPEN_PARTITION = [
     f"{_SAFARI}/Safari/LocalStorage/https_example.com_0.localstorage",
     f"{_SAFARI}/Cookies/Cookies.binarycookies",
     f"{_SAFARI}/Caches/com.apple.Safari/Cache.db",
+    # Jump Lists and Recent Items
+    "Users/A/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/5f7b5f1e01b83767.automaticDestinations-ms",
+    "Users/A/AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations/5f7b5f1e01b83767.customDestinations-ms",
+    "Users/A/AppData/Roaming/Microsoft/Windows/Recent/report.lnk",
+    "Users/A/Desktop/Example.lnk",
 ]
 
 
