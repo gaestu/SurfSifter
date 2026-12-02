@@ -5,12 +5,15 @@ This module defines known formats, entry types, and state values for
 Firefox SiteSecurityServiceState.txt parsing.
 
 Firefox Format:
-    <host>:<type>\t<score>\t<last_access>\t<expiry_ms>,<state>,<include_subdomains>
+    <host>[^<origin attributes>]:<type>\t<score>\t<last_access>\t<expiry_ms>,<state>,<include_subdomains>
 
 - host: cleartext domain name (HIGH forensic value - unlike Chromium hashing)
-- type: entry type ('HSTS'; older versions also 'HPKP'). A non-default
-  OriginAttributes suffix (e.g. '^firstPartyDomain=...') stands before
-  ':TYPE' and therefore stays part of the host.
+- origin attributes: a non-default OriginAttributes suffix, URL-encoded
+  ('^partitionKey=%28https%2Cnews.example%29', '^firstPartyDomain=...').
+  Firefox splits it from the host at the last '^'; a ':' in a value is
+  written as '+', so the type is split at the last ':'. Each host + suffix
+  + type is its own entry in Firefox.
+- type: entry type ('HSTS'; older versions also 'HPKP')
 - score: internal scoring value (not forensically significant)
 - last_access: days since Unix epoch (PRTime / 86400000000)
 - expiry_ms: milliseconds since Unix epoch

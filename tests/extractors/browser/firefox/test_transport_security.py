@@ -18,7 +18,7 @@ import pytest
 from core.database import get_extractor_statistics_by_name
 from core.database.helpers.extracted_files import get_extracted_files
 from core.database.helpers.extraction_warnings import get_extraction_warnings_by_run
-from core.database.helpers.hsts import get_hsts_entries
+from core.database.helpers.hsts import get_hsts_entries, insert_hsts_entries
 from core.evidence_fs import MountedFS
 from core.statistics_collector import StatisticsCollector
 from extractors._shared.file_list_discovery import (
@@ -28,7 +28,10 @@ from extractors._shared.file_list_discovery import (
 )
 from extractors.browser.firefox.transport_security import FirefoxTransportSecurityExtractor
 from extractors.browser.firefox.transport_security import extractor as extractor_module
-from extractors.browser.firefox.transport_security._parsers import parse_transport_security_file
+from extractors.browser.firefox.transport_security._parsers import (
+    format_origin_attributes,
+    parse_transport_security_file,
+)
 from extractors._shared.output_reuse import has_reusable_output
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
@@ -1028,3 +1031,196 @@ class TestStateValues:
         assert len(entries) == 1
         assert entries[0]["state"] == state
         assert entries[0]["mode"] == mode
+
+
+SUFFIX_NEWS = "^partitionKey=%28https%2Cnews.example%29"
+SUFFIX_SHOP = "^partitionKey=%28https%2Cshop.example%29"
+
+
+class TestOriginAttributes:
+    """The origin-attribute suffix is split from the host (issue #114)."""
+
+    def _parse(self, line, warning_collector=None):
+        return parse_transport_security_file(
+            line, "SiteSecurityServiceState.txt", warning_collector=warning_collector
+        )
+
+    def test_partition_key_is_split_from_the_host(self):
+        entries = self._parse(
+            f"tracker.example{SUFFIX_NEWS}:HSTS\t3\t19700\t1767225600000,1,0\n"
+        )
+
+        assert len(entries) == 1
+        assert entries[0]["host"] == "tracker.example"
+        assert entries[0]["origin_attributes"] == SUFFIX_NEWS
+        assert entries[0]["entry_type"] == "HSTS"
+        assert entries[0]["expiry_ms"] == 1767225600000
+
+    def test_line_without_suffix_is_unchanged(self):
+        entries = self._parse("example.com:HSTS\t0\t19000\t1893456000000,1,1\n")
+
+        assert entries[0]["host"] == "example.com"
+        assert entries[0]["origin_attributes"] == ""
+        assert entries[0]["include_subdomains"] == 1
+
+    def test_first_party_domain_and_several_attributes(self):
+        entries = self._parse(
+            "a.example^firstPartyDomain=other.example:HSTS\t0\t19000\t1893456000000,1,0\n"
+            "b.example^firstPartyDomain=other.example&partitionKey=%28https%2Cx.example%2Cf%29"
+            ":HSTS\t0\t19000\t1893456000000,1,0\n"
+        )
+
+        assert [(e["host"], e["origin_attributes"]) for e in entries] == [
+            ("a.example", "^firstPartyDomain=other.example"),
+            (
+                "b.example",
+                "^firstPartyDomain=other.example&partitionKey=%28https%2Cx.example%2Cf%29",
+            ),
+        ]
+
+    def test_empty_host_is_a_format_error(self):
+        collector = Mock()
+
+        entries = self._parse(f"{SUFFIX_NEWS}:HSTS\t0\t19000\t1893456000000,1,0\n", collector)
+
+        assert entries == []
+        values = [c.kwargs["item_value"] for c in collector.add_warning.call_args_list]
+        assert "empty_host" in values
+
+    @pytest.mark.parametrize(
+        "suffix, described",
+        [
+            ("", ""),
+            (SUFFIX_NEWS, f"{SUFFIX_NEWS} (partitionKey=(https,news.example))"),
+            ("^firstPartyDomain=other.example", "^firstPartyDomain=other.example"),
+            (
+                "^partitionKey=%28https%2C%5B%2B%2B1%5D%29",
+                "^partitionKey=%28https%2C%5B%2B%2B1%5D%29 (partitionKey=(https,[++1]))",
+            ),
+            ("^privateBrowsingId=1&userContextId=2", "^privateBrowsingId=1&userContextId=2"),
+            (
+                "^partitionKey=x%0Amode%3A+knockout%00",
+                "^partitionKey=x%0Amode%3A+knockout%00 (partitionKey=x\\nmode: knockout\\x00)",
+            ),
+            ("^firstPartyDomain=a%5Cnb", "^firstPartyDomain=a%5Cnb (firstPartyDomain=a\\\\nb)"),
+        ],
+    )
+    def test_format_origin_attributes(self, suffix, described):
+        assert format_origin_attributes(suffix) == described
+
+
+class TestOriginAttributesIngestion:
+    """Rows and URLs for lines with an origin-attribute suffix (issue #114)."""
+
+    def _extract_and_ingest(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context, content
+    ):
+        write_file(roots[1], HSTS_PATH, content)
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{HSTS_PATH}", 1)
+        fs = PartitionFS(roots[1], 1, EWF_PATHS)
+        _, manifest = run_extraction(
+            extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id
+        )
+        counts = extractor.run_ingestion(
+            output_dir, evidence_db, case_context.evidence_id, {}, callbacks
+        )
+        return manifest, counts
+
+    def _urls(self, evidence_db, run_id):
+        return [
+            dict(row)
+            for row in evidence_db.execute(
+                "SELECT url, domain, notes FROM urls WHERE run_id = ? ORDER BY id", (run_id,)
+            )
+        ]
+
+    def test_same_host_with_two_partition_keys_and_without(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context
+    ):
+        manifest, counts = self._extract_and_ingest(
+            extractor, roots, output_dir, callbacks, evidence_db, case_context,
+            b"tracker.example:HSTS\t0\t19000\t1700000000000,1,0\n"
+            + f"tracker.example{SUFFIX_NEWS}:HSTS\t3\t19700\t1767225600000,1,0\n".encode()
+            + f"tracker.example{SUFFIX_SHOP}:HSTS\t0\t19701\t1893456000000,1,1\n".encode(),
+        )
+
+        assert counts == {"urls": 3, "hsts_entries": 3}
+        rows = get_hsts_entries(evidence_db, case_context.evidence_id)
+        assert {r["decoded_host"] for r in rows} == {"tracker.example"}
+        by_key = {r["hashed_host"]: r for r in rows}
+        assert set(by_key) == {
+            "firefox_cleartext:tracker.example",
+            f"firefox_cleartext:tracker.example{SUFFIX_NEWS}",
+            f"firefox_cleartext:tracker.example{SUFFIX_SHOP}",
+        }
+        news = by_key[f"firefox_cleartext:tracker.example{SUFFIX_NEWS}"]
+        assert news["expiry"] == 1767225600.0
+        assert f"origin_attributes={SUFFIX_NEWS} (partitionKey=(https,news.example))" in news["notes"]
+        shop = by_key[f"firefox_cleartext:tracker.example{SUFFIX_SHOP}"]
+        assert (shop["expiry"], shop["include_subdomains"]) == (1893456000.0, 1)
+        assert "origin_attributes" not in by_key["firefox_cleartext:tracker.example"]["notes"]
+
+        urls = self._urls(evidence_db, manifest["run_id"])
+        assert [(u["url"], u["domain"]) for u in urls] == [
+            ("https://tracker.example/", "tracker.example")
+        ] * 3
+        assert "origin attributes" not in urls[0]["notes"]
+        assert "partitionKey=(https,news.example)" in urls[1]["notes"]
+        assert "partitionKey=(https,shop.example)" in urls[2]["notes"]
+        assert not [u for u in urls if "news.example/" in u["url"]]
+
+        warnings = get_extraction_warnings_by_run(
+            evidence_db, case_context.evidence_id, extractor.metadata.name, manifest["run_id"]
+        )
+        assert not [w for w in warnings if w["warning_type"] == "duplicate_entry"]
+
+    def test_repeated_key_with_suffix_keeps_the_first_line(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context
+    ):
+        line = f"tracker.example{SUFFIX_NEWS}:HSTS\t0\t19700\t{{}},1,0\n"
+        manifest, counts = self._extract_and_ingest(
+            extractor, roots, output_dir, callbacks, evidence_db, case_context,
+            (line.format(1767225600000) + line.format(1893456000000)).encode(),
+        )
+
+        rows = get_hsts_entries(evidence_db, case_context.evidence_id)
+        assert counts["hsts_entries"] == len(rows) == 1
+        assert rows[0]["expiry"] == 1767225600.0
+        warnings = [
+            w
+            for w in get_extraction_warnings_by_run(
+                evidence_db, case_context.evidence_id, extractor.metadata.name, manifest["run_id"]
+            )
+            if w["warning_type"] == "duplicate_entry"
+        ]
+        assert [w["item_name"] for w in warnings] == [f"tracker.example{SUFFIX_NEWS}:HSTS"]
+
+    def test_row_with_suffix_in_the_host_is_replaced_by_a_new_run(
+        self, extractor, roots, output_dir, callbacks, evidence_db, case_context
+    ):
+        """A row ingested before #114 kept the suffix in decoded_host; its key is the same."""
+        insert_hsts_entries(
+            evidence_db,
+            case_context.evidence_id,
+            [{
+                "browser": "firefox",
+                "profile": "abc123.default-release",
+                "hashed_host": f"firefox_cleartext:tracker.example{SUFFIX_NEWS}",
+                "decoded_host": f"tracker.example{SUFFIX_NEWS}",
+                "decode_method": "cleartext",
+                "entry_type": "HSTS",
+                "run_id": "ts_firefox_older_run",
+                "source_path": f"/{HSTS_PATH}",
+                "partition_index": 1,
+            }],
+        )
+
+        self._extract_and_ingest(
+            extractor, roots, output_dir, callbacks, evidence_db, case_context,
+            f"tracker.example{SUFFIX_NEWS}:HSTS\t3\t19700\t1767225600000,1,0\n".encode(),
+        )
+
+        rows = get_hsts_entries(evidence_db, case_context.evidence_id)
+        assert len(rows) == 1
+        assert rows[0]["decoded_host"] == "tracker.example"
+        assert rows[0]["run_id"] != "ts_firefox_older_run"

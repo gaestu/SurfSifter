@@ -15,7 +15,7 @@ Features:
 
 Data Format:
 - Firefox stores HSTS in SiteSecurityServiceState.txt (tab-separated)
-- Format: host:HSTS<tab>score<tab>last_access<tab>data
+- Format: host[^origin attributes]:HSTS<tab>score<tab>last_access<tab>data
 - Data field: expiry_ms,state,include_subdomains
 
 Forensic Value:
@@ -30,6 +30,8 @@ Changes:
 - Refactored to use _schemas.py and _parsers.py modules
 - Fixed regex for host:type parsing (IPv6 compatible)
 - Fixed delete pattern to use exact run_id match
+- Origin-attribute suffix split from the host; kept in the notes and in
+  hashed_host (#114)
 """
 
 from __future__ import annotations
@@ -72,6 +74,7 @@ from ._schemas import (
     WARNING_ARTIFACT_TYPE,
 )
 from ._parsers import (
+    format_origin_attributes,
     parse_transport_security_file,
     days_since_epoch_to_iso8601,
     ms_to_unix_seconds,
@@ -987,7 +990,8 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
     ) -> int:
         """Insert parsed entries into urls table.
 
-        NO deduplication - inserts all entries.
+        NO deduplication - inserts all entries. The URL is built from the host
+        without its origin-attribute suffix; the suffix is named in the notes.
         """
         browser = file_entry["browser"]
         profile = file_entry.get("profile", "Default")
@@ -1009,6 +1013,9 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
 
             # Build detailed notes with HSTS metadata
             notes_parts = [f"HSTS entry from Firefox SiteSecurityServiceState.txt (profile: {profile})"]
+            origin_attributes = format_origin_attributes(entry.get("origin_attributes", ""))
+            if origin_attributes:
+                notes_parts.append(f"origin attributes: {origin_attributes}")
             if entry.get("mode"):
                 notes_parts.append(f"mode: {entry['mode']}")
             if entry.get("include_subdomains"):
@@ -1048,14 +1055,16 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
     ) -> int:
         """Insert parsed entries into hsts_entries table.
 
-        Firefox stores cleartext domains, so decoded_host is the actual domain.
-        hashed_host is set to a placeholder since Firefox doesn't hash.
+        Firefox stores cleartext domains, so decoded_host is the actual domain
+        (without the origin-attribute suffix). hashed_host holds Firefox's key
+        without the type, ``firefox_cleartext:<host><suffix>``, since Firefox
+        doesn't hash.
 
-        One row per host and entry type (``HSTS``, ``HPKP``): Firefox keys its
-        store by ``host:TYPE`` and, when it reads the file, keeps the first
-        line of a repeated key. The same line is kept here; each further line
-        is recorded as an extraction warning. Returns the number of rows
-        written.
+        One row per host, origin-attribute suffix and entry type (``HSTS``,
+        ``HPKP``): Firefox keys its store by ``host^suffix:TYPE`` and, when it
+        reads the file, keeps the first line of a repeated key. The same line
+        is kept here; each further line is recorded as an extraction warning.
+        Returns the number of rows written.
         """
         browser = file_entry["browser"]
         profile = file_entry.get("profile", "Default")
@@ -1070,8 +1079,9 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
             if not domain:
                 continue
 
+            suffix = entry.get("origin_attributes", "")
             entry_type = entry.get("entry_type")
-            key = (domain, entry_type)
+            key = (domain, suffix, entry_type)
             if key in records_by_key:
                 repeated += 1
                 if warning_collector:
@@ -1081,7 +1091,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                         severity="warning",
                         artifact_type=WARNING_ARTIFACT_TYPE,
                         source_file=source_path,
-                        item_name=f"{domain}:{entry_type}",
+                        item_name=f"{domain}{suffix}:{entry_type}",
                         item_value="repeated_key_not_ingested",
                         context_json={
                             "expiry_ms": entry.get("expiry_ms"),
@@ -1092,11 +1102,17 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                     )
                 continue
 
+            notes = f"last_access_days={entry.get('last_access_days')}, state={entry.get('state')}"
+            origin_attributes = format_origin_attributes(suffix)
+            if origin_attributes:
+                notes += f", origin_attributes={origin_attributes}"
+
             records_by_key[key] = {
                 "browser": browser,
                 "profile": profile,
-                # Firefox stores cleartext - use marker for hashed_host
-                "hashed_host": f"firefox_cleartext:{domain}",
+                # Firefox stores cleartext - use marker plus Firefox's key
+                # (host and origin-attribute suffix) for hashed_host
+                "hashed_host": f"firefox_cleartext:{domain}{suffix}",
                 "decoded_host": domain,
                 "decode_method": "cleartext",  # Firefox stores cleartext natively
                 "sts_observed": entry.get("expiry_seconds"),  # Unix seconds
@@ -1111,7 +1127,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 "fs_type": file_entry.get("fs_type"),
                 "logical_path": file_entry.get("logical_path"),
                 "forensic_path": file_entry.get("forensic_path"),
-                "notes": f"last_access_days={entry.get('last_access_days')}, state={entry.get('state')}",
+                "notes": notes,
             }
 
         if repeated:
