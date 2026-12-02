@@ -138,6 +138,9 @@ jobs:
 
   gui-smoke:
     runs-on: ubuntu-24.04
+    # A blocked test (for example a modal dialog) must not hold the job for
+    # the 6 h default (issue #80).
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -176,7 +179,8 @@ jobs:
         run: poetry install --no-interaction
 
       - name: Run GUI smoke test file
-        run: poetry run pytest ${{ matrix.test_file }} -m gui_offscreen --override-ini addopts= -q
+        # faulthandler_timeout prints the stack of a test that runs longer than 5 min.
+        run: poetry run pytest ${{ matrix.test_file }} -m gui_offscreen --override-ini addopts= -o faulthandler_timeout=300 -q
         env:
           QT_QPA_PLATFORM: offscreen
 

@@ -278,6 +278,8 @@ class TestInstalledSoftwareModel:
             "Install Location",
             "Size (KB)",
             "Forensic",
+            "OS",
+            "Tags",
         ]
 
         assert InstalledSoftwareModel.HEADERS == expected_headers

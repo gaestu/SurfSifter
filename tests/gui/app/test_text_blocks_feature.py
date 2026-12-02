@@ -91,7 +91,12 @@ def test_reports_appendix_preview_uses_appendix_html(qtbot) -> None:
     widget = ReportTabWidget()
     qtbot.addWidget(widget)
 
+    widget._db_conn = sqlite3.connect(":memory:")
+    widget._evidence_id = 7
+
     with (
+        patch("reports.ui.report_tab_widget.create_process_log", return_value=11) as create_log,
+        patch("reports.ui.report_tab_widget.finalize_process_log") as finalize_log,
         patch.object(widget, "_build_report_html", return_value="<html>appendix</html>") as build_html,
         patch.object(widget._generator, "preview_in_browser") as preview_in_browser,
     ):
@@ -99,6 +104,14 @@ def test_reports_appendix_preview_uses_appendix_html(qtbot) -> None:
 
     build_html.assert_called_once()
     preview_in_browser.assert_called_once_with("<html>appendix</html>")
+    create_log.assert_called_once_with(
+        widget._db_conn,
+        7,
+        "report_preview",
+        "Open appendix preview in default browser",
+    )
+    finalize_log.assert_called_once()
+    assert finalize_log.call_args.kwargs["exit_code"] == 0
 
 
 @pytest.mark.gui_offscreen
@@ -106,7 +119,12 @@ def test_reports_complete_preview_opens_report_and_appendix(qtbot) -> None:
     widget = ReportTabWidget()
     qtbot.addWidget(widget)
 
+    widget._db_conn = sqlite3.connect(":memory:")
+    widget._evidence_id = 7
+
     with (
+        patch("reports.ui.report_tab_widget.create_process_log", side_effect=[11, 12]) as create_log,
+        patch("reports.ui.report_tab_widget.finalize_process_log") as finalize_log,
         patch.object(
             widget,
             "_build_report_html",
@@ -121,6 +139,12 @@ def test_reports_complete_preview_opens_report_and_appendix(qtbot) -> None:
         (("<html>report</html>",), {}),
         (("<html>appendix</html>",), {}),
     ]
+    assert [c.args[3] for c in create_log.call_args_list] == [
+        "Open report preview in default browser",
+        "Open appendix preview in default browser",
+    ]
+    assert [c.args[1] for c in finalize_log.call_args_list] == [11, 12]
+    assert [c.kwargs["exit_code"] for c in finalize_log.call_args_list] == [0, 0]
 
 
 @pytest.mark.gui_offscreen

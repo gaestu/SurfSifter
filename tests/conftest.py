@@ -1,8 +1,12 @@
-"""Global pytest configuration (non-GUI fixtures only)."""
+"""Global pytest configuration: fixtures and plugins for all tests.
+
+The Qt modal dialog guard (tests/fixtures/qt_modal_guard.py) is active only
+once PySide6 is loaded; GUI-specific fixtures live in tests/gui/conftest.py.
+"""
 
 import pytest
 
-pytest_plugins = ["tests.fixtures.db"]
+pytest_plugins = ["tests.fixtures.db", "tests.fixtures.qt_modal_guard"]
 
 
 @pytest.fixture(autouse=True)
