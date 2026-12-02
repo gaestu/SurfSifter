@@ -96,6 +96,13 @@ class DiscoveredFile:
     file_id: Optional[int] = None  # ID in file_list table
     artifact_type: str = "cache_firefox"  # cache_firefox, cache_index, cache_journal, cache_doomed, cache_trash
 
+    def __post_init__(self):
+        # An inode below 1 is no inode: TSK gives 0 when an entry has no
+        # metadata address, and on NTFS inode 0 is $MFT, never a cache file.
+        # icat would copy that file under the cache file's path (#119).
+        if self.inode is not None and self.inode < 1:
+            self.inode = None
+
     def __hash__(self):
         return hash((self.path, self.partition_index, self.inode))
 

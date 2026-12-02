@@ -19,7 +19,8 @@ note with the count; each file keeps its manifest entry with the error.
 icat reads a file by its inode. A file without an inode in the file list is
 read through the open filesystem if it is on the open partition; otherwise
 it is listed under ``failed_files`` with a note (#111). It used to be left
-out without a record.
+out without a record. Inode 0 counts as no inode: on NTFS it is ``$MFT``,
+which icat used to copy under the cache file's path (#119).
 """
 from __future__ import annotations
 
@@ -367,6 +368,114 @@ class TestIcatFilesWithoutInode:
             (ENTRY_P1.lstrip("/"), False, NO_INODE_REASON),
             (ENTRY_P2.lstrip("/"), False, NO_INODE_REASON),
         ]
+
+
+# Inode 0 as fls writes it, and in the NTFS form MFT entry-type-id
+ZERO_INODES = pytest.mark.parametrize("zero_inode", ["0", "0-128-1"])
+
+
+class TestIcatInodeZero:
+    """A file list row with inode 0 is a file without an inode (#119).
+
+    On NTFS inode 0 is $MFT: icat would copy it under the cache file's path.
+    The rows are not deleted, so discovery returns them.
+    """
+
+    @ZERO_INODES
+    def test_file_of_open_partition_is_read_from_the_open_filesystem(
+        self, roots, partition, output_dir, case_context, evidence_db, collector,
+        icat_runs, opened, monkeypatch, zero_inode,
+    ):
+        list_partitions(monkeypatch, [{"index": 1, "offset": PARTITION_1_SECTORS * 512}])
+        add_inode_entries(roots, evidence_db, case_context.evidence_id, 5)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1, inode=zero_inode)
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        assert manifest["extraction_mode"] == "icat"
+        assert len(icat_runs) == 5
+        assert "0" not in [inode for inode, _ in icat_runs]
+        assert [Path(p).name for p in partition.read_paths] == [Path(ENTRY_P1).name]
+        [entry] = [e for e in manifest["files"] if e["source_path"] == ENTRY_P1.lstrip("/")]
+        assert entry["success"] is True
+        assert entry["partition_index"] == 1
+        assert "inode" not in entry
+        # The copy is the cache file, not what icat gives for inode 0
+        copy = output_dir / RUN_ID / entry["extracted_path"]
+        assert copy.read_bytes() == f"partition 1: {ENTRY_P1}".encode()
+        assert manifest["status"] == "ok"
+        assert finish_status(collector) == "success"
+        assert opened == []
+
+    @ZERO_INODES
+    def test_file_of_another_partition_is_recorded_as_failed(
+        self, roots, partition, output_dir, case_context, evidence_db, collector,
+        icat_runs, opened, monkeypatch, zero_inode,
+    ):
+        list_partitions(monkeypatch, [
+            {"index": 1, "offset": PARTITION_1_SECTORS * 512},
+            {"index": 2, "offset": 4096 * 512},
+        ])
+        add_inode_entries(roots, evidence_db, case_context.evidence_id, 5)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2, inode=zero_inode)
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        assert len(icat_runs) == 5
+        assert "0" not in [inode for inode, _ in icat_runs]
+        assert partition.read_paths == []
+        assert manifest["status"] == "partial"
+        assert manifest["failed_files"] == [{
+            "logical_path": ENTRY_P2.lstrip("/"),
+            "partition_index": 2,
+            "reason": NO_INODE_REASON,
+        }]
+        assert len(manifest["files"]) == 5
+        assert finish_status(collector) == "partial"
+        assert opened == []
+
+    def test_strategy_does_not_run_icat_for_inode_zero(self, tmp_path, monkeypatch):
+        """The strategy itself never passes inode 0 to icat."""
+        runs = []
+        monkeypatch.setattr(
+            IcatExtractionStrategy, "_run_icat_single",
+            lambda self, **kwargs: runs.append(kwargs["inode"]),
+        )
+        writer = Mock()
+        context = ExtractionContext(
+            evidence_fs=PartitionFS(tmp_path, 1, EWF_PATHS),
+            output_dir=tmp_path,
+            run_id=RUN_ID,
+            manifest_writer=writer,
+        )
+        files = [DiscoveredFile(path=ENTRY_P1.lstrip("/"), partition_index=1, inode=0)]
+
+        assert IcatExtractionStrategy().run(files, context) == (0, 1)
+
+        assert runs == []
+        [entry] = [c.args[0] for c in writer.append.call_args_list]
+        assert entry["error"] == NO_INODE_REASON
+        assert "inode" not in entry
+
+    @pytest.mark.parametrize(("inode", "expected"), [(0, None), (-1, None), (1, 1), (None, None)])
+    def test_discovered_file_inode(self, inode, expected):
+        assert DiscoveredFile(path="entry", inode=inode).inode == expected
+
+    def test_inode_zero_does_not_select_icat(self, tmp_path, monkeypatch):
+        """Files with inode 0 count as files without an inode (80 % rule)."""
+        monkeypatch.setattr(cache_extractor, "icat_available", lambda: True)
+        files = [
+            DiscoveredFile(path=f"entry{number}", partition_index=1, inode=0)
+            for number in range(5)
+        ]
+
+        strategy = CacheFirefoxExtractor()._select_strategy(
+            PartitionFS(tmp_path, 1, EWF_PATHS), files, worker_count=1,
+        )
+
+        assert not isinstance(strategy, IcatExtractionStrategy)
 
 
 class TestCalculateOffset:
