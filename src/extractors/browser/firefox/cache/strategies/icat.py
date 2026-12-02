@@ -11,12 +11,16 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from threading import Event
-from typing import List, Optional, Tuple, Any
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.logging import get_logger
 from extractors._shared.file_list_discovery import get_ewf_paths_from_evidence_fs
-from extractors.system.file_list.sleuthkit_utils import get_sleuthkit_bin
+from extractors.system.file_list.sleuthkit_utils import (
+    get_sleuthkit_bin,
+    get_sleuthkit_version,
+)
 from core.subprocess_env import clean_subprocess_env
+from ..icat_audit import IcatCallLog
 from .base import (
     ExtractionStrategy,
     ExtractionContext,
@@ -38,6 +42,20 @@ UNKNOWN_OFFSET_REASON = (
 # Why a file is not read with icat, which reads a file by its inode (#111)
 NO_INODE_REASON = "the file list has no inode for the file, so icat cannot read it"
 
+# Bytes of a call's stderr kept in its manifest entry (#120)
+STDERR_LIMIT = 4096
+
+
+def _decode_stderr(raw: Any) -> Tuple[Optional[str], bool]:
+    """stderr of an icat call as text, from at most STDERR_LIMIT bytes, and
+    whether it was cut. None for no output."""
+    if not raw:
+        return None, False
+    if not isinstance(raw, bytes):
+        raw = str(raw).encode("utf-8", errors="replace")
+    truncated = len(raw) > STDERR_LIMIT
+    return raw[:STDERR_LIMIT].decode("utf-8", errors="replace"), truncated
+
 
 class IcatExtractionStrategy(ExtractionStrategy):
     """
@@ -56,11 +74,21 @@ class IcatExtractionStrategy(ExtractionStrategy):
         """
         self._max_workers = max_workers
         self._icat_path: Optional[str] = None
+        self._icat_version: Optional[str] = None
+        self._version_probed = False
         self._partition_info: Optional[dict] = None
+        # The image icat reads, and the record of the run's calls (#120)
+        self.image: Optional[str] = None
+        self.call_log = IcatCallLog()
 
     @property
     def name(self) -> str:
         return "icat"
+
+    @property
+    def icat_path(self) -> Optional[str]:
+        """The icat binary that ``can_run`` found."""
+        return self._icat_path
 
     def can_run(self, context: ExtractionContext) -> bool:
         """
@@ -128,9 +156,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
             return 0, errors
 
         evidence_fs = context.evidence_fs
-        # Get E01 path (prefer ewf_paths[0], fallback to source_path)
-        ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
-        e01_path = ewf_paths[0] if ewf_paths else getattr(evidence_fs, 'source_path', None)
+        e01_path = self.image or self.resolve_image(evidence_fs)
 
         # Progress counts the files without an inode as errors
         total = len(files)
@@ -186,12 +212,12 @@ class IcatExtractionStrategy(ExtractionStrategy):
                     output_path=output_path,
                     offset=offset,
                 )
-                futures[future] = file
+                futures[future] = (file, offset)
 
             # Collect results
             cancel_seen = False
             for future in as_completed(futures):
-                file = futures[future]
+                file, offset = futures[future]
 
                 # On a cancel the icat runs that have not started are dropped.
                 # Leaving the executor waits for the running ones, so their
@@ -205,8 +231,11 @@ class IcatExtractionStrategy(ExtractionStrategy):
                 if future.cancelled():
                     continue
 
+                result: Optional[IcatResult] = None
+                icat_record: Optional[Dict[str, Any]] = None
                 try:
                     result = future.result()
+                    icat_record = self.call_log.record(file, offset, result)
 
                     if result.success and result.output_path and result.output_path.exists():
                         # Compute hashes if enabled
@@ -227,11 +256,13 @@ class IcatExtractionStrategy(ExtractionStrategy):
                             logical_path=file.path,
                             profile=extract_profile_from_path(file.path),
                             artifact_type=file.artifact_type,
+                            icat=icat_record,
                         )
 
                         # Write to manifest
                         context.manifest_writer.append(entry.to_dict())
                         extracted += 1
+                        self.call_log.copied += 1
                     else:
                         entry = ExtractionResult(
                             success=False,
@@ -239,18 +270,28 @@ class IcatExtractionStrategy(ExtractionStrategy):
                             error=result.error or "icat failed",
                             partition_index=file.partition_index,
                             inode=file.inode,
+                            icat=icat_record,
                         )
                         context.manifest_writer.append(entry.to_dict())
                         errors += 1
 
                 except Exception as e:
                     LOGGER.error("Error processing icat result for %s: %s", file.path, e)
+                    if result is not None:
+                        # The call keeps its record (#120)
+                        if icat_record is None:
+                            icat_record = self.call_log.record(file, offset, result)
+                        # A copy that could not be recorded (for example its
+                        # hash failed) is not left in the run folder (#125)
+                        if result.output_path is not None:
+                            remove_partial_output(result.output_path)
                     entry = ExtractionResult(
                         success=False,
                         source_path=file.path,
                         error=str(e),
                         partition_index=file.partition_index,
                         inode=file.inode,
+                        icat=icat_record,
                     )
                     context.manifest_writer.append(entry.to_dict())
                     errors += 1
@@ -282,18 +323,19 @@ class IcatExtractionStrategy(ExtractionStrategy):
             offset: Partition offset in sectors
 
         Returns:
-            IcatResult with success status
+            IcatResult with success status, and the argument list, exit code
+            and stderr of the call for its record (#120)
         """
+        # Build icat command
+        cmd = [self._icat_path]
+
+        # Add offset if non-zero
+        if offset > 0:
+            cmd.extend(["-o", str(offset)])
+
+        cmd.extend([e01_path, str(inode)])
+
         try:
-            # Build icat command
-            cmd = [self._icat_path]
-
-            # Add offset if non-zero
-            if offset > 0:
-                cmd.extend(["-o", str(offset)])
-
-            cmd.extend([e01_path, str(inode)])
-
             # Run icat and capture output to file
             with open(output_path, 'wb') as f:
                 result = subprocess.run(
@@ -304,28 +346,65 @@ class IcatExtractionStrategy(ExtractionStrategy):
                     env=clean_subprocess_env(),
                 )
 
+            stderr, truncated = _decode_stderr(result.stderr)
             if result.returncode != 0:
-                stderr = result.stderr.decode('utf-8', errors='replace')
                 LOGGER.debug("icat failed for inode %d: %s", inode, stderr)
                 # Remove partial file
                 remove_partial_output(output_path)
-                return IcatResult(success=False, error=stderr[:200])
+                return IcatResult(
+                    success=False,
+                    error=(stderr or "")[:200],
+                    command=cmd,
+                    exit_code=result.returncode,
+                    stderr=stderr,
+                    stderr_truncated=truncated,
+                )
 
             file_size = output_path.stat().st_size
             return IcatResult(
                 success=True,
                 output_path=output_path,
                 file_size=file_size,
+                command=cmd,
+                exit_code=result.returncode,
+                stderr=stderr,
+                stderr_truncated=truncated,
             )
 
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as e:
             LOGGER.warning("icat timeout for inode %d", inode)
             remove_partial_output(output_path)
-            return IcatResult(success=False, error="timeout")
+            stderr, truncated = _decode_stderr(e.stderr)
+            return IcatResult(
+                success=False,
+                error="timeout",
+                command=cmd,
+                stderr=stderr,
+                stderr_truncated=truncated,
+                timed_out=True,
+            )
         except Exception as e:
             LOGGER.error("icat error for inode %d: %s", inode, e)
             remove_partial_output(output_path)
-            return IcatResult(success=False, error=str(e))
+            return IcatResult(success=False, error=str(e), command=cmd)
+
+    # -- What the record of the calls needs (#120) ---------------------------
+
+    def resolve_image(self, evidence_fs: Any) -> Optional[str]:
+        """Set and give the image icat reads: the first EWF segment, else
+        ``source_path``."""
+        ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
+        image = ewf_paths[0] if ewf_paths else getattr(evidence_fs, 'source_path', None)
+        self.image = str(image) if image is not None else None
+        return self.image
+
+    def icat_version(self) -> Optional[str]:
+        """Version line of the icat binary (``icat -V``), probed once per run."""
+        if not self._version_probed:
+            self._version_probed = True
+            if self._icat_path:
+                self._icat_version = get_sleuthkit_version(self._icat_path)
+        return self._icat_version
 
     def partition_offsets(self, evidence_fs: Any) -> dict:
         """

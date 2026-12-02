@@ -303,4 +303,9 @@ def _build_browser_metadata_json(file_info: Dict[str, Any]) -> Optional[str]:
     if file_info.get("companion_files"):
         metadata["companion_files"] = file_info["companion_files"]
 
+    # The external call that read the file: command, offset, exit code and
+    # stderr (Firefox Cache with SleuthKit icat, #120)
+    if file_info.get("icat"):
+        metadata["icat"] = file_info["icat"]
+
     return json.dumps(metadata) if metadata else None

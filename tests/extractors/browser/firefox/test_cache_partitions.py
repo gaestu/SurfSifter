@@ -157,6 +157,8 @@ def icat_runs(monkeypatch):
     """icat is available; each run writes the inode and offset it was given."""
     monkeypatch.setattr(cache_extractor, "icat_available", lambda: True)
     monkeypatch.setattr(icat_module, "get_sleuthkit_bin", lambda name: f"/usr/bin/{name}")
+    # No real icat -V in tests (#120)
+    monkeypatch.setattr(icat_module, "get_sleuthkit_version", lambda path: "The Sleuth Kit ver 4.12.1")
     runs = []
 
     def fake_icat(self, e01_path, inode, output_path, offset=0):

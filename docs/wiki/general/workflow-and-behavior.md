@@ -44,6 +44,7 @@ This page describes the app's general behavior and forensic workflow assumptions
 
 ## Audit logging
 - The application maintains an **append-only** audit log of processing steps.
+- **Firefox Cache** records the SleuthKit `icat` calls it runs, one per cache file, in one `process_log` row per run (task `icat`); the command, exit code and error output of each call are in the run's manifest and in `extracted_files` (`metadata_json`). See Firefox extractors.
 
 ## Deterministic outputs
 - Extractors are designed to be repeatable on the same inputs.

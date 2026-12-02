@@ -44,12 +44,18 @@ class ExtractionResult:
     profile: Optional[str] = None
     logical_path: Optional[str] = None  # Original path in evidence
     artifact_type: str = "cache_firefox"  # Artifact type for manifest
+    # The icat call that read the file: command, offset, exit code, stderr
+    # of a failed call (#120). None when icat was not run for the file.
+    icat: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to manifest entry dict (matches original extractor format)."""
         result = {
             "source_path": self.source_path,
             "success": self.success,
+            # Read by record_browser_files: a failed copy is stored in
+            # extracted_files with status "error", not "ok" (#120)
+            "copy_status": "ok" if self.success else "error",
         }
         if self.extracted_path:
             result["extracted_path"] = self.extracted_path
@@ -75,6 +81,8 @@ class ExtractionResult:
             result["logical_path"] = self.logical_path
         # Artifact type (cache_firefox, cache_index, cache_journal, cache_doomed, cache_trash)
         result["artifact_type"] = self.artifact_type
+        if self.icat is not None:
+            result["icat"] = dict(self.icat)
         return result
 
 
@@ -85,6 +93,14 @@ class IcatResult:
     output_path: Optional[Path] = None
     file_size: int = 0
     error: Optional[str] = None
+    # What was run and how it ended (#120). ``command`` is the argument list
+    # (None if it was never built); ``exit_code`` is None when icat did not
+    # exit by itself (timeout) or could not be started.
+    command: Optional[List[str]] = None
+    exit_code: Optional[int] = None
+    stderr: Optional[str] = None
+    stderr_truncated: bool = False
+    timed_out: bool = False
 
 
 @dataclass

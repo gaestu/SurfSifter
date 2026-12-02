@@ -74,6 +74,7 @@ from .strategies import (
     icat_available,
     extract_profile_from_path,
 )
+from .icat_audit import IcatRunRecord
 from .ingestion import CacheIngestionHandler
 from .image_carver import carve_image_from_cache_entry
 
@@ -370,19 +371,42 @@ class CacheFirefoxExtractor(BaseExtractor):
                 )
             files_to_extract = [f for f in files_to_extract if f.partition_index not in partitions]
 
+        # The icat calls of the run: a process_log row and the icat block
+        # of the manifest (#120)
+        icat_record: Optional[IcatRunRecord] = None
+
+        def finish_icat_record(status: str, manifest_name: str) -> Dict[str, Any]:
+            """
+            Finish the process_log row of the icat calls; give the manifest
+            fields it adds: the icat block, and notes if the row could not
+            be written. Empty when the run did not use icat.
+            """
+            if icat_record is None:
+                return {}
+            icat_record.finish(status, manifest_name)
+            for note in icat_record.notes:
+                callbacks.on_log(note, level="warning")
+                skip_record.setdefault("notes", []).append(note)
+            return {"icat": icat_record.manifest_block()}
+
         def write_partial_record(status: str, note: str) -> None:
             """
             Write manifest.partial.json of a run that ended during the copy
             (cancelled #117, error #125): the entries so far, the notes,
-            skipped_files and failed_files recorded so far, and ``note``.
+            skipped_files and failed_files recorded so far, the icat block
+            (#120), and ``note``.
             """
+            icat_fields = finish_icat_record(status, "manifest.partial.json")
             manifest_writer.write_partial(
                 status,
                 notes=[*skip_record.get("notes", []), note],
                 extra={
-                    key: skip_record[key]
-                    for key in ("skipped_files", "failed_files")
-                    if key in skip_record
+                    **{
+                        key: skip_record[key]
+                        for key in ("skipped_files", "failed_files")
+                        if key in skip_record
+                    },
+                    **icat_fields,
                 },
             )
 
@@ -445,6 +469,26 @@ class CacheFirefoxExtractor(BaseExtractor):
                     }),
                     OPEN_PARTITION_ONLY_REASON,
                 )
+
+        if strategy.name == "icat":
+            def open_icat_conn():
+                # The connection record_browser_files uses, if the run has one
+                conn = config.get("evidence_conn")
+                if conn is not None:
+                    return conn, False
+                _, conn, _, _ = self._open_evidence_conn(output_dir, merged_config, callbacks)
+                return conn, conn is not None
+
+            icat_record = IcatRunRecord(
+                strategy,
+                open_icat_conn,
+                evidence_id=evidence_id,
+                run_id=run_id,
+                run_dir=run_dir,
+                extractor_name=self.metadata.name,
+                extractor_version=self.metadata.version,
+            )
+            icat_record.start(evidence_fs)
 
         try:
             extracted, errors = strategy.run(files_to_extract, context)
@@ -515,6 +559,9 @@ class CacheFirefoxExtractor(BaseExtractor):
             hash_mode=hash_mode,
             status="ok",
         )
+        # The icat block (#120); a note if its process_log row could not be
+        # written. Before the update below, which takes the notes.
+        summary.update(finish_icat_record(skip_record["status"], "manifest.json"))
         # Adds notes, skipped_files, failed_files and status "partial" if a
         # partition was skipped or a file could not be copied
         summary.update(skip_record)

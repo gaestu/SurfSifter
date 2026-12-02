@@ -249,6 +249,8 @@ class TestCancelDuringCopy:
         runs = []
         monkeypatch.setattr(cache_extractor, "icat_available", lambda: True)
         monkeypatch.setattr(icat_module, "get_sleuthkit_bin", lambda name: f"/usr/bin/{name}")
+        # No real icat -V in tests (#120)
+        monkeypatch.setattr(icat_module, "get_sleuthkit_version", lambda path: "The Sleuth Kit ver 4.12.1")
         monkeypatch.setattr(
             "core.evidence_fs.list_ewf_partitions",
             lambda ewf_paths: [{"index": 1, "offset": PARTITION_1_SECTORS * 512}],
