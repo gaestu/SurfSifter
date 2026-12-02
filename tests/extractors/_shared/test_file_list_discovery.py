@@ -789,6 +789,22 @@ class TestGetEwfPathsFromEvidenceFs:
         result = get_ewf_paths_from_evidence_fs(mock_fs)
         assert result is None
 
+    @pytest.mark.parametrize("name", ["case.E01", "case.ex01"])
+    def test_directory_evidence_named_like_an_image(self, tmp_path, name):
+        """A folder is never an EWF image, whatever its name (#118)."""
+        folder = tmp_path / name
+        folder.mkdir()
+
+        assert get_ewf_paths_from_evidence_fs(MountedFS(folder)) is None
+
+    def test_e01_file_source_path(self, tmp_path):
+        """Control: an existing .E01 file is still an image."""
+        image = tmp_path / "disk.E01"
+        image.write_bytes(b"")
+        mock_fs = MagicMock(spec=["source_path"], source_path=image)
+
+        assert get_ewf_paths_from_evidence_fs(mock_fs) == [image]
+
 
 # ============================================================================
 # Tests: Which file list rows can be read from which filesystem (#79)

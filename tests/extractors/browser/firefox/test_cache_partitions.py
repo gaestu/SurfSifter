@@ -30,6 +30,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from core.evidence_fs import MountedFS
 from core.statistics_collector import StatisticsCollector
 from extractors.browser.firefox.cache import CacheFirefoxExtractor
 from extractors.browser.firefox.cache import extractor as cache_extractor
@@ -476,6 +477,36 @@ class TestIcatInodeZero:
         )
 
         assert not isinstance(strategy, IcatExtractionStrategy)
+
+
+class TestIcatDirectoryEvidence:
+    """Directory evidence is never read with icat (#118).
+
+    Only older cases have a file list for a folder (an imported one, removed
+    with #103). When its rows had inodes and icat was installed, icat ran on
+    the folder as if it were an image, and every copy failed.
+    """
+
+    def test_files_with_inodes_are_read_from_the_folder(
+        self, tmp_path, output_dir, case_context, evidence_db, collector, icat_runs,
+    ):
+        root = tmp_path / "folder"
+        write_file(root, ENTRY_P1.lstrip("/"), b"cache entry in the folder")
+        # An imported file list had no partition number (-1)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, -1, inode="101")
+
+        ok, manifest, callbacks = run(MountedFS(root), output_dir, case_context)
+
+        assert ok is True
+        callbacks.on_error.assert_not_called()
+        assert icat_runs == []
+        assert manifest["extraction_mode"] == "sequential"
+        assert manifest["status"] == "ok"
+        [entry] = manifest["files"]
+        assert entry["success"] is True
+        copied = output_dir / RUN_ID / entry["extracted_path"]
+        assert copied.read_bytes() == b"cache entry in the folder"
+        assert finish_status(collector) == "success"
 
 
 class TestCalculateOffset:

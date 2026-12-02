@@ -748,7 +748,10 @@ def get_ewf_paths_from_evidence_fs(evidence_fs) -> Optional[List[Path]]:
         evidence_fs: Evidence filesystem (PyEwfTskFS or similar)
 
     Returns:
-        List of EWF segment paths, or None if not an EWF-backed filesystem
+        List of EWF segment paths, or None if not an EWF-backed filesystem.
+        A ``source_path`` that is a folder is never an EWF image, whatever
+        its name: directory evidence (``MountedFS``) has its folder there,
+        and a folder named like ``case.E01`` used to count as an image (#118).
     """
     # Try ewf_paths attribute (PyEwfTskFS)
     ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
@@ -759,7 +762,7 @@ def get_ewf_paths_from_evidence_fs(evidence_fs) -> Optional[List[Path]]:
     source_path = getattr(evidence_fs, 'source_path', None)
     if source_path:
         source = Path(source_path)
-        if source.suffix.lower() in ('.e01', '.ex01'):
+        if source.suffix.lower() in ('.e01', '.ex01') and not source.is_dir():
             return [source]
 
     return None

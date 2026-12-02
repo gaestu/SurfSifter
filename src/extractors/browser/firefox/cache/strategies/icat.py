@@ -14,6 +14,7 @@ from threading import Event
 from typing import List, Optional, Tuple, Any
 
 from core.logging import get_logger
+from extractors._shared.file_list_discovery import get_ewf_paths_from_evidence_fs
 from extractors.system.file_list.sleuthkit_utils import get_sleuthkit_bin
 from core.subprocess_env import clean_subprocess_env
 from .base import (
@@ -67,7 +68,10 @@ class IcatExtractionStrategy(ExtractionStrategy):
 
         Requires:
         - icat binary available in PATH
-        - Evidence has EWF source path (E01/Ex01 image)
+        - Evidence is an EWF image (E01/Ex01), as
+          ``get_ewf_paths_from_evidence_fs`` decides. Any ``source_path`` is
+          not enough: for directory evidence (``MountedFS``) it is the
+          folder, which icat cannot read as an image (#118).
         """
         # Check for icat binary
         self._icat_path = get_sleuthkit_bin("icat")
@@ -75,12 +79,8 @@ class IcatExtractionStrategy(ExtractionStrategy):
             LOGGER.debug("icat not available (bundled or PATH)")
             return False
 
-        # Check if evidence_fs has ewf_paths or source_path (is EWF image)
-        evidence_fs = context.evidence_fs
-        ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
-        source_path = getattr(evidence_fs, 'source_path', None)
-        if not ewf_paths and not source_path:
-            LOGGER.debug("Evidence does not have ewf_paths/source_path - not an EWF image")
+        if get_ewf_paths_from_evidence_fs(context.evidence_fs) is None:
+            LOGGER.debug("Evidence is not an EWF image - icat cannot read it")
             return False
 
         return True

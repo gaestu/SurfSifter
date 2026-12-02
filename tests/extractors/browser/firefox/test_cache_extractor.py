@@ -41,6 +41,7 @@ from extractors.browser.firefox.cache.strategies import (
 from extractors.browser.firefox.cache.strategies import icat as icat_module
 from extractors.browser.firefox.cache.strategies.base import (
     DiscoveredFile,
+    ExtractionContext,
     compute_file_hashes,
     extract_profile_from_path,
     stream_copy_with_hash_from_iterator,
@@ -356,7 +357,6 @@ class TestSelectStrategy:
         assert isinstance(strategy, ConcurrentExtractionStrategy)
 
     def test_sequential_for_directory_evidence(self, tmp_path, icat_present):
-        # Files without inodes: with inodes, icat is still chosen for a folder (#118).
         icat_present(True)
 
         strategy = CacheFirefoxExtractor()._select_strategy(
@@ -364,6 +364,86 @@ class TestSelectStrategy:
         )
 
         assert isinstance(strategy, SequentialExtractionStrategy)
+
+    def test_sequential_for_directory_evidence_whose_files_have_inodes(
+        self, tmp_path, icat_present,
+    ):
+        """A folder is never read with icat, even with inodes (#118).
+
+        ``MountedFS.source_path`` is the folder; icat used to run on it as if
+        it were an image, and every copy failed.
+        """
+        icat_present(True)
+
+        strategy = CacheFirefoxExtractor()._select_strategy(
+            MountedFS(tmp_path), with_inodes(10), 4
+        )
+
+        assert isinstance(strategy, SequentialExtractionStrategy)
+
+    @pytest.mark.parametrize("present", [True, False])
+    def test_sequential_for_directory_evidence_named_like_an_image(
+        self, tmp_path, icat_present, present,
+    ):
+        """A folder named ``case.E01`` gets neither icat nor the concurrent
+        strategy, which would try to open it as an image (#118)."""
+        icat_present(present)
+        folder = tmp_path / "case.E01"
+        folder.mkdir()
+
+        strategy = CacheFirefoxExtractor()._select_strategy(
+            MountedFS(folder), with_inodes(10), 4
+        )
+
+        assert isinstance(strategy, SequentialExtractionStrategy)
+
+
+class TestIcatCanRun:
+    """``IcatExtractionStrategy.can_run`` accepts EWF images only (#118)."""
+
+    @staticmethod
+    def context(evidence_fs, tmp_path):
+        return ExtractionContext(
+            evidence_fs=evidence_fs,
+            output_dir=tmp_path,
+            run_id=RUN_ID,
+            manifest_writer=ManifestWriter(tmp_path, RUN_ID),
+        )
+
+    def test_image_with_ewf_paths(self, tmp_path, icat_present):
+        icat_present(True)
+
+        fs = PartitionFS(tmp_path, 1, EWF_PATHS)
+        assert IcatExtractionStrategy().can_run(self.context(fs, tmp_path)) is True
+
+    def test_e01_source_path_without_ewf_paths(self, tmp_path, icat_present):
+        """Same rule as ``get_ewf_paths_from_evidence_fs``: an .E01 source path is an image."""
+        icat_present(True)
+        fs = Mock(spec=["source_path"], source_path=tmp_path / "image.E01")
+
+        assert IcatExtractionStrategy().can_run(self.context(fs, tmp_path)) is True
+
+    def test_directory_evidence(self, tmp_path, icat_present):
+        icat_present(True)
+        fs = MountedFS(tmp_path)
+        assert fs.source_path  # The folder: it alone used to be enough
+
+        assert IcatExtractionStrategy().can_run(self.context(fs, tmp_path)) is False
+
+    def test_directory_evidence_named_like_an_image(self, tmp_path, icat_present):
+        """A folder named ``case.E01`` is still a folder."""
+        icat_present(True)
+        folder = tmp_path / "case.E01"
+        folder.mkdir()
+
+        fs = MountedFS(folder)
+        assert IcatExtractionStrategy().can_run(self.context(fs, tmp_path)) is False
+
+    def test_image_without_icat(self, tmp_path, icat_present):
+        icat_present(False)
+
+        fs = PartitionFS(tmp_path, 1, EWF_PATHS)
+        assert IcatExtractionStrategy().can_run(self.context(fs, tmp_path)) is False
 
 
 # ---------------------------------------------------------------------------

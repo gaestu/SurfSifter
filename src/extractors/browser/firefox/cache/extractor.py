@@ -49,6 +49,7 @@ from ...._shared.file_list_discovery import (
     FileListQueryError,
     file_list_error_message,
     file_list_error_title,
+    get_ewf_paths_from_evidence_fs,
     is_on_open_filesystem,
     require_file_list,
     unreadable_partition_reason,
@@ -686,10 +687,9 @@ class CacheFirefoxExtractor(BaseExtractor):
             if icat_strategy.can_run(temp_context):
                 return icat_strategy
 
-        # Check for E01 with concurrent capability (ewf_paths or source_path)
-        ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
-        source_path = getattr(evidence_fs, 'source_path', None)
-        if ewf_paths or (source_path and str(source_path).lower().endswith('.e01')):
+        # An EWF image is read with one handle per worker. Directory evidence
+        # is never an image, whatever its folder is named (#118).
+        if get_ewf_paths_from_evidence_fs(evidence_fs) is not None:
             return ConcurrentExtractionStrategy(max_workers=worker_count)
 
         # Fallback to sequential
