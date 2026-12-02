@@ -10,6 +10,12 @@ Displays a comprehensive Windows system summary including:
 
 Data is sourced from the os_indicators table populated by the registry extractor.
 
+An image can hold more than one installation (dual boot, an old Windows on a
+second partition). The summary is built per partition and never merges rows of
+different partitions: when the rows shown come from more than one partition,
+the module renders one block per partition, each under a heading that names
+the partition. With rows of one partition the output has no such heading.
+
 Note: Timestamps (install_date, last_shutdown) are pre-formatted by the registry
 extractor using FILETIME/Unix timestamp conversion, so no conversion is needed here.
 """
@@ -23,6 +29,12 @@ from typing import Any, Dict, List, Optional
 from jinja2 import Environment, FileSystemLoader
 
 from ...dates import format_date, format_datetime
+from ...partitions import (
+    has_partition_column,
+    partition_column_sql,
+    partition_heading,
+    split_by_partition,
+)
 from ...paths import get_module_template_dir
 from ..base import (
     BaseReportModule,
@@ -77,6 +89,18 @@ class SystemSummaryModule(BaseReportModule):
         "system:user_profile": "Profile User",  # From ProfileList (username extracted)
         "system:local_user": "Local User",      # From SAM hive
         "system:user_account": "User Account",  # Legacy: full profile path
+    }
+
+    # Key of each section's data that tells whether the section shows any row
+    SECTION_ROW_COUNT_KEYS = {
+        SECTION_SYSTEM_INFO: "count",
+        SECTION_USERS: "count",
+        SECTION_INSTALLED_SOFTWARE: "total_count",
+        SECTION_AUTOSTART: "count",
+        SECTION_NETWORK: "count",
+        SECTION_BROWSER_DETECTION: "count",
+        SECTION_USER_ACTIVITY: "count",
+        SECTION_EXECUTION_HISTORY: "count",
     }
 
     # Network info single values
@@ -195,17 +219,38 @@ class SystemSummaryModule(BaseReportModule):
         # Query all indicators for this evidence
         indicators = self._query_indicators(db_conn, evidence_id)
 
-        # Organize data by section (pass locale for label translation)
-        section_data = {
-            self.SECTION_SYSTEM_INFO: self._build_system_info(indicators, locale, date_format),
-            self.SECTION_USERS: self._build_users(indicators, show_system_profiles, t),
-            self.SECTION_INSTALLED_SOFTWARE: self._build_software(indicators, software_limit, date_format),
-            self.SECTION_AUTOSTART: self._build_autostart(indicators),
-            self.SECTION_NETWORK: self._build_network(indicators, locale, date_format, t),
-            self.SECTION_BROWSER_DETECTION: self._build_browser_detection(indicators, locale),
-            self.SECTION_USER_ACTIVITY: self._build_user_activity(indicators, locale, date_format),
-            self.SECTION_EXECUTION_HISTORY: self._build_execution_history(indicators, locale, date_format),
-        }
+        # One summary per partition: the section builders merge and deduplicate
+        # rows (first row per type, users by name, software by name, ...), so
+        # they only ever get the rows of one partition.
+        def build_section_data(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+            # Organize data by section (pass locale for label translation)
+            return {
+                self.SECTION_SYSTEM_INFO: self._build_system_info(rows, locale, date_format),
+                self.SECTION_USERS: self._build_users(rows, show_system_profiles, t),
+                self.SECTION_INSTALLED_SOFTWARE: self._build_software(rows, software_limit, date_format),
+                self.SECTION_AUTOSTART: self._build_autostart(rows),
+                self.SECTION_NETWORK: self._build_network(rows, locale, date_format, t),
+                self.SECTION_BROWSER_DETECTION: self._build_browser_detection(rows, locale),
+                self.SECTION_USER_ACTIVITY: self._build_user_activity(rows, locale, date_format),
+                self.SECTION_EXECUTION_HISTORY: self._build_execution_history(rows, locale, date_format),
+            }
+
+        # Blocks in partition order ("not recorded" last). A partition counts
+        # only if it has a row in one of the selected sections.
+        partition_blocks = []
+        for partition, rows in split_by_partition(indicators):
+            section_data = build_section_data(rows)
+            if self._shows_rows(section_data, sections):
+                partition_blocks.append({
+                    "label": partition_heading(partition, t),
+                    "section_data": section_data,
+                })
+
+        # The partition is named only when there is more than one block
+        show_partition_headings = len(partition_blocks) > 1
+        if not partition_blocks:
+            # Nothing to show: one block with the "nothing found" messages
+            partition_blocks = [{"label": "", "section_data": build_section_data([])}]
 
         # Render template
         template_dir = get_module_template_dir(__file__)
@@ -216,7 +261,8 @@ class SystemSummaryModule(BaseReportModule):
             t=t,
             locale=locale,
             sections=sections,
-            section_data=section_data,
+            partition_blocks=partition_blocks,
+            show_partition_headings=show_partition_headings,
             show_paths=show_paths,
             SECTION_SYSTEM_INFO=self.SECTION_SYSTEM_INFO,
             SECTION_USERS=self.SECTION_USERS,
@@ -228,6 +274,14 @@ class SystemSummaryModule(BaseReportModule):
             SECTION_EXECUTION_HISTORY=self.SECTION_EXECUTION_HISTORY,
         )
 
+    def _shows_rows(self, section_data: Dict[str, Any], sections: List[str]) -> bool:
+        """Return True if one of the selected sections shows at least one row."""
+        for section in sections:
+            count_key = self.SECTION_ROW_COUNT_KEYS.get(section)
+            if count_key and section_data[section].get(count_key):
+                return True
+        return False
+
     def _query_indicators(
         self, db_conn: sqlite3.Connection, evidence_id: int
     ) -> List[Dict[str, Any]]:
@@ -238,14 +292,18 @@ class SystemSummaryModule(BaseReportModule):
             evidence_id: Evidence ID
 
         Returns:
-            List of indicator dicts
+            List of indicator dicts. ``partition_index`` is the partition the
+            hive was read from, None if it was not recorded.
         """
+        # A database without the column: partition not recorded
+        partition_column = partition_column_sql(has_partition_column(db_conn))
         try:
             db_conn.row_factory = sqlite3.Row
             cursor = db_conn.execute(
-                """
+                f"""
                 SELECT id, type, name, value, path, hive, confidence,
-                       detected_at_utc, provenance, extra_json
+                       detected_at_utc, provenance, extra_json,
+                       {partition_column}
                 FROM os_indicators
                 WHERE evidence_id = ?
                 ORDER BY type, name
@@ -425,8 +483,9 @@ class SystemSummaryModule(BaseReportModule):
                     seen_usernames.add(username)
 
         # Add SAM-only users (accounts without profiles, e.g., disabled accounts)
+        # sam_users is a set: sorted, so that the order is the same in every run
         sam_only_users = []
-        for username in sam_users:
+        for username in sorted(sam_users):
             # Skip system profiles unless requested
             if not show_system_profiles and is_system_profile(username):
                 continue

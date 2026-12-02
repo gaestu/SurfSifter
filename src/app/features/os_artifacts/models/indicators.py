@@ -24,7 +24,11 @@ class IndicatorsTableModel(QAbstractTableModel):
         "Confidence",
         "Detected",
         "Provenance",
+        "Partition",
     ]
+
+    # Partition the hive or plist was read from (issue #93)
+    COL_PARTITION = 8
 
     def __init__(self, case_data: Optional[CaseDataAccess] = None) -> None:
         super().__init__()
@@ -55,8 +59,13 @@ class IndicatorsTableModel(QAbstractTableModel):
                 "confidence",
                 "detected_at_utc",
                 "provenance",
+                "partition_index",
             ]
             key = mapping[index.column()]
+            if index.column() == self.COL_PARTITION:
+                # NULL: row written before the partition was recorded
+                value = row.get(key)
+                return "" if value is None else str(value)
             return row.get(key, "")
         if role == Qt.UserRole:
             return row

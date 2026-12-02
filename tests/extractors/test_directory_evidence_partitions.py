@@ -50,7 +50,7 @@ MS_LOCAL = "Users/alice/AppData/Local/Microsoft"
 EDGE_LEGACY = "Users/alice/AppData/Local/Packages/Microsoft.MicrosoftEdge_8wekyb3d8bbwe/AC/MicrosoftEdge"
 
 # Manifest keys that hold the entries of copied artifacts
-ENTRY_KEYS = ("files", "xpi_files", "storage_locations", "extensions")
+ENTRY_KEYS = ("files", "xpi_files", "storage_locations", "extensions", "extracted_hives")
 
 
 @dataclass
@@ -131,6 +131,21 @@ CASES = [
     Case("ie_webcache", [f"{MS_LOCAL}/Windows/WebCache/WebCacheV01.dat"]),
     Case("edge_legacy_container", [f"{EDGE_LEGACY}/History/container.dat"]),
     Case("edge_reading_list", [f"{EDGE_LEGACY}/User/Default/ReadingList/item1.dat"]),
+    # Registry Reader, DPAPI Decrypt and macOS Plist Reader (#93)
+    Case("system_registry", [
+        "Windows/System32/config/SOFTWARE",
+        "Users/alice/NTUSER.DAT",
+    ]),
+    Case("system_dpapi_decrypt", [
+        "Windows/System32/config/SYSTEM",
+        "Users/alice/AppData/Roaming/Microsoft/Protect/S-1-5-21-1111111111-2222222222-3333333333-1001/"
+        "01234567-89ab-cdef-0123-456789abcdef",
+        "Users/alice/AppData/Local/Google/Chrome/User Data/Local State",
+    ]),
+    Case("system_macos_plist", [
+        "System/Library/CoreServices/SystemVersion.plist",
+        "Users/alice/Library/Preferences/com.apple.finder.plist",
+    ]),
 ]
 
 CASE_IDS = [case.name for case in CASES]

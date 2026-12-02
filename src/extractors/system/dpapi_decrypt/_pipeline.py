@@ -12,6 +12,7 @@ Orchestrates the full decryption pipeline:
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -57,8 +58,52 @@ from core.dpapi import (
     IntegrityError,
 )
 from ...callbacks import ExtractorCallbacks
+from ..._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from ._collector import manifest_partitions
 
 LOGGER = get_logger("extractors.system.dpapi_decrypt._pipeline")
+
+
+@dataclass
+class ChromiumKey:
+    """
+    An unwrapped Chromium AES key and where it comes from.
+
+    ``partition_index`` is the partition its Local State file was read from;
+    None for a manifest written before the partition was recorded (#93).
+    ``db_id`` is its ``chromium_app_keys`` row.
+    """
+    partition_index: Optional[int]
+    browser: str
+    sid: str
+    username: str
+    aes_key: bytes
+    db_id: Optional[int] = None
+
+
+def _log_text(value: Any) -> str:
+    """A user name or error text from the evidence, for one log line."""
+    return log_safe(value, EVIDENCE_TEXT_LIMIT)
+
+
+def _bare_sha256(value: Any) -> Optional[str]:
+    """
+    SHA-256 as plain hex for a database column, or None if the manifest has
+    no hash. The manifest writes hashes as ``sha256:<hex>``;
+    ``extracted_files.sha256`` holds plain hex, and the columns are compared
+    with it.
+    """
+    if not value:
+        return None
+    text = str(value)
+    return text[len("sha256:"):] if text.startswith("sha256:") else text
+
+
+def _partition_label(partition_index: Optional[int]) -> str:
+    """Text for log lines: which partition a step works on."""
+    if partition_index is None:
+        return "evidence (partition not recorded)"
+    return f"partition {partition_index}"
 
 
 def run_dpapi_pipeline(
@@ -70,19 +115,26 @@ def run_dpapi_pipeline(
 ) -> Dict[str, int]:
     """Execute the full DPAPI decryption pipeline.
 
+    Every partition of the manifest is one unit (#93): the boot key, the NTLM
+    hashes and the DPAPI_SYSTEM keys of its hives unlock only the master keys
+    of its users, these unwrap only its Local State keys, and a Chromium key
+    decrypts only rows of its partition.
+
     Returns:
-        Summary dict with counts: users, master_keys_found, master_keys_unlocked,
-        chromium_keys, decrypted, failed, no_key.
+        Summary dict with counts: partitions, users, master_keys_found,
+        master_keys_unlocked, chromium_keys, decrypted, failed, no_key,
+        other_user_key (values decrypted with the key of another user than
+        the one in their source path), rows_without_partition (values whose
+        row has no partition, tried with the keys of all partitions),
+        cancelled (1 if the run was cancelled before it was complete: the
+        earlier results are deleted at its start, so what is in the database
+        then covers only the part that ran).
     """
     run_id = config.get("run_id", "")
-    auto_sam = config.get("auto_sam", True)
-    user_password = config.get("user_password")
-    decrypt_passwords = config.get("decrypt_passwords", True)
-    decrypt_cookies = config.get("decrypt_cookies", True)
-    decrypt_cards = config.get("decrypt_cards", True)
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     summary: Dict[str, int] = {
+        "partitions": 0,
         "users": 0,
         "master_keys_found": 0,
         "master_keys_unlocked": 0,
@@ -90,82 +142,14 @@ def run_dpapi_pipeline(
         "decrypted": 0,
         "failed": 0,
         "no_key": 0,
+        "other_user_key": 0,
+        "rows_without_partition": 0,
+        "cancelled": 0,
     }
 
     manifest_path = output_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
-
-    # ------------------------------------------------------------------
-    # Phase 1: Extract boot key
-    # ------------------------------------------------------------------
-    callbacks.on_step("Phase 1: Extracting boot key from SYSTEM hive")
-    boot_key: Optional[bytes] = None
-
-    system_info = manifest.get("hives", {}).get("SYSTEM")
-    if system_info:
-        system_path = output_dir / system_info["local_path"]
-        if system_path.exists():
-            try:
-                system_bytes = system_path.read_bytes()
-                boot_key = extract_boot_key(system_bytes)
-                callbacks.on_log("Boot key extracted successfully", "info")
-            except BootKeyError as e:
-                callbacks.on_log(f"Boot key extraction failed: {e}", "warning")
-                LOGGER.warning("Boot key extraction failed: %s", e)
-        else:
-            callbacks.on_log("SYSTEM hive file missing from output", "warning")
-    else:
-        callbacks.on_log("SYSTEM hive not collected — cannot extract boot key", "warning")
-
-    # ------------------------------------------------------------------
-    # Phase 2: Extract NTLM hashes from SAM
-    # ------------------------------------------------------------------
-    callbacks.on_step("Phase 2: Extracting NTLM hashes from SAM hive")
-    ntlm_results: Dict[str, Any] = {}  # SID → NTLMHashResult
-
-    sam_info = manifest.get("hives", {}).get("SAM")
-    if sam_info and boot_key:
-        sam_path = output_dir / sam_info["local_path"]
-        if sam_path.exists():
-            try:
-                sam_bytes = sam_path.read_bytes()
-                ntlm_results = extract_ntlm_hashes(sam_bytes, boot_key)
-                callbacks.on_log(
-                    f"Extracted NTLM hashes for {len(ntlm_results)} user(s)", "info"
-                )
-            except SAMError as e:
-                callbacks.on_log(f"SAM hash extraction failed: {e}", "warning")
-                LOGGER.warning("SAM hash extraction failed: %s", e)
-        else:
-            callbacks.on_log("SAM hive file missing from output", "warning")
-    elif not boot_key:
-        callbacks.on_log("Skipping SAM extraction — no boot key available", "warning")
-    else:
-        callbacks.on_log("SAM hive not collected", "warning")
-
-    # ------------------------------------------------------------------
-    # Phase 2b: Extract DPAPI_SYSTEM keys from SECURITY hive
-    # ------------------------------------------------------------------
-    callbacks.on_step("Phase 2b: Extracting DPAPI_SYSTEM keys from SECURITY hive")
-    dpapi_system_keys = None  # DPAPISystemKeys or None
-
-    security_info = manifest.get("hives", {}).get("SECURITY")
-    if security_info and boot_key:
-        security_path = output_dir / security_info["local_path"]
-        if security_path.exists():
-            try:
-                security_bytes = security_path.read_bytes()
-                dpapi_system_keys = extract_dpapi_system_keys(security_bytes, boot_key)
-                callbacks.on_log("DPAPI_SYSTEM keys extracted successfully", "info")
-            except LSAError as e:
-                callbacks.on_log(f"DPAPI_SYSTEM extraction failed: {e}", "warning")
-                LOGGER.warning("DPAPI_SYSTEM extraction failed: %s", e)
-        else:
-            callbacks.on_log("SECURITY hive file missing from output", "warning")
-    elif not boot_key:
-        callbacks.on_log("Skipping SECURITY extraction — no boot key available", "warning")
-    else:
-        callbacks.on_log("SECURITY hive not collected", "warning")
+    partitions = manifest_partitions(manifest)
 
     # ------------------------------------------------------------------
     # Clean up ALL previous DPAPI entries for this evidence
@@ -185,15 +169,223 @@ def run_dpapi_pipeline(
         evidence_conn.rollback()
         raise
 
+    chromium_keys: List[ChromiumKey] = []
+
+    for partition in partitions:
+        if callbacks.is_cancelled():
+            break
+        summary["partitions"] += 1
+        chromium_keys.extend(
+            _process_partition(
+                partition, output_dir, evidence_conn, evidence_id, config, callbacks, summary,
+            )
+        )
+
+    callbacks.on_log(
+        f"Master keys: {summary['master_keys_unlocked']}/{summary['master_keys_found']} unlocked",
+        "info",
+    )
+
+    if callbacks.is_cancelled():
+        return _finish_cancelled(
+            evidence_conn, evidence_id, run_id, config, started_at, summary, callbacks
+        )
+
+    if not chromium_keys:
+        callbacks.on_log("No Chromium AES keys available — skipping blob decryption", "warning")
+        _write_process_log(
+            evidence_conn, evidence_id, run_id, config, started_at, summary
+        )
+        return summary
+
+    # ------------------------------------------------------------------
+    # Phase 5: Decrypt browser blobs
+    # ------------------------------------------------------------------
+    callbacks.on_step("Phase 5: Decrypting browser secrets")
+
+    if config.get("decrypt_passwords", True):
+        _decrypt_credentials(
+            evidence_conn, evidence_id, run_id, chromium_keys, callbacks, summary,
+        )
+
+    if config.get("decrypt_cookies", True):
+        _decrypt_cookies(
+            evidence_conn, evidence_id, run_id, chromium_keys, callbacks, summary,
+        )
+
+    if config.get("decrypt_cards", True):
+        _decrypt_credit_cards(
+            evidence_conn, evidence_id, run_id, chromium_keys, callbacks, summary,
+        )
+
+    if callbacks.is_cancelled():
+        return _finish_cancelled(
+            evidence_conn, evidence_id, run_id, config, started_at, summary, callbacks
+        )
+
+    callbacks.on_log(
+        f"Decryption complete: {summary['decrypted']} decrypted, "
+        f"{summary['failed']} failed, {summary['no_key']} no key",
+        "info",
+    )
+    if summary["other_user_key"]:
+        callbacks.on_log(
+            f"{summary['other_user_key']} value(s) were decrypted with the key of another "
+            "user of the same partition; decrypt_audit records the key of each value",
+            "warning",
+        )
+    if summary["rows_without_partition"]:
+        callbacks.on_log(
+            f"{summary['rows_without_partition']} value(s) are in rows without a partition "
+            "(ingested by an earlier version) and were tried with the keys of all partitions; "
+            "decrypt_audit records the key of each value. Ingest the browser extractor again "
+            "to record the partition.",
+            "warning",
+        )
+
+    _write_process_log(
+        evidence_conn, evidence_id, run_id, config, started_at, summary
+    )
+    return summary
+
+
+def _finish_cancelled(
+    evidence_conn,
+    evidence_id: int,
+    run_id: str,
+    config: Dict[str, Any],
+    started_at: str,
+    summary: Dict[str, int],
+    callbacks: ExtractorCallbacks,
+) -> Dict[str, int]:
+    """
+    End a cancelled pipeline run: mark it in the summary and in the
+    process_log entry, so it is not taken for a complete run.
+
+    The results of earlier runs were deleted when the run started; the
+    database now holds only what was done before the cancel.
+    """
+    summary["cancelled"] = 1
+    callbacks.on_log(
+        "DPAPI decryption cancelled: the results are incomplete. Partitions, users and "
+        "values that were not reached have no result; run Ingest Results again.",
+        "warning",
+    )
+    _write_process_log(evidence_conn, evidence_id, run_id, config, started_at, summary)
+    return summary
+
+
+def _process_partition(
+    partition: Dict[str, Any],
+    output_dir: Path,
+    evidence_conn,
+    evidence_id: int,
+    config: Dict[str, Any],
+    callbacks: ExtractorCallbacks,
+    summary: Dict[str, int],
+) -> List[ChromiumKey]:
+    """
+    Phases 1 to 4 for one partition: derive the secrets of its hives, unlock
+    the master keys of its users and unwrap their Chromium keys.
+
+    Nothing of another partition is used here. Returns the unwrapped Chromium
+    keys of the partition.
+    """
+    run_id = config.get("run_id", "")
+    auto_sam = config.get("auto_sam", True)
+    user_password = config.get("user_password")
+    partition_index = partition.get("partition_index")
+    label = _partition_label(partition_index)
+    hives = partition.get("hives") or {}
+    users = partition.get("users") or []
+
+    # ------------------------------------------------------------------
+    # Phase 1: Extract boot key
+    # ------------------------------------------------------------------
+    callbacks.on_step(f"Phase 1: Extracting boot key from SYSTEM hive ({label})")
+    boot_key: Optional[bytes] = None
+
+    system_info = hives.get("SYSTEM")
+    if system_info:
+        system_path = output_dir / system_info["local_path"]
+        if system_path.exists():
+            try:
+                system_bytes = system_path.read_bytes()
+                boot_key = extract_boot_key(system_bytes)
+                callbacks.on_log(f"Boot key extracted successfully ({label})", "info")
+            except BootKeyError as e:
+                callbacks.on_log(f"Boot key extraction failed ({label}): {e}", "warning")
+                LOGGER.warning("Boot key extraction failed (%s): %s", label, e)
+        else:
+            callbacks.on_log(f"SYSTEM hive file missing from output ({label})", "warning")
+    else:
+        callbacks.on_log(
+            f"SYSTEM hive not collected — cannot extract boot key ({label})", "warning"
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 2: Extract NTLM hashes from SAM
+    # ------------------------------------------------------------------
+    callbacks.on_step(f"Phase 2: Extracting NTLM hashes from SAM hive ({label})")
+    ntlm_results: Dict[str, Any] = {}  # SID → NTLMHashResult
+
+    sam_info = hives.get("SAM")
+    if sam_info and boot_key:
+        sam_path = output_dir / sam_info["local_path"]
+        if sam_path.exists():
+            try:
+                sam_bytes = sam_path.read_bytes()
+                ntlm_results = extract_ntlm_hashes(sam_bytes, boot_key)
+                callbacks.on_log(
+                    f"Extracted NTLM hashes for {len(ntlm_results)} user(s) ({label})", "info"
+                )
+            except SAMError as e:
+                callbacks.on_log(f"SAM hash extraction failed ({label}): {e}", "warning")
+                LOGGER.warning("SAM hash extraction failed (%s): %s", label, e)
+        else:
+            callbacks.on_log(f"SAM hive file missing from output ({label})", "warning")
+    elif not boot_key:
+        callbacks.on_log(
+            f"Skipping SAM extraction — no boot key available ({label})", "warning"
+        )
+    else:
+        callbacks.on_log(f"SAM hive not collected ({label})", "warning")
+
+    # ------------------------------------------------------------------
+    # Phase 2b: Extract DPAPI_SYSTEM keys from SECURITY hive
+    # ------------------------------------------------------------------
+    callbacks.on_step(f"Phase 2b: Extracting DPAPI_SYSTEM keys from SECURITY hive ({label})")
+    dpapi_system_keys = None  # DPAPISystemKeys or None
+
+    security_info = hives.get("SECURITY")
+    if security_info and boot_key:
+        security_path = output_dir / security_info["local_path"]
+        if security_path.exists():
+            try:
+                security_bytes = security_path.read_bytes()
+                dpapi_system_keys = extract_dpapi_system_keys(security_bytes, boot_key)
+                callbacks.on_log(f"DPAPI_SYSTEM keys extracted successfully ({label})", "info")
+            except LSAError as e:
+                callbacks.on_log(f"DPAPI_SYSTEM extraction failed ({label}): {e}", "warning")
+                LOGGER.warning("DPAPI_SYSTEM extraction failed (%s): %s", label, e)
+        else:
+            callbacks.on_log(f"SECURITY hive file missing from output ({label})", "warning")
+    elif not boot_key:
+        callbacks.on_log(
+            f"Skipping SECURITY extraction — no boot key available ({label})", "warning"
+        )
+    else:
+        callbacks.on_log(f"SECURITY hive not collected ({label})", "warning")
+
     # ------------------------------------------------------------------
     # Phase 3: Insert users and decrypt master keys
     # ------------------------------------------------------------------
-    callbacks.on_step("Phase 3: Decrypting DPAPI master keys")
+    callbacks.on_step(f"Phase 3: Decrypting DPAPI master keys ({label})")
 
-    # Mapping: GUID → decrypted 64-byte master key (across all users)
+    # Mapping: GUID → decrypted 64-byte master key (all users of this partition)
     decrypted_master_keys: Dict[str, bytes] = {}
 
-    for user_info in manifest.get("users", []):
+    for user_info in users:
         if callbacks.is_cancelled():
             break
 
@@ -233,6 +425,7 @@ def run_dpapi_pipeline(
         user_kwargs: Dict[str, Any] = {
             "profile_path": profile_path,
             "run_id": run_id,
+            "partition_index": partition_index,
             "master_keys_found": len(mk_list),
             "master_keys_unlocked": 0,
         }
@@ -245,8 +438,10 @@ def run_dpapi_pipeline(
                 **user_kwargs,
             )
         except Exception as e:
-            callbacks.on_log(f"Failed to insert user {username}: {e}", "error")
-            LOGGER.warning("Failed to insert user %s: %s", username, e)
+            callbacks.on_log(
+                f"Failed to insert user {_log_text(username)}: {_log_text(e)}", "error"
+            )
+            LOGGER.warning("Failed to insert user %s: %s", _log_text(username), _log_text(e))
             continue
 
         # Decrypt each master key
@@ -264,14 +459,21 @@ def run_dpapi_pipeline(
 
             mk_bytes = mk_local_path.read_bytes()
 
-            # Insert master key record (initially locked)
-            source_path = f"{profile_path}/AppData/Roaming/Microsoft/Protect/{sid}/{guid}"
+            # Insert master key record (initially locked). A manifest written
+            # before #93 has no source path of the file: it is rebuilt from
+            # the profile path.
+            source_path = (
+                mk_info.get("source_path")
+                or f"{profile_path}/AppData/Roaming/Microsoft/Protect/{sid}/{guid}"
+            )
             try:
                 mk_db_id = insert_dpapi_master_key(
                     evidence_conn, evidence_id,
                     sid=sid, guid=guid, source_path=source_path,
+                    username=username,
                     run_id=run_id, status="locked",
-                    file_hash_sha256=mk_info.get("hash", ""),
+                    partition_index=partition_index,
+                    file_hash_sha256=_bare_sha256(mk_info.get("hash")),
                 )
             except Exception as e:
                 callbacks.on_log(f"Failed to insert master key {guid}: {e}", "error")
@@ -384,20 +586,14 @@ def run_dpapi_pipeline(
         except Exception:
             pass
 
-    callbacks.on_log(
-        f"Master keys: {summary['master_keys_unlocked']}/{summary['master_keys_found']} unlocked",
-        "info",
-    )
-
     # ------------------------------------------------------------------
     # Phase 4: Unwrap Chromium application keys
     # ------------------------------------------------------------------
-    callbacks.on_step("Phase 4: Unwrapping Chromium application keys")
+    callbacks.on_step(f"Phase 4: Unwrapping Chromium application keys ({label})")
 
-    # Mapping: (browser, sid) → 32-byte AES key
-    chromium_aes_keys: Dict[Tuple[str, str], bytes] = {}
+    chromium_keys: List[ChromiumKey] = []
 
-    for user_info in manifest.get("users", []):
+    for user_info in users:
         if callbacks.is_cancelled():
             break
 
@@ -407,10 +603,15 @@ def run_dpapi_pipeline(
         for cp_info in user_info.get("chromium_profiles", []):
             browser = cp_info["browser"]
             ls_local_path = output_dir / cp_info["local_state_path"]
+            # Path of the Local State file in the evidence. A manifest
+            # written before #93 has only the path of the copy.
+            ls_source_path = (
+                cp_info.get("local_state_source_path") or cp_info.get("local_state_path", "")
+            )
 
             if not ls_local_path.exists():
                 callbacks.on_log(
-                    f"Local State missing for {browser}/{username}", "warning"
+                    f"Local State missing for {browser}/{_log_text(username)}", "warning"
                 )
                 continue
 
@@ -422,31 +623,42 @@ def run_dpapi_pipeline(
                     evidence_conn, evidence_id,
                     sid=sid, browser=browser,
                     profile_root=cp_info.get("profile_root", ""),
-                    local_state_path=cp_info.get("local_state_path", ""),
+                    local_state_path=ls_source_path,
+                    local_state_hash_sha256=_bare_sha256(cp_info.get("local_state_hash")),
                     run_id=run_id, status="pending",
+                    partition_index=partition_index,
                 )
             except Exception as e:
                 callbacks.on_log(
-                    f"Failed to insert chromium_app_key for {browser}/{username}: {e}",
+                    f"Failed to insert chromium_app_key for {browser}/{_log_text(username)}: "
+                    f"{_log_text(e)}",
                     "error",
                 )
                 continue
 
             try:
                 dpapi_blob = extract_chromium_key(ls_bytes)
+                # Only the master keys of this partition
                 aes_result = unwrap_chromium_key(
                     dpapi_blob, decrypted_master_keys,
-                    local_state_path=cp_info.get("local_state_path", ""),
+                    local_state_path=ls_source_path,
                 )
-                chromium_aes_keys[(browser, sid)] = aes_result.aes_key
+                chromium_keys.append(ChromiumKey(
+                    partition_index=partition_index,
+                    browser=browser,
+                    sid=sid,
+                    username=username,
+                    aes_key=aes_result.aes_key,
+                    db_id=ck_db_id,
+                ))
                 update_chromium_app_key_status(
                     evidence_conn, ck_db_id, "decrypted",
                     master_key_guid=aes_result.master_key_guid,
                 )
                 summary["chromium_keys"] += 1
                 callbacks.on_log(
-                    f"Unwrapped {browser} AES key for {username} "
-                    f"(master key: {aes_result.master_key_guid})",
+                    f"Unwrapped {browser} AES key for {_log_text(username)} "
+                    f"(master key: {aes_result.master_key_guid}, {label})",
                     "info",
                 )
             except ChromiumKeyError as e:
@@ -455,54 +667,58 @@ def run_dpapi_pipeline(
                     error_message=str(e),
                 )
                 callbacks.on_log(
-                    f"Failed to unwrap {browser} key for {username}: {e}", "warning"
+                    f"Failed to unwrap {browser} key for {_log_text(username)} ({label}): "
+                    f"{_log_text(e)}",
+                    "warning",
                 )
 
-    if not chromium_aes_keys:
-        callbacks.on_log("No Chromium AES keys available — skipping blob decryption", "warning")
-        _write_process_log(
-            evidence_conn, evidence_id, run_id, config, started_at, summary
-        )
-        return summary
+    return chromium_keys
 
-    # ------------------------------------------------------------------
-    # Phase 5: Decrypt browser blobs
-    # ------------------------------------------------------------------
-    callbacks.on_step("Phase 5: Decrypting browser secrets")
 
-    # Build SID → username map for multi-user key matching
-    sid_username_map: Dict[str, str] = {}
-    for user_info in manifest.get("users", []):
-        sid_username_map[user_info["sid"]] = user_info["username"]
+def _partition_number(partition_index: Any) -> int:
+    """
+    Partition number for comparing a key with a row. A partition recorded
+    without a number (0, -1: one filesystem without a partition table, or
+    directory evidence of an older case) counts as 0.
+    """
+    try:
+        number = int(partition_index)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
 
-    if decrypt_passwords:
-        _decrypt_credentials(
-            evidence_conn, evidence_id, run_id, chromium_aes_keys,
-            callbacks, summary, sid_username_map,
-        )
 
-    if decrypt_cookies:
-        _decrypt_cookies(
-            evidence_conn, evidence_id, run_id, chromium_aes_keys,
-            callbacks, summary, sid_username_map,
-        )
+def _keys_for_partition(
+    chromium_keys: List[ChromiumKey],
+    partition_index: Any,
+    summary: Optional[Dict[str, int]] = None,
+) -> List[ChromiumKey]:
+    """
+    The Chromium keys that may be used for a row of ``partition_index``:
+    those of the same partition (#93).
 
-    if decrypt_cards:
-        _decrypt_credit_cards(
-            evidence_conn, evidence_id, run_id, chromium_aes_keys,
-            callbacks, summary, sid_username_map,
-        )
+    Where the partition is not recorded on one side, the two cannot be told
+    apart and the key is tried as before #93:
 
-    callbacks.on_log(
-        f"Decryption complete: {summary['decrypted']} decrypted, "
-        f"{summary['failed']} failed, {summary['no_key']} no key",
-        "info",
-    )
+    - a row with ``partition_index`` NULL (ingested by a version that did not
+      record it, such as Chromium cookies before #93) gets the keys of all
+      partitions, and is counted in ``summary["rows_without_partition"]``;
+    - a key of a manifest written before the partition was recorded
+      (``partition_index`` None) is used for every row.
 
-    _write_process_log(
-        evidence_conn, evidence_id, run_id, config, started_at, summary
-    )
-    return summary
+    AES-GCM verifies the key, so a key that does not belong to a value gives
+    an error and never a wrong plaintext; ``decrypt_audit`` names the key
+    that decrypted each value.
+    """
+    if partition_index is None:
+        if summary is not None:
+            summary["rows_without_partition"] = summary.get("rows_without_partition", 0) + 1
+        return list(chromium_keys)
+    row_partition = _partition_number(partition_index)
+    return [
+        key for key in chromium_keys
+        if key.partition_index is None or _partition_number(key.partition_index) == row_partition
+    ]
 
 
 def _normalize_browser(browser: str) -> str:
@@ -537,88 +753,111 @@ def _extract_username_from_path(source_path: str) -> Optional[str]:
 def _find_aes_key(
     browser: str,
     source_path: str,
-    chromium_aes_keys: Dict[Tuple[str, str], bytes],
-    sid_username_map: Optional[Dict[str, str]] = None,
-) -> Optional[bytes]:
-    """Find the matching AES key for a browser credential.
+    candidates: List[ChromiumKey],
+) -> Optional[ChromiumKey]:
+    """Find the matching key for a browser credential among the keys of its
+    partition (``_keys_for_partition``).
 
     Matching strategy (most specific → least specific):
-    1. Match browser + SID via username extracted from source_path
-    2. Match browser only (any SID)
-    3. Match normalized browser alias (any SID)
+    1. Match browser + user via the username extracted from source_path
+    2. Match browser only (any user)
+    3. Match normalized browser alias (any user)
     """
     norm_browser = _normalize_browser(browser)
     path_username = _extract_username_from_path(source_path)
 
-    # Strategy 1: match (browser, SID) via username from source_path
-    if path_username and sid_username_map:
+    # Strategy 1: match browser and user via the username from source_path
+    if path_username:
         path_user_lower = path_username.lower()
-        for sid, uname in sid_username_map.items():
-            if uname.lower() == path_user_lower:
-                # Try exact browser first, then normalized
-                key = chromium_aes_keys.get((browser, sid))
-                if key is not None:
-                    return key
-                key = chromium_aes_keys.get((norm_browser, sid))
-                if key is not None:
-                    return key
+        user_keys = [key for key in candidates if key.username.lower() == path_user_lower]
+        # Try exact browser first, then normalized
+        for key in user_keys:
+            if key.browser == browser:
+                return key
+        for key in user_keys:
+            if key.browser == norm_browser:
+                return key
 
-    # Strategy 2: match by browser name (any SID)
-    for (key_browser, _), aes_key in chromium_aes_keys.items():
-        if key_browser == browser:
-            return aes_key
+    # Strategy 2: match by browser name (any user)
+    for key in candidates:
+        if key.browser == browser:
+            return key
 
     # Strategy 3: match by normalized browser alias
-    for (key_browser, _), aes_key in chromium_aes_keys.items():
-        if _normalize_browser(key_browser) == norm_browser:
-            return aes_key
+    for key in candidates:
+        if _normalize_browser(key.browser) == norm_browser:
+            return key
 
     return None
 
 
 def _try_decrypt_with_fallback(
     encrypted_blob: bytes,
-    primary_key: bytes,
-    all_keys: Dict[Tuple[str, str], bytes],
-) -> Any:
-    """Attempt v10 decryption with primary key, falling back to all other keys.
+    primary_key: ChromiumKey,
+    candidates: List[ChromiumKey],
+) -> Tuple[Any, ChromiumKey]:
+    """Attempt v10 decryption with the primary key, falling back to the other
+    keys of the same partition.
 
     Handles forensic cases where credentials were encrypted by a different
     Windows user's Chromium instance (e.g., profile copying, shared installs).
+    Keys of other partitions are never tried (#93). AES-GCM verifies the key,
+    so a key that does not belong to the value gives an error, not a wrong
+    plaintext.
+
+    Returns:
+        The decryption result and the key that decrypted the value, for
+        ``decrypt_audit.chromium_app_key_id``.
 
     Raises the original error if no key succeeds.
     """
     try:
-        return decrypt_v10_blob(encrypted_blob, primary_key)
+        return decrypt_v10_blob(encrypted_blob, primary_key.aes_key), primary_key
     except IntegrityError:
         # Primary key failed GCM tag verification — try other available keys
-        tried = {primary_key}
-        for other_key in all_keys.values():
-            if other_key in tried:
+        tried = {primary_key.aes_key}
+        for other_key in candidates:
+            if other_key.aes_key in tried:
                 continue
-            tried.add(other_key)
+            tried.add(other_key.aes_key)
             try:
-                return decrypt_v10_blob(encrypted_blob, other_key)
+                return decrypt_v10_blob(encrypted_blob, other_key.aes_key), other_key
             except (ChromiumKeyError, IntegrityError):
                 continue
         # All keys failed — re-raise as IntegrityError
         raise
 
 
+def _decrypted_with(
+    used_key: ChromiumKey,
+    source_path: str,
+    summary: Dict[str, int],
+) -> Optional[int]:
+    """
+    ``chromium_app_keys`` row of the key that decrypted a value, and count a
+    value that was decrypted with the key of another user than the one in
+    its source path (``Users/<name>/...``). A value whose source path names
+    no user is not counted.
+    """
+    path_username = _extract_username_from_path(source_path)
+    if path_username and used_key.username.lower() != path_username.lower():
+        summary["other_user_key"] = summary.get("other_user_key", 0) + 1
+    return used_key.db_id
+
+
 def _decrypt_credentials(
     evidence_conn,
     evidence_id: int,
     run_id: str,
-    chromium_aes_keys: Dict[Tuple[str, str], bytes],
+    chromium_keys: List[ChromiumKey],
     callbacks: ExtractorCallbacks,
     summary: Dict[str, int],
-    sid_username_map: Optional[Dict[str, str]] = None,
 ) -> None:
     """Decrypt credential password blobs."""
     callbacks.on_log("Decrypting saved passwords...", "info")
 
     rows = evidence_conn.execute(
-        """SELECT id, password_value_encrypted, browser, source_path
+        """SELECT id, password_value_encrypted, browser, source_path, partition_index
            FROM credentials
            WHERE evidence_id = ? AND password_value_encrypted IS NOT NULL""",
         (evidence_id,),
@@ -636,12 +875,14 @@ def _decrypt_credentials(
         if callbacks.is_cancelled():
             break
 
-        cred_id, encrypted_blob, browser, source_path = row
+        cred_id, encrypted_blob, browser, source_path, partition_index = row
 
         if not encrypted_blob or len(encrypted_blob) < 4:
             continue
 
-        aes_key = _find_aes_key(browser or "", source_path or "", chromium_aes_keys, sid_username_map)
+        # Only keys of the partition the row was read from (#93)
+        candidates = _keys_for_partition(chromium_keys, partition_index, summary)
+        aes_key = _find_aes_key(browser or "", source_path or "", candidates)
         if aes_key is None:
             summary["no_key"] += 1
             audit_batch.append({
@@ -653,7 +894,8 @@ def _decrypt_credentials(
             continue
 
         try:
-            result = _try_decrypt_with_fallback(encrypted_blob, aes_key, chromium_aes_keys)
+            result, used_key = _try_decrypt_with_fallback(encrypted_blob, aes_key, candidates)
+            key_id = _decrypted_with(used_key, source_path or "", summary)
             try:
                 decrypted_text = result.plaintext.decode("utf-8")
             except UnicodeDecodeError:
@@ -665,6 +907,7 @@ def _decrypt_credentials(
                     "status": "invalid_plaintext",
                     "run_id": run_id,
                     "error_code": "invalid_utf8",
+                    "chromium_app_key_id": key_id,
                 })
                 continue
             cred_updates.append({
@@ -678,6 +921,7 @@ def _decrypt_credentials(
                 "target_id": cred_id,
                 "status": "decrypted",
                 "run_id": run_id,
+                "chromium_app_key_id": key_id,
             })
         except (ChromiumKeyError, IntegrityError) as e:
             summary["failed"] += 1
@@ -733,6 +977,7 @@ def _decrypt_credentials(
                 status=audit["status"],
                 run_id=audit.get("run_id", run_id),
                 error_code=audit.get("error_code"),
+                chromium_app_key_id=audit.get("chromium_app_key_id"),
             )
         except Exception:
             pass
@@ -748,16 +993,15 @@ def _decrypt_cookies(
     evidence_conn,
     evidence_id: int,
     run_id: str,
-    chromium_aes_keys: Dict[Tuple[str, str], bytes],
+    chromium_keys: List[ChromiumKey],
     callbacks: ExtractorCallbacks,
     summary: Dict[str, int],
-    sid_username_map: Optional[Dict[str, str]] = None,
 ) -> None:
     """Decrypt cookie encrypted_value blobs."""
     callbacks.on_log("Decrypting cookies...", "info")
 
     rows = evidence_conn.execute(
-        """SELECT id, encrypted_value, browser, source_path
+        """SELECT id, encrypted_value, browser, source_path, partition_index
            FROM cookies
            WHERE evidence_id = ? AND encrypted_value IS NOT NULL""",
         (evidence_id,),
@@ -775,12 +1019,14 @@ def _decrypt_cookies(
         if callbacks.is_cancelled():
             break
 
-        cookie_id, encrypted_blob, browser, source_path = row
+        cookie_id, encrypted_blob, browser, source_path, partition_index = row
 
         if not encrypted_blob or len(encrypted_blob) < 4:
             continue
 
-        aes_key = _find_aes_key(browser or "", source_path or "", chromium_aes_keys, sid_username_map)
+        # Only keys of the partition the row was read from (#93)
+        candidates = _keys_for_partition(chromium_keys, partition_index, summary)
+        aes_key = _find_aes_key(browser or "", source_path or "", candidates)
         if aes_key is None:
             summary["no_key"] += 1
             audit_batch.append({
@@ -792,7 +1038,8 @@ def _decrypt_cookies(
             continue
 
         try:
-            result = _try_decrypt_with_fallback(encrypted_blob, aes_key, chromium_aes_keys)
+            result, used_key = _try_decrypt_with_fallback(encrypted_blob, aes_key, candidates)
+            key_id = _decrypted_with(used_key, source_path or "", summary)
             try:
                 decrypted_text = result.plaintext.decode("utf-8")
             except UnicodeDecodeError:
@@ -803,6 +1050,7 @@ def _decrypt_cookies(
                     "status": "invalid_plaintext",
                     "run_id": run_id,
                     "error_code": "invalid_utf8",
+                    "chromium_app_key_id": key_id,
                 })
                 continue
             cookie_updates.append({
@@ -816,6 +1064,7 @@ def _decrypt_cookies(
                 "target_id": cookie_id,
                 "status": "decrypted",
                 "run_id": run_id,
+                "chromium_app_key_id": key_id,
             })
         except (ChromiumKeyError, IntegrityError) as e:
             summary["failed"] += 1
@@ -869,6 +1118,7 @@ def _decrypt_cookies(
                 status=audit["status"],
                 run_id=audit.get("run_id", run_id),
                 error_code=audit.get("error_code"),
+                chromium_app_key_id=audit.get("chromium_app_key_id"),
             )
         except Exception:
             pass
@@ -883,16 +1133,15 @@ def _decrypt_credit_cards(
     evidence_conn,
     evidence_id: int,
     run_id: str,
-    chromium_aes_keys: Dict[Tuple[str, str], bytes],
+    chromium_keys: List[ChromiumKey],
     callbacks: ExtractorCallbacks,
     summary: Dict[str, int],
-    sid_username_map: Optional[Dict[str, str]] = None,
 ) -> None:
     """Decrypt credit card number blobs."""
     callbacks.on_log("Decrypting credit cards...", "info")
 
     rows = evidence_conn.execute(
-        """SELECT id, card_number_encrypted, browser, source_path
+        """SELECT id, card_number_encrypted, browser, source_path, partition_index
            FROM credit_cards
            WHERE evidence_id = ? AND card_number_encrypted IS NOT NULL""",
         (evidence_id,),
@@ -908,12 +1157,14 @@ def _decrypt_credit_cards(
         if callbacks.is_cancelled():
             break
 
-        card_id, encrypted_blob, browser, source_path = row
+        card_id, encrypted_blob, browser, source_path, partition_index = row
 
         if not encrypted_blob or len(encrypted_blob) < 4:
             continue
 
-        aes_key = _find_aes_key(browser or "", source_path or "", chromium_aes_keys, sid_username_map)
+        # Only keys of the partition the row was read from (#93)
+        candidates = _keys_for_partition(chromium_keys, partition_index, summary)
+        aes_key = _find_aes_key(browser or "", source_path or "", candidates)
         if aes_key is None:
             summary["no_key"] += 1
             update_credit_card_decrypted(
@@ -932,7 +1183,8 @@ def _decrypt_credit_cards(
             continue
 
         try:
-            result = _try_decrypt_with_fallback(encrypted_blob, aes_key, chromium_aes_keys)
+            result, used_key = _try_decrypt_with_fallback(encrypted_blob, aes_key, candidates)
+            key_id = _decrypted_with(used_key, source_path or "", summary)
             try:
                 decrypted_text = result.plaintext.decode("utf-8")
             except UnicodeDecodeError:
@@ -948,6 +1200,7 @@ def _decrypt_credit_cards(
                         status="invalid_plaintext",
                         run_id=run_id,
                         error_code="invalid_utf8",
+                        chromium_app_key_id=key_id,
                     )
                 except Exception:
                     pass
@@ -963,6 +1216,7 @@ def _decrypt_credit_cards(
                 target_id=card_id,
                 status="decrypted",
                 run_id=run_id,
+                chromium_app_key_id=key_id,
             )
         except (ChromiumKeyError, IntegrityError) as e:
             summary["failed"] += 1
@@ -1016,7 +1270,9 @@ def _write_process_log(
             command_line=f"DPAPI decryption pipeline (config: {json.dumps(safe_config)})",
             started_at=started_at,
             finished_at=finished_at,
-            exit_code=0 if summary.get("failed", 0) == 0 else 1,
+            exit_code=(
+                0 if summary.get("failed", 0) == 0 and not summary.get("cancelled") else 1
+            ),
             run_id=run_id,
             record_count=summary.get("decrypted", 0),
             metadata=json.dumps(summary),

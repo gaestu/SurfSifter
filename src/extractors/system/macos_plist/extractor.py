@@ -1,13 +1,14 @@
 """
 macOS Plist System Extractor
 
-Extracts macOS system artifacts from property list (plist) files found on
-evidence volumes.  Supports both XML and binary plist formats via the
-stdlib ``plistlib`` module.
+Extracts macOS system artifacts from property list (plist) files of every
+partition of the evidence.  Supports both XML and binary plist formats via
+the stdlib ``plistlib`` module.
 
 Extraction phase:
-    Scan evidence for known plist paths, copy them to the case workspace,
-    and write ``manifest.json``.
+    Find the known plist paths in the file list on every partition, copy
+    each file from its partition to the case workspace
+    (``plists/p<partition>/...``), and write ``manifest.json``.
 
 Ingestion phase:
     Parse the copied plists (and the QuarantineEventsV2 SQLite DB),
@@ -26,6 +27,14 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.file_list_discovery import (
+    FileListError,
+    abort_extraction,
+    abort_on_file_list_error,
+    discover_root_globs,
+    require_file_list,
+)
+from ..._shared.listed_file_copy import copy_listed_files, safe_name
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 
@@ -66,12 +75,59 @@ PLIST_SEARCH_PATTERNS: List[tuple[str, str]] = [
 ]
 
 
+def plist_output_path(source_path: str, partition_index: Optional[int]) -> str:
+    """
+    Path of the copy of a plist below the ``plists`` folder:
+    ``p{partition}/<path in the evidence>``.
+
+    The same path occurs on several partitions, so the partition is the first
+    folder. Every part of the evidence path becomes one folder or file name
+    (``safe_name``): a part such as ``..`` cannot leave the output folder.
+    """
+    parts = [
+        safe_name(part, max_bytes=200)
+        for part in source_path.replace("\\", "/").split("/")
+        if part
+    ]
+    return "/".join([f"p{partition_index}", *parts])
+
+
+def _manifest_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Manifest entry of a plist file. ``local_path`` is relative to the
+    ``plists`` folder; a file that could not be copied has none.
+    """
+    result = {
+        "original_path": entry["logical_path"],
+        "logical_path": entry["logical_path"],
+        "partition_index": entry.get("partition_index"),
+        "inode": entry.get("inode"),
+        "parser": entry.get("parser"),
+        "artifact_type": "macOS plist",
+        "copy_status": entry.get("copy_status"),
+    }
+    if entry.get("copy_status") == "ok":
+        result.update({
+            "local_path": entry["local_filename"][len("plists/"):],
+            "local_filename": entry["local_filename"],
+            "size": entry.get("size_bytes"),
+            "size_bytes": entry.get("size_bytes"),
+            "md5": entry.get("md5"),
+            "sha256": entry.get("sha256"),
+        })
+    else:
+        result["error_message"] = entry.get("error_message")
+        result["error"] = entry.get("error_message")
+    return result
+
+
 class SystemMacosPlistExtractor(BaseExtractor):
     """
     Extract macOS system artifacts from property list (plist) files.
 
     Features:
-    - Scans evidence for system, application, and user plist files
+    - Finds system, application, and user plist files through the file list,
+      on every partition
     - Copies files to case workspace for reproducible analysis
     - Parses both XML and binary plists via stdlib ``plistlib``
     - Handles QuarantineEventsV2 SQLite database
@@ -128,7 +184,9 @@ class SystemMacosPlistExtractor(BaseExtractor):
         if manifest.exists():
             try:
                 data = json.loads(manifest.read_text())
-                file_count = len(data.get("files", []))
+                file_count = sum(
+                    1 for f in data.get("files", []) if f.get("copy_status", "ok") == "ok"
+                )
                 run_id = data.get("run_id", "N/A")
                 timestamp = data.get("timestamp", "")
                 try:
@@ -172,8 +230,16 @@ class SystemMacosPlistExtractor(BaseExtractor):
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks,
     ) -> bool:
+        """
+        Copy the known plist files of every partition to the case workspace.
+
+        The files are found through the file list and each one is read from
+        the partition the file list gives for it (#93). Without a file list
+        the run ends with an error and nothing is searched (#91).
+        """
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
+        evidence_conn = config.get("evidence_conn")
         run_id = self._generate_run_id()
 
         stats = StatisticsCollector.instance()
@@ -186,77 +252,79 @@ class SystemMacosPlistExtractor(BaseExtractor):
         plists_dir = output_dir / "plists"
         plists_dir.mkdir(parents=True, exist_ok=True)
 
-        files_info: List[Dict[str, Any]] = []
-        total_patterns = len(PLIST_SEARCH_PATTERNS)
+        manifest: Dict[str, Any] = {
+            "run_id": run_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "extractor": "macos_plist",
+            "version": self.metadata.version,
+            "status": "ok",
+            "notes": [],
+            "patterns_scanned": [p[0] for p in PLIST_SEARCH_PATTERNS],
+            "files": [],
+        }
 
         try:
-            for idx, (pattern, parser_name) in enumerate(PLIST_SEARCH_PATTERNS, 1):
-                if callbacks.is_cancelled():
+            callbacks.on_step("Finding plist files in the file list")
+            count = require_file_list(evidence_conn, evidence_id)
+            callbacks.on_log(f"Using file_list for discovery ({count} files indexed)", "info")
+            found = discover_root_globs(
+                evidence_conn, evidence_id, [p[0] for p in PLIST_SEARCH_PATTERNS]
+            )
+        except FileListError as exc:
+            # No file list, or a file list query failed: no filesystem search
+            # in its place (#91, #97)
+            return abort_on_file_list_error(
+                exc, "plist files", manifest, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+
+        try:
+            parser_by_pattern = dict(PLIST_SEARCH_PATTERNS)
+            plists: List[Dict[str, Any]] = []
+            for pattern, match in found:
+                plists.append({
+                    "logical_path": match.file_path,
+                    "partition_index": match.partition_index,
+                    "inode": match.inode,
+                    "parser": parser_by_pattern[pattern],
+                    "local_filename": "plists/" + plist_output_path(
+                        match.file_path, match.partition_index
+                    ),
+                })
+
+            cancelled = False
+            if not plists:
+                manifest["status"] = "skipped"
+                manifest["notes"].append("No macOS plist files found in the file list")
+                callbacks.on_log("No macOS plist files found in the file list", "info")
+            else:
+                partitions = sorted({plist["partition_index"] for plist in plists})
+                callbacks.on_log(
+                    f"Found {len(plists)} plist files on partition(s) "
+                    f"{', '.join(str(p) for p in partitions)}",
+                    "info",
+                )
+                entries, cancelled = copy_listed_files(
+                    evidence_fs, plists, output_dir, manifest, callbacks,
+                    artifact="plist file",
+                )
+                manifest["files"] = [_manifest_entry(entry) for entry in entries]
+                if cancelled:
+                    manifest["status"] = "cancelled"
+                    manifest["notes"].append("Extraction cancelled by user")
                     callbacks.on_log("Cancelled by user", "warning")
-                    if stats:
-                        stats.finish_run(evidence_id, self.metadata.name, "cancelled")
-                    return False
 
-                callbacks.on_progress(idx, total_patterns, f"Scanning: {pattern}")
-                callbacks.on_log(f"Scanning pattern {idx}/{total_patterns}: {pattern}", "info")
-
-                try:
-                    paths = list(evidence_fs.iter_paths(pattern))
-                except Exception as e:
-                    callbacks.on_log(f"Error scanning {pattern}: {e}", "error")
-                    LOGGER.warning("Error scanning pattern %s: %s", pattern, e)
-                    continue
-
-                if paths:
-                    callbacks.on_log(f"  Found {len(paths)} matches", "info")
-
-                for evidence_path in paths:
-                    try:
-                        # Build a safe local filename preserving relative structure
-                        relative = evidence_path.replace("\\", "/").lstrip("/")
-                        local_rel = Path(relative)
-                        local_path = plists_dir / local_rel
-                        local_path.parent.mkdir(parents=True, exist_ok=True)
-
-                        # Copy file from evidence
-                        file_size = 0
-                        with evidence_fs.open_for_read(evidence_path) as src, open(local_path, "wb") as dst:
-                            while True:
-                                chunk = src.read(8192)
-                                if not chunk:
-                                    break
-                                dst.write(chunk)
-                                file_size += len(chunk)
-
-                        files_info.append({
-                            "original_path": evidence_path,
-                            "local_path": str(local_rel),
-                            "parser": parser_name,
-                            "size": file_size,
-                        })
-
-                        LOGGER.info("Copied %s (%d bytes)", evidence_path, file_size)
-
-                    except Exception as e:
-                        LOGGER.error("Failed to copy %s: %s", evidence_path, e)
-                        callbacks.on_error(f"Failed to copy {Path(evidence_path).name}: {e}")
-
-            # Write manifest
-            manifest = {
-                "run_id": run_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "extractor": "macos_plist",
-                "version": self.metadata.version,
-                "patterns_scanned": [p[0] for p in PLIST_SEARCH_PATTERNS],
-                "files": files_info,
-            }
             (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+            copied = sum(1 for f in manifest["files"] if f.get("copy_status") == "ok")
+            failed = sum(1 for f in manifest["files"] if f.get("copy_status") == "error")
 
             # Record extracted files for audit
             try:
                 from extractors._shared.extracted_files_audit import record_browser_files
                 record_browser_files(
-                    evidence_conn=config.get("evidence_conn"),
+                    evidence_conn=evidence_conn,
                     evidence_id=evidence_id,
                     run_id=run_id,
                     extractor_name=self.metadata.name,
@@ -267,19 +335,33 @@ class SystemMacosPlistExtractor(BaseExtractor):
             except Exception as e:
                 LOGGER.warning("Failed to record extracted files audit: %s", e)
 
+            status = manifest["status"]
             if stats:
-                stats.report_discovered(evidence_id, self.metadata.name, plists=len(files_info))
-                stats.finish_run(evidence_id, self.metadata.name, "ok")
+                stats.report_discovered(evidence_id, self.metadata.name, plists=copied)
+                if failed:
+                    stats.report_failed(evidence_id, self.metadata.name, plists=failed)
+                stats.finish_run(
+                    evidence_id, self.metadata.name,
+                    "success" if status in ("ok", "skipped") else status,
+                )
 
         except Exception as e:
-            if stats:
-                stats.finish_run(evidence_id, self.metadata.name, "error")
-            callbacks.on_error(f"macOS plist extraction failed: {e}")
             LOGGER.exception("macOS plist extraction failed")
-            return False
+            return abort_extraction(
+                manifest, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                error="macOS plist extraction failed",
+                message=f"macOS plist extraction failed: {e}",
+                collector=stats,
+            )
 
-        callbacks.on_step(f"macOS plist extraction complete: {len(files_info)} files copied")
-        LOGGER.info("macOS plist extraction complete (run_id=%s, files=%d)", run_id, len(files_info))
+        callbacks.on_step(f"macOS plist extraction complete: {copied} files copied")
+        LOGGER.info(
+            "macOS plist extraction complete (run_id=%s, files=%d, status=%s)",
+            run_id, copied, status,
+        )
+        # A cancelled run is recorded in the manifest; its output is not
+        # reused or ingested (#96)
         return True
 
     # ------------------------------------------------------------------
@@ -368,8 +450,15 @@ class SystemMacosPlistExtractor(BaseExtractor):
                     return False
 
                 local_rel = file_info.get("local_path", "")
+                if not local_rel or file_info.get("copy_status", "ok") != "ok":
+                    # A file that could not be copied (it is listed in the
+                    # manifest with its error)
+                    continue
                 parser_name = file_info.get("parser", "")
                 original_path = file_info.get("original_path", local_rel)
+                # Partition the plist was read from; None in a manifest
+                # written before the partition was recorded (#93)
+                partition_index = file_info.get("partition_index")
                 local_path = plists_dir / local_rel
 
                 callbacks.on_progress(idx, len(files_list), f"Parsing: {Path(local_rel).name}")
@@ -383,6 +472,8 @@ class SystemMacosPlistExtractor(BaseExtractor):
                 if parser_name == "quarantine_events":
                     try:
                         records = parse_quarantine_events(str(local_path), original_path, run_id)
+                        for record in records:
+                            record["partition_index"] = partition_index
                         all_records.extend(records)
                         callbacks.on_log(
                             f"Parsed quarantine DB: {len(records)} events", "info"
@@ -411,6 +502,8 @@ class SystemMacosPlistExtractor(BaseExtractor):
 
                 try:
                     records = parser_func(plist_data, original_path, run_id)
+                    for record in records:
+                        record["partition_index"] = partition_index
                     all_records.extend(records)
                     if records:
                         callbacks.on_log(

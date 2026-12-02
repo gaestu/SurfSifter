@@ -19,3 +19,4 @@ Registry Findings subtab - extracted registry indicators.
 
 ## Notes
 - Indicator coverage depends on available registry artifacts.
+- The **Partition** column is the partition the hive or plist was read from. Registry Reader reads the hives of every partition, so an image with two Windows installations has two sets of findings. The column is empty for findings ingested before the partition was recorded. The CSV export has the partition as its last column.

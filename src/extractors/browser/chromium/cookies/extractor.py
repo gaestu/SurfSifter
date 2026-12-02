@@ -660,6 +660,9 @@ class ChromiumCookiesExtractor(BaseExtractor):
                         source_path=source_path,
                         discovered_by=f"{self.metadata.name}:{self.metadata.version}:{run_id}",
                         run_id=run_id,
+                        # Partition the database was read from. DPAPI Decrypt
+                        # uses only the keys of this partition (#93).
+                        partition_index=file_info.get("partition_index"),
                     )
                     count += 1
                     if cookie.is_encrypted:

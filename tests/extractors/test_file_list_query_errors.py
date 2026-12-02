@@ -55,7 +55,7 @@ KNOWN_FILE_LIST_EXTRACTORS = {
     "safari_extensions", "safari_favicons", "safari_history", "safari_reading_list",
     "safari_sessions", "safari_storage", "safari_top_sites",
     # System
-    "system_jump_lists",
+    "system_jump_lists", "system_registry", "system_dpapi_decrypt", "system_macos_plist",
 }
 
 # Texts with which an extractor reports a missing file list or announces a

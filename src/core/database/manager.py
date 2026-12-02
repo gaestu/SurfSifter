@@ -421,6 +421,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_extractor_statistics_phase_columns(conn)
         # Partition and entry type in the hsts_entries unique key (issue #94)
         _ensure_hsts_entries_key(conn)
+        # Partition of the source file in os_indicators (issue #93)
+        _ensure_os_indicators_partition_column(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -927,6 +929,28 @@ def _ensure_extractor_statistics_phase_columns(conn: sqlite3.Connection) -> None
             needs_commit = True
 
     if needs_commit:
+        conn.commit()
+
+
+def _ensure_os_indicators_partition_column(conn: sqlite3.Connection) -> None:
+    """
+    Ensure os_indicators has the partition_index column (marker migration 0011, #93).
+
+    Rows written before the migration keep NULL: the partition their hive or
+    plist was read from was not recorded.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "os_indicators" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(os_indicators)")}
+    if "partition_index" not in existing:
+        conn.execute(
+            "ALTER TABLE os_indicators ADD COLUMN partition_index INTEGER DEFAULT NULL"
+        )
+        LOGGER.info("Added partition_index column to os_indicators")
         conn.commit()
 
 

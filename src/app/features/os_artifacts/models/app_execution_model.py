@@ -56,6 +56,7 @@ class AppExecutionModel(QAbstractTableModel):
         "focus_count",
         "source",
         "os_source",
+        "partition_index",
         "tags",
     ]
 
@@ -67,6 +68,7 @@ class AppExecutionModel(QAbstractTableModel):
         "Focus Count",
         "Source",
         "OS",
+        "Partition",
         "Tags",
     ]
 
@@ -77,7 +79,9 @@ class AppExecutionModel(QAbstractTableModel):
     COL_FOCUS_COUNT = 4
     COL_SOURCE = 5
     COL_OS = 6
-    COL_TAGS = 7
+    # Partition the hive or plist was read from (issue #93)
+    COL_PARTITION = 7
+    COL_TAGS = 8
 
     ARTIFACT_TYPE = "app_execution"
 
@@ -133,7 +137,8 @@ class AppExecutionModel(QAbstractTableModel):
                 return
 
             sql = """
-                SELECT id, type, value, path, hive, provenance, extra_json
+                SELECT id, type, value, path, hive, provenance, extra_json,
+                       partition_index
                 FROM os_indicators
                 WHERE type IN ('execution:user_assist', 'execution:launch_services')
                 ORDER BY value COLLATE NOCASE
@@ -144,7 +149,8 @@ class AppExecutionModel(QAbstractTableModel):
 
             parsed_rows = []
             for row in raw_rows:
-                row_id, indicator_type, value, path, hive, provenance, extra_json_str = row
+                (row_id, indicator_type, value, path, hive, provenance,
+                 extra_json_str, partition_index) = row
 
                 extra = {}
                 if extra_json_str:
@@ -177,6 +183,8 @@ class AppExecutionModel(QAbstractTableModel):
                     "os_source": os_source,
                     "path": path,
                     "hive": hive,
+                    # None: written before the partition was recorded (#93)
+                    "partition_index": partition_index,
                     "provenance": provenance or "",
                     "extra": extra,
                 }
@@ -256,6 +264,9 @@ class AppExecutionModel(QAbstractTableModel):
                 return ""
             elif col == self.COL_OS:
                 return row.get("os_source", "")
+            elif col == self.COL_PARTITION:
+                partition = row.get("partition_index")
+                return "" if partition is None else str(partition)
             elif col == self.COL_TAGS:
                 return self._tag_map.get(row.get("id"), "") or ""
 

@@ -21,6 +21,15 @@ from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
 
 
+def _partition_text(row_data: Dict[str, Any]) -> str:
+    """Partition the row's hive or plist was read from (issue #93).
+
+    "N/A" for a row written before the partition was recorded.
+    """
+    partition = row_data.get("partition_index")
+    return "N/A" if partition is None else str(partition)
+
+
 class JumpListDetailsDialog(QDialog):
     """Dialog showing full details for a Windows Jump List entry."""
 
@@ -276,7 +285,9 @@ class SoftwareDetailsDialog(QDialog):
         if hive:
             registry_info.append(f"Hive: {hive}")
 
-        registry_text.setPlainText("\n".join(registry_info) or "N/A")
+        registry_info.append(f"Partition: {_partition_text(self.row_data)}")
+
+        registry_text.setPlainText("\n".join(registry_info))
         layout.addWidget(registry_text)
 
         # Uninstall command
@@ -389,6 +400,8 @@ class AppExecutionDetailsDialog(QDialog):
         if hive:
             registry_info.append(f"Hive: {hive}")
 
+        registry_info.append(f"Partition: {_partition_text(self.row_data)}")
+
         path = self.row_data.get("path") or ""
         if path:
             registry_info.append(f"Registry Path: {path}")
@@ -397,7 +410,7 @@ class AppExecutionDetailsDialog(QDialog):
         if rot13_name:
             registry_info.append(f"Original ROT13 Name: {rot13_name}")
 
-        registry_text.setPlainText("\n".join(registry_info) or "N/A")
+        registry_text.setPlainText("\n".join(registry_info))
         layout.addWidget(registry_text)
 
         # Buttons
@@ -503,6 +516,11 @@ class UserActivityDetailsDialog(QDialog):
             path_label.setWordWrap(True)
             path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             form.addRow("Source Path:", path_label)
+
+        # Partition of the source file
+        partition_label = QLabel(_partition_text(self.row_data))
+        partition_label.setTextFormat(Qt.PlainText)
+        form.addRow("Partition:", partition_label)
 
         # Provenance
         provenance = self.row_data.get("provenance") or "N/A"

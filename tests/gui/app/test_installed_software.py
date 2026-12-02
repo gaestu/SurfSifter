@@ -279,6 +279,7 @@ class TestInstalledSoftwareModel:
             "Size (KB)",
             "Forensic",
             "OS",
+            "Partition",
             "Tags",
         ]
 

@@ -110,7 +110,10 @@ class RegistryStatusWidget(QWidget):
             try:
                 data = json.loads(manifest.read_text())
 
-                extracted_count = len(data.get("extracted_hives", []))
+                extracted_count = sum(
+                    1 for hive in data.get("extracted_hives", [])
+                    if hive.get("copy_status", "ok") == "ok"
+                )
                 run_id = data.get("run_id", "N/A")
                 timestamp = data.get("timestamp", "")
 

@@ -1,7 +1,15 @@
 {# System Summary Module Template #}
+{#- One block per partition. The whitespace control keeps the output of a
+   single block (rows of one partition) the same as without the loop. #}
 <div class="module-system-summary">
     
-    {# ===== SYSTEM INFORMATION SECTION ===== #}
+    {# ===== PARTITION BLOCK (heading only with more than one partition) ===== #}
+    {%- for block in partition_blocks %}
+    {%- set section_data = block.section_data %}
+    {%- if show_partition_headings %}
+    <h3 class="partition-title">{{ block.label }}</h3>
+    {%- endif %}
+    {#- ===== SYSTEM INFORMATION SECTION ===== #}
     {% if SECTION_SYSTEM_INFO in sections %}
     {% set sys_info = section_data[SECTION_SYSTEM_INFO] %}
     <div class="summary-section system-info">
@@ -593,6 +601,7 @@
         {% endif %}
     </div>
     {% endif %}
+    {%- endfor %}
 
 </div>
 
@@ -621,6 +630,19 @@
     color: #555;
     margin: 1em 0 0.5em 0;
 }
+{%- if show_partition_headings %}
+
+/* Heading of a partition block (more than one partition) */
+.module-system-summary .partition-title {
+    font-size: 1.2em;
+    font-weight: 600;
+    color: #000000;
+    border-bottom: 1px solid #999;
+    padding-bottom: 0.3em;
+    margin: 1.5em 0 1em 0;
+    page-break-after: avoid;
+}
+{%- endif %}
 
 /* Unified table styling (matching URL module) */
 .module-system-summary .system-table {

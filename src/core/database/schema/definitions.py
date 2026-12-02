@@ -1732,6 +1732,8 @@ OS_INDICATORS_SCHEMA = TableSchema(
         Column("provenance", "TEXT"),
         Column("extra_json", "TEXT"),
         Column("run_id", "TEXT"),
+        # Partition the hive or plist was read from (migration 0011, #93)
+        Column("partition_index", "INTEGER"),
     ],
     conflict_action=ConflictAction.FAIL,
     supports_run_delete=True,

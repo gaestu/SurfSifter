@@ -661,21 +661,24 @@ class OSArtifactsTab(QWidget):
                 # Write headers
                 writer.writerow([
                     "Type", "Name", "Value", "Path", "Hive",
-                    "Confidence", "Detected (UTC)", "Provenance"
+                    "Confidence", "Detected (UTC)", "Provenance", "Partition"
                 ])
 
                 # Write data
                 indicator_type = self.filters.indicator_type or None
                 for indicator in self.case_data.iter_indicators(self.evidence_id, indicator_type=indicator_type):
                     writer.writerow([
-                        indicator.get("indicator_type", ""),
+                        indicator.get("type", ""),
                         indicator.get("name", ""),
                         indicator.get("value", ""),
                         indicator.get("path", ""),
                         indicator.get("hive", ""),
                         indicator.get("confidence", ""),
                         indicator.get("detected_at_utc", ""),
-                        indicator.get("provenance", "")
+                        indicator.get("provenance", ""),
+                        # NULL (written as an empty cell): row from before
+                        # the partition was recorded (issue #93)
+                        indicator.get("partition_index", ""),
                     ])
 
             QMessageBox.information(

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import List
 
 import pytest
+import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
@@ -90,6 +91,9 @@ def env(qtbot, tmp_path, monkeypatch):
         QFileDialog, "getOpenFileNames", staticmethod(lambda *a, **k: ([str(p) for p in selected], ""))
     )
 
+    # Sub-tabs whose setup was made to fail; deleted at the end
+    failed_tabs: List[object] = []
+
     # URL loaders started from here on
     loaders: List[CancellableQueryWorker] = []
     original_start = CancellableQueryWorker.start
@@ -126,6 +130,7 @@ def env(qtbot, tmp_path, monkeypatch):
     e.warnings = warnings
     e.file_list_runs = file_list_runs
     e.loaders = loaders
+    e.failed_tabs = failed_tabs
     e.qtbot = qtbot
     e.monkeypatch = monkeypatch
     yield e
@@ -134,6 +139,14 @@ def env(qtbot, tmp_path, monkeypatch):
     QThreadPool.globalInstance().waitForDone(10000)
     QCoreApplication.processEvents()
     window.deleteLater()
+    # A sub-tab whose setup failed was never added to the evidence tab, so the
+    # window does not delete it. Left to Python's garbage collector, its
+    # widgets are deleted in the collector's order and in whichever thread
+    # collects, which crashed the interpreter at random in a later test
+    # (segmentation fault in QAbstractItemView::~QAbstractItemView).
+    for tab in failed_tabs:
+        if shiboken6.isValid(tab):
+            tab.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
@@ -155,6 +168,7 @@ def _fail_for_new_evidence(env, cls, name: str) -> None:
 
     def failing(self, evidence_id=None, *args, **kwargs):
         if evidence_id is not None and int(evidence_id) not in env.case.evidence_ids:
+            env.failed_tabs.append(self)
             raise RuntimeError("simulated failure")
         return original(self, evidence_id, *args, **kwargs)
 

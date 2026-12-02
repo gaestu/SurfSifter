@@ -24,4 +24,5 @@ Displays Windows application execution artifacts from UserAssist registry data.
 
 ## Notes
 - Windows-only; requires registry extraction with UserAssist data.
+- When the listed records come from more than one partition, the table gets a first column "Partition" and lists them partition by partition; the same program on two partitions appears twice. Records without a recorded partition are listed last, as "Not recorded". With records of one partition the table is as before.
 - UserAssist data is stored in NTUSER.DAT hives and tracks GUI application execution.

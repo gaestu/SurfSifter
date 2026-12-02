@@ -439,7 +439,13 @@ class DPAPITab(QWidget):
         sid = user.get("sid", "")
         username = user.get("username", "")
 
-        filtered = [k for k in self._all_master_keys if k.get("sid") == sid]
+        # A user and its master keys are read from the same partition; the same
+        # SID on another partition (cloned installation) is another user (#93)
+        partition = user.get("partition_index")
+        filtered = [
+            k for k in self._all_master_keys
+            if k.get("sid") == sid and k.get("partition_index") == partition
+        ]
         self._keys_model.load(filtered)
         self._keys_label.setText(f"Master Keys for {username} ({sid}) — {len(filtered)}")
         self._keys_summary.setText(

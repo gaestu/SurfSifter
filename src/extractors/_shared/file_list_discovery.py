@@ -62,6 +62,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TY
 
 from core.logging import get_logger
 from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from .path_utils import glob_pattern_to_regex
 
 if TYPE_CHECKING:
     from core.evidence_fs import PyEwfTskFS
@@ -73,6 +74,7 @@ __all__ = [
     "FileListMissingError",
     "FileListQueryError",
     "discover_from_file_list",
+    "discover_root_globs",
     "open_partition_for_extraction",
     "glob_to_sql_like",
     "get_ewf_paths_from_evidence_fs",
@@ -524,6 +526,97 @@ def discover_from_file_list(
     )
 
     return result
+
+
+def discover_root_globs(
+    evidence_conn: sqlite3.Connection,
+    evidence_id: int,
+    glob_patterns: Sequence[str],
+    exclude_deleted: bool = True,
+) -> List[Tuple[str, FileListMatch]]:
+    """
+    Find the files of ALL partitions that match glob patterns which start at
+    the filesystem root.
+
+    For extractors whose files are at fixed places below the root, such as
+    ``Windows/System32/config/SYSTEM`` or ``Users/*/NTUSER.DAT`` (#93). The
+    path patterns of ``discover_from_file_list`` match anywhere in a path;
+    here a pattern is compared with the whole path, segment by segment:
+
+    - a pattern and a path match only with the same number of segments, so
+      ``Windows/System32/config/SYSTEM`` does not match
+      ``Windows.old/Windows/System32/config/SYSTEM``;
+    - ``*`` and ``?`` match inside one segment; ``**`` and character classes
+      (``[...]``) are not supported, a pattern with one of them is refused;
+    - the comparison ignores case, also on a case-sensitive filesystem.
+
+    The comparison is ``path_utils.glob_pattern_to_regex``, the glob rules
+    of the shared path helpers.
+
+    Args:
+        evidence_conn: Evidence database connection
+        evidence_id: Evidence ID for file_list records
+        glob_patterns: Patterns relative to the filesystem root, with ``/``
+            between segments and no leading ``/``
+        exclude_deleted: If True (default), exclude deleted files
+
+    Returns:
+        ``(pattern, match)`` pairs ordered by partition, then path. A file is
+        returned once, with the first pattern that matches it. Empty if no
+        row matches.
+
+    Raises:
+        FileListQueryError: If the query fails.
+        ValueError: If a pattern is empty, has an empty segment, a ``[`` or
+            a ``**``, or its last segment is an SQL ``LIKE`` pattern (see
+            ``discover_from_file_list``).
+    """
+    compiled: List[Tuple[str, "re.Pattern[str]"]] = []
+    for pattern in glob_patterns:
+        if not pattern or not all(pattern.strip("/").split("/")):
+            raise ValueError(f"Root glob pattern {pattern!r} has an empty segment")
+        if "[" in pattern:
+            # The file list query would compare it as a literal character,
+            # the comparison below as a character class
+            raise ValueError(
+                f"Root glob pattern {pattern!r} has a '[': character classes are not supported"
+            )
+        if "**" in pattern:
+            # It would match across segments
+            raise ValueError(
+                f"Root glob pattern {pattern!r} has a '**': recursive wildcards are not supported"
+            )
+        compiled.append((pattern, glob_pattern_to_regex(pattern.strip("/"))))
+    if not compiled:
+        return []
+
+    # One query for all patterns. It is broader than the patterns (a LIKE
+    # pattern is not bound to segments, and every file name is combined with
+    # every path), so each row is compared with the patterns afterwards.
+    filename_patterns = list(dict.fromkeys(
+        pattern.strip("/").split("/")[-1] for pattern, _ in compiled
+    ))
+    path_patterns = list(dict.fromkeys(
+        "%" + glob_to_sql_like(pattern.strip("/")) for pattern, _ in compiled
+    ))
+    result = discover_from_file_list(
+        evidence_conn,
+        evidence_id,
+        filename_patterns=filename_patterns,
+        path_patterns=path_patterns,
+        exclude_deleted=exclude_deleted,
+    )
+
+    found: List[Tuple[str, FileListMatch]] = []
+    for match in result.get_all_matches():
+        path = match.file_path.strip("/")
+        for pattern, regex in compiled:
+            if regex.fullmatch(path):
+                found.append((pattern, match))
+                break
+
+    found.sort(key=lambda pair: (pair[1].partition_index, pair[1].file_path))
+    return found
 
 
 def _chunk_pattern_lists(

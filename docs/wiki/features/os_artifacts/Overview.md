@@ -29,3 +29,4 @@ Review operating system artifacts extracted from the evidence.
 
 ## Notes
 - Data availability depends on extracted OS artifacts for the evidence.
+- Registry Findings, Installed Applications, Application Execution and User Activity have a **Partition** column: the partition the hive or plist of a finding was read from. Use it to tell two installations on one image apart (see Workflow and Behavior → Partitions).

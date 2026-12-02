@@ -19,6 +19,7 @@ class MasterKeysModel(QAbstractTableModel):
         "Source Path",
         "Status",
         "Unlock Method",
+        "Partition",
     ]
 
     COL_GUID = 0
@@ -27,6 +28,8 @@ class MasterKeysModel(QAbstractTableModel):
     COL_SOURCE_PATH = 3
     COL_STATUS = 4
     COL_UNLOCK_METHOD = 5
+    # Partition the master key file was read from (issue #93)
+    COL_PARTITION = 6
 
     _STATUS_ICONS = {
         "unlocked": "\U0001f513",   # 🔓
@@ -88,6 +91,10 @@ class MasterKeysModel(QAbstractTableModel):
                 return f"{icon} {status}".strip() if status else ""
             elif col == self.COL_UNLOCK_METHOD:
                 return row.get("unlock_method", "") or ""
+            elif col == self.COL_PARTITION:
+                # NULL: row written before the partition was recorded
+                partition = row.get("partition_index")
+                return "" if partition is None else str(partition)
 
         elif role == Qt.ItemDataRole.ToolTipRole:
             if col == self.COL_SOURCE_PATH:

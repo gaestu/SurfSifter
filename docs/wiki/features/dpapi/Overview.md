@@ -22,11 +22,12 @@ Windows DPAPI credential decryption results viewer.
 ### Users & Keys
 - **Top panel:** Windows user accounts table — shows username, SID, NTLM hash status, and master key count.
 - **Bottom panel:** DPAPI master keys table — filtered by the selected user. Shows key GUID, status (locked/unlocked), unlock method, and file hash.
-- Select a user in the top table to filter master keys in the bottom table.
+- Select a user in the top table to filter master keys in the bottom table. Only the master keys with the same SID on the same partition as the selected user are listed.
+- Both tables have a **Partition** column. For a Windows user it is the partition the user's profile was found on; for a master key it is the partition its key file was read from.
 
 ### Chromium Keys
 - Displays application-bound Chromium AES encryption keys extracted from Local State JSON files.
-- Shows browser, profile, key status (pending/decrypted/failed), and the associated browser path.
+- Shows browser, profile, key status (pending/decrypted/failed), the path of the Local State file in the evidence, and the partition it was read from.
 
 ### Decrypt Summary
 - **Stat cards:** Total decryption attempts, successful decryptions, failures, and items with no available key.
@@ -44,4 +45,6 @@ Windows DPAPI credential decryption results viewer.
 ## Notes
 - All decryption attempts are logged in the `decrypt_audit` table for forensic accountability.
 - Decryption supports multiple unlock methods: examiner-provided password, NTLM hash, empty password fallback, and DPAPI_SYSTEM machine/user keys.
-- Multi-user evidence is handled with fallback key matching across all available AES keys.
+- Every partition is handled as one unit: the hives of a partition unlock only the master keys of that partition, and a Chromium key decrypts only passwords, cookies and credit cards read from the same partition. A value on a partition without a usable key is counted under "No Key".
+- Multi-user evidence is handled with fallback key matching across the AES keys of the same partition. `decrypt_audit.chromium_app_key_id` names the key that decrypted each value.
+- A row without a recorded partition (ingested by an earlier version) is tried with the keys of all partitions; see System extractors → SystemDpapiDecryptExtractor.

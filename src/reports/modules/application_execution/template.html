@@ -10,9 +10,12 @@
     <p class="module-description">{{ t.application_execution_description | default('Application execution artifacts are derived from Windows UserAssist entries and indicate which programs were launched by a user. They can include execution counts, focus data, and the last observed run time for each application path.') }}</p>
     {% endif %}
 
-    <table class="application-execution-table">
+    <table class="application-execution-table{% if show_partition %} has-partition{% endif %}">
         <thead>
             <tr>
+                {%- if show_partition %}
+                <th class="col-partition">{{ t.partition | default('Partition') }}</th>
+                {%- endif %}
                 <th class="col-app-path">{{ t.application_path | default('Application Path') }}</th>
                 {% if show_run_count %}
                 <th class="col-run-count">{{ t.run_count | default('Run Count') }}</th>
@@ -32,6 +35,9 @@
         <tbody>
             {% for entry in entries %}
             <tr>
+                {%- if show_partition %}
+                <td class="col-partition">{{ entry.partition_label }}</td>
+                {%- endif %}
                 <td class="col-app-path">{{ entry.application_path if entry.application_path else '—' }}</td>
                 {% if show_run_count %}
                 <td class="col-run-count">{{ entry.run_count if entry.run_count is not none else '—' }}</td>
@@ -140,4 +146,15 @@
         font-size: 0.8em;
     }
 }
+{%- if show_partition %}
+
+/* Partition column (rows of more than one partition) */
+.application-execution-table .col-partition {
+    width: 12%;
+}
+
+.application-execution-table.has-partition .col-app-path {
+    width: 36%;
+}
+{%- endif %}
 </style>

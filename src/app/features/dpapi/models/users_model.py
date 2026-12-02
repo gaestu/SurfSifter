@@ -19,6 +19,7 @@ class WindowsUsersModel(QAbstractTableModel):
         "Keys Found",
         "Keys Unlocked",
         "NTLM",
+        "Partition",
     ]
 
     COL_USERNAME = 0
@@ -27,6 +28,8 @@ class WindowsUsersModel(QAbstractTableModel):
     COL_KEYS_FOUND = 3
     COL_KEYS_UNLOCKED = 4
     COL_NTLM = 5
+    # Partition the user's profile (master keys, Local State) was found on (issue #93)
+    COL_PARTITION = 6
 
     def __init__(self, parent: Optional[Any] = None) -> None:
         super().__init__(parent)
@@ -78,6 +81,10 @@ class WindowsUsersModel(QAbstractTableModel):
                 return str(row.get("master_keys_unlocked", 0))
             elif col == self.COL_NTLM:
                 return "Yes" if row.get("ntlm_hash_available") else "No"
+            elif col == self.COL_PARTITION:
+                # NULL: row written before the partition was recorded
+                partition = row.get("partition_index")
+                return "" if partition is None else str(partition)
 
         elif role == Qt.ItemDataRole.ToolTipRole:
             if col == self.COL_PROFILE:

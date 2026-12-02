@@ -490,6 +490,11 @@ TRANSLATIONS: Dict[str, TranslationDict] = {
         "no_data": "No data found.",
         "error_loading": "Error loading data",
         "unknown": "Unknown",
+        # Partition of an os_indicators row (shown with more than one partition)
+        "partition": "Partition",
+        "partition_number": "Partition {number}",
+        "partition_not_recorded": "Partition not recorded",
+        "partition_value_not_recorded": "Not recorded",
         "filter_any_tag": "with any tag",
         "filter_tagged": "tagged \"{tag}\"",
         "filter_any_match": "with any match",
@@ -1025,6 +1030,11 @@ TRANSLATIONS: Dict[str, TranslationDict] = {
         "no_data": "Keine Daten gefunden.",
         "error_loading": "Fehler beim Laden der Daten",
         "unknown": "Unbekannt",
+        # Partition einer os_indicators-Zeile (nur bei mehr als einer Partition)
+        "partition": "Partition",
+        "partition_number": "Partition {number}",
+        "partition_not_recorded": "Partition nicht erfasst",
+        "partition_value_not_recorded": "Nicht erfasst",
         "filter_any_tag": "mit beliebigem Tag",
         "filter_tagged": "markiert mit \"{tag}\"",
         "filter_any_match": "mit beliebigem Treffer",

@@ -135,6 +135,17 @@ ARTIFACT_PATHS = [
     "Users/A/AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations/5f7b5f1e01b83767.customDestinations-ms",
     "Users/A/AppData/Roaming/Microsoft/Windows/Recent/report.lnk",
     "Users/A/Desktop/Example.lnk",
+    # Registry Reader and DPAPI Decrypt (#93); NTUSER.DAT and Chrome's Local
+    # State are listed above
+    "Windows/System32/config/SYSTEM",
+    "Windows/System32/config/SOFTWARE",
+    "Windows/System32/config/SAM",
+    "Windows/System32/config/SECURITY",
+    "Users/A/AppData/Roaming/Microsoft/Protect/S-1-5-21-1111111111-2222222222-3333333333-1001/"
+    "01234567-89ab-cdef-0123-456789abcdef",
+    # macOS Plist Reader (#93)
+    "System/Library/CoreServices/SystemVersion.plist",
+    "Users/a/Library/Preferences/com.apple.finder.plist",
 ]
 
 
