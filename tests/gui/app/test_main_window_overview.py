@@ -444,6 +444,47 @@ def test_case_wide_run_ends_write_scopes_in_every_outcome(qtbot, open_window, sp
         progress.close()
 
 
+@pytest.mark.parametrize("with_partial", [True, False])
+def test_case_wide_summary_lists_partial_runs(
+    qtbot, open_window, spies, three_evidence_case, monkeypatch, with_partial
+):
+    """Issue #107: evidences with partial runs are counted and listed."""
+    case = three_evidence_case
+    ev1, ev2, _ = case.evidence_ids
+    window = open_window(case)
+    boxes: list[tuple] = []
+    for name in ("information", "warning"):
+        monkeypatch.setattr(
+            QMessageBox, name,
+            staticmethod(lambda parent, title, text, name=name: boxes.append((name, title, text))),
+        )
+    results = {
+        "succeeded": [{"evidence_id": ev1, "label": "EV1", "succeeded": ["File List"], "skipped": []}],
+        "partial": [],
+        "failed": [],
+        "skipped": [],
+        "run_id": "r",
+    }
+    if with_partial:
+        results["partial"].append({
+            "evidence_id": ev2, "label": "EV2", "succeeded": [],
+            "partial": ["File List", "Firefox Cookies"], "skipped": [],
+        })
+
+    window._on_case_wide_finished(results)
+
+    assert len(boxes) == 1
+    kind, title, text = boxes[0]
+    if with_partial:
+        assert (kind, title) == ("warning", "Completed with Warnings")
+        assert "⚠️ Partial: 1 evidence(s)" in text
+        assert "   • EV2: File List, Firefox Cookies" in text
+        assert "Audit → Statistics" in text
+    else:
+        assert (kind, title) == ("information", "Complete")
+        assert "Partial" not in text
+
+
 def test_case_wide_scopes_close_once_when_thread_end_and_report_both_happen(
     qtbot, open_window, spies, three_evidence_case
 ):

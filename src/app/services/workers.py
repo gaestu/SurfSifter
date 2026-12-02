@@ -1073,7 +1073,10 @@ class ExtractAndIngestWorker(QThread):
     Signals:
         extractor_started(int, str, str): index, display_name, phase ("extract"/"ingest")
         extractor_finished(int, str, str, bool, str): index, display_name, phase, success, message
-        batch_finished(list, list, list, bool): succeeded, skipped, failed, cancelled
+        batch_finished(list, list, list, list, bool): succeeded, partial, skipped,
+            failed, cancelled. ``partial`` holds the display names of extractors
+            whose run ended ``partial`` (status of the last run's manifest);
+            they are not in ``succeeded`` (issue #107).
         log_message(str): message for logging
 
     Moved to services/workers.py to fix dependency direction violation.
@@ -1081,7 +1084,7 @@ class ExtractAndIngestWorker(QThread):
 
     extractor_started = Signal(int, str, str)  # index, display_name, phase
     extractor_finished = Signal(int, str, str, bool, str)  # index, display_name, phase, success, message
-    batch_finished = Signal(list, list, list, bool)  # succeeded, skipped, failed, cancelled
+    batch_finished = Signal(list, list, list, list, bool)  # succeeded, partial, skipped, failed, cancelled
     log_message = Signal(str)  # log message
 
     def __init__(
@@ -1122,9 +1125,22 @@ class ExtractAndIngestWorker(QThread):
         from extractors.workers import WorkerCallbacks
 
         succeeded = []
+        partial = []
         skipped = []
         failed = []
         evidence_slug = slugify_label(self.evidence_label, self.evidence_id)
+
+        def finish_ok(display_name: str, ended_partial: bool, done_message: str) -> None:
+            """Put an extractor whose phases succeeded into succeeded or partial."""
+            if ended_partial:
+                partial.append(display_name)
+                self.log_message.emit(
+                    f"⚠️ Completed {display_name} with status 'partial' "
+                    "(not everything found was extracted)"
+                )
+            else:
+                succeeded.append(display_name)
+                self.log_message.emit(done_message)
 
         # Generate run_id for this batch
         run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -1132,12 +1148,12 @@ class ExtractAndIngestWorker(QThread):
         self.log_message.emit(f"🔄 Extract & Ingest batch started (run_id: {run_id})")
 
         # === PHASE 1: EXTRACTION ===
-        extraction_results = []  # List of (extractor, success, message)
+        extraction_results = []  # List of (extractor, success, message, ended_partial)
 
         for i, extractor in enumerate(self.extractors):
             if self._cancelled:
                 self.log_message.emit("❌ Extract & Ingest cancelled during extraction phase")
-                self.batch_finished.emit(succeeded, skipped, failed, self._cancelled)
+                self.batch_finished.emit(succeeded, partial, skipped, failed, self._cancelled)
                 return
 
             meta = extractor.metadata
@@ -1151,30 +1167,37 @@ class ExtractAndIngestWorker(QThread):
                 skipped.append((meta.display_name, f"Extraction: {extract_msg}"))
                 self.log_message.emit(f"⚠️ Skipped {meta.display_name} - {extract_msg}")
                 self.extractor_finished.emit(i, meta.name, "extract", False, extract_msg)
-                extraction_results.append((extractor, None, extract_msg))
+                extraction_results.append((extractor, None, extract_msg, False))
             elif not extract_success:
                 # Extraction failed
                 failed.append((meta.display_name, f"Extraction failed: {extract_msg}"))
                 self.log_message.emit(f"❌ Extraction failed for {meta.display_name} - {extract_msg}")
                 self.extractor_finished.emit(i, meta.name, "extract", False, extract_msg)
-                extraction_results.append((extractor, False, extract_msg))
+                extraction_results.append((extractor, False, extract_msg, False))
             else:
-                # Extraction succeeded
-                self.log_message.emit(f"✅ Extraction completed for {meta.display_name}")
+                # Extraction succeeded; a partial run is reported as partial
+                # at the end of the batch (#107)
+                ended_partial = self._last_run_ended_partial(extractor, evidence_slug)
+                if ended_partial:
+                    self.log_message.emit(
+                        f"⚠️ Extraction completed for {meta.display_name} with status 'partial'"
+                    )
+                else:
+                    self.log_message.emit(f"✅ Extraction completed for {meta.display_name}")
                 self.extractor_finished.emit(i, meta.name, "extract", True, "")
-                extraction_results.append((extractor, True, ""))
+                extraction_results.append((extractor, True, "", ended_partial))
 
         # Check cancellation before ingestion phase
         if self._cancelled:
             self.log_message.emit("❌ Extract & Ingest cancelled after extraction phase")
-            self.batch_finished.emit(succeeded, skipped, failed, self._cancelled)
+            self.batch_finished.emit(succeeded, partial, skipped, failed, self._cancelled)
             return
 
         # === PHASE 2: INGESTION ===
         self.log_message.emit(f"📥 Starting ingestion phase (run_id: {run_id})")
 
         ingest_index = 0
-        for i, (extractor, extract_success, extract_msg) in enumerate(extraction_results):
+        for i, (extractor, extract_success, extract_msg, ended_partial) in enumerate(extraction_results):
             if self._cancelled:
                 self.log_message.emit("❌ Extract & Ingest cancelled during ingestion phase")
                 break
@@ -1187,12 +1210,11 @@ class ExtractAndIngestWorker(QThread):
 
             # Skip if extractor can't ingest
             if not meta.can_ingest:
-                succeeded.append(meta.display_name)
-                self.log_message.emit(f"✅ Completed {meta.display_name} (no ingestion)")
+                finish_ok(meta.display_name, ended_partial, f"✅ Completed {meta.display_name} (no ingestion)")
                 continue
 
             # Run ingestion
-            self.log_message.emit(f"📥 Ingesting {meta.display_name} ({ingest_index+1}/{len([e for e, s, _ in extraction_results if s is True and e.metadata.can_ingest])})")
+            self.log_message.emit(f"📥 Ingesting {meta.display_name} ({ingest_index+1}/{len([e for e, s, _, _ in extraction_results if s is True and e.metadata.can_ingest])})")
             self.extractor_started.emit(i, meta.name, "ingest")
 
             ingest_success, ingest_msg = self._run_single_ingestion(extractor, evidence_slug, run_id)
@@ -1202,8 +1224,10 @@ class ExtractAndIngestWorker(QThread):
                 # Check if this is a "data already exists" skip (count as success) vs a real skip
                 if "already in database" in ingest_msg.lower() or "already exists" in ingest_msg.lower():
                     # Extractor wrote directly to DB during extraction - count as success
-                    succeeded.append(meta.display_name)
-                    self.log_message.emit(f"✅ Completed {meta.display_name} (data written during extraction)")
+                    finish_ok(
+                        meta.display_name, ended_partial,
+                        f"✅ Completed {meta.display_name} (data written during extraction)",
+                    )
                     self.extractor_finished.emit(i, meta.name, "ingest", True, "")
                 else:
                     skipped.append((meta.display_name, f"Ingestion: {ingest_msg}"))
@@ -1216,13 +1240,36 @@ class ExtractAndIngestWorker(QThread):
                 self.extractor_finished.emit(i, meta.name, "ingest", False, ingest_msg)
             else:
                 # Both phases succeeded
-                succeeded.append(meta.display_name)
-                self.log_message.emit(f"✅ Completed {meta.display_name}")
+                finish_ok(meta.display_name, ended_partial, f"✅ Completed {meta.display_name}")
                 self.extractor_finished.emit(i, meta.name, "ingest", True, "")
 
             ingest_index += 1
 
-        self.batch_finished.emit(succeeded, skipped, failed, self._cancelled)
+        self.batch_finished.emit(succeeded, partial, skipped, failed, self._cancelled)
+
+    def _last_run_ended_partial(self, extractor, evidence_slug: str) -> bool:
+        """
+        Whether the manifest of the extractor's last run says ``partial``.
+
+        Read after a successful extraction, also of reused output (which keeps
+        the outcome of the run that wrote it, as the statistics do, #102).
+        Finds the manifest of extractors with one folder per run too.
+        """
+        from extractors._shared.output_reuse import last_run_status
+
+        try:
+            output_dir = extractor.get_output_dir(self.workspace_dir, evidence_slug)
+            return last_run_status(output_dir) == "partial"
+        except Exception as exc:
+            _worker_logger.warning(
+                "Could not read the run status of %s: %s", extractor.metadata.name, exc
+            )
+            # In the run log too: the summary then lists the run as succeeded
+            self.log_message.emit(
+                f"⚠️ Could not read the run status of {extractor.metadata.display_name}: "
+                "a partial run is not shown as partial in the summary"
+            )
+            return False
 
     def _run_single_extraction(self, extractor, evidence_slug: str, run_id: str) -> tuple:
         """
@@ -1769,7 +1816,10 @@ class CaseWideExtractAndIngestWorker(QThread):
         evidence_started(int, str): evidence_id, label
         evidence_finished(int, str, bool, str): evidence_id, label, success, message
         progress(int, int, str): current_phase, total_phases, message
-        batch_finished(dict): Summary {succeeded: [], failed: [], skipped: [], run_id: str}
+        batch_finished(dict): Summary {succeeded: [], partial: [], failed: [],
+            skipped: [], run_id: str}; ``partial`` holds the evidences without
+            failed extractors in which at least one extractor ended ``partial``
+            (issue #107)
         log_message(int, str): evidence_id, message
     """
 
@@ -1836,6 +1886,7 @@ class CaseWideExtractAndIngestWorker(QThread):
 
         results = {
             'succeeded': [],
+            'partial': [],
             'failed': [],
             'skipped': [],
             'run_id': run_id
@@ -1926,6 +1977,7 @@ class CaseWideExtractAndIngestWorker(QThread):
 
             sub_results = {
                 "succeeded": [],
+                "partial": [],
                 "failed": [],
                 "skipped": [],
                 "cancelled": False,
@@ -1951,12 +2003,13 @@ class CaseWideExtractAndIngestWorker(QThread):
                 )
             )
 
-            # batch_finished(list succeeded, list skipped, list failed, bool cancelled)
-            # succeeded: list of display_name strings
+            # batch_finished(list succeeded, list partial, list skipped, list failed, bool cancelled)
+            # succeeded/partial: list of display_name strings
             # skipped/failed: list of (display_name, reason) tuples
             self._current_sub_worker.batch_finished.connect(
-                lambda succ, skip, fail, cancel: sub_results.update({
+                lambda succ, part, skip, fail, cancel: sub_results.update({
                     "succeeded": succ,  # List of display_name strings
+                    "partial": part,    # List of display_name strings
                     "skipped": skip,    # List of (display_name, reason) tuples
                     "failed": fail,     # List of (display_name, reason) tuples
                     "cancelled": cancel,
@@ -1977,40 +2030,7 @@ class CaseWideExtractAndIngestWorker(QThread):
                 self.evidence_finished.emit(evidence_id, evidence_label, False, "Cancelled")
                 self._unmount_evidence(evidence_fs)
                 break
-            elif sub_results["failed"]:
-                results['failed'].append({
-                    'evidence_id': evidence_id,
-                    'label': evidence_label,
-                    'succeeded': sub_results["succeeded"],
-                    'failed': sub_results["failed"],
-                    'skipped': sub_results["skipped"],
-                })
-                self.evidence_finished.emit(
-                    evidence_id,
-                    evidence_label,
-                    False,
-                    f"{len(sub_results['failed'])} extractor(s) failed"
-                )
-            elif sub_results["succeeded"]:
-                results['succeeded'].append({
-                    'evidence_id': evidence_id,
-                    'label': evidence_label,
-                    'succeeded': sub_results["succeeded"],
-                    'skipped': sub_results["skipped"],
-                })
-                self.evidence_finished.emit(
-                    evidence_id,
-                    evidence_label,
-                    True,
-                    f"{len(sub_results['succeeded'])} extractor(s) completed"
-                )
-            else:
-                results['skipped'].append({
-                    'evidence_id': evidence_id,
-                    'label': evidence_label,
-                    'reason': 'All extractors skipped'
-                })
-                self.evidence_finished.emit(evidence_id, evidence_label, False, "All extractors skipped")
+            self._add_evidence_result(results, evidence_id, evidence_label, sub_results)
 
             self._current_sub_worker = None
 
@@ -2020,8 +2040,82 @@ class CaseWideExtractAndIngestWorker(QThread):
                 f"✅ Finished processing: {evidence_label}")
 
         logger.info(f"Case-wide processing complete: {len(results['succeeded'])} succeeded, "
+                   f"{len(results['partial'])} partial, "
                    f"{len(results['failed'])} failed, {len(results['skipped'])} skipped")
         self.batch_finished.emit(results)
+
+    def _add_evidence_result(
+        self,
+        results: Dict[str, Any],
+        evidence_id: int,
+        evidence_label: str,
+        sub_results: Dict[str, Any],
+    ) -> None:
+        """
+        Group one evidence that was not cancelled by the outcome of its extractors.
+
+        - an extractor failed -> ``failed``
+        - else an extractor ended ``partial`` -> ``partial`` (issue #107)
+        - else an extractor succeeded -> ``succeeded``
+        - else -> ``skipped`` ("All extractors skipped")
+
+        The entries under ``failed`` and ``partial`` name the partial
+        extractors, so that the summary can list them per evidence.
+        """
+        succeeded = sub_results.get("succeeded", [])
+        partial = sub_results.get("partial", [])
+        failed = sub_results.get("failed", [])
+        skipped = sub_results.get("skipped", [])
+
+        if failed:
+            results['failed'].append({
+                'evidence_id': evidence_id,
+                'label': evidence_label,
+                'succeeded': succeeded,
+                'partial': partial,
+                'failed': failed,
+                'skipped': skipped,
+            })
+            self.evidence_finished.emit(
+                evidence_id,
+                evidence_label,
+                False,
+                f"{len(failed)} extractor(s) failed"
+            )
+        elif partial:
+            results['partial'].append({
+                'evidence_id': evidence_id,
+                'label': evidence_label,
+                'succeeded': succeeded,
+                'partial': partial,
+                'skipped': skipped,
+            })
+            self.evidence_finished.emit(
+                evidence_id,
+                evidence_label,
+                True,
+                f"{len(succeeded) + len(partial)} extractor(s) completed, {len(partial)} partial"
+            )
+        elif succeeded:
+            results['succeeded'].append({
+                'evidence_id': evidence_id,
+                'label': evidence_label,
+                'succeeded': succeeded,
+                'skipped': skipped,
+            })
+            self.evidence_finished.emit(
+                evidence_id,
+                evidence_label,
+                True,
+                f"{len(succeeded)} extractor(s) completed"
+            )
+        else:
+            results['skipped'].append({
+                'evidence_id': evidence_id,
+                'label': evidence_label,
+                'reason': 'All extractors skipped'
+            })
+            self.evidence_finished.emit(evidence_id, evidence_label, False, "All extractors skipped")
 
     def _on_extractor_started(self, evidence_id: int, evidence_label: str, display_name: str, phase: str):
         """Handle extractor start - update progress message."""

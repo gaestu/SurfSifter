@@ -20,6 +20,7 @@
 - **Case Notes** — multi-line text area for general case notes (auto-saved).
 - **Evidence list** — all evidence items attached to this case.
 - **Extract & Ingest All Selected** — batch operation to run extractors on multiple evidence items.
+  When it ends, a dialog counts the evidences that succeeded, ended partial (an extractor did not extract everything it found), failed or were skipped, and lists the partial runs per evidence (Extraction tab → Run All summary).
 
 ## Outputs
 - Updated case metadata saved to the case database.

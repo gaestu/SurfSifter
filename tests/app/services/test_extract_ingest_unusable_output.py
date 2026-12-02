@@ -229,8 +229,8 @@ def test_run_that_reports_success_for_a_cancelled_run_is_not_ingested(case_conte
 
     assert extractor.extracted == 1
     assert extractor.ingested == 0
-    succeeded, skipped, failed, cancelled = finished[0]
-    assert succeeded == [] and failed == [] and cancelled is False
+    succeeded, partial, skipped, failed, cancelled = finished[0]
+    assert succeeded == [] and partial == [] and failed == [] and cancelled is False
     assert skipped == [(
         "Fake Extractor",
         "Ingestion: The last extraction of Fake Extractor ended with status 'cancelled'. "

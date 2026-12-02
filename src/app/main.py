@@ -46,6 +46,7 @@ from core.logging import configure_logging, get_logger
 from .data import STATS_PROCESS_LOG, OverviewStats, discard_case_stats_cache
 from .data.case_data import CaseDataAccess, EvidenceCounts
 from .features.urls import UrlsTab
+from .services.batch_summary import case_wide_summary
 from .services.overview_stats import OverviewStatsLoader
 from .services.url_search_index_worker import wait_for_url_search_index_builds
 from .features.images import ImagesTab
@@ -3223,21 +3224,12 @@ class MainWindow(QMainWindow):
             self._case_wide_progress = None
         self._case_wide_worker = None
 
-        # Show summary
-        succeeded = len(results.get('succeeded', []))
-        failed = len(results.get('failed', []))
-        skipped = len(results.get('skipped', []))
-
-        msg = f"Case-wide processing complete.\n\n"
-        msg += f"✅ Succeeded: {succeeded} evidence(s)\n"
-        msg += f"❌ Failed: {failed} evidence(s)\n"
-        msg += f"⏭️ Skipped: {skipped} evidence(s)"
-
-        if failed > 0:
-            msg += "\n\nCheck individual evidence logs for details."
-            QMessageBox.warning(self, "Completed with Errors", msg)
+        # Show summary; evidences with partial runs are listed (#107)
+        summary = case_wide_summary(results)
+        if summary.warning:
+            QMessageBox.warning(self, summary.title, summary.text)
         else:
-            QMessageBox.information(self, "Complete", msg)
+            QMessageBox.information(self, summary.title, summary.text)
 
         # Show the new data: the current evidence refreshes what is shown,
         # the others refresh their sub-tabs when shown (issue #63).

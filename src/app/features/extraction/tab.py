@@ -65,6 +65,7 @@ from core.extractor_sections import (
 
 # Dialogs and workers extracted to separate modules
 from app.features.extraction.dialogs import PurgeDataDialog, ExtractAndIngestDialog
+from app.services.batch_summary import run_all_summary
 from app.services.workers import ExtractAndIngestWorker
 
 if TYPE_CHECKING:
@@ -723,7 +724,9 @@ class ExtractionTab(QWidget):
         # Update progress
         self._run_all_progress.setValue(self._run_all_current_step + 1)
 
-    def _on_run_all_finished(self, succeeded: list, skipped: list, failed: list, cancelled: bool):
+    def _on_run_all_finished(
+        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool
+    ):
         """Handle Run All completion signal."""
         self._run_all_progress.close()
 
@@ -734,55 +737,27 @@ class ExtractionTab(QWidget):
         self._run_all_worker = None
 
         # Show summary
-        self._show_run_all_summary(succeeded, skipped, failed, cancelled)
+        self._show_run_all_summary(succeeded, partial, skipped, failed, cancelled)
 
-        # Emit data changed if any succeeded
-        if succeeded:
+        # Emit data changed if any succeeded (a partial run also wrote data)
+        if succeeded or partial:
             self.data_changed.emit()
         # Refresh extractor cards to show updated extraction/ingestion dates;
         # a failed or cancelled run can also have written its manifest, which
         # the status rows show
         self.refresh_status(status_rows=True)
 
-    def _show_run_all_summary(self, succeeded: list, skipped: list, failed: list, cancelled: bool):
-        """Show summary dialog after Run All."""
+    def _show_run_all_summary(
+        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool
+    ):
+        """Show summary dialog after Run All; partial runs have their own group (#107)."""
+        summary = run_all_summary(succeeded, partial, skipped, failed, cancelled)
         msg = QMessageBox(self)
-        msg.setWindowTitle("Run All Complete")
-
-        if cancelled:
-            msg.setIcon(QMessageBox.Warning)
-            msg.setText("Run All was cancelled.")
-        elif failed:
-            msg.setIcon(QMessageBox.Warning)
-            msg.setText("Run All completed with some failures.")
-        else:
-            msg.setIcon(QMessageBox.Information)
-            msg.setText("Run All completed successfully.")
-
-        # Build details
-        details = []
-
-        if succeeded:
-            details.append(f"✅ Succeeded ({len(succeeded)}):")
-            for name in succeeded:
-                details.append(f"   • {name}")
-            details.append("")
-
-        if skipped:
-            details.append(f"⚠️ Skipped ({len(skipped)}):")
-            for name, reason in skipped:
-                details.append(f"   • {name}: {reason}")
-            details.append("")
-
-        if failed:
-            details.append(f"❌ Failed ({len(failed)}):")
-            for name, reason in failed:
-                details.append(f"   • {name}: {reason}")
-
-        msg.setInformativeText(
-            f"Succeeded: {len(succeeded)} | Skipped: {len(skipped)} | Failed: {len(failed)}"
-        )
-        msg.setDetailedText("\n".join(details))
+        msg.setWindowTitle(summary.title)
+        msg.setIcon(QMessageBox.Warning if summary.warning else QMessageBox.Information)
+        msg.setText(summary.text)
+        msg.setInformativeText(summary.informative_text)
+        msg.setDetailedText(summary.detailed_text)
         msg.exec()
 
     def _show_purge_dialog(self):
