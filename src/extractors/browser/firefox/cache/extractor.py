@@ -449,18 +449,6 @@ class CacheFirefoxExtractor(BaseExtractor):
                 stats_collector.finish_run(evidence_id, self.metadata.name, status="error")
             return False
 
-        duration = time.time() - start_time
-
-        # Finalize manifest
-        summary = create_extraction_summary(
-            extraction_mode=strategy.name,
-            total_discovered=len(discovered_files),
-            total_extracted=extracted,
-            total_errors=errors + without_inode_failed,
-            duration_seconds=duration,
-            hash_mode=hash_mode,
-            status="ok",
-        )
         # A cache file that could not be copied leaves the run partial (#90,
         # #111): one note with the count. Files the strategy tried have their
         # manifest entry with the error. Files without an inode that icat
@@ -475,6 +463,47 @@ class CacheFirefoxExtractor(BaseExtractor):
                 skip_record["status"] = "partial"
             if stats_collector:
                 stats_collector.report_failed(evidence_id, self.metadata.name, files=errors)
+
+        # A cancel during the copy leaves the copy incomplete: the run ends
+        # cancelled and is neither reused nor ingested (#96, #117). As for a
+        # cancelled discovery, only manifest.partial.json is written, with an
+        # entry for every file copied before the cancel and the notes,
+        # skipped_files and failed_files recorded so far.
+        if callbacks.is_cancelled():
+            # Files of skipped partitions and files that cannot be read
+            # have their own notes; the count is of the files to copy
+            to_copy = len(files_to_extract) + len(without_inode_on_open)
+            note = (
+                f"Extraction cancelled: {extracted} of {to_copy} "
+                "cache file(s) copied before the cancel"
+            )
+            callbacks.on_log(note, level="warning")
+            LOGGER.warning(note)
+            manifest_writer.write_partial(
+                "cancelled",
+                notes=[*skip_record.get("notes", []), note],
+                extra={
+                    key: skip_record[key]
+                    for key in ("skipped_files", "failed_files")
+                    if key in skip_record
+                },
+            )
+            if stats_collector:
+                stats_collector.finish_run(evidence_id, self.metadata.name, status="cancelled")
+            return False
+
+        duration = time.time() - start_time
+
+        # Finalize manifest
+        summary = create_extraction_summary(
+            extraction_mode=strategy.name,
+            total_discovered=len(discovered_files),
+            total_extracted=extracted,
+            total_errors=errors + without_inode_failed,
+            duration_seconds=duration,
+            hash_mode=hash_mode,
+            status="ok",
+        )
         # Adds notes, skipped_files, failed_files and status "partial" if a
         # partition was skipped or a file could not be copied
         summary.update(skip_record)

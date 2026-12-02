@@ -210,20 +210,29 @@ class ManifestWriter:
 
         return manifest_path
 
-    def write_partial(self, status: str = "in_progress", notes: Optional[List[str]] = None) -> Path:
+    def write_partial(
+        self,
+        status: str = "in_progress",
+        notes: Optional[List[str]] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Path:
         """
         Write partial manifest for mid-extraction resume.
 
         Args:
             status: Status string (e.g., "in_progress", "cancelled")
             notes: Why the run ended this way; written as ``notes`` if given
+            extra: Further fields of the run, for example ``skipped_files``
+                and ``failed_files``; they never replace the fields written
+                here (status, notes, files)
 
         Returns:
             Path to partial manifest (uses manifest.partial.json to not block ingestion)
         """
         self._close_current_part_file()
 
-        manifest = {
+        manifest: Dict[str, Any] = dict(extra or {})
+        manifest.update({
             "extractor": "cache_firefox",
             "extractor_version": self.extractor_version,
             "version": self.extractor_version,  # Legacy alias
@@ -232,7 +241,8 @@ class ManifestWriter:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": status,
             "partial": True,
-        }
+        })
+        manifest.pop("notes", None)
         if notes:
             manifest["notes"] = list(notes)
 

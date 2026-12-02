@@ -134,10 +134,6 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
             worker_fs = self._get_worker_fs(evidence_fs, e01_path)
 
             while True:
-                # Check cancellation (unified method)
-                if context.is_cancelled():
-                    break
-
                 try:
                     item = work_queue.get(timeout=0.5)
                 except queue.Empty:
@@ -146,6 +142,13 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                 if item is None:  # Sentinel
                     work_queue.task_done()
                     break
+
+                # After a cancel the queue is still emptied, without reading
+                # the files, up to the sentinel: a worker that stopped early
+                # left work_queue.join() and the feeder waiting forever (#117)
+                if context.is_cancelled():
+                    work_queue.task_done()
+                    continue
 
                 file = item
                 result = self._extract_single(

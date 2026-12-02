@@ -188,12 +188,21 @@ class IcatExtractionStrategy(ExtractionStrategy):
                 futures[future] = file
 
             # Collect results
+            cancel_seen = False
             for future in as_completed(futures):
                 file = futures[future]
 
-                # Check cancellation (unified method)
-                if context.is_cancelled():
-                    break
+                # On a cancel the icat runs that have not started are dropped.
+                # Leaving the executor waits for the running ones, so their
+                # results are still collected: every file icat wrote gets a
+                # manifest entry (#117).
+                if not cancel_seen and context.is_cancelled():
+                    cancel_seen = True
+                    LOGGER.info("Extraction cancelled")
+                    for pending in futures:
+                        pending.cancel()
+                if future.cancelled():
+                    continue
 
                 try:
                     result = future.result()
