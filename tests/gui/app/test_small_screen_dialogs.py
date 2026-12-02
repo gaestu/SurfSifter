@@ -1,4 +1,7 @@
-"""Every dialog class fits a small screen, with its buttons visible (issue #77)."""
+"""Every dialog class fits a small screen, with its buttons visible (issue #77).
+
+The mouse wheel changes no combo box, spin box or date field in any dialog (#77, #86).
+"""
 from __future__ import annotations
 
 import ast
@@ -10,8 +13,8 @@ from typing import Any, Callable, Dict, List
 from unittest.mock import MagicMock
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QDate, QEvent, QMargins, QPoint, QPointF, QRect
-from PySide6.QtGui import QPixmap, QShowEvent
+from PySide6.QtCore import QCoreApplication, QDate, QEvent, QMargins, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QPixmap, QShowEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -19,18 +22,22 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
     QDialog,
+    QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QTableWidget,
+    QTextEdit,
+    QVBoxLayout,
     QWidget,
 )
 
 from app.common.dialogs.extraction import CaseWideExtractIngestDialog
 from app.common import screen_fit
 from app.common.screen_fit import limit_to_screen
-from app.common.widgets import ContentScrollArea, add_dialog_body
+from app.common.widgets import ContentScrollArea, add_dialog_body, ignore_wheel
 from app.config.settings import AppSettings
 from app.features.extraction import ExtractionTab
 from core.tool_registry import ToolRegistry
@@ -397,10 +404,15 @@ def _preferences(registry):
     return PreferencesDialog(AppSettings(), None, registry)
 
 
-def _section_editor():
+# The "From Text Block" dropdown is disabled without text blocks.
+TEXT_BLOCKS = [{"title": "Block title", "content": "Block content"}, {"title": "Other", "content": "Other content"}]
+
+
+def _section_editor(**kwargs):
     from reports.ui.section_editor import SectionEditorDialog
 
-    return SectionEditorDialog(modules=[{"module_id": "unknown", "config": {}}] * 8)
+    kwargs.setdefault("modules", [{"module_id": "unknown", "config": {}}] * 8)
+    return SectionEditorDialog(text_blocks=TEXT_BLOCKS, **kwargs)
 
 
 def _module_picker():
@@ -778,14 +790,25 @@ def test_report_dialog_is_not_limited_again_after_it_was_minimized(qtbot, monkey
 
 
 # ---------------------------------------------------------------------------
-# Mouse wheel in scrolling dialogs
+# Mouse wheel
 # ---------------------------------------------------------------------------
 
 
 def _values(dialog: QDialog) -> list:
-    return [combo.currentIndex() for combo in dialog.findChildren(QComboBox)] + [
-        field.text() for field in dialog.findChildren(QSpinBox) + dialog.findChildren(QDateEdit)
-    ]
+    """Values of the fields, including text an applied entry may have filled in."""
+    return (
+        [combo.currentIndex() for combo in dialog.findChildren(QComboBox)]
+        + [field.text() for field in dialog.findChildren(QSpinBox) + dialog.findChildren(QDateEdit)]
+        + [field.text() for field in dialog.findChildren(QLineEdit)]
+        + [field.toPlainText() for field in dialog.findChildren(QTextEdit) + dialog.findChildren(QPlainTextEdit)]
+    )
+
+
+def _wheel(dialog: QDialog, field: QWidget, notches: int) -> None:
+    """Turn the wheel over the centre of ``field``; negative notches scroll down."""
+    position = QPointF(field.mapTo(dialog, field.rect().center()))
+    QTest.wheelEvent(dialog.windowHandle(), position, QPoint(0, 120 * notches))
+    _settle()
 
 
 def _wheel_everywhere(dialog: QDialog) -> int:
@@ -805,11 +828,124 @@ def _wheel_everywhere(dialog: QDialog) -> int:
         if not field.isVisible() or not field.visibleRegion().contains(center):
             continue
         for notches in (-1, 1):
-            QTest.wheelEvent(dialog.windowHandle(), QPointF(field.mapTo(dialog, center)), QPoint(0, 120 * notches))
-            _settle()
+            _wheel(dialog, field, notches)
             assert _values(dialog) == before, (dialog.windowTitle(), field)
         count += 1
     return count
+
+
+@pytest.mark.parametrize("name", sorted(DIALOGS))
+def test_wheel_does_not_change_a_dialog(qtbot, name):
+    """Also in dialogs without a scroll area (#86)."""
+    dialog = DIALOGS[name]()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    _settle()
+    _wheel_everywhere(dialog)
+
+
+def test_wheel_reaches_the_dropdowns_of_86(qtbot):
+    """The test above turns the wheel over the enabled dropdowns of both dialogs of #86."""
+    for name in ("MergeTagsDialog", "SectionEditorDialog"):
+        dialog = DIALOGS[name]()
+        qtbot.addWidget(dialog)
+        dialog.show()
+        _settle()
+        combos = dialog.findChildren(QComboBox)
+        assert len(combos) == 1 and combos[0].isEnabled() and combos[0].count() > 1, name
+        assert _wheel_everywhere(dialog) == 1, name
+        dialog.hide()
+
+
+def test_wheel_does_not_change_the_merge_target(qtbot):
+    dialog = DIALOGS["MergeTagsDialog"]()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    _settle()
+    for notches in (-1, -1, 1):
+        _wheel(dialog, dialog.combo, notches)
+        assert dialog.get_target_tag_id() == 0
+
+    # The keyboard still chooses the target.
+    dialog.combo.setFocus()
+    QTest.keyClick(dialog.combo, Qt.Key.Key_Down)
+    assert dialog.get_target_tag_id() == 1
+
+
+@pytest.fixture
+def questions(monkeypatch):
+    """Answer "Replace Existing Content?" with No and record that it was asked."""
+    asked = []
+
+    def question(*args, **kwargs):
+        asked.append(args[1:3])
+        return QMessageBox.No
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(question))
+    return asked
+
+
+@pytest.mark.parametrize(
+    "title, content",
+    [("", ""), ("My title", ""), ("My title", "My content")],
+    ids=["empty", "title only", "title and content"],
+)
+def test_wheel_does_not_apply_a_text_block(qtbot, questions, title, content):
+    dialog = _section_editor(title=title, content=content)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    _settle()
+    combo = dialog._text_block_combo
+    assert combo.isEnabled() and combo.count() == 3
+    for notches in (-1, -1, 1):
+        _wheel(dialog, combo, notches)
+        assert combo.currentIndex() == 0
+        assert dialog._title_input.text() == title
+        assert dialog._content_edit.toPlainText() == content
+    assert questions == []
+
+
+def test_keyboard_still_applies_a_text_block(qtbot, questions):
+    dialog = _section_editor()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    _settle()
+    combo = dialog._text_block_combo
+    combo.setFocus()
+    QTest.keyClick(combo, Qt.Key.Key_Down)
+    assert (dialog._title_input.text(), dialog._content_edit.toPlainText()) == ("Block title", "Block content")
+    assert combo.currentIndex() == 0
+
+    # With title and content, it asks first; "No" keeps both.
+    QTest.keyClick(combo, Qt.Key.Key_Down)
+    QTest.keyClick(combo, Qt.Key.Key_Down)
+    assert [title for title, _text in questions] == ["Replace Existing Content?"] * 2
+    assert dialog._title_input.text() == "Block title"
+
+
+def test_ignore_wheel_covers_fields_added_later(qtbot):
+    widget = QWidget()
+    qtbot.addWidget(widget)
+    layout = QVBoxLayout(widget)
+    first = QComboBox()
+    first.addItems(["a", "b"])
+    layout.addWidget(first)
+    ignore_wheel(widget)
+    second = QSpinBox()
+    layout.addWidget(second)
+    children = len(widget.children())
+    ignore_wheel(widget)
+    assert len(widget.children()) == children  # the guard is reused
+
+    for field in (first, second):
+        for notches in (-1, 1):
+            event = QWheelEvent(
+                QPointF(field.rect().center()), QPointF(field.mapToGlobal(field.rect().center())),
+                QPoint(), QPoint(0, 120 * notches),
+                Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+            )
+            QCoreApplication.sendEvent(field, event)
+    assert first.currentIndex() == 0 and second.value() == 0
 
 
 def test_wheel_does_not_change_preferences(qtbot):

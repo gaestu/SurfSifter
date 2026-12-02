@@ -24,7 +24,7 @@ from PySide6.QtGui import QFont, QTextCharFormat, QTextCursor, QAction, QTextLis
 from PySide6.QtCore import Qt, Signal
 
 from .module_picker import ModulePickerDialog
-from .small_screens import ScreenLimitedDialog
+from .small_screens import ScreenLimitedDialog, WheelGuard
 from ..modules import ModuleRegistry
 
 
@@ -70,6 +70,9 @@ class SectionEditorDialog(ScreenLimitedDialog):
         self.resize(650, 600)
 
         self._setup_ui()
+        # A wheel turn over "From Text Block" would apply a text block (#86).
+        self._wheel_guard = WheelGuard(self)
+        self._wheel_guard.protect(self)
 
         # Set initial values
         self._title_input.setText(title)

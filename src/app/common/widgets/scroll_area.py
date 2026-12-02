@@ -17,14 +17,33 @@ from PySide6.QtWidgets import (
 
 
 class _WheelGuard(QObject):
-    """Event filter: the mouse wheel scrolls the page instead of changing a value."""
+    """Event filter: the mouse wheel does not change a value.
+
+    It scrolls a surrounding scroll area instead, if there is one.
+    """
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if event.type() == QEvent.Type.Wheel:
-            # An ignored wheel event propagates to the parent, up to the scroll area.
+            # An ignored wheel event propagates to the parent, up to a scroll area
+            # if there is one; in a dialog without one it has no effect.
             event.ignore()
             return True
         return False
+
+
+def ignore_wheel(widget: QWidget) -> None:
+    """Make the combo boxes, spin boxes and date fields in ``widget`` ignore the mouse wheel.
+
+    Covers the fields that ``widget`` contains now; call it again for fields
+    added later. A click and the keyboard still change the value. Use it in
+    dialogs without a scroll area, where one wheel notch would otherwise
+    change a value unnoticed; :class:`ContentScrollArea` does it by itself.
+    """
+    guard = widget.findChild(_WheelGuard, "", Qt.FindChildOption.FindDirectChildrenOnly)
+    if guard is None:
+        guard = _WheelGuard(widget)
+    for field in widget.findChildren(QComboBox) + widget.findChildren(QAbstractSpinBox):
+        field.installEventFilter(guard)
 
 
 class _ScrollBody(QWidget):
@@ -75,7 +94,6 @@ class ContentScrollArea(QScrollArea):
     def __init__(self, parent: Optional[QWidget] = None, *, read_only: bool = False) -> None:
         super().__init__(parent)
         self._read_only = read_only
-        self._wheel_guard = _WheelGuard(self)
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         if read_only:
@@ -127,8 +145,7 @@ class ContentScrollArea(QScrollArea):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        for widget in self._body.findChildren(QComboBox) + self._body.findChildren(QAbstractSpinBox):
-            widget.installEventFilter(self._wheel_guard)
+        ignore_wheel(self._body)
 
 
 def add_scroll_body(layout: QVBoxLayout, *, read_only: bool = False) -> QVBoxLayout:

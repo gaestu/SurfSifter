@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QAction
 
 from app.common.dialogs.tag_match_summary import TagMatchSummaryDialog
+from app.common.widgets import ignore_wheel
 from app.data.case_data import CaseDataAccess
 from app.features.tags.models import TagsTableModel
 
@@ -344,6 +345,8 @@ class MergeTagsDialog(QDialog):
             self.combo.addItem(f"{tag['name']} ({tag['usage_count']} uses)", userData=tag['id'])
 
         layout.addWidget(self.combo)
+        # OK merges at once: a wheel turn over the dropdown must not change the target (#86).
+        ignore_wheel(self)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
