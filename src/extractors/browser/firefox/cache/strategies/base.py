@@ -259,6 +259,27 @@ def stream_copy_with_hash_from_iterator(
     return file_size, None, None
 
 
+def remove_partial_output(output_path: Path) -> None:
+    """
+    Remove the output file of a copy that failed, if it was created.
+
+    A failed read can leave an empty or partly written file in the run
+    folder. Its manifest entry has the error and no ``extracted_path``, so
+    the file would be a copy of nothing that no entry points to (#125).
+    Only call this for a path the strategy chose for this copy.
+
+    A removal that fails is logged and not raised: the manifest entry keeps
+    the read error.
+
+    Args:
+        output_path: Output file of the failed copy
+    """
+    try:
+        output_path.unlink(missing_ok=True)
+    except OSError as e:
+        LOGGER.warning("Could not remove partial output file %s: %s", output_path, e)
+
+
 def compute_file_hashes(file_path: Path) -> Tuple[str, str]:
     """
     Compute MD5 and SHA256 hashes of a file.

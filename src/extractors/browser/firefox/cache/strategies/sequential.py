@@ -20,6 +20,7 @@ from .base import (
     stream_copy_with_hash,
     stream_copy_with_hash_from_iterator,
     extract_profile_from_path,
+    remove_partial_output,
     CHUNK_SIZE,
 )
 
@@ -126,6 +127,7 @@ class SequentialExtractionStrategy(ExtractionStrategy):
         Returns:
             ExtractionResult
         """
+        output_path = None
         try:
             # Generate output path
             output_filename = Path(file.path).name
@@ -208,6 +210,8 @@ class SequentialExtractionStrategy(ExtractionStrategy):
                     )
 
             except FileNotFoundError:
+                # A streamed read creates the output before the first chunk
+                remove_partial_output(output_path)
                 return ExtractionResult(
                     success=False,
                     source_path=file.path,
@@ -216,17 +220,17 @@ class SequentialExtractionStrategy(ExtractionStrategy):
                 )
             except Exception as e:
                 # Clean up partial file
-                if output_path.exists():
-                    try:
-                        output_path.unlink()
-                    except OSError:
-                        pass
+                remove_partial_output(output_path)
                 return ExtractionResult(
                     success=False,
                     source_path=file.path,
                     error=f"Read error: {e}",
                     partition_index=file.partition_index,
                 )
+
+            # Before the hash is recorded: a copy that fails after it is
+            # removed, and its content must not count as copied (#125)
+            profile = extract_profile_from_path(file.path)
 
             # Check for duplicate content (only when hashing is enabled)
             if sha256 is not None and sha256 in extracted_hashes:
@@ -251,12 +255,15 @@ class SequentialExtractionStrategy(ExtractionStrategy):
                 partition_index=file.partition_index,
                 inode=file.inode,
                 logical_path=file.path,
-                profile=extract_profile_from_path(file.path),
+                profile=profile,
                 artifact_type=file.artifact_type,
             )
 
         except Exception as e:
             LOGGER.error("Error extracting %s: %s", file.path, e)
+            # The entry has no extracted_path: no file may be left for it
+            if output_path is not None:
+                remove_partial_output(output_path)
             return ExtractionResult(
                 success=False,
                 source_path=file.path,

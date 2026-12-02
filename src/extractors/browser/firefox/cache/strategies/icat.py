@@ -24,6 +24,7 @@ from .base import (
     DiscoveredFile,
     compute_file_hashes,
     extract_profile_from_path,
+    remove_partial_output,
     CHUNK_SIZE,
 )
 
@@ -307,8 +308,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
                 stderr = result.stderr.decode('utf-8', errors='replace')
                 LOGGER.debug("icat failed for inode %d: %s", inode, stderr)
                 # Remove partial file
-                if output_path.exists():
-                    output_path.unlink()
+                remove_partial_output(output_path)
                 return IcatResult(success=False, error=stderr[:200])
 
             file_size = output_path.stat().st_size
@@ -320,13 +320,11 @@ class IcatExtractionStrategy(ExtractionStrategy):
 
         except subprocess.TimeoutExpired:
             LOGGER.warning("icat timeout for inode %d", inode)
-            if output_path.exists():
-                output_path.unlink()
+            remove_partial_output(output_path)
             return IcatResult(success=False, error="timeout")
         except Exception as e:
             LOGGER.error("icat error for inode %d: %s", inode, e)
-            if output_path.exists():
-                output_path.unlink()
+            remove_partial_output(output_path)
             return IcatResult(success=False, error=str(e))
 
     def partition_offsets(self, evidence_fs: Any) -> dict:

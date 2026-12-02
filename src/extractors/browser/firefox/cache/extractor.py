@@ -369,6 +369,22 @@ class CacheFirefoxExtractor(BaseExtractor):
                 )
             files_to_extract = [f for f in files_to_extract if f.partition_index not in partitions]
 
+        def write_partial_record(status: str, note: str) -> None:
+            """
+            Write manifest.partial.json of a run that ended during the copy
+            (cancelled #117, error #125): the entries so far, the notes,
+            skipped_files and failed_files recorded so far, and ``note``.
+            """
+            manifest_writer.write_partial(
+                status,
+                notes=[*skip_record.get("notes", []), note],
+                extra={
+                    key: skip_record[key]
+                    for key in ("skipped_files", "failed_files")
+                    if key in skip_record
+                },
+            )
+
         # Evidence without EWF paths is one filesystem: files that the file
         # list gives for another partition are not read (#79).
         listed_partitions = sorted(
@@ -444,7 +460,9 @@ class CacheFirefoxExtractor(BaseExtractor):
         except Exception as e:
             LOGGER.error("Extraction failed: %s", e, exc_info=True)
             callbacks.on_log(f"Extraction error: {e}", level="error")
-            manifest_writer.write_partial("error")
+            # As on a cancel (#117): only manifest.partial.json, with the
+            # record so far and the exception (#125)
+            write_partial_record("error", f"Extraction failed: {type(e).__name__}: {e}")
             if stats_collector:
                 stats_collector.finish_run(evidence_id, self.metadata.name, status="error")
             return False
@@ -479,15 +497,7 @@ class CacheFirefoxExtractor(BaseExtractor):
             )
             callbacks.on_log(note, level="warning")
             LOGGER.warning(note)
-            manifest_writer.write_partial(
-                "cancelled",
-                notes=[*skip_record.get("notes", []), note],
-                extra={
-                    key: skip_record[key]
-                    for key in ("skipped_files", "failed_files")
-                    if key in skip_record
-                },
-            )
+            write_partial_record("cancelled", note)
             if stats_collector:
                 stats_collector.finish_run(evidence_id, self.metadata.name, status="cancelled")
             return False

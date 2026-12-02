@@ -22,6 +22,7 @@ from .base import (
     stream_copy_with_hash,
     stream_copy_with_hash_from_iterator,
     extract_profile_from_path,
+    remove_partial_output,
     CHUNK_SIZE,
     WORK_QUEUE_SIZE,
 )
@@ -275,14 +276,21 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
         Returns:
             ExtractionResult
         """
+        output_path = None
         try:
             # Generate unique output path with thread-safe collision handling
             base_filename = Path(file.path).name
 
+            # A name already on disk is taken too, as in the sequential
+            # strategy: a failed copy removes its output, which must never
+            # be a file of the run folder, e.g. the manifest part file (#125)
             with filename_lock:
                 output_filename = base_filename
                 counter = 0
-                while output_filename in used_filenames:
+                while (
+                    output_filename in used_filenames
+                    or (context.output_dir / output_filename).exists()
+                ):
                     counter += 1
                     output_filename = f"{base_filename}_{counter}"
                 used_filenames.add(output_filename)
@@ -338,12 +346,20 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                     )
 
             except Exception as e:
+                # A missing file or a read that fails part-way leaves an
+                # empty or partly written output: the name stays reserved
+                # in used_filenames, the file is removed (#125)
+                remove_partial_output(output_path)
                 return ExtractionResult(
                     success=False,
                     source_path=file.path,
                     error=f"Read error: {e}",
                     partition_index=file.partition_index,
                 )
+
+            # Before the hash is recorded: a copy that fails after it is
+            # removed, and its content must not count as copied (#125)
+            profile = extract_profile_from_path(file.path)
 
             # Check for duplicate content (only when hashing is enabled)
             with hash_lock:
@@ -369,12 +385,15 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                 partition_index=file.partition_index,
                 inode=file.inode,
                 logical_path=file.path,
-                profile=extract_profile_from_path(file.path),
+                profile=profile,
                 artifact_type=file.artifact_type,
             )
 
         except Exception as e:
             LOGGER.error("Error extracting %s: %s", file.path, e)
+            # The entry has no extracted_path: no file may be left for it
+            if output_path is not None:
+                remove_partial_output(output_path)
             return ExtractionResult(
                 success=False,
                 source_path=file.path,
