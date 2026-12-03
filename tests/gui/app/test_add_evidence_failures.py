@@ -26,7 +26,6 @@ from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 import app.main as main_module
-from app.features.downloads.subtab_available import AvailableDownloadsPanel
 from app.features.extraction import ExtractionTab
 from app.features.images import ImagesTab
 from app.features.tags import TagsTab
@@ -62,7 +61,6 @@ def env(qtbot, tmp_path, monkeypatch):
 
     monkeypatch.setattr(UrlsTab, "_start_search_index_build", lambda self: None)
     monkeypatch.setattr(tool_discovery, "get_tool_version", lambda cmd: None)
-    monkeypatch.setattr(AvailableDownloadsPanel, "_apply_filters", lambda self: None)
 
     def unexpected_box(*args, **kwargs):
         raise AssertionError(f"unexpected QMessageBox: {args[1:3]}")

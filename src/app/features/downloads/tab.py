@@ -73,9 +73,13 @@ class DownloadTab(QWidget):
 
         # Stale data flag for lazy refresh after ingestion
         self._data_stale = False
+        # Only the Images list is to be loaded again on the next show
+        self._images_stale = False
         # Tab counts (COUNT(DISTINCT url) over downloadable URLs) wait until
         # the tab is shown (issue #63).
         self._counts_pending = True
+        # Set by shutdown(): from then on the tab starts no worker
+        self._shut_down = False
 
         self._setup_ui()
 
@@ -147,6 +151,8 @@ class DownloadTab(QWidget):
         Runs in background to prevent UI freeze on large datasets.
         Uses generation tracking instead of terminate() to avoid deadlocks.
         """
+        if self._shut_down:
+            return
         if not self.case_data or not self.case_folder or not self.case_db_path:
             return
 
@@ -177,6 +183,8 @@ class DownloadTab(QWidget):
 
     def _on_tab_counts_loaded(self, available: int, images: int, other: int, generation: int = 0):
         """Handle tab counts loaded from worker."""
+        if self._shut_down:
+            return
         # Ignore stale results from old workers
         if generation != self._counts_worker_generation:
             logger.debug("Ignoring stale TabCountsWorker result (gen %d vs current %d)", generation, self._counts_worker_generation)
@@ -188,6 +196,8 @@ class DownloadTab(QWidget):
 
     def _on_tab_counts_error(self, error: str, generation: int = 0):
         """Handle tab counts load error."""
+        if self._shut_down:
+            return
         # Ignore errors from stale workers
         if generation != self._counts_worker_generation:
             return
@@ -213,15 +223,31 @@ class DownloadTab(QWidget):
 
     def refresh(self):
         """Refresh all panels (on next show while the tab is hidden; issue #63)."""
+        if self._shut_down:
+            return
         if not self.isVisible():
             self._data_stale = True
             self._counts_pending = True
             return
+        self._images_stale = False
         self.available_panel.refresh()
         self.images_panel.refresh()
         self.files_panel.refresh()
         self._counts_pending = False
         self._update_tab_counts()
+
+    def refresh_images(self) -> None:
+        """Reload the Images list only (on next show while the tab is hidden).
+
+        For changes to downloaded images (perceptual hash, size): the
+        Available list keeps its page and its checked URLs.
+        """
+        if self._shut_down:
+            return
+        if not self.isVisible():
+            self._images_stale = True
+            return
+        self.images_panel.refresh()
 
     def _request_tab_counts(self) -> None:
         """Update the tab counts now if shown, else on next show (issue #63)."""
@@ -246,13 +272,22 @@ class DownloadTab(QWidget):
         if self._data_stale:
             self._data_stale = False
             QTimer.singleShot(10, self.refresh)
-        elif self._counts_pending:
+            return
+        if self._images_stale:
+            self._images_stale = False
+            QTimer.singleShot(10, self.refresh_images)
+        if self._counts_pending:
             # First show (or counts requested while hidden)
             self._counts_pending = False
             self._update_tab_counts()
 
     def shutdown(self) -> None:
-        """Gracefully stop all background workers before widget destruction."""
+        """Gracefully stop all background workers before widget destruction.
+
+        The tab and its panels start no worker afterwards.
+        """
+        self._shut_down = True
+
         # Stop counts worker
         if self._counts_worker is not None:
             # Disconnect signals first to prevent callbacks during shutdown

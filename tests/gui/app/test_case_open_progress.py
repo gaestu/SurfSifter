@@ -24,7 +24,6 @@ from PySide6.QtCore import QCoreApplication, QEvent, QThread, QThreadPool, QTime
 from PySide6.QtWidgets import QMessageBox, QProgressDialog
 
 import app.main as main_module
-from app.features.downloads.subtab_available import AvailableDownloadsPanel
 from app.features.file_list import FileListTab
 from app.features.images import ImagesTab
 from app.features.urls.tab import UrlsTab
@@ -52,7 +51,6 @@ def env(qtbot, tmp_path, monkeypatch):
 
     monkeypatch.setattr(UrlsTab, "_start_search_index_build", lambda self: None)
     monkeypatch.setattr(tool_discovery, "get_tool_version", lambda cmd: None)
-    monkeypatch.setattr(AvailableDownloadsPanel, "_apply_filters", lambda self: None)
 
     # Depth of QProgressDialog.setValue() calls made from Python
     inside = {"depth": 0}

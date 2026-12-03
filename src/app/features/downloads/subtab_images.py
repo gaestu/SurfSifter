@@ -142,9 +142,11 @@ class DownloadedImagesPanel(QWidget):
 
         # Guards against re-entrant calls
         self._refresh_pending = False
-        self._filter_timer = QTimer()
+        self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.timeout.connect(self.refresh)
+        # Set by shutdown(): from then on the panel starts no load
+        self._shut_down = False
 
         self._setup_ui()
 
@@ -232,6 +234,8 @@ class DownloadedImagesPanel(QWidget):
 
         Added guard to prevent re-entrant calls.
         """
+        if self._shut_down:
+            return
         if not self.case_data or not self.case_folder or not self.case_db_path:
             return
 
@@ -276,6 +280,8 @@ class DownloadedImagesPanel(QWidget):
 
     def _on_data_loaded(self, rows: List[Dict], total: int, generation: int = 0):
         """Handle data loaded."""
+        if self._shut_down:
+            return
         # Ignore stale results from old workers
         if generation != self._worker_generation:
             logger.debug("Ignoring stale DownloadsListWorker result (gen %d vs current %d)", generation, self._worker_generation)
@@ -291,6 +297,8 @@ class DownloadedImagesPanel(QWidget):
 
     def _on_load_error(self, error: str, generation: int = 0):
         """Handle load error."""
+        if self._shut_down:
+            return
         # Ignore errors from stale workers
         if generation != self._worker_generation:
             return
@@ -305,16 +313,29 @@ class DownloadedImagesPanel(QWidget):
         try:
             domains = self.case_data.list_download_domains(self.evidence_id)
             current = self.domain_filter.currentData()
-            self.domain_filter.clear()
-            self.domain_filter.addItem("All", "")
-            for domain in domains:
-                self.domain_filter.addItem(domain, domain)
+            # Refilling the combo box is not a filter change: with its
+            # signals on, every load started the next one through
+            # _on_filter_changed, without end.
+            was_blocked = self.domain_filter.blockSignals(True)
+            try:
+                self.domain_filter.clear()
+                self.domain_filter.addItem("All", "")
+                for domain in domains:
+                    self.domain_filter.addItem(domain, domain)
 
-            # Restore selection
-            if current:
-                idx = self.domain_filter.findData(current)
-                if idx >= 0:
-                    self.domain_filter.setCurrentIndex(idx)
+                # Restore selection
+                selection_kept = not current
+                if current:
+                    idx = self.domain_filter.findData(current)
+                    if idx >= 0:
+                        self.domain_filter.setCurrentIndex(idx)
+                        selection_kept = True
+            finally:
+                self.domain_filter.blockSignals(was_blocked)
+            if not selection_kept:
+                # The selected domain has no downloads any more and the
+                # filter is back at "All": load the list for it.
+                self._on_filter_changed()
         except Exception as e:
             logger.warning("Failed to load domains: %s", e)
 
@@ -686,7 +707,14 @@ class DownloadedImagesPanel(QWidget):
             self.refresh()
 
     def shutdown(self) -> None:
-        """Gracefully stop all background workers before widget destruction."""
+        """Gracefully stop all background workers before widget destruction.
+
+        The panel starts no load afterwards: a closed evidence tab is taken
+        out of the tab bar but lives on, and its filter timer used to fire.
+        """
+        self._shut_down = True
+        self._filter_timer.stop()
+
         # Stop current worker
         if self._worker is not None:
             # Disconnect signals first to prevent callbacks during shutdown

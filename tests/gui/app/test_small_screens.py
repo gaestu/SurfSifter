@@ -33,7 +33,6 @@ from PySide6.QtWidgets import (
 import app.main as main_module
 from app.common import screen_fit
 from app.common.widgets import ContentScrollArea, add_dialog_body, add_scroll_body
-from app.features.downloads.subtab_available import AvailableDownloadsPanel
 from app.features.urls.tab import UrlsTab
 from reports.database import insert_custom_section, insert_section_module
 from reports.ui import ReportTabWidget
@@ -87,9 +86,6 @@ def make_window(qtbot, tmp_path, monkeypatch):
     # No search index build and no per-extractor-card tool version probes.
     monkeypatch.setattr(UrlsTab, "_start_search_index_build", lambda self: None)
     monkeypatch.setattr(tool_discovery, "get_tool_version", lambda cmd: None)
-    # A closed Download tab can start its worker again (debounce timer), which
-    # then reports to deleted widgets.
-    monkeypatch.setattr(AvailableDownloadsPanel, "_apply_filters", lambda self: None)
 
     def unexpected_box(*args, **kwargs):
         raise AssertionError(f"unexpected QMessageBox: {args[1:3]}")

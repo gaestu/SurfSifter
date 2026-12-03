@@ -176,6 +176,10 @@ class MainWindow(QMainWindow):
         }
         self.audit_logger = AuditLogger(logging_config)
 
+        # Image post-processing tasks that are running (see
+        # _start_image_post_processing)
+        self._post_process_tasks: Dict[int, DownloadPostProcessTask] = {}
+
         # Background case loading (Phase 2)
         self._case_load_task: Optional[CaseLoadTask] = None
         self._case_load_progress: Optional[QProgressDialog] = None
@@ -2834,13 +2838,37 @@ class MainWindow(QMainWindow):
                         processed=processed
                     )
                 )
+            # The Download tab was refreshed before this task started: load
+            # the perceptual hashes and sizes it wrote (Find Similar reads
+            # the hash from the loaded rows).
+            self._refresh_downloaded_images(evidence_id)
 
         def on_error(error: str, tb: str) -> None:
             self.logger.warning("Image post-processing error: %s", error)
+            # Images processed before the error have their data
+            self._refresh_downloaded_images(evidence_id)
 
         task.signals.result.connect(on_result)
         task.signals.error.connect(on_error)
+        # Keep the task until it has finished: without a reference it is
+        # deleted together with its signals when this method returns, and
+        # neither handler runs. The handler below takes the key, not the
+        # task, so the task is not kept alive by its own signal.
+        key = id(task)
+        self._post_process_tasks[key] = task
+        task.signals.finished.connect(lambda key=key: self._post_process_tasks.pop(key, None))
         start_task(task, self.thread_pool)
+
+    def _refresh_downloaded_images(self, evidence_id: int) -> None:
+        """Reload the Images list of an evidence's Download tab, if the tab is still open.
+
+        A hidden tab reloads the list when it is shown next.
+        """
+        index = self._evidence_tabs.get(int(evidence_id))
+        evidence_tabs = self.main_tabs.widget(index) if index is not None else None
+        download_tab = evidence_tabs.property("download_tab") if evidence_tabs is not None else None
+        if download_tab is not None:
+            download_tab.refresh_images()
 
     def _on_download_paused(self) -> None:
         """Handle download paused signal from DownloadTab."""

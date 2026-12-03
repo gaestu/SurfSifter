@@ -56,9 +56,11 @@ class AvailableDownloadsPanel(QWidget):
         self._worker: Optional[AvailableUrlsWorker] = None
         self._pending_workers: List[AvailableUrlsWorker] = []  # Keep old workers alive until finished
         self._worker_generation = 0  # Track worker generation to ignore stale results
-        self._filter_timer = QTimer()
+        self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.timeout.connect(self._apply_filters_delayed)
+        # Set by shutdown(): from then on the panel starts no load
+        self._shut_down = False
 
         # Pagination state
         self._current_page = 0
@@ -227,6 +229,11 @@ class AvailableDownloadsPanel(QWidget):
 
     def _on_filter_text_changed(self):
         """Handle text filter change with debounce."""
+        # Filling the domain combo box changes the text of its line edit,
+        # whose signals the combo box does not block. That is not a filter
+        # change: refresh() and showEvent() load right after the filling.
+        if self._populating_filters:
+            return
         self._filter_timer.start(300)  # 300ms debounce
 
     def _apply_filters_delayed(self):
@@ -235,6 +242,8 @@ class AvailableDownloadsPanel(QWidget):
 
     def _apply_filters(self):
         """Load data with current filters."""
+        if self._shut_down:
+            return
         if not self.case_data or not self.case_folder or not self.case_db_path:
             return
 
@@ -296,10 +305,14 @@ class AvailableDownloadsPanel(QWidget):
 
     def _on_backfill_progress(self, message: str):
         """Handle backfill progress update from worker."""
+        if self._shut_down:
+            return
         self.status_label.setText(message)
 
     def _on_data_loaded(self, rows: List[Dict], total: int, generation: int = 0):
         """Handle data loaded from worker."""
+        if self._shut_down:
+            return
         # Ignore stale results from old workers
         if generation != self._worker_generation:
             logger.debug("Ignoring stale AvailableUrlsWorker result (gen %d vs current %d)", generation, self._worker_generation)
@@ -313,6 +326,8 @@ class AvailableDownloadsPanel(QWidget):
 
     def _on_load_error(self, error: str, generation: int = 0):
         """Handle load error."""
+        if self._shut_down:
+            return
         # Ignore errors from stale workers
         if generation != self._worker_generation:
             return
@@ -574,6 +589,8 @@ class AvailableDownloadsPanel(QWidget):
 
         Uses _refresh_pending to coalesce multiple rapid calls.
         """
+        if self._shut_down:
+            return
         # Coalesce rapid refresh calls
         if self._refresh_pending:
             return
@@ -591,6 +608,8 @@ class AvailableDownloadsPanel(QWidget):
         Added guard to prevent refresh during filter population.
         """
         super().showEvent(event)
+        if self._shut_down:
+            return
         # Skip if already refreshing or populating filters
         if self._populating_filters or self._refresh_pending:
             return
@@ -599,7 +618,14 @@ class AvailableDownloadsPanel(QWidget):
             self._apply_filters()
 
     def shutdown(self) -> None:
-        """Gracefully stop all background workers before widget destruction."""
+        """Gracefully stop all background workers before widget destruction.
+
+        The panel starts no load afterwards: a closed evidence tab is taken
+        out of the tab bar but lives on, and its filter timer used to fire.
+        """
+        self._shut_down = True
+        self._filter_timer.stop()
+
         # Stop current worker
         if self._worker is not None:
             # Disconnect signals first to prevent callbacks during shutdown
