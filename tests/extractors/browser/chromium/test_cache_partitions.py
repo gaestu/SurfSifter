@@ -456,3 +456,66 @@ class TestFilesNotCopied:
         assert "failed_files" not in manifest
         assert not (run_dir / "manifest.partial.json").exists()
         collector.report_failed.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Embedded Chromium root on a partition of an E01 image (#129)
+# ---------------------------------------------------------------------------
+
+EMBEDDED_PROFILE = "ProgramData/SomeApp/User Data/Default"
+EMBEDDED_CACHE_DIR = f"{EMBEDDED_PROFILE}/Cache/Cache_Data"
+
+
+class TestEmbeddedRootRun:
+    """Chromium Cache copies only the cache files of an embedded root, not its
+    History, Cookies or Local Storage (#129)."""
+
+    def test_only_cache_files_of_the_embedded_root_are_copied(
+        self, roots, tmp_path, callbacks, evidence_db, case_context, opened_partitions
+    ):
+        conn, evidence_id = evidence_db, case_context.evidence_id
+        # Two signals (Cookies, History) make the folder an embedded root.
+        # Listed without the leading "/" of fls: the stand-in for the
+        # partition globs like MountedFS, which does not take it.
+        for path in [
+            "ProgramData/SomeApp/User Data/Local State",
+            f"{EMBEDDED_PROFILE}/History",
+            f"{EMBEDDED_PROFILE}/Preferences",
+            f"{EMBEDDED_PROFILE}/Network/Cookies",
+            f"{EMBEDDED_PROFILE}/Local Storage/leveldb/000003.log",
+            f"{EMBEDDED_PROFILE}/Local Storage/leveldb/CURRENT",
+        ] + [f"{EMBEDDED_CACHE_DIR}/{name}" for name in DISK_CACHE_FILES]:
+            write_file(roots[2], path, b"content of " + path.encode())
+            add_to_file_list(conn, evidence_id, path, 2)
+        output_dir = tmp_path / "output"
+
+        ok = CacheSimpleExtractor().run_extraction(
+            PartitionFS(roots[1], 1, EWF_PATHS), output_dir,
+            {
+                "evidence_conn": conn,
+                "evidence_id": evidence_id,
+                "browsers": ["chrome"],
+                "worker_count": 2,
+                "resume_enabled": False,
+            },
+            callbacks,
+        )
+
+        manifest = json.loads(next(output_dir.glob("*/manifest.json")).read_text())
+        assert ok is True
+        assert manifest["status"] == "ok"
+        assert sorted(entry["logical_path"] for entry in manifest["files"]) == sorted(
+            f"{EMBEDDED_CACHE_DIR}/{name}" for name in DISK_CACHE_FILES
+        )
+        assert {entry["browser"] for entry in manifest["files"]} == {"chromium_embedded"}
+        assert {entry["partition_index"] for entry in manifest["files"]} == {2}
+        assert manifest["statistics"]["cache_files_discovered"] == len(DISK_CACHE_FILES)
+        assert manifest["statistics"]["cache_files_copied"] == len(DISK_CACHE_FILES)
+        recorded = conn.execute(
+            "SELECT source_path FROM extracted_files "
+            "WHERE extractor_name = 'cache_simple' AND run_id = ?",
+            (manifest["run_id"],),
+        ).fetchall()
+        assert sorted(path.lstrip("/") for (path,) in recorded) == sorted(
+            f"{EMBEDDED_CACHE_DIR}/{name}" for name in DISK_CACHE_FILES
+        )

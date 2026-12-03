@@ -7,17 +7,22 @@ Scans evidence filesystems to find Chromium browser cache directories
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from core.logging import get_logger
+from extractors._shared.log_text import log_safe
 from .._patterns import (
     CHROMIUM_BROWSERS,
+    embedded_root_match_key,
     get_patterns,
     get_patterns_for_root,
     get_browser_display_name,
+    normalize_root_path,
 )
 from .._parsers import extract_profile_from_path as _extract_profile_from_path_shared
+from ._workers import get_cache_file_type
 
 if TYPE_CHECKING:
     from ....callbacks import ExtractorCallbacks
@@ -40,6 +45,15 @@ CACHE_STORAGE_FILE_PATTERNS = [
 CACHE_STORAGE_FILE_LIST_NAMES = [
     pattern.replace("[0-9a-f]", "") for pattern in CACHE_STORAGE_FILE_PATTERNS
 ]
+
+# Files that make an embedded root a cache folder of its own (CEF/CefSharp
+# flat layout): the cache index, blockfile data (data_0 … data_3) and the
+# external files of the blockfile cache (f_ and six hex digits)
+FLAT_ROOT_CACHE_MARKER = re.compile(r"^(?:index|data_[0-3]|f_[0-9a-f]{6})$")
+
+# The simple cache index below a cache folder; the walk of a cache folder
+# found by a pattern copies it too (Cache_Data/index-dir/the-real-index)
+SIMPLE_CACHE_REAL_INDEX = "index-dir/the-real-index"
 
 
 def discover_cache_directories(
@@ -113,12 +127,13 @@ def discover_cache_directories(
                     )
                     cache_directories.extend(dirs)
 
-                # CefSharp/CEF flat layouts: the blockfile cache data
-                # (data_0 … data_3, index, f_*) may reside directly inside
-                # the embedded root itself rather than in a Cache/ subdir.
-                # Check whether the root looks like a blockfile directory.
-                dirs = scan_cache_pattern(
-                    evidence_fs, root, "chromium_embedded", "disk_cache", callbacks
+                # CefSharp/CEF flat layouts: the cache data (index,
+                # data_0 … data_3, f_*) may reside directly inside the
+                # embedded root itself rather than in a Cache/ subdir. Only
+                # the cache files of the root are taken, not the rest of the
+                # profile below it (#129).
+                dirs = scan_flat_cache_root(
+                    evidence_fs, root, "chromium_embedded", callbacks
                 )
                 cache_directories.extend(dirs)
 
@@ -192,46 +207,134 @@ def scan_cache_pattern(
             all_files.extend(dir_files)
 
         callbacks.on_log(f"Pattern '{pattern}': {len(all_files)} cache files found")
-        matches = all_files
-
-        # Group files by cache directory
-        dirs_map = {}
-        for file_path in matches:
-            path_obj = Path(file_path)
-
-            profile = extract_profile_from_path(file_path, browser)
-
-            # Cache directory is parent of file
-            cache_dir = str(path_obj.parent)
-
-            if cache_dir not in dirs_map:
-                dirs_map[cache_dir] = {
-                    "path": cache_dir,
-                    "browser": browser,
-                    "profile": profile,
-                    "cache_type": cache_type,
-                    "files": [],
-                }
-
-            dirs_map[cache_dir]["files"].append({
-                "path": file_path,
-                "filename": path_obj.name,
-            })
-
-        # Add discovered directories to results
-        for cache_dir_info in dirs_map.values():
-            cache_type_label = "CacheStorage" if cache_type == "cache_storage" else "cache"
-            callbacks.on_log(
-                f"Found {browser} {cache_type_label}: {cache_dir_info['profile']} "
-                f"({len(cache_dir_info['files'])} files)"
-            )
-            cache_directories.append(cache_dir_info)
+        cache_directories = _group_files_by_directory(
+            all_files, browser, cache_type, callbacks
+        )
 
     except Exception as e:
         error_msg = f"Error scanning pattern '{pattern}': {e}"
         LOGGER.warning(error_msg, exc_info=True)
         callbacks.on_log(error_msg)
 
+    return cache_directories
+
+
+def scan_flat_cache_root(
+    evidence_fs,
+    root: str,
+    browser: str,
+    callbacks: "ExtractorCallbacks",
+) -> List[Dict[str, Any]]:
+    """
+    Cache files lying directly in an embedded Chromium root (CEF/CefSharp
+    flat layout).
+
+    Unlike ``scan_cache_pattern()``, this does not take every file below the
+    folder: the root is the whole profile of the application, with History,
+    Cookies, Local Storage and so on (#129). Taken are the files directly in
+    the root whose name ``get_cache_file_type()`` knows, and the simple cache
+    index ``index-dir/the-real-index``. The root counts as a cache folder only
+    if it holds a cache index or blockfile data directly (``index``,
+    ``data_0`` … ``data_3``, ``f_`` and six hex digits); otherwise nothing is
+    returned, and a line goes to the run log.
+
+    The root is walked by its path, not looked up as a glob pattern.
+
+    Args:
+        evidence_fs: Evidence filesystem
+        root: Embedded root path, as discovered in the file list
+        browser: Browser name for the results
+        callbacks: Progress callbacks
+
+    Returns:
+        Cache directory info dicts, as ``scan_cache_pattern()`` gives them
+    """
+    # The walk takes the path as the file list gives it (case kept); the
+    # walked files are compared with the root without case
+    walk_path = normalize_root_path(root).strip("/")
+    root_key = embedded_root_match_key(root)
+    if not walk_path or not root_key:
+        return []
+
+    # The root is looked for in each walked path, not only at its start: on
+    # directory evidence opened through a symlink, MountedFS gives the files
+    # relative to the unresolved folder ("../real/<root>/index")
+    anchor = f"/{root_key}/"
+    cache_files: List[str] = []
+    marker_found = False
+    try:
+        for file_path in evidence_fs.walk_directory(walk_path):
+            key = f"/{embedded_root_match_key(file_path)}"
+            position = key.find(anchor)
+            if position < 0:
+                continue
+            relative = key[position + len(anchor):]
+            if "/" not in relative:
+                name = Path(file_path).name
+                if get_cache_file_type(name) == "unknown":
+                    continue
+                if FLAT_ROOT_CACHE_MARKER.match(name):
+                    marker_found = True
+                cache_files.append(file_path)
+            elif relative == SIMPLE_CACHE_REAL_INDEX:
+                cache_files.append(file_path)
+    except Exception as e:
+        error_msg = f"Error scanning embedded root '{log_safe(root)}' for cache files: {log_safe(e)}"
+        LOGGER.warning(error_msg, exc_info=True)
+        callbacks.on_log(error_msg)
+        return []
+
+    if not marker_found:
+        callbacks.on_log(
+            f"Embedded root '{log_safe(root)}': no cache index or block files directly in the root"
+        )
+        return []
+
+    callbacks.on_log(
+        f"Embedded root '{log_safe(root)}': {len(cache_files)} cache files directly in the root"
+    )
+    return _group_files_by_directory(cache_files, browser, "disk_cache", callbacks)
+
+
+def _group_files_by_directory(
+    file_paths: List[str],
+    browser: str,
+    cache_type: str,
+    callbacks: "ExtractorCallbacks",
+) -> List[Dict[str, Any]]:
+    """Group cache files by their parent folder, one cache directory info dict each."""
+    dirs_map: Dict[str, Dict[str, Any]] = {}
+    for file_path in file_paths:
+        path_obj = Path(file_path)
+
+        profile = extract_profile_from_path(file_path, browser)
+
+        # Cache directory is parent of file
+        cache_dir = str(path_obj.parent)
+
+        if cache_dir not in dirs_map:
+            dirs_map[cache_dir] = {
+                "path": cache_dir,
+                "browser": browser,
+                "profile": profile,
+                "cache_type": cache_type,
+                "files": [],
+            }
+
+        dirs_map[cache_dir]["files"].append({
+            "path": file_path,
+            "filename": path_obj.name,
+        })
+
+    # Add discovered directories to results
+    cache_directories = []
+    for cache_dir_info in dirs_map.values():
+        cache_type_label = "CacheStorage" if cache_type == "cache_storage" else "cache"
+        callbacks.on_log(
+            f"Found {browser} {cache_type_label}: {cache_dir_info['profile']} "
+            f"({len(cache_dir_info['files'])} files)"
+        )
+        cache_directories.append(cache_dir_info)
     return cache_directories
 
 

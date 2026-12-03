@@ -442,11 +442,12 @@ def normalize_root_path(root_path: str) -> str:
     return str(root_path).replace("\\", "/").rstrip("/")
 
 
-def _embedded_root_match_key(root) -> str:
+def embedded_root_match_key(root) -> str:
     """
     Root path as ``detect_browser_from_path`` compares it: lower case, ``/``
     only, no leading or trailing ``/``. Not the same as
-    ``normalize_root_path``, which builds file list patterns.
+    ``normalize_root_path``, which builds file list patterns. Chromium Cache
+    compares the files it walks below a root with the root the same way.
     """
     return str(root).lower().replace("\\", "/").strip("/")
 
@@ -469,7 +470,7 @@ class EmbeddedRootPaths:
     __slots__ = ("_roots", "_lengths")
 
     def __init__(self, root_paths: Iterable[str] = ()):
-        roots = {_embedded_root_match_key(root) for root in root_paths}
+        roots = {embedded_root_match_key(root) for root in root_paths}
         roots.discard("")
         self._roots = frozenset(roots)
         self._lengths = frozenset(len(root) for root in roots)

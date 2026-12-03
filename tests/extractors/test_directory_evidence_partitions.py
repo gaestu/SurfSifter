@@ -516,6 +516,7 @@ def test_chromium_cache_searches_embedded_roots_listed_with_minus_1(
         # Two signals make it an embedded Chromium root
         f"{embedded}/Network/Cookies",
         f"{embedded}/History",
+        f"{embedded}/Local Storage/leveldb/000003.log",
         f"{embedded}/Cache/Cache_Data/index",
         f"{embedded}/Cache/Cache_Data/f_000002",
     ]
@@ -528,8 +529,11 @@ def test_chromium_cache_searches_embedded_roots_listed_with_minus_1(
     run = run_extractor(case, directory)
 
     copied = {entry["logical_path"] for entry in run.copied}
-    assert set(chrome_case.paths) <= copied
-    assert {f"{embedded}/Cache/Cache_Data/index", f"{embedded}/Cache/Cache_Data/f_000002"} <= copied
+    # Only the cache files: the other files of the embedded root were copied
+    # as cache files too (#129)
+    assert copied == set(chrome_case.paths) | {
+        f"{embedded}/Cache/Cache_Data/index", f"{embedded}/Cache/Cache_Data/f_000002",
+    }
     # The file list gives both 0 and -1 for the folder: recorded as the folder's 0
     assert {entry["partition_index"] for entry in run.copied} == {0}
     assert run.skipped == []
