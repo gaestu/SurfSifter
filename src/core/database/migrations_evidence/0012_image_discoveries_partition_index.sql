@@ -1,0 +1,31 @@
+-- Image discoveries: partition of the source file (issue #122).
+--
+-- Filesystem Images copies images from every partition of an image. An
+-- image_discoveries row did not say which partition its file was read from,
+-- and the unique index idx_image_disc_unique covered
+--
+--   (evidence_id, image_id, discovered_by, run_id, fs_path,
+--    carved_offset_bytes, carved_tool_output, cache_key, cache_filename)
+--
+-- image_discoveries is written with INSERT OR IGNORE. The same path with the
+-- same content on two partitions (dual boot, cloned system) gives the same
+-- image_id, so the discovery of the second partition was silently dropped.
+--
+-- The table gets a `partition_index` column and the unique key becomes the
+-- old one plus COALESCE(partition_index, -1), under the name
+-- idx_image_disc_unique_partition; idx_image_disc_unique is dropped. The old
+-- key is stricter than the new one, so existing rows cannot violate it.
+--
+-- The column is NULL on rows written before this migration (the partition
+-- was not recorded) and on rows of extractors that do not read files by
+-- partition (carvers, browser caches). A manifest.json written before #122
+-- has no partition either: purge the data, then extract and ingest again.
+--
+-- Marker migration: SQLite has no ADD COLUMN IF NOT EXISTS, and the index
+-- needs the column. Both are created by
+-- core.database.manager._ensure_image_discoveries_partition_key, which runs
+-- after the migrations whenever an evidence database is opened.
+--
+-- Migration 0012: image_discoveries_partition_index
+
+SELECT 1;

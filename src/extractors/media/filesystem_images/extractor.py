@@ -53,6 +53,7 @@ from extractors._shared.file_list_discovery import (
     FileListQueryError,
     PartitionUnavailable,
     abort_on_file_list_error,
+    get_open_partition_index,
     open_listed_partition,
     record_skipped_partition,
     require_file_list,
@@ -181,6 +182,23 @@ class FilesystemImagesExtractor(BaseExtractor):
         return True
 
     @staticmethod
+    def _task_partitions(
+        tasks_by_partition: Dict[int, List["ExtractionTask"]],
+    ) -> Dict[int, int]:
+        """Partition of every task from the grouping, keyed by ``id(task)``.
+
+        By identity, not by value: two tasks with equal fields on two
+        partitions (same path, size, timestamps and inode, for example a
+        cloned partition) compare equal, so a lookup by value gave both the
+        first partition (#122).
+        """
+        return {
+            id(task): part_idx
+            for part_idx, part_tasks in tasks_by_partition.items()
+            for task in part_tasks
+        }
+
+    @staticmethod
     def _write_discovery_manifest(
         output_dir: Path,
         tasks: List["ExtractionTask"],
@@ -202,18 +220,15 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Write CSV with all discovered files
         callbacks.on_step(f"Writing discovery manifest ({len(tasks):,} files)...")
 
+        task_partitions = FilesystemImagesExtractor._task_partitions(tasks_by_partition)
+
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(["fs_path", "filename", "extension", "size_bytes", "partition_index", "inode"])
 
             for task in tasks:
                 ext = PurePosixPath(task.filename).suffix.lower() if task.filename else ""
-                # Determine partition_index from tasks_by_partition
-                partition_index = -1
-                for part_idx, part_tasks in tasks_by_partition.items():
-                    if task in part_tasks:
-                        partition_index = part_idx
-                        break
+                partition_index = task_partitions.get(id(task), -1)
 
                 writer.writerow([
                     task.fs_path,
@@ -302,7 +317,6 @@ class FilesystemImagesExtractor(BaseExtractor):
         evidence_id: int,
         run_id: str,
         files_manifest: List[Dict[str, Any]],
-        tasks_by_partition: Dict[int, List["ExtractionTask"]],
         was_cancelled: bool,
     ) -> None:
         """
@@ -317,8 +331,8 @@ class FilesystemImagesExtractor(BaseExtractor):
             callbacks: Extractor callbacks for logging
             evidence_id: Evidence ID
             run_id: Unique run ID for this extraction
-            files_manifest: List of file records from extraction
-            tasks_by_partition: Tasks grouped by partition (for partition_index lookup)
+            files_manifest: List of file records from extraction; each one
+                carries the partition its file was read from (#122)
             was_cancelled: Whether extraction was cancelled
         """
         if not files_manifest:
@@ -344,13 +358,6 @@ class FilesystemImagesExtractor(BaseExtractor):
             return
 
         try:
-            # Build reverse lookup for partition_index from tasks_by_partition
-            # fs_path -> partition_index
-            path_to_partition: Dict[str, int] = {}
-            for part_idx, tasks in tasks_by_partition.items():
-                for task in tasks:
-                    path_to_partition[task.fs_path] = part_idx
-
             # Clean up previous run if re-extracting
             deleted = delete_extracted_files_by_run(evidence_conn, evidence_id, run_id)
             if deleted > 0:
@@ -366,8 +373,9 @@ class FilesystemImagesExtractor(BaseExtractor):
                 rel_path = file_info.get("rel_path", "")
                 filename = file_info.get("filename", "")
 
-                # Determine partition from task lookup
-                partition_index = path_to_partition.get(fs_path)
+                # The partition the file was read from. A lookup by path
+                # gave the same path on two partitions the last one (#122).
+                partition_index = file_info.get("partition_index")
 
                 record = {
                     "dest_rel_path": f"extracted/{rel_path}" if rel_path else "",
@@ -1014,17 +1022,30 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Check if we can AND should use parallel extraction
         # Conditions: PyEwfTskFS only + parallel not disabled via config/env
 
-        # Images that could not be copied, for the manifest (#111)
-        task_partitions = {
-            id(task): part_idx
-            for part_idx, part_tasks in tasks_by_partition.items()
-            for task in part_tasks
-        }
+        # Partition of every task, from the grouping: for the entries of
+        # copied images (#122) and of images that could not be copied (#111)
+        task_partitions = self._task_partitions(tasks_by_partition)
 
-        def failed_entry(task: ExtractionTask, error: Any) -> Dict[str, Any]:
+        def partition_fields(task: ExtractionTask, read_partition: Optional[int]) -> Dict[str, Any]:
+            """Partition fields of a manifest entry.
+
+            ``partition_index`` is the partition the image was read from. A
+            file list row without a partition number (-1) on an EWF image is
+            read from the partition that opening -1 selects; the entry gets
+            that partition, and ``listed_partition_index`` keeps -1 (as
+            Firefox HSTS, #114).
+            """
+            listed = task_partitions.get(id(task))
+            if read_partition is None or read_partition == listed:
+                return {"partition_index": listed}
+            return {"partition_index": read_partition, "listed_partition_index": listed}
+
+        def failed_entry(
+            task: ExtractionTask, error: Any, read_partition: Optional[int] = None,
+        ) -> Dict[str, Any]:
             return {
                 "logical_path": task.fs_path,
-                "partition_index": task_partitions.get(id(task)),
+                **partition_fields(task, read_partition),
                 "inode": task.inode,
                 "reason": str(error),
             }
@@ -1039,6 +1060,7 @@ class FilesystemImagesExtractor(BaseExtractor):
             batch_tasks: List[ExtractionTask],
             label: Optional[str],
             path_prefix: Optional[str],
+            read_partition: Optional[int] = None,
         ) -> tuple[
             List[Dict[str, Any]],
             int,
@@ -1106,8 +1128,11 @@ class FilesystemImagesExtractor(BaseExtractor):
                 failed: List[Dict[str, Any]] = []
                 for result in summary.results:
                     if result.success:
+                        # The worker threads hand back the task objects
+                        # they were given, so the lookup by id works.
                         entry = {
                             "fs_path": result.task.fs_path,
+                            **partition_fields(result.task, read_partition),
                             "filename": result.task.filename,
                             "rel_path": result.rel_path,
                             "size_bytes": result.task.size_bytes,
@@ -1133,7 +1158,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                             f"Error: {result.task.fs_path} - {result.error}",
                             level="warning",
                         )
-                        failed.append(failed_entry(result.task, result.error))
+                        failed.append(failed_entry(result.task, result.error, read_partition))
 
                 if summary.used_parallel:
                     elapsed = time.monotonic() - start_time
@@ -1321,6 +1346,7 @@ class FilesystemImagesExtractor(BaseExtractor):
 
                     entry = {
                         "fs_path": task.fs_path,
+                        **partition_fields(task, read_partition),
                         "filename": task.filename,
                         "rel_path": rel_path,
                         "size_bytes": task.size_bytes,
@@ -1343,7 +1369,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                     error_count += 1
                     LOGGER.warning("Error extracting %s: %s", task.fs_path, e)
                     callbacks.on_log(f"Error: {task.fs_path} - {e}", level="warning")
-                    failed.append(failed_entry(task, e))
+                    failed.append(failed_entry(task, e, read_partition))
 
             return (
                 files_manifest,
@@ -1391,6 +1417,13 @@ class FilesystemImagesExtractor(BaseExtractor):
                 # are closed on exit.
                 try:
                     with open_listed_partition(evidence_fs, partition_index) as batch_fs:
+                        # Rows without a partition number (-1) are read from
+                        # the partition that opening -1 selected; record it
+                        read_partition = None
+                        if partition_index == -1:
+                            opened = get_open_partition_index(batch_fs)
+                            if opened >= 0:
+                                read_partition = opened
                         (
                             batch_manifest,
                             batch_bytes,
@@ -1401,7 +1434,9 @@ class FilesystemImagesExtractor(BaseExtractor):
                             batch_mismatches,
                             batch_sparse,
                             batch_failed,
-                        ) = extract_task_batch(batch_fs, batch_tasks, label, path_prefix)
+                        ) = extract_task_batch(
+                            batch_fs, batch_tasks, label, path_prefix, read_partition,
+                        )
                 except PartitionUnavailable as exc:
                     record_skipped_partition(
                         partition_record, callbacks, partition_index,
@@ -1508,7 +1543,7 @@ class FilesystemImagesExtractor(BaseExtractor):
         # This records what was extracted for forensic audit purposes
         self._record_extracted_files(
             output_dir, config, callbacks, evidence_id, run_id,
-            files_manifest, tasks_by_partition, extraction_cancelled
+            files_manifest, extraction_cancelled
         )
 
         if extraction_cancelled:
@@ -1682,6 +1717,8 @@ class FilesystemImagesExtractor(BaseExtractor):
                     "run_id": run_id,
                     "extractor_version": self.VERSION,
                     "fs_path": file_info.get("fs_path"),
+                    # None for manifests written before #122
+                    "partition_index": file_info.get("partition_index"),
                     "fs_mtime_epoch": file_info.get("mtime_epoch"),
                     "fs_crtime_epoch": file_info.get("crtime_epoch"),
                     "fs_atime_epoch": file_info.get("atime_epoch"),

@@ -417,3 +417,52 @@ class TestHashFilterRefresh:
 
         tab._populate_filters.assert_called_once()
         tab.hashLookupFinished.emit.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Issue #122: partition of the filesystem path in preview metadata
+# ---------------------------------------------------------------------------
+
+
+class TestPreviewFilesystemPartition:
+    """The same path on two partitions is two files; each entry names its partition."""
+
+    @staticmethod
+    def _html(discoveries):
+        from app.common.dialogs.image_preview import ImagePreviewDialog
+
+        dialog = ImagePreviewDialog.__new__(ImagePreviewDialog)
+        dialog.image_data = {"filename": "one.jpg", "md5": "a" * 32, "sha256": "b" * 64}
+        dialog.discoveries = discoveries
+        dialog.hash_matches = []
+        dialog.metadata_display = MagicMock()
+        dialog._populate_metadata()
+        return dialog.metadata_display.setHtml.call_args[0][0]
+
+    @staticmethod
+    def _discovery(partition, inode, run_id="r1"):
+        return {
+            "discovered_by": "filesystem_images", "run_id": run_id,
+            "fs_path": "Users/alice/Pictures/one.jpg", "fs_inode": inode,
+            "partition_index": partition,
+        }
+
+    def test_same_path_on_two_partitions_gives_two_entries(self):
+        html = self._html([self._discovery(1, 11), self._discovery(2, 22)])
+
+        assert html.count("<code>Users/alice/Pictures/one.jpg</code>") == 2
+        assert "Inode: 11 | Partition: 1" in html
+        assert "Inode: 22 | Partition: 2" in html
+
+    def test_same_path_and_partition_from_two_runs_is_one_entry(self):
+        html = self._html([self._discovery(1, 11, "r1"), self._discovery(1, 11, "r2")])
+
+        assert html.count("<code>Users/alice/Pictures/one.jpg</code>") == 1
+
+    def test_no_partition_recorded_shows_no_partition(self):
+        """Rows written before #122, and rows of carvers and caches."""
+        html = self._html([self._discovery(None, 11)])
+
+        assert html.count("<code>Users/alice/Pictures/one.jpg</code>") == 1
+        assert "Partition:" not in html
+        assert "Inode: 11" in html

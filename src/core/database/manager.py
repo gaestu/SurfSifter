@@ -423,6 +423,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_hsts_entries_key(conn)
         # Partition of the source file in os_indicators (issue #93)
         _ensure_os_indicators_partition_column(conn)
+        # Partition of the source file in image_discoveries and its key (issue #122)
+        _ensure_image_discoveries_partition_key(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -996,6 +998,58 @@ def _ensure_hsts_entries_key(conn: sqlite3.Connection) -> None:
         )
         conn.execute(f"DROP INDEX IF EXISTS {HSTS_ENTRIES_FORMER_UNIQUE_INDEX}")
     LOGGER.info("hsts_entries unique key includes partition and entry type")
+
+
+# Unique index of image_discoveries since migration 0012 (#122), and the one it replaces
+IMAGE_DISCOVERIES_UNIQUE_KEY_INDEX = "idx_image_disc_unique_partition"
+IMAGE_DISCOVERIES_FORMER_UNIQUE_INDEX = "idx_image_disc_unique"
+
+
+def _ensure_image_discoveries_partition_key(conn: sqlite3.Connection) -> None:
+    """Ensure image_discoveries has partition_index and the partition-aware key (marker migration 0012).
+
+    Adds ``partition_index`` (NULL on existing rows: the partition was not
+    recorded), creates the unique index with the former key plus the
+    partition, and drops the former index (issue #122). The old key is
+    stricter than the new one, so creating the new index cannot fail on
+    existing rows.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "image_discoveries" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(image_discoveries)")}
+    indexes = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='image_discoveries'"
+    )}
+    if (
+        "partition_index" in existing
+        and IMAGE_DISCOVERIES_UNIQUE_KEY_INDEX in indexes
+        and IMAGE_DISCOVERIES_FORMER_UNIQUE_INDEX not in indexes
+    ):
+        return
+
+    with conn:
+        if "partition_index" not in existing:
+            conn.execute(
+                "ALTER TABLE image_discoveries ADD COLUMN partition_index INTEGER DEFAULT NULL"
+            )
+            LOGGER.info("Added partition_index column to image_discoveries")
+        conn.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {IMAGE_DISCOVERIES_UNIQUE_KEY_INDEX} "
+            "ON image_discoveries("
+            "evidence_id, image_id, discovered_by, run_id, "
+            "COALESCE(fs_path, ''), "
+            "COALESCE(partition_index, -1), "
+            "COALESCE(carved_offset_bytes, -1), "
+            "COALESCE(carved_tool_output, ''), "
+            "COALESCE(cache_key, ''), "
+            "COALESCE(cache_filename, ''))"
+        )
+        conn.execute(f"DROP INDEX IF EXISTS {IMAGE_DISCOVERIES_FORMER_UNIQUE_INDEX}")
+    LOGGER.info("image_discoveries unique key includes the partition")
 
 
 def _assert_evidence_baseline(conn: sqlite3.Connection, db_path: Path) -> None:

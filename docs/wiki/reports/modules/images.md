@@ -24,6 +24,7 @@ Displays extracted images with hashes, timestamps, and optional file paths.
 ## Output
 - Image grid with thumbnail, hash values, and discovery timestamp.
 - Optional URL and cache key annotations per image.
+- Partition line (`Partition: 1, 2`) per image found by Filesystem Images, only when the images shown come from more than one partition. With one partition the output is unchanged. `Not recorded` stands for an image whose discoveries were all ingested before the partition was recorded (#122).
 
 ## Notes
 - Thumbnails require Pillow; optional `pillow-heif` support is used when installed.

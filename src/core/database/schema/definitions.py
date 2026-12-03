@@ -427,6 +427,8 @@ IMAGE_DISCOVERIES_SCHEMA = TableSchema(
         Column("fs_ctime_epoch", "REAL"),
         Column("fs_ctime", "TEXT"),
         Column("fs_inode", "INTEGER"),
+        # Partition of the source file (marker migration 0012, #122)
+        Column("partition_index", "INTEGER"),
         # Carving context
         Column("carved_offset_bytes", "INTEGER"),
         Column("carved_block_size", "INTEGER"),

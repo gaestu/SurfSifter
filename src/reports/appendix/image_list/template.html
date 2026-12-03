@@ -183,6 +183,12 @@
                     <span class="appendix-found-by-value">{{ image.found_by | join(', ') }}</span>
                 </div>
                 {% endif %}
+                {% if image.partition_label %}
+                <div class="appendix-image-partition">
+                    <span class="appendix-found-by-label">{{ t.partition | default('Partition') }}:</span>
+                    <span class="appendix-found-by-value">{{ image.partition_label }}</span>
+                </div>
+                {% endif %}
                 {% if image.exif_display %}
                 <div class="appendix-image-exif">
                     {% for exif_line in image.exif_display %}

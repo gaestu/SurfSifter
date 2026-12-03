@@ -3,6 +3,9 @@
 Displays a grid of images with tag and hash match filters.
 Uses multi-select filters with OR/AND mode like the file list appendix.
 
+When the images shown were found by Filesystem Images on more than one
+partition, each card says on which partitions (issue #122).
+
 Performance notes:
 - Thumbnails are generated in parallel via ThreadPoolExecutor
 - Thumbnails are cached to disk under ``{case_folder}/report_thumbs/``
@@ -20,12 +23,20 @@ import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from jinja2 import Environment, FileSystemLoader
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
 from ...dates import format_datetime
+from ...partitions import (
+    fetch_image_partitions,
+    has_partition_column,
+    image_partition_labels,
+    partition_column_sql,
+    partition_heading,
+    partition_sort_key,
+)
 from ...paths import get_module_template_dir
 from core.image_codecs import (
     PIL_AVAILABLE,
@@ -286,19 +297,31 @@ class AppendixImageListModule(BaseAppendixModule):
         if image_ids:
             image_sources = self._get_image_sources(db_conn, image_ids)
             fs_dates = self._get_filesystem_dates(db_conn, image_ids)
+            # Shown only when the images come from more than one partition (#122)
+            partition_labels = image_partition_labels(
+                fetch_image_partitions(db_conn, image_ids), translations
+            )
             for img in processed:
                 raw_sources = image_sources.get(img["id"], [])
                 img["found_by"] = [_humanize_extractor(s) for s in raw_sources]
+                img["partition_label"] = partition_labels.get(img["id"], "")
 
                 # Use filesystem creation date when available for fs images
                 if img["id"] in fs_dates:
+                    best_date, date_partition = fs_dates[img["id"]]
                     img["timestamp"] = format_datetime(
-                        fs_dates[img["id"]], date_format,
+                        best_date, date_format,
                         include_time=True, include_seconds=True,
                     )
                     img["timestamp_label"] = translations.get(
                         "creation_date", "Creation Date"
                     )
+                    # With a partition line, say which partition the date is from
+                    # ("Partition not recorded" for a row ingested before #122)
+                    if img["partition_label"]:
+                        img["timestamp_label"] += (
+                            f" ({partition_heading(date_partition, translations)})"
+                        )
                 elif "filesystem_images" in raw_sources and not img.get("timestamp"):
                     img["timestamp_label"] = translations.get(
                         "creation_date", "Creation Date"
@@ -415,24 +438,33 @@ class AppendixImageListModule(BaseAppendixModule):
 
     def _get_filesystem_dates(
         self, db_conn: sqlite3.Connection, image_ids: List[int]
-    ) -> Dict[int, str]:
+    ) -> Dict[int, Tuple[str, Any]]:
         """Fetch filesystem creation dates for images from image_discoveries.
 
-        Returns the best available filesystem timestamp (fs_crtime preferred,
-        then fs_mtime as fallback) for images discovered by filesystem_images.
+        Returns image id -> (best available filesystem timestamp, its
+        partition): fs_crtime preferred, then fs_mtime as fallback, for images
+        discovered by filesystem_images. An image found on several partitions
+        takes the date of its discovery on the lowest partition with a date,
+        "not recorded" last (#122).
         Queries are chunked to stay within SQLite variable limits.
         """
         if not image_ids:
             return {}
 
-        result: Dict[int, str] = {}
+        result: Dict[int, Tuple[str, Any]] = {}
         try:
+            partition_sql = partition_column_sql(
+                has_partition_column(db_conn, "image_discoveries")
+            )
+            chosen: Dict[int, tuple] = {}
             for chunk in self._chunked(image_ids):
                 placeholders = ",".join("?" * len(chunk))
                 cursor = db_conn.execute(
                     f"""
                     SELECT image_id,
-                           COALESCE(fs_crtime, fs_mtime) AS best_date
+                           COALESCE(fs_crtime, fs_mtime) AS best_date,
+                           {partition_sql},
+                           id
                     FROM image_discoveries
                     WHERE image_id IN ({placeholders})
                       AND discovered_by = 'filesystem_images'
@@ -440,9 +472,13 @@ class AppendixImageListModule(BaseAppendixModule):
                     """,
                     chunk,
                 )
-                for image_id, best_date in cursor.fetchall():
-                    if best_date and image_id not in result:
-                        result[image_id] = best_date
+                for image_id, best_date, partition, row_id in cursor.fetchall():
+                    if not best_date:
+                        continue
+                    key = (partition_sort_key(partition), row_id)
+                    if image_id not in chosen or key < chosen[image_id]:
+                        chosen[image_id] = key
+                        result[image_id] = (best_date, partition)
         except Exception:
             pass
         return result

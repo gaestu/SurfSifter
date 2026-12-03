@@ -13,9 +13,18 @@ for partitions 1 and 2 (``PartitionFS``, accepted as ``PyEwfTskFS``).
 - An image that cannot be copied makes the run ``partial``: one note with the
   count, the images under ``failed_files``. The statistics run finishes
   ``partial`` (it used to finish ``success``).
+
+The same path on two partitions (issue #122): every ``files`` entry of the
+manifest carries its partition, ``extracted_files`` takes the partition from
+it (a map by path gave both copies the last partition), and
+``files_to_extract.csv`` takes it from the grouping (two tasks with equal
+fields gave both the first partition). Ingestion records the partition in
+``image_discoveries``, so identical copies give two discovery rows.
 """
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
 from pathlib import Path
 from unittest.mock import Mock
@@ -309,3 +318,247 @@ class TestFailedCopy:
         assert (failed["logical_path"], failed["partition_index"]) == ("img/missing.jpg", 0)
         assert [entry["filename"] for entry in manifest["files"]] == ["a.jpg"]
         assert finish_status(collector) == "partial"
+
+
+SAME_PATH = "Users/alice/Pictures/one.jpg"
+
+
+def same_path_roots(tmp_path, identical: bool = False):
+    """Partitions 1 and 2 with an image at the same path; different content unless identical."""
+    result = {}
+    for index in (1, 2):
+        root = tmp_path / f"partition{index}"
+        write_file(root, SAME_PATH, JPEG if identical else JPEG + f"partition {index}".encode())
+        result[index] = root
+    return result
+
+
+def sha256_of(root: Path) -> str:
+    return hashlib.sha256((root / SAME_PATH).read_bytes()).hexdigest()
+
+
+def audit_rows(conn, evidence_id):
+    return [
+        tuple(row) for row in conn.execute(
+            "SELECT partition_index, source_inode, sha256, dest_rel_path FROM extracted_files "
+            "WHERE evidence_id = ? AND extractor_name = 'filesystem_images' "
+            "ORDER BY partition_index",
+            (evidence_id,),
+        )
+    ]
+
+
+def csv_partitions(output_dir: Path):
+    with open(output_dir / "files_to_extract.csv", newline="", encoding="utf-8") as f:
+        return sorted((row["fs_path"], row["partition_index"], row["inode"]) for row in csv.DictReader(f))
+
+
+class TestSamePathOnTwoPartitions:
+    @pytest.fixture
+    def listed_twice(self, evidence_db, case_context):
+        """Factory: the file list gives SAME_PATH on partitions 1 and 2 with the given inodes."""
+        def add(inode_1: str, inode_2: str):
+            add_to_file_list(evidence_db, case_context.evidence_id, f"/{SAME_PATH}", 1, inode=inode_1)
+            add_to_file_list(evidence_db, case_context.evidence_id, f"/{SAME_PATH}", 2, inode=inode_2)
+        return add
+
+    def test_sequential_copy_records_each_partition(
+        self, listed_twice, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """The reproduction of the issue: both audit rows used to say partition 2."""
+        roots = same_path_roots(tmp_path)
+        listed_twice("11", "22")
+        patch_open(monkeypatch, lambda ewf_paths, index: PartitionFS(roots[index], index, ewf_paths))
+
+        ok, manifest, _, _, output_dir = run(
+            PartitionFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert manifest["status"] == "ok"
+        assert sorted(
+            (e["partition_index"], e["inode"], e["sha256"], e["rel_path"]) for e in manifest["files"]
+        ) == [
+            (1, 11, sha256_of(roots[1]), manifest_rel_path(manifest, 1)),
+            (2, 22, sha256_of(roots[2]), manifest_rel_path(manifest, 2)),
+        ]
+        assert manifest_rel_path(manifest, 1).startswith("partition_1/")
+        assert manifest_rel_path(manifest, 2).startswith("partition_2/")
+        assert audit_rows(evidence_db, case_context.evidence_id) == [
+            (1, "11", sha256_of(roots[1]), f"extracted/{manifest_rel_path(manifest, 1)}"),
+            (2, "22", sha256_of(roots[2]), f"extracted/{manifest_rel_path(manifest, 2)}"),
+        ]
+        assert csv_partitions(output_dir) == [(SAME_PATH, "1", "11"), (SAME_PATH, "2", "22")]
+
+    def test_parallel_copy_records_each_partition(
+        self, listed_twice, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setenv("VMGO_PARALLEL_IMAGES", "1")
+        roots = same_path_roots(tmp_path)
+        listed_twice("11", "22")
+        patch_open(monkeypatch, lambda ewf_paths, index: PartitionFS(roots[index], index, ewf_paths))
+
+        class FakeParallelExtractor:
+            def __init__(self, **kwargs):
+                self.partition_index = kwargs["partition_index"]
+                self.path_prefix = kwargs["path_prefix"]
+
+            def extract_all(self, tasks, progress_callback=None, cancel_check=None):
+                results = [
+                    ExtractionResult(
+                        task=task, success=True,
+                        md5=f"md5-{self.partition_index}", sha256=f"sha-{self.partition_index}",
+                        rel_path=f"{self.path_prefix}/{task.inode}_{task.filename}",
+                    )
+                    for task in tasks
+                ]
+                return ExtractionSummary(
+                    results=results, extracted_count=len(results), error_count=0,
+                    total_bytes=0, was_cancelled=False, effective_workers=2,
+                    used_parallel=True,
+                )
+
+        monkeypatch.setattr(parallel_extractor, "ParallelExtractor", FakeParallelExtractor)
+
+        ok, manifest, _, _, output_dir = run(
+            PartitionFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert sorted((e["partition_index"], e["inode"], e["sha256"]) for e in manifest["files"]) == [
+            (1, 11, "sha-1"), (2, 22, "sha-2"),
+        ]
+        assert audit_rows(evidence_db, case_context.evidence_id) == [
+            (1, "11", "sha-1", "extracted/partition_1/11_one.jpg"),
+            (2, "22", "sha-2", "extracted/partition_2/22_one.jpg"),
+        ]
+        assert csv_partitions(output_dir) == [(SAME_PATH, "1", "11"), (SAME_PATH, "2", "22")]
+
+    def test_tasks_with_equal_fields_keep_their_partition(
+        self, listed_twice, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """Same path, size, timestamps and inode (a cloned partition): the tasks compare equal."""
+        roots = same_path_roots(tmp_path)
+        listed_twice("11", "11")
+        patch_open(monkeypatch, lambda ewf_paths, index: PartitionFS(roots[index], index, ewf_paths))
+
+        ok, manifest, _, _, output_dir = run(
+            PartitionFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        # files_to_extract.csv used to give both tasks partition 1
+        assert csv_partitions(output_dir) == [(SAME_PATH, "1", "11"), (SAME_PATH, "2", "11")]
+        assert sorted((e["partition_index"], e["sha256"]) for e in manifest["files"]) == [
+            (1, sha256_of(roots[1])), (2, sha256_of(roots[2])),
+        ]
+        assert [row[:3] for row in audit_rows(evidence_db, case_context.evidence_id)] == [
+            (1, "11", sha256_of(roots[1])), (2, "11", sha256_of(roots[2])),
+        ]
+
+    def test_identical_copies_give_two_discoveries(
+        self, listed_twice, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """Same path and content on two partitions: one image, one discovery per partition."""
+        roots = same_path_roots(tmp_path, identical=True)
+        listed_twice("11", "22")
+        patch_open(monkeypatch, lambda ewf_paths, index: PartitionFS(roots[index], index, ewf_paths))
+
+        ok, manifest, _, extractor, output_dir = run(
+            PartitionFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+        assert ok is True
+        result = extractor.run_ingestion(
+            output_dir, evidence_db, case_context.evidence_id,
+            {"evidence_label": case_context.evidence_label}, mock_callbacks(),
+        )
+
+        assert result["inserted"] == 1
+        assert result["enriched"] == 1
+        assert evidence_db.execute("SELECT COUNT(*) FROM images").fetchone()[0] == 1
+        rows = evidence_db.execute(
+            "SELECT fs_path, partition_index, fs_inode FROM image_discoveries "
+            "WHERE discovered_by = 'filesystem_images' ORDER BY partition_index"
+        ).fetchall()
+        # The second row used to be dropped by the unique key without partition
+        assert [tuple(row) for row in rows] == [(SAME_PATH, 1, 11), (SAME_PATH, 2, 22)]
+
+    def test_row_without_partition_records_the_partition_it_was_read_from(
+        self, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """A file list row without a number (-1) on an EWF image: opening -1 selects partition 2.
+
+        The entry, the audit row and the discovery get partition 2;
+        listed_partition_index keeps -1 (as Firefox HSTS, #114).
+        """
+        roots = same_path_roots(tmp_path)
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{SAME_PATH}", -1, inode="22")
+        opened = patch_open(
+            monkeypatch,
+            lambda ewf_paths, index: PartitionFS(roots[2 if index == -1 else index], 2 if index == -1 else index, ewf_paths),
+        )
+
+        ok, manifest, _, extractor, output_dir = run(
+            PartitionFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        [partition_fs] = opened
+        assert read_names(partition_fs) == ["one.jpg"]
+        [entry] = manifest["files"]
+        assert (entry["partition_index"], entry["listed_partition_index"]) == (2, -1)
+        assert entry["sha256"] == sha256_of(roots[2])
+        assert [row[:3] for row in audit_rows(evidence_db, case_context.evidence_id)] == [
+            (2, "22", sha256_of(roots[2])),
+        ]
+        # The discovery manifest keeps what the file list gives
+        assert csv_partitions(output_dir) == [(SAME_PATH, "-1", "22")]
+
+        extractor.run_ingestion(
+            output_dir, evidence_db, case_context.evidence_id,
+            {"evidence_label": case_context.evidence_label}, mock_callbacks(),
+        )
+        assert [tuple(row) for row in evidence_db.execute(
+            "SELECT partition_index FROM image_discoveries WHERE discovered_by = 'filesystem_images'"
+        )] == [(2,)]
+
+    def test_numbered_rows_have_no_listed_partition(
+        self, listed_twice, ewf_image, collector,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """listed_partition_index is written only when it differs."""
+        roots = same_path_roots(tmp_path)
+        listed_twice("11", "22")
+        patch_open(monkeypatch, lambda ewf_paths, index: PartitionFS(roots[index], index, ewf_paths))
+
+        _, manifest, _, _, _ = run(
+            PartitionFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert all("listed_partition_index" not in entry for entry in manifest["files"])
+
+    def test_directory_evidence_entries_have_their_partition(
+        self, evidence_db, collector, extractor_registry, case_context, tmp_path,
+    ):
+        """The other extraction path (MountedFS) writes the partition too."""
+        root = tmp_path / "evidence"
+        write_file(root, "img/a.jpg", JPEG)
+        add_to_file_list(evidence_db, case_context.evidence_id, "/img/a.jpg", 0, inode="5")
+
+        ok, manifest, _, _, _ = run(MountedFS(root), extractor_registry, case_context, tmp_path)
+
+        assert ok is True
+        [entry] = manifest["files"]
+        assert entry["partition_index"] == 0
+        assert "listed_partition_index" not in entry
+        assert [row[:2] for row in audit_rows(evidence_db, case_context.evidence_id)] == [(0, "5")]
+
+
+def manifest_rel_path(manifest, partition_index: int) -> str:
+    [entry] = [e for e in manifest["files"] if e["partition_index"] == partition_index]
+    return entry["rel_path"]
