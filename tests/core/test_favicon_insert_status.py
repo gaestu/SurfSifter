@@ -42,12 +42,17 @@ def test_same_icon_of_the_same_database_returns_existing_row_not_inserted(eviden
     assert _count(evidence_db) == 1
 
 
-def test_same_icon_under_a_new_run_id_is_not_inserted(evidence_db, case_context) -> None:
+def test_same_icon_under_a_new_run_id_gets_a_row_of_that_run(evidence_db, case_context) -> None:
+    """The favicons key has the run id since migration 0013 (#131)."""
     first = _insert(evidence_db, case_context.evidence_id, run_id="r1")
     again = _insert(evidence_db, case_context.evidence_id, run_id="r2")
 
-    assert again == FaviconInsert(first.favicon_id, False)
-    assert _count(evidence_db, "r2") == 0
+    assert again.inserted is True
+    assert again.favicon_id != first.favicon_id
+    assert _count(evidence_db, "r1") == 1 == _count(evidence_db, "r2")
+    # A second icon of that database and run returns the row of r2, not of r1
+    third = _insert(evidence_db, case_context.evidence_id, run_id="r2", icon_url="https://example.com/b.ico")
+    assert third == FaviconInsert(again.favicon_id, False)
 
 
 def test_icon_without_hash_is_always_inserted(evidence_db, case_context) -> None:

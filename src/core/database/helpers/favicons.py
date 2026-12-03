@@ -63,10 +63,11 @@ def insert_favicon(
     """
     Insert a single favicon entry.
 
-    Favicons are deduplicated by SHA256 hash within each source database:
-    evidence, browser, source path and partition (index
-    idx_favicons_dedup_source, #112). The same icon in another database, for
-    example the same path on another partition, gets a row of its own.
+    Favicons are deduplicated by SHA256 hash within each source database and
+    run: evidence, browser, source path, partition and run id (index
+    idx_favicons_dedup_source_run; #112, #131). The same icon in another
+    database, for example the same path on another partition, or in another
+    run of the same database gets a row of its own.
     Icon data is stored on disk only (not in DB) - use extracted_path for location.
 
     Use :func:`insert_favicon_with_status` to know whether a row was written,
@@ -108,13 +109,15 @@ def insert_favicon_with_status(
 
     Takes the same arguments as :func:`insert_favicon`. ``favicons`` is
     written with INSERT OR IGNORE, so an icon that is already stored with the
-    same key (idx_favicons_dedup_source) writes no row; its existing row is
-    returned with ``inserted=False``. Callers count only ``inserted`` rows and
-    map pages to ``favicon_id`` (#116).
+    same key (idx_favicons_dedup_source_run) writes no row; its existing row
+    is returned with ``inserted=False``. Callers count only ``inserted`` rows
+    and map pages to ``favicon_id`` (#116). The key has the run id, so the
+    returned row is always one of the same run, and deleting the favicons of
+    another run never removes the mappings of this one (#131).
 
     A row is also ignored when a NOT NULL column is empty (for example no
-    source path). ``favicon_id`` is then None, unless a row with the same key
-    exists; it is never the id of a row of another key.
+    source path or run id). ``favicon_id`` is then None, unless a row with
+    the same key exists; it is never the id of a row of another key.
 
     Returns:
         FaviconInsert(favicon_id, inserted)
@@ -148,21 +151,22 @@ def insert_favicon_with_status(
         return FaviconInsert(row_id, True)
 
     # Ignored: return the existing row of a deduplicated icon. The lookup
-    # uses the key of idx_favicons_dedup_source, so the row is the one of
-    # this source database and never one of another browser, path or
-    # partition (#112).
+    # uses the key of idx_favicons_dedup_source_run, so the row is the one of
+    # this source database and run, never one of another browser, path,
+    # partition (#112) or run (#131).
     sha256 = kwargs.get("icon_sha256")
-    if sha256 and record["source_path"] is not None:
+    if sha256 and record["source_path"] is not None and record["run_id"] is not None:
         partition_index = record["partition_index"]
         row = conn.execute(
             "SELECT id FROM favicons WHERE evidence_id = ? AND browser = ?"
             " AND source_path = ? AND COALESCE(partition_index, -1) = ?"
-            " AND icon_sha256 = ?",
+            " AND run_id = ? AND icon_sha256 = ?",
             (
                 evidence_id,
                 browser,
                 record["source_path"],
                 -1 if partition_index is None else partition_index,
+                record["run_id"],
                 sha256,
             ),
         ).fetchone()

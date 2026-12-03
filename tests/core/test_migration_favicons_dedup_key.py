@@ -9,6 +9,8 @@ from core.database.schema.validator import _baseline_connection
 
 NEW_INDEX = "idx_favicons_dedup_source"
 OLD_INDEX = "idx_favicons_dedup"
+# Migration 0013 (#131) replaces the 0010 key with one that also has run_id
+CURRENT_INDEX = "idx_favicons_dedup_source_run"
 CHROME_DB = "/Users/A/AppData/Local/Google/Chrome/User Data/Default/Favicons"
 EDGE_DB = "/Users/A/AppData/Local/Microsoft/Edge/User Data/Default/Favicons"
 OTHER_USER_DB = "/Users/B/AppData/Local/Google/Chrome/User Data/Default/Favicons"
@@ -24,13 +26,17 @@ def _indexes(conn: sqlite3.Connection) -> set[str]:
     }
 
 
-def _migrate_before_0010(conn: sqlite3.Connection, tmp_path: Path) -> None:
-    previous = tmp_path / "previous_migrations"
+def _migrate_up_to(conn: sqlite3.Connection, tmp_path: Path, last: int) -> None:
+    previous = tmp_path / f"migrations_up_to_{last}"
     previous.mkdir()
     for path in sorted(EVIDENCE_MIGRATIONS_DIR.glob("*.sql")):
-        if int(path.name.split("_", 1)[0]) < 10:
+        if int(path.name.split("_", 1)[0]) <= last:
             shutil.copy(path, previous / path.name)
     migrate(conn, migrations_dir=previous)
+
+
+def _migrate_before_0010(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    _migrate_up_to(conn, tmp_path, 9)
 
 
 def _insert(conn, partition_index, source_path=CHROME_DB, browser="chrome", sha256=SHA256, run_id="r1"):
@@ -53,17 +59,19 @@ def _rows(conn):
     ]
 
 
-def test_evidence_db_opened_by_manager_has_the_new_key(evidence_db) -> None:
+def test_evidence_db_opened_by_manager_has_the_current_key(evidence_db) -> None:
     indexes = _indexes(evidence_db)
-    assert NEW_INDEX in indexes
+    assert CURRENT_INDEX in indexes
+    assert NEW_INDEX not in indexes
     assert OLD_INDEX not in indexes
     versions = [row[0] for row in evidence_db.execute("SELECT version FROM schema_version ORDER BY version")]
     assert versions == list(range(1, len(versions) + 1)) and 10 in versions
 
 
-def test_schema_validator_baseline_has_the_new_key() -> None:
+def test_schema_validator_baseline_has_the_current_key() -> None:
     conn = _baseline_connection()
-    assert NEW_INDEX in _indexes(conn)
+    assert CURRENT_INDEX in _indexes(conn)
+    assert NEW_INDEX not in _indexes(conn)
     assert OLD_INDEX not in _indexes(conn)
     conn.close()
 
@@ -77,7 +85,7 @@ def test_upgrade_replaces_index_and_keeps_rows(tmp_path: Path) -> None:
     _insert(conn, None, source_path=EDGE_DB, browser="edge", run_id="r0")
     conn.commit()
 
-    migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
+    _migrate_up_to(conn, tmp_path, 10)
 
     assert NEW_INDEX in _indexes(conn)
     assert OLD_INDEX not in _indexes(conn)
@@ -104,11 +112,11 @@ def test_same_icon_of_two_users_keeps_both_rows(evidence_db) -> None:
 
 
 def test_same_icon_in_one_database_is_stored_once(evidence_db) -> None:
-    """As before 0010, an icon is stored once per database; the existing row's id is returned."""
+    """As before 0010, an icon is stored once per database (and, since 0013, per run);
+    the existing row's id is returned."""
     for partition_index in (1, None):
         first = _insert(evidence_db, partition_index)
         assert _insert(evidence_db, partition_index) == first
-        assert _insert(evidence_db, partition_index, run_id="r2") == first
     evidence_db.commit()
 
     assert [row[3] for row in _rows(evidence_db)] == [1, None]

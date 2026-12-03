@@ -106,7 +106,8 @@ def test_chromium_same_icon_twice_counts_once(evidence_db, case_context, tmp_pat
     ]
 
 
-def test_chromium_run_ingested_again_under_new_run_id_counts_nothing(evidence_db, case_context, tmp_path) -> None:
+def test_chromium_run_ingested_again_under_new_run_id_counts_its_own_rows(evidence_db, case_context, tmp_path) -> None:
+    """Since migration 0013 (#131) every run has its own favicon rows."""
     db_path = _chromium_db(tmp_path / "Favicons")
     output_dir = tmp_path / "out"
     output_dir.mkdir()
@@ -117,11 +118,12 @@ def test_chromium_run_ingested_again_under_new_run_id_counts_nothing(evidence_db
     )
     evidence_db.commit()
 
-    assert favicon_count == 0 == len(_favicon_rows(evidence_db, "run2"))
-    # The pages of the new run still point to the stored icon
-    first_row = _favicon_rows(evidence_db, "run1")[0]
+    second_rows = _favicon_rows(evidence_db, "run2")
+    assert favicon_count == 1 == len(second_rows)
+    assert second_rows != _favicon_rows(evidence_db, "run1")
+    # The pages of the new run point to the row of the new run
     assert mapping_count == 2
-    assert {target for _, target in _mapping_targets(evidence_db, "run2")} == {first_row}
+    assert {target for _, target in _mapping_targets(evidence_db, "run2")} == set(second_rows)
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +277,8 @@ def test_safari_same_icon_twice_counts_once(evidence_db, case_context, tmp_path)
     ]
 
 
-def test_safari_run_ingested_again_under_new_run_id_counts_nothing(evidence_db, case_context, tmp_path) -> None:
+def test_safari_run_ingested_again_under_new_run_id_counts_its_own_rows(evidence_db, case_context, tmp_path) -> None:
+    """Since migration 0013 (#131) every run has its own favicon rows."""
     output_dir = tmp_path / "safari_favicons"
     png = _png_bytes()
     _safari_run(output_dir, "20260101T000000_run1", png)
@@ -287,4 +290,4 @@ def test_safari_run_ingested_again_under_new_run_id_counts_nothing(evidence_db, 
     second = handler.run(output_dir, evidence_db, case_context.evidence_id, {}, _Callbacks())
 
     assert first["favicons_inserted"] == 2
-    assert second["favicons_inserted"] == 0 == len(_favicon_rows(evidence_db, "20260102T000000_run2"))
+    assert second["favicons_inserted"] == 2 == len(_favicon_rows(evidence_db, "20260102T000000_run2"))

@@ -303,7 +303,12 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         """
         Parse extracted databases and ingest into evidence database.
         """
-        from core.database import delete_favicons_by_run, delete_top_sites_by_run, insert_urls
+        from core.database import (
+            delete_favicon_mappings_by_run,
+            delete_favicons_by_run,
+            delete_top_sites_by_run,
+            insert_urls,
+        )
         from extractors._shared.extraction_warnings import ExtractionWarningCollector
         from ._parsers import parse_favicons_database, parse_top_sites_database
 
@@ -338,7 +343,9 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "favicons": 0, "favicon_mappings": 0, "top_sites": 0}
 
-        # Clear previous data for this run
+        # Clear previous data for this run: its mappings first, then its
+        # favicons (whose cascade removes only mappings of this run, #131)
+        delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
         delete_favicons_by_run(evidence_conn, evidence_id, run_id)
         delete_top_sites_by_run(evidence_conn, evidence_id, run_id)
 
