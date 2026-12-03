@@ -1258,7 +1258,9 @@ def open_partition_for_extraction(
 
     Without a partition index the first argument must be the filesystem
     itself. A list of EWF paths is rejected (#91): it would be yielded as the
-    "filesystem", and nothing would be read from it.
+    "filesystem", and nothing would be read from it. With a partition index
+    the first argument must be a list or tuple of EWF paths; a filesystem is
+    rejected (#101).
 
     Args:
         evidence_fs_or_paths: Either an existing evidence_fs object to use directly
@@ -1273,7 +1275,8 @@ def open_partition_for_extraction(
     Raises:
         RuntimeError: If partition cannot be opened
         TypeError: If ``partition_index`` is None and the first argument is a
-            list of paths, not a filesystem
+            list of paths, not a filesystem; or if ``partition_index`` is given
+            and the first argument is not a list or tuple of EWF paths
 
     Example:
         # For multi-partition support:
@@ -1297,7 +1300,15 @@ def open_partition_for_extraction(
         yield evidence_fs_or_paths
         return
 
-    # Otherwise, open the specified partition from EWF paths
+    # Otherwise, open the specified partition from EWF paths. A filesystem
+    # object here used to fail with "'MountedFS' object is not subscriptable"
+    # (#101); evidence without EWF paths has no other partition to open.
+    if not isinstance(evidence_fs_or_paths, (list, tuple)):
+        raise TypeError(
+            "open_partition_for_extraction needs the EWF paths when a partition "
+            f"index is given, not {type(evidence_fs_or_paths).__name__}"
+        )
+
     from core.evidence_fs import open_ewf_partition
 
     ewf_paths = evidence_fs_or_paths

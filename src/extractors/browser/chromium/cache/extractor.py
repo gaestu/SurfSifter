@@ -67,6 +67,7 @@ from ...._shared.file_list_discovery import (
     file_list_error_message,
     file_list_error_title,
     get_ewf_paths_from_evidence_fs,
+    get_open_partition_index,
     glob_to_sql_like,
     is_on_open_filesystem,
     open_listed_partition,
@@ -648,16 +649,24 @@ class CacheSimpleExtractor(BaseExtractor):
                 if root.partition_index == partition_index
             ]
 
+        # Partition recorded for what the search of the open filesystem finds
+        # (the partition None below)
+        open_filesystem_partition = get_open_partition_index(evidence_fs)
         if get_ewf_paths_from_evidence_fs(evidence_fs) is None:
             # Directory evidence is one filesystem: the rows of the open
-            # filesystem are searched once on it. Numbered rows of another
-            # partition are skipped (#79).
+            # filesystem are searched once on it, so that a cache folder
+            # listed with both 0 and -1 is not copied twice. Numbered rows of
+            # another partition are skipped (#79).
             on_open = [idx for idx in partition_indices if is_on_open_filesystem(evidence_fs, idx)]
             if on_open:
                 paths_by_partition[None] = [
                     path for idx in on_open for path in paths_by_partition.get(idx, [])
                 ]
                 partition_indices = [None] + [idx for idx in partition_indices if idx not in on_open]
+                # The files keep the number the file list gives for them
+                # (0 or -1, #79); if it gives both, the folder's own (#101)
+                if len(set(on_open)) == 1:
+                    open_filesystem_partition = on_open[0]
 
         discovered_by_partition: Dict[Optional[int], List[Dict[str, Any]]] = {}
         for partition_index in partition_indices:
@@ -666,14 +675,20 @@ class CacheSimpleExtractor(BaseExtractor):
             # (#79, #90, #111)
             try:
                 with open_listed_partition(evidence_fs, partition_index) as partition_fs:
-                    effective_partition = partition_index
-                    if effective_partition is None:
-                        effective_partition = getattr(partition_fs, "partition_index", 0)
-
-                    embedded_roots = get_embedded_root_paths(
-                        discovered_embedded_roots,
-                        partition_index=effective_partition,
-                    )
+                    if partition_index is None:
+                        effective_partition = open_filesystem_partition
+                        # Every embedded root of the open filesystem, whatever
+                        # number its rows have (0 or -1 on directory evidence)
+                        embedded_roots = list(dict.fromkeys(
+                            root.root_path for root in discovered_embedded_roots or []
+                            if is_on_open_filesystem(evidence_fs, root.partition_index)
+                        ))
+                    else:
+                        effective_partition = partition_index
+                        embedded_roots = get_embedded_root_paths(
+                            discovered_embedded_roots,
+                            partition_index=effective_partition,
+                        )
 
                     dirs = discover_cache_directories(
                         partition_fs,

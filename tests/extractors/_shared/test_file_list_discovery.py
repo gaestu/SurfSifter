@@ -840,6 +840,22 @@ class TestOpenPartitionForExtractionWithoutIndex:
 
         assert opened[0].closed is True
 
+    @pytest.mark.parametrize("partition_index", [0, -1, 2])
+    def test_filesystem_with_an_index_is_rejected(self, tmp_path, monkeypatch, partition_index):
+        """A filesystem with a partition index failed with "'MountedFS' object is not
+        subscriptable" (#101); it is now rejected before anything is opened."""
+        opened = []
+        monkeypatch.setattr(
+            "core.evidence_fs.open_ewf_partition",
+            lambda *args, **kwargs: opened.append(args),
+        )
+
+        with pytest.raises(TypeError, match="needs the EWF paths when a partition index is given"):
+            with open_partition_for_extraction(MountedFS(tmp_path), partition_index):
+                pytest.fail("a filesystem was opened as EWF paths")
+
+        assert opened == []
+
 
 class TestGetPartitionStats:
     """Tests for get_partition_stats function."""

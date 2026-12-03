@@ -74,6 +74,12 @@ CASES = [
         f"{CHROME}/Local Storage/leveldb/CURRENT",
     ], ["chrome"]),
     Case("chromium_config", [f"{CHROME}/Preferences"], ["chrome"]),
+    # Chromium Cache (#101): it stopped with "'MountedFS' object is not
+    # subscriptable" on directory evidence as soon as it found a cache folder
+    Case("cache_simple", [
+        f"{CHROME}/Cache/Cache_Data/index",
+        f"{CHROME}/Cache/Cache_Data/f_000001",
+    ], ["chrome"]),
     Case("chromium_cookies", [f"{CHROME}/Network/Cookies"], ["chrome"]),
     Case("chromium_downloads", [f"{CHROME}/History"], ["chrome"]),
     Case("chromium_embedded_artifacts", [
@@ -454,6 +460,80 @@ def test_chromium_extensions_note_the_search_of_the_folder_after_a_skip(
     note = "The open filesystem was searched as a whole."
     assert any(entry.startswith(note) for entry in run.manifest["notes"])
     assert any(message.startswith(note) for message in run.callbacks.warnings())
+
+
+def test_chromium_cache_records_minus_1_in_manifest_and_extracted_files(
+    case_context, evidence_conn, directory, run_extractor
+):
+    """Rows listed with -1 keep -1 (#79); Chromium Cache recorded the folder's 0 (#101)."""
+    case = next(case for case in CASES if case.name == "cache_simple")
+    write_case_files(directory.root, case, "the directory")
+    list_case_files(evidence_conn, case_context.evidence_id, case, -1)
+
+    run = run_extractor(case, directory)
+
+    assert_copied_from(run, case, "the directory", -1)
+    recorded = evidence_conn.execute(
+        "SELECT source_path, partition_index FROM extracted_files "
+        "WHERE extractor_name = 'cache_simple' AND run_id = ? ORDER BY source_path",
+        (run.manifest["run_id"],),
+    ).fetchall()
+    assert [(path.lstrip("/"), partition) for path, partition in recorded] == [
+        (path, -1) for path in sorted(case.paths)
+    ]
+
+
+def test_chromium_cache_copies_a_folder_listed_with_0_and_minus_1_once(
+    case_context, evidence_conn, directory, run_extractor
+):
+    """Chromium Cache searches the evidence folder once for all rows without a
+    number (#101). When the file list gives both 0 and -1, the cache is copied
+    once and recorded for the folder (0), not once for each number."""
+    case = next(case for case in CASES if case.name == "cache_simple")
+    write_case_files(directory.root, case, "the directory")
+    # NULL counts as -1 in the unique index of the file list, so 0 stands for it
+    list_case_files(evidence_conn, case_context.evidence_id, case, 0)
+    list_case_files(evidence_conn, case_context.evidence_id, case, -1)
+
+    run = run_extractor(case, directory)
+
+    assert_copied_from(run, case, "the directory", 0)
+    assert sorted(entry["logical_path"] for entry in run.copied) == sorted(case.paths)
+    assert run.skipped == []
+    assert run.manifest["status"] == "ok"
+
+
+def test_chromium_cache_searches_embedded_roots_listed_with_minus_1(
+    case_context, evidence_conn, directory, run_extractor
+):
+    """The search of the evidence folder takes every embedded root of the folder:
+    a root listed with -1 next to a Chrome cache listed without a number (0) is
+    searched too (#101). Before, only roots with the number of the folder (0)
+    were searched."""
+    embedded = "ProgramData/SomeApp/User Data/Default"
+    chrome_case = next(case for case in CASES if case.name == "cache_simple")
+    embedded_paths = [
+        # Two signals make it an embedded Chromium root
+        f"{embedded}/Network/Cookies",
+        f"{embedded}/History",
+        f"{embedded}/Cache/Cache_Data/index",
+        f"{embedded}/Cache/Cache_Data/f_000002",
+    ]
+    case = Case("cache_simple", chrome_case.paths + embedded_paths, ["chrome"])
+    write_case_files(directory.root, case, "the directory")
+    list_case_files(evidence_conn, case_context.evidence_id, chrome_case, None)
+    for path in embedded_paths:
+        add_to_file_list(evidence_conn, case_context.evidence_id, path, -1)
+
+    run = run_extractor(case, directory)
+
+    copied = {entry["logical_path"] for entry in run.copied}
+    assert set(chrome_case.paths) <= copied
+    assert {f"{embedded}/Cache/Cache_Data/index", f"{embedded}/Cache/Cache_Data/f_000002"} <= copied
+    # The file list gives both 0 and -1 for the folder: recorded as the folder's 0
+    assert {entry["partition_index"] for entry in run.copied} == {0}
+    assert run.skipped == []
+    assert run.manifest["status"] == "ok"
 
 
 def test_skipped_partition_is_not_listed_as_scanned(
