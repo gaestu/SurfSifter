@@ -140,8 +140,10 @@ class BaseTask(QRunnable):
         try:
             result = self.run_task()
         except TaskCancelled:
-            self._safe_emit_finished()
-            return
+            # finished is emitted once, in the finally block. Emitted twice,
+            # the first one made a holder drop the task while the second was
+            # still on its way to the GUI thread.
+            pass
         except Exception as exc:  # pragma: no cover - defensive
             tb = traceback.format_exc()
             self._safe_emit_error(str(exc), tb)

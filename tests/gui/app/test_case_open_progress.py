@@ -13,7 +13,9 @@ signal.
 """
 from __future__ import annotations
 
+import gc
 import shutil
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -377,6 +379,94 @@ def test_slow_case_load_builds_the_case_outside_the_progress_handler(env) -> Non
     assert env.applied == [0]
     assert window._case_load_progress is None
     assert window._case_load_task is None
+    assert env.boxes == []
+
+
+def test_cancelled_running_load_is_kept_until_its_result_is_dropped(env) -> None:
+    """Cancel after the last cancel check of the real task.
+
+    The window gives up the load at once, but the task still delivers its
+    result with an open database manager. The task must stay referenced
+    until it has finished: without a reference its signals object is deleted
+    with it and the result never arrives to be closed.
+    """
+    from core.database import DatabaseManager
+
+    window = env.window
+    reached = threading.Event()
+    release = threading.Event()
+    original_report = CaseLoadTask.report_progress
+
+    def held_report(self, percent, message):
+        if percent == 100:
+            reached.set()
+            release.wait(10)
+        original_report(self, percent, message)
+
+    env.monkeypatch.setattr(CaseLoadTask, "report_progress", held_report)
+
+    closed: List[bool] = []
+    original_close_all = DatabaseManager.close_all
+
+    def close_all(self):
+        closed.append(True)
+        original_close_all(self)
+
+    env.monkeypatch.setattr(DatabaseManager, "close_all", close_all)
+
+    window._open_case(env.case.case_folder, env.case.case_db_path)
+    dialog = window._case_load_progress
+    env.qtbot.waitUntil(reached.is_set, timeout=TIMEOUT_MS)
+
+    dialog.canceled.emit()
+    assert window._case_load_task is None
+    assert len(window._case_load_tasks) == 1
+    gc.collect()
+    release.set()
+
+    env.qtbot.waitUntil(lambda: closed == [True], timeout=TIMEOUT_MS)
+    env.qtbot.waitUntil(lambda: not window._case_load_tasks, timeout=TIMEOUT_MS)
+    _settle()
+    assert env.applied == []
+    assert window.db_manager is None
+    assert env.boxes == []
+
+
+def test_load_cancelled_before_its_end_reports_finished_once(env) -> None:
+    """Cancel while the real task is at 50 %: it ends at its next cancel check.
+
+    The task then reports ``finished`` once. With two reports the first one
+    removed the task from the window while the second was still on its way.
+    """
+    window = env.window
+    reached = threading.Event()
+    release = threading.Event()
+    original_report = CaseLoadTask.report_progress
+
+    def held_report(self, percent, message):
+        if percent == 50:
+            reached.set()
+            release.wait(10)
+        original_report(self, percent, message)
+
+    env.monkeypatch.setattr(CaseLoadTask, "report_progress", held_report)
+
+    window._open_case(env.case.case_folder, env.case.case_db_path)
+    task = window._case_load_task
+    finished: List[bool] = []
+    task.signals.finished.connect(lambda: finished.append(True))
+    env.qtbot.waitUntil(reached.is_set, timeout=TIMEOUT_MS)
+
+    window._case_load_progress.canceled.emit()
+    assert window._case_load_tasks == {id(task): task}
+    release.set()
+
+    env.qtbot.waitUntil(lambda: not window._case_load_tasks, timeout=TIMEOUT_MS)
+    QThreadPool.globalInstance().waitForDone(TIMEOUT_MS)
+    _settle()
+    assert finished == [True]
+    assert env.applied == []
+    assert window.db_manager is None
     assert env.boxes == []
 
 

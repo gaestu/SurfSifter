@@ -182,6 +182,11 @@ class MainWindow(QMainWindow):
 
         # Background case loading (Phase 2)
         self._case_load_task: Optional[CaseLoadTask] = None
+        # Every started case load until it has finished. A cancelled load is
+        # no longer in _case_load_task, but without a reference its signals
+        # object is deleted with it and its result (with an open database
+        # manager) never arrives to be closed.
+        self._case_load_tasks: Dict[int, CaseLoadTask] = {}
         self._case_load_progress: Optional[QProgressDialog] = None
         # Number of the case load in progress. Every signal of a load carries
         # the number it was started with; Cancel and a new load change it, so
@@ -1025,6 +1030,12 @@ class MainWindow(QMainWindow):
         # Create and configure the background task
         config = CaseLoadTaskConfig(case_path=case_path, db_path=db_path)
         self._case_load_task = CaseLoadTask(config)
+        # The key, not the task, goes into the lambda: no reference cycle
+        task_key = id(self._case_load_task)
+        self._case_load_tasks[task_key] = self._case_load_task
+        self._case_load_task.signals.finished.connect(
+            lambda key=task_key: self._case_load_tasks.pop(key, None)
+        )
 
         # Create progress dialog
         self._case_load_progress = QProgressDialog(
