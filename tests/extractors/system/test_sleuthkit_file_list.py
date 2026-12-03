@@ -9,6 +9,7 @@ This module tests:
 """
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 import tempfile
@@ -24,6 +25,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.slow]
 from extractors.system.file_list.bodyfile_parser import BodyfileEntry, BodyfileParser
 from extractors.system.file_list.sleuthkit_generator import (
     FILE_LIST_INDEXES,
+    REALLOC_METADATA,
     GenerationResult,
     SleuthKitFileListGenerator,
 )
@@ -86,6 +88,7 @@ class TestBodyfileParser:
         assert entry.file_path == "/Documents/MPC7B8.tmp"  # (deleted) stripped
         assert entry.file_name == "MPC7B8.tmp"
         assert entry.deleted is True
+        assert entry.realloc is False
         assert entry.extension == ".tmp"
 
     def test_parse_deleted_realloc_suffix(self):
@@ -99,6 +102,8 @@ class TestBodyfileParser:
         assert entry.file_path == "/query.new"  # (deleted-realloc) stripped
         assert entry.file_name == "query.new"
         assert entry.deleted is True
+        # The record of the name is allocated again (#121)
+        assert entry.realloc is True
 
     def test_parse_deleted_prefix_and_suffix_combined(self):
         """Handle both * prefix and (deleted) suffix."""
@@ -110,6 +115,31 @@ class TestBodyfileParser:
         entry = entries[0]
         assert entry.file_path == "/temp/file.txt"  # Both markers stripped
         assert entry.deleted is True
+        assert entry.realloc is False
+
+    def test_realloc_marker_is_kept_with_the_star_prefix(self):
+        """A path with both markers keeps realloc (#121)."""
+        parser = BodyfileParser(partition_index=0)
+        line = "0|*/cache2/entries/ABC (deleted-realloc)|12345-128-1|r|0|0|100|0|0|0|0"
+        [entry] = list(parser.parse_lines([line]))
+
+        assert entry.file_path == "/cache2/entries/ABC"
+        assert entry.file_name == "ABC"
+        assert entry.deleted is True
+        assert entry.realloc is True
+
+    def test_live_and_star_prefixed_rows_are_not_realloc(self):
+        parser = BodyfileParser(partition_index=0)
+        lines = [
+            "0|/live.txt|12-128-1|r|0|0|100|0|0|0|0",
+            "0|*/starred.txt|13-128-1|r|0|0|100|0|0|0|0",
+        ]
+        entries = list(parser.parse_lines(lines))
+
+        assert [(e.file_path, e.deleted, e.realloc) for e in entries] == [
+            ("/live.txt", False, False),
+            ("/starred.txt", True, False),
+        ]
 
     def test_ntfs_metadata_with_deleted_suffix_filtered(self):
         """NTFS metadata entries with (deleted) suffix are still filtered."""
@@ -501,6 +531,48 @@ class TestSleuthKitFileListGenerator:
             assert rows[1]["extension"] == ".jpg"
             assert rows[1]["deleted"] == 1
             assert rows[1]["md5_hash"] == "abc123"
+
+    def test_batch_insert_marks_realloc_rows_in_metadata(self, evidence_db):
+        """Only a "(deleted-realloc)" row gets the realloc metadata (#121)."""
+        with patch("shutil.which", return_value="/usr/bin/fls"):
+            generator = SleuthKitFileListGenerator(
+                evidence_conn=evidence_db,
+                evidence_id=1,
+                ewf_paths=[Path("/fake/image.E01")],
+            )
+
+            def entry(path, deleted, realloc):
+                return BodyfileEntry(
+                    file_path=path,
+                    file_name=path.rsplit("/", 1)[-1],
+                    extension=None,
+                    size_bytes=100,
+                    created_ts=None,
+                    modified_ts=None,
+                    accessed_ts=None,
+                    md5_hash=None,
+                    inode="123-128-1",
+                    deleted=deleted,
+                    partition_index=1,
+                    realloc=realloc,
+                )
+
+            generator._insert_batch([
+                entry("/live", False, False),
+                entry("/deleted", True, False),
+                entry("/reallocated", True, True),
+            ], "2024-01-01T00:00:00Z")
+
+            rows = {
+                row["file_path"]: (row["deleted"], row["metadata"])
+                for row in evidence_db.execute("SELECT file_path, deleted, metadata FROM file_list")
+            }
+            assert rows == {
+                "/live": (0, None),
+                "/deleted": (1, None),
+                "/reallocated": (1, REALLOC_METADATA),
+            }
+            assert json.loads(REALLOC_METADATA) == {"realloc": True}
 
     def test_clear_existing(self, evidence_db):
         """Test clearing existing entries."""

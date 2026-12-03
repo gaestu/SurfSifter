@@ -20,6 +20,7 @@ from extractors.system.file_list.sleuthkit_utils import (
     get_sleuthkit_version,
 )
 from core.subprocess_env import clean_subprocess_env
+from ..deleted_files import DeletedFileCounts, check_content
 from ..icat_audit import IcatCallLog
 from .base import (
     ExtractionStrategy,
@@ -80,6 +81,9 @@ class IcatExtractionStrategy(ExtractionStrategy):
         # The image icat reads, and the record of the run's calls (#120)
         self.image: Optional[str] = None
         self.call_log = IcatCallLog()
+        # Deleted files of the last run (#121): copies, failed reads, and
+        # the content checks of the copies by result
+        self.deleted_counts = DeletedFileCounts()
 
     @property
     def name(self) -> str:
@@ -130,6 +134,8 @@ class IcatExtractionStrategy(ExtractionStrategy):
         Returns:
             Tuple of (extracted_count, error_count)
         """
+        self.deleted_counts = DeletedFileCounts()
+
         if not files:
             return 0, 0
 
@@ -189,9 +195,12 @@ class IcatExtractionStrategy(ExtractionStrategy):
                         error=UNKNOWN_OFFSET_REASON,
                         partition_index=file.partition_index,
                         inode=file.inode,
+                        deleted=file.deleted,
+                        realloc=file.realloc,
                     )
                     context.manifest_writer.append(entry.to_dict())
                     errors += 1
+                    self._count_failed(file)
                     continue
 
                 # Generate unique output path with collision handling
@@ -243,6 +252,12 @@ class IcatExtractionStrategy(ExtractionStrategy):
                         if context.compute_hash:
                             md5, sha256 = compute_file_hashes(result.output_path)
 
+                        # A recovered file is checked against its name: its
+                        # record may hold another file now (#121)
+                        content_check = None
+                        if file.deleted:
+                            content_check = check_content(result.output_path, file.path)
+
                         # Create extraction result with correct field names
                         entry = ExtractionResult(
                             success=True,
@@ -257,12 +272,18 @@ class IcatExtractionStrategy(ExtractionStrategy):
                             profile=extract_profile_from_path(file.path),
                             artifact_type=file.artifact_type,
                             icat=icat_record,
+                            deleted=file.deleted,
+                            realloc=file.realloc,
+                            content_check=content_check,
+                            body_verified=False if file.deleted else None,
                         )
 
                         # Write to manifest
                         context.manifest_writer.append(entry.to_dict())
                         extracted += 1
                         self.call_log.copied += 1
+                        if file.deleted:
+                            self.deleted_counts.count_copy(content_check)
                     else:
                         entry = ExtractionResult(
                             success=False,
@@ -271,9 +292,12 @@ class IcatExtractionStrategy(ExtractionStrategy):
                             partition_index=file.partition_index,
                             inode=file.inode,
                             icat=icat_record,
+                            deleted=file.deleted,
+                            realloc=file.realloc,
                         )
                         context.manifest_writer.append(entry.to_dict())
                         errors += 1
+                        self._count_failed(file)
 
                 except Exception as e:
                     LOGGER.error("Error processing icat result for %s: %s", file.path, e)
@@ -292,9 +316,12 @@ class IcatExtractionStrategy(ExtractionStrategy):
                         partition_index=file.partition_index,
                         inode=file.inode,
                         icat=icat_record,
+                        deleted=file.deleted,
+                        realloc=file.realloc,
                     )
                     context.manifest_writer.append(entry.to_dict())
                     errors += 1
+                    self._count_failed(file)
 
                 # Progress callback
                 if context.progress_callback:
@@ -305,6 +332,13 @@ class IcatExtractionStrategy(ExtractionStrategy):
                     )
 
         return extracted, errors
+
+    def _count_failed(self, file: DiscoveredFile) -> None:
+        """Count a failed read of a deleted file in ``deleted_counts`` (#121).
+        The returned error count has all failed reads; the extractor does not
+        count these as failed copies."""
+        if file.deleted:
+            self.deleted_counts.failed += 1
 
     def _run_icat_single(
         self,

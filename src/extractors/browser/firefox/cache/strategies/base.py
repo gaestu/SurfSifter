@@ -47,6 +47,14 @@ class ExtractionResult:
     # The icat call that read the file: command, offset, exit code, stderr
     # of a failed call (#120). None when icat was not run for the file.
     icat: Optional[Dict[str, Any]] = None
+    # A file recovered from a deleted file list row, whether fls marked its
+    # record as allocated again, the check of the copy against its name
+    # (deleted_files.check_content), and body_verified False for a recovered
+    # copy: the check covers the key only (#121)
+    deleted: bool = False
+    realloc: bool = False
+    content_check: Optional[str] = None
+    body_verified: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to manifest entry dict (matches original extractor format)."""
@@ -83,6 +91,14 @@ class ExtractionResult:
         result["artifact_type"] = self.artifact_type
         if self.icat is not None:
             result["icat"] = dict(self.icat)
+        if self.deleted:
+            result["deleted"] = True
+        if self.realloc:
+            result["realloc"] = True
+        if self.content_check is not None:
+            result["content_check"] = self.content_check
+        if self.body_verified is not None:
+            result["body_verified"] = self.body_verified
         return result
 
 
@@ -111,6 +127,11 @@ class DiscoveredFile:
     inode: Optional[int] = None
     file_id: Optional[int] = None  # ID in file_list table
     artifact_type: str = "cache_firefox"  # cache_firefox, cache_index, cache_journal, cache_doomed, cache_trash
+    # The file list row is deleted; realloc: fls marked its record as
+    # allocated again; size_bytes: the size the file list gives (#121)
+    deleted: bool = False
+    realloc: bool = False
+    size_bytes: Optional[int] = None
 
     def __post_init__(self):
         # An inode below 1 is no inode: TSK gives 0 when an entry has no

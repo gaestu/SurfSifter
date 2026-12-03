@@ -28,6 +28,7 @@ Reference:
 
 from __future__ import annotations
 
+import hashlib
 import re
 import struct
 from dataclasses import dataclass, field
@@ -252,6 +253,61 @@ def parse_cache2_entry(file_path: Path, file_entry: Optional[dict] = None) -> Ca
     except Exception as e:
         LOGGER.error("Failed to parse cache2 entry %s: %s", file_path, e, exc_info=True)
         return Cache2ParseResult()
+
+
+def read_key_sha1(file_path: Path) -> Optional[str]:
+    """
+    SHA1 of the key of a cache2 entry file, as 40 upper-case hex characters.
+
+    Firefox names an entry file after it (``CacheFileIOManager::HashToStr``
+    of the SHA1 of the key), so the copy of a recovered file can be checked
+    against its name (#121). Only the end of the file is read, with the
+    layout and checks of ``parse_cache2_entry``, and the key is hashed in
+    parts: the copy of a reused record can be any file, of any size.
+
+    Returns:
+        The hash, or None when the file is not a cache2 entry with a key, or
+        cannot be read.
+    """
+    try:
+        with open(file_path, "rb") as f:
+            file_size = f.seek(0, 2)
+            if file_size < 4:
+                return None
+            f.seek(file_size - 4)
+            meta_offset = struct.unpack(">I", f.read(4))[0]
+            if meta_offset != 0 and meta_offset >= file_size - 4:
+                return None
+
+            hash_count = (meta_offset + CACHE2_CHUNK_SIZE - 1) // CACHE2_CHUNK_SIZE if meta_offset > 0 else 0
+            header_offset = meta_offset + 4 + hash_count * 2
+            if file_size < header_offset + 28 + 4:
+                return None
+
+            f.seek(header_offset)
+            header_data = f.read(32)
+            if len(header_data) < 28:
+                return None
+            version = struct.unpack(">I", header_data[0:4])[0]
+            key_size = struct.unpack(">I", header_data[24:28])[0]
+            header_size = 28 if version == 1 else 32
+            key_offset = header_offset + header_size
+            if key_size == 0 or key_offset + key_size > file_size - 4:
+                return None
+
+            f.seek(key_offset)
+            digest = hashlib.sha1()
+            remaining = key_size
+            while remaining:
+                part = f.read(min(remaining, 1024 * 1024))
+                if not part:
+                    return None
+                digest.update(part)
+                remaining -= len(part)
+            return digest.hexdigest().upper()
+    except (OSError, struct.error) as e:
+        LOGGER.debug("Cannot read the key of %s: %s", file_path, e)
+        return None
 
 
 def parse_elements(data: bytes) -> Dict[str, str]:

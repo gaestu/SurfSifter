@@ -35,12 +35,14 @@ from extractors.system.file_list.sleuthkit_generator import (
     GenerationCancelled,
     NO_PARTITION_LISTED,
     PARTITION_DETECTION_METHOD,
+    REALLOC_METADATA,
     GenerationResult,
     SleuthKitFileListGenerator,
 )
+from extractors._shared.file_list_discovery import discover_from_file_list
 from extractors._shared.log_text import log_safe
 from extractors.system.file_list.sleuthkit_utils import get_sleuthkit_version
-from tests.fixtures.fake_fls import FAKE_FLS_VERSION, FakeFls, partition
+from tests.fixtures.fake_fls import FAKE_FLS_VERSION, FakeFls, bodyfile_line, partition
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the fake fls is a shell script")
 
@@ -164,6 +166,43 @@ def test_block_size_of_the_detection_is_passed_to_fls(generator, fake_fls, detec
     for args in fake_fls.calls():
         assert args[args.index("-b") + 1] == "4096"
         assert args[args.index("-o") + 1] == "256"
+
+
+def test_deleted_realloc_rows_carry_the_realloc_marker(generator, fake_fls, detected, evidence_db):
+    """
+    fls marks a deleted name whose record is allocated again
+    "(deleted-realloc)". The row is deleted, its path has no marker, and its
+    metadata has the realloc marker that the browser extractors read (#121).
+    """
+    detected.partitions = [partition(1, EFI)]
+    fake_fls.set_listing(EFI, allocated=["/live.txt"])
+    # The deleted pass, as fls prints it
+    (fake_fls.folder / f"deleted_{EFI}").write_text(
+        bodyfile_line("/old.txt", inode="70-128-1", deleted=True) + "\n"
+        + bodyfile_line("/reused.txt (deleted-realloc)", inode="71-128-1") + "\n"
+    )
+
+    result = generator.generate()
+
+    assert result.success is True
+    rows = {
+        path: (deleted, metadata) for path, deleted, metadata in evidence_db.execute(
+            "SELECT file_path, deleted, metadata FROM file_list"
+        )
+    }
+    assert rows == {
+        "/live.txt": (0, None),
+        "/old.txt": (1, None),
+        "/reused.txt": (1, REALLOC_METADATA),
+    }
+    matches = discover_from_file_list(
+        evidence_db, generator.evidence_id, filename_patterns=["*.txt"], exclude_deleted=False,
+    ).get_all_matches()
+    assert {(m.file_path, m.deleted, m.realloc) for m in matches} == {
+        ("/live.txt", False, False),
+        ("/old.txt", True, False),
+        ("/reused.txt", True, True),
+    }
 
 
 # ---------------------------------------------------------------------------

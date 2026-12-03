@@ -28,6 +28,7 @@ import pytest
 
 from core.evidence_fs import MountedFS
 from core.statistics_collector import StatisticsCollector
+from extractors._shared.file_list_marks import REALLOC_METADATA
 from extractors.browser.firefox.cache import CacheFirefoxExtractor
 from extractors.browser.firefox.cache import extractor as cache_extractor
 from extractors.browser.firefox.cache import manifest as manifest_module
@@ -243,26 +244,53 @@ class TestDiscoverFromFileList:
 
         assert found.path == ENTRY_A[1:]
 
-    def test_deleted_files_are_left_out(self, case_context, evidence_db):
-        # Current behaviour; recovering deleted files with a readable inode is #121.
+    def test_deleted_files_are_discovered_as_deleted(self, case_context, evidence_db):
+        """
+        Deleted rows are found too (#121): run_extraction decides which of
+        them icat reads. The file carries the deleted flag, the realloc marker
+        of the File List and the file list size.
+        """
+        entry_c = f"{CACHE2}/entries/{'C' * 40}"
         add_rows(evidence_db, case_context.evidence_id, [
             (ENTRY_A, 1, "101", 0),
             (ENTRY_B, 1, "102", 1),
+            (entry_c, 1, "103", 1),
         ])
+        evidence_db.execute(
+            "UPDATE file_list SET size_bytes = 4096 WHERE file_path = ?", (ENTRY_B,)
+        )
+        evidence_db.execute(
+            "UPDATE file_list SET size_bytes = 0, metadata = ? WHERE file_path = ?",
+            (REALLOC_METADATA, entry_c),
+        )
+        evidence_db.commit()
 
         files, _ = discover(evidence_db, case_context.evidence_id)
 
-        assert [f.path for f in files] == [ENTRY_A.lstrip("/")]
+        found = {f.path: f for f in files}
+        assert set(found) == {p.lstrip("/") for p in (ENTRY_A, ENTRY_B, entry_c)}
+        live = found[ENTRY_A.lstrip("/")]
+        assert (live.deleted, live.realloc, live.size_bytes) == (False, False, None)
+        deleted = found[ENTRY_B.lstrip("/")]
+        assert (deleted.deleted, deleted.realloc, deleted.size_bytes) == (True, False, 4096)
+        assert deleted.inode == 102
+        reallocated = found[entry_c.lstrip("/")]
+        assert (reallocated.deleted, reallocated.realloc, reallocated.size_bytes) == (True, True, 0)
 
-    def test_deleted_marker_and_file_name_attribute_rows_are_left_out(
+    def test_old_deleted_marker_and_file_name_attribute_rows_are_left_out(
         self, case_context, evidence_db,
     ):
-        """SleuthKit's " (deleted)" and "($FILE_NAME)" rows are not cache files."""
+        """
+        A path that still ends in SleuthKit's " (deleted)" comes from a file
+        list of an old import (the File List strips the marker and sets the
+        deleted flag); it is not a cache file path. "($FILE_NAME)" rows are
+        no cache files either.
+        """
         add_rows(evidence_db, case_context.evidence_id, [
             (ENTRY_A, 1, "101", 0),
             (f"{ENTRY_A} ($FILE_NAME)", 1, "102", 0),
             (f"/Windows.old{ENTRY_B} (deleted)", 1, "103", 0),
-            (f"{CACHE2}/entries/GGGGGGGG (deleted)", 1, "104", 0),
+            (f"{CACHE2}/entries/GGGGGGGG (deleted)", 1, "104", 1),
         ])
 
         files, _ = discover(evidence_db, case_context.evidence_id)

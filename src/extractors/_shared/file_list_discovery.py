@@ -61,6 +61,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
 from core.logging import get_logger
+from .file_list_marks import is_realloc as _is_realloc
 from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .path_utils import glob_pattern_to_regex
 
@@ -190,6 +191,9 @@ class FileListMatch:
     size_bytes: Optional[int] = None
     extension: Optional[str] = None
     deleted: bool = False
+    # fls marked the deleted name "(deleted-realloc)": its metadata record is
+    # allocated again and may describe another file now (#121)
+    realloc: bool = False
 
     def to_dict(self) -> Dict:
         """Convert to dictionary for extractor compatibility."""
@@ -206,6 +210,8 @@ class FileListMatch:
         }
         if self.deleted:
             d["deleted"] = True
+        if self.realloc:
+            d["realloc"] = True
         return d
 
 
@@ -658,7 +664,7 @@ def _build_discovery_query(
     params: List = [evidence_id]
 
     query_parts = [
-        "SELECT rowid, file_path, file_name, partition_index, inode, size_bytes, extension, deleted",
+        "SELECT rowid, file_path, file_name, partition_index, inode, size_bytes, extension, deleted, metadata",
         "FROM file_list",
         "WHERE evidence_id = ?",
     ]
@@ -697,6 +703,7 @@ def _row_to_match(row) -> FileListMatch:
     size_bytes = row[5]
     extension = row[6]
     deleted_flag = bool(row[7]) if row[7] else False
+    realloc_flag = _is_realloc(row[8])
 
     # Handle None partition_index (legacy data)
     if partition_index is None:
@@ -737,6 +744,7 @@ def _row_to_match(row) -> FileListMatch:
         size_bytes=parsed_size,
         extension=extension,
         deleted=deleted_flag,
+        realloc=realloc_flag,
     )
 
 

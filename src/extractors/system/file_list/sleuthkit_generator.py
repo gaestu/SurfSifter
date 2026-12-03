@@ -36,6 +36,7 @@ from .sleuthkit_utils import (
     get_sleuthkit_bin,
     get_sleuthkit_version,
 )
+from ..._shared.file_list_marks import REALLOC_METADATA  # "(deleted-realloc)" rows (#121)
 from ..._shared.log_text import log_safe
 from core.evidence_fs import list_ewf_partitions, pytsk3_sleuthkit_version
 from core.subprocess_env import clean_subprocess_env
@@ -885,7 +886,7 @@ class SleuthKitFileListGenerator:
                 None,  # sha256_hash - not computed by fls
                 None,  # file_type
                 1 if e.deleted else 0,
-                None,  # metadata
+                REALLOC_METADATA if e.realloc else None,  # metadata
                 "fls",  # import_source
                 import_timestamp,
                 e.partition_index,

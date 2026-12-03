@@ -58,7 +58,8 @@ def _create_file_list_db(rows: List[dict]) -> sqlite3.Connection:
             inode INTEGER,
             size_bytes INTEGER,
             extension TEXT,
-            deleted INTEGER DEFAULT 0
+            deleted INTEGER DEFAULT 0,
+            metadata TEXT
         )
         """
     )

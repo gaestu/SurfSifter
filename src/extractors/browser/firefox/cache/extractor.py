@@ -75,6 +75,12 @@ from .strategies import (
     extract_profile_from_path,
 )
 from .icat_audit import IcatRunRecord
+from .deleted_files import (
+    DeletedFileCounts,
+    record_deleted_results,
+    record_skipped_deleted,
+    select_deleted,
+)
 from .ingestion import CacheIngestionHandler
 from .image_carver import carve_image_from_cache_entry
 
@@ -353,22 +359,48 @@ class CacheFirefoxExtractor(BaseExtractor):
 
         # Select and run strategy
         start_time = time.time()
-        strategy = self._select_strategy(evidence_fs, discovered_files, worker_count)
+        # The strategy is chosen from the files that are not deleted, as
+        # before deleted files were read (#121); only when all are deleted
+        # from those
+        live_files = [f for f in discovered_files if not f.deleted]
+        deleted_files = [f for f in discovered_files if f.deleted]
+        strategy = self._select_strategy(
+            evidence_fs, live_files or deleted_files, worker_count
+        )
         callbacks.on_log(f"Using extraction strategy: {strategy.name}")
 
-        files_to_extract = discovered_files
         # Files that are not read are collected here for the final manifest:
         # a note per partition, the files under skipped_files, status partial.
         skip_record: Dict[str, Any] = {"status": "ok"}
 
+        # Deleted cache files are read only with icat, which reads a file by
+        # its record (#121). The others are listed under skipped_deleted with
+        # the reason (deleted_files.record_skipped_deleted for the status).
+        deleted_to_read, skipped_deleted = select_deleted(
+            deleted_files, live_files, icat_usable=strategy.name == "icat",
+        )
+        record_skipped_deleted(
+            skip_record, callbacks, skipped_deleted, icat_used=strategy.name == "icat",
+        )
+
+        files_to_extract = live_files + deleted_to_read
+        # Deleted files that would have been read but are on a partition
+        # that is skipped: they are under skipped_files, like the other
+        # files of the partition (#121)
+        deleted_partition_skipped = 0
+
         def skip_partitions(partitions, reason: str) -> None:
-            nonlocal files_to_extract
+            nonlocal files_to_extract, deleted_partition_skipped
             for partition_index in partitions:
                 record_skipped_partition(
                     skip_record, callbacks, partition_index,
                     [f.path for f in files_to_extract if f.partition_index == partition_index],
                     reason, "cache file",
                 )
+            deleted_partition_skipped += sum(
+                1 for f in files_to_extract
+                if f.deleted and f.partition_index in partitions
+            )
             files_to_extract = [f for f in files_to_extract if f.partition_index not in partitions]
 
         # The icat calls of the run: a process_log row and the icat block
@@ -403,7 +435,10 @@ class CacheFirefoxExtractor(BaseExtractor):
                 extra={
                     **{
                         key: skip_record[key]
-                        for key in ("skipped_files", "failed_files")
+                        for key in (
+                            "skipped_files", "failed_files",
+                            "skipped_deleted", "deleted_files",
+                        )
                         if key in skip_record
                     },
                     **icat_fields,
@@ -512,20 +547,35 @@ class CacheFirefoxExtractor(BaseExtractor):
                 stats_collector.finish_run(evidence_id, self.metadata.name, status="error")
             return False
 
+        # Deleted cache files (#121): only icat reads them. A failed read of
+        # one is not a failed copy and does not make the run partial; its
+        # entry under files has the error and the icat record (#120).
+        deleted_counts = (
+            strategy.deleted_counts if strategy.name == "icat" else DeletedFileCounts()
+        )
+        copy_errors = errors - deleted_counts.failed
+        record_deleted_results(
+            skip_record, callbacks,
+            discovered=len(deleted_files),
+            skipped=len(skipped_deleted),
+            partition_skipped=deleted_partition_skipped,
+            counts=deleted_counts,
+        )
+
         # A cache file that could not be copied leaves the run partial (#90,
         # #111): one note with the count. Files the strategy tried have their
         # manifest entry with the error. Files without an inode that icat
         # cannot read have their own note and failed_files entries, and were
         # reported to the statistics above.
-        if errors:
-            note = f"Failed to copy {errors} cache file(s); their entries under files give the error"
+        if copy_errors:
+            note = f"Failed to copy {copy_errors} cache file(s); their entries under files give the error"
             callbacks.on_log(note, "warning")
             LOGGER.warning(note)
             skip_record.setdefault("notes", []).append(note)
             if skip_record["status"] == "ok":
                 skip_record["status"] = "partial"
             if stats_collector:
-                stats_collector.report_failed(evidence_id, self.metadata.name, files=errors)
+                stats_collector.report_failed(evidence_id, self.metadata.name, files=copy_errors)
 
         # A cancel during the copy leaves the copy incomplete: the run ends
         # cancelled and is neither reused nor ingested (#96, #117). As for a
@@ -595,7 +645,7 @@ class CacheFirefoxExtractor(BaseExtractor):
                 status="success" if skip_record["status"] == "ok" else "partial",
             )
 
-        return extracted > 0 or (errors + without_inode_failed) == 0
+        return extracted > 0 or (copy_errors + without_inode_failed) == 0
 
     def _discover_cache_files(
         self,
@@ -673,7 +723,9 @@ class CacheFirefoxExtractor(BaseExtractor):
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             path_patterns=path_patterns,
-            exclude_deleted=True,
+            # Deleted cache files are recovered with icat when their record
+            # can still be read (#121); run_extraction decides which
+            exclude_deleted=False,
         )
 
         if result.is_empty:
@@ -687,7 +739,9 @@ class CacheFirefoxExtractor(BaseExtractor):
                 return files, True
 
             # Extra safety filters not covered by the shared module:
-            # TSK-annotated deleted files and NTFS alternate data streams
+            # TSK-annotated deleted files and NTFS alternate data streams.
+            # The File List strips the marker and sets the deleted flag; a
+            # path that still has it comes from an old import.
             if match.file_path.endswith(" (deleted)") or "($FILE_NAME)" in match.file_path:
                 continue
 
@@ -696,6 +750,9 @@ class CacheFirefoxExtractor(BaseExtractor):
                 partition_index=match.partition_index,
                 inode=match.inode,
                 artifact_type=classify_cache_path(match.file_path),
+                deleted=match.deleted,
+                realloc=match.realloc,
+                size_bytes=match.size_bytes,
             ))
 
         # Log breakdown by type
@@ -703,7 +760,11 @@ class CacheFirefoxExtractor(BaseExtractor):
         for f in files:
             type_counts[f.artifact_type] = type_counts.get(f.artifact_type, 0) + 1
         breakdown = ", ".join(f"{k}: {v}" for k, v in sorted(type_counts.items()))
-        callbacks.on_log(f"Discovered {len(files)} cache files")
+        deleted_count = sum(1 for f in files if f.deleted)
+        callbacks.on_log(
+            f"Discovered {len(files)} cache files ({deleted_count} deleted)"
+            if deleted_count else f"Discovered {len(files)} cache files"
+        )
         if breakdown:
             callbacks.on_log(f"Cache file breakdown: {breakdown}")
 

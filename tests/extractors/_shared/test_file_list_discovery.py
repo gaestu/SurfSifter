@@ -70,6 +70,7 @@ def evidence_db(tmp_path):
             accessed_ts TEXT,
             inode INTEGER,
             deleted INTEGER DEFAULT 0,
+            metadata TEXT,
             partition_index INTEGER
         )
     """)
@@ -249,6 +250,109 @@ class TestFileListMatch:
         assert d["size_bytes"] == 1024
         assert d["logical_path"] == "Users/John/History"  # Alias
         assert d["path"] == "Users/John/History"  # Alias
+
+
+class TestFileListMarks:
+    """``extractors._shared.file_list_marks``: the one definition of the
+    realloc mark, written by the File List and read by discovery (#121)."""
+
+    def test_mark_is_a_json_object(self):
+        from extractors._shared.file_list_marks import REALLOC_METADATA
+
+        assert json.loads(REALLOC_METADATA) == {"realloc": True}
+
+    def test_writer_and_reader_use_the_module(self):
+        from extractors._shared import file_list_discovery, file_list_marks
+        from extractors.system.file_list import sleuthkit_generator
+
+        assert sleuthkit_generator.REALLOC_METADATA is file_list_marks.REALLOC_METADATA
+        assert file_list_discovery._is_realloc is file_list_marks.is_realloc
+
+    @pytest.mark.parametrize(("metadata", "expected"), [
+        (json.dumps({"realloc": True}), True),
+        ('{"realloc":true}', True),
+        (json.dumps({"realloc": True, "other": 1}), True),
+        (None, False),
+        ("", False),
+        (json.dumps({"realloc": False}), False),
+        (json.dumps({"realloc": 1}), False),
+        (json.dumps({"realloc": "true"}), False),
+        (json.dumps([{"realloc": True}]), False),
+        ("null", False),
+        ("{not json", False),
+        ("plain text of an old import", False),
+        (b'{"realloc": true}', False),  # not text
+        (1, False),
+    ])
+    def test_is_realloc(self, metadata, expected):
+        from extractors._shared.file_list_marks import is_realloc
+
+        assert is_realloc(metadata) is expected
+
+
+class TestReallocMarker:
+    """
+    The File List writes ``{"realloc": true}`` to ``file_list.metadata`` for
+    an fls row marked "(deleted-realloc)"; discovery gives it as
+    ``FileListMatch.realloc`` (#121). Any other metadata is no marker.
+    """
+
+    @staticmethod
+    def discover_with_metadata(conn, metadata):
+        conn.execute(
+            "INSERT INTO file_list (evidence_id, file_path, file_name, inode, deleted, "
+            "metadata, partition_index) VALUES (1, 'cache2/entries/ABC', 'ABC', 7, 1, ?, 1)",
+            (metadata,),
+        )
+        conn.commit()
+        result = discover_from_file_list(
+            conn, 1, filename_patterns=["ABC"], exclude_deleted=False,
+        )
+        [match] = result.get_all_matches()
+        return match
+
+    def test_realloc_marker(self, evidence_db):
+        match = self.discover_with_metadata(evidence_db, json.dumps({"realloc": True}))
+
+        assert match.realloc is True
+        assert match.deleted is True
+        assert match.to_dict()["realloc"] is True
+
+    def test_marker_with_other_keys(self, evidence_db):
+        match = self.discover_with_metadata(
+            evidence_db, json.dumps({"realloc": True, "other": 1})
+        )
+
+        assert match.realloc is True
+
+    @pytest.mark.parametrize("metadata", [
+        None,
+        "",
+        json.dumps({"realloc": False}),
+        json.dumps({"realloc": 1}),
+        json.dumps({"realloc": "true"}),
+        json.dumps({}),
+        json.dumps([{"realloc": True}]),
+        json.dumps(True),
+        "{not json",
+        "realloc",
+        "imported from an old CSV file list",
+    ])
+    def test_anything_else_is_no_marker(self, evidence_db, metadata):
+        match = self.discover_with_metadata(evidence_db, metadata)
+
+        assert match.realloc is False
+        assert "realloc" not in match.to_dict()
+
+    def test_to_dict_has_realloc_only_when_set(self):
+        common = dict(
+            file_path="a/ABC", file_name="ABC", partition_index=1,
+            inode=7, size_bytes=10, extension=None, deleted=True,
+        )
+
+        assert FileListMatch(**common, realloc=True).to_dict()["realloc"] is True
+        assert "realloc" not in FileListMatch(**common).to_dict()
+        assert "realloc" not in FileListMatch(**common, realloc=False).to_dict()
 
 
 class TestFileListDiscoveryResult:
@@ -1382,6 +1486,7 @@ class TestIntegrationWithRealDatabase:
                 accessed_ts TEXT,
                 inode INTEGER,
                 deleted INTEGER DEFAULT 0,
+                metadata TEXT,
                 partition_index INTEGER,
                 import_timestamp TEXT,
                 run_id TEXT
