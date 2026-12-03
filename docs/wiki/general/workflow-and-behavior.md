@@ -39,7 +39,7 @@ This page describes the app's general behavior and forensic workflow assumptions
   - Chromium Extensions searches the whole evidence folder as soon as the file list has one of its files without a partition number. What it finds there is recorded for the folder, also at a path that the file list gives for a skipped partition; a note in `manifest.json` says so.
   - Chromium Cache fails on directory evidence as soon as it finds a cache folder.
 - Firefox Cache and other partitions:
-  - Firefox Cache copies files from other partitions only when it can use SleuthKit `icat`. Otherwise the files of other partitions are skipped as above (reason: `only the open partition is read without SleuthKit icat …`), and the run ends with `partial`.
+  - Firefox Cache copies files from every partition, with and without SleuthKit `icat`. Without `icat`, each partition is opened and read file by file, as in the other extractors; a partition that cannot be opened is skipped as above.
   - `icat` needs the offset of the partition in the image. A partition whose offset is not known (the partition table could not be read) is skipped (reason: `the offset of the partition in the image is not known, so icat cannot read it`). Before, it was read at the start of the image.
 
 ## Audit logging

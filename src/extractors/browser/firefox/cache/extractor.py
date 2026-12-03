@@ -29,6 +29,7 @@ Reference:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sqlite3
@@ -49,11 +50,11 @@ from ...._shared.file_list_discovery import (
     FileListQueryError,
     file_list_error_message,
     file_list_error_title,
+    PartitionUnavailable,
     get_ewf_paths_from_evidence_fs,
-    is_on_open_filesystem,
+    open_listed_partition,
     require_file_list,
     unreadable_partition_reason,
-    record_failed_copies,
     record_skipped_partition,
 )
 
@@ -62,7 +63,6 @@ from .parser import parse_cache2_entry, Cache2ParseResult
 from .manifest import ManifestWriter, create_extraction_summary, load_manifest
 from .strategies import (
     CHUNK_SIZE,
-    NO_INODE_REASON,
     UNKNOWN_OFFSET_REASON,
     ExtractionResult,
     DiscoveredFile,
@@ -93,12 +93,6 @@ LOGGER = get_logger("extractors.cache_firefox")
 # Configuration Constants
 DEFAULT_WORKERS = min(12, os.cpu_count() or 4)
 MAX_WORKERS = 16
-
-# Why the files of another partition are not read without icat (#111)
-OPEN_PARTITION_ONLY_REASON = (
-    "only the open partition is read without SleuthKit icat "
-    "(icat is not available, or the file list has no inodes for most cache files)"
-)
 
 
 class CacheFirefoxExtractor(BaseExtractor):
@@ -455,33 +449,13 @@ class CacheFirefoxExtractor(BaseExtractor):
             if skip_reason:
                 skip_partitions([partition_index], skip_reason)
 
-        # Files without an inode that icat cannot read: the open partition's
-        # are read through the open filesystem, the others are recorded
-        # as failed (#111)
-        without_inode_on_open: List[DiscoveredFile] = []
-        without_inode_failed = 0
+        # Files without an inode, which icat cannot read: they are read by
+        # path from their own partition after the icat copy (#111, #92)
+        without_inode: List[DiscoveredFile] = []
         if strategy.name == "icat":
             without_inode = [f for f in files_to_extract if f.inode is None]
             if without_inode:
                 files_to_extract = [f for f in files_to_extract if f.inode is not None]
-                without_inode_on_open = [
-                    f for f in without_inode
-                    if is_on_open_filesystem(evidence_fs, f.partition_index)
-                ]
-                not_readable: Dict[Optional[int], List[str]] = {}
-                for f in without_inode:
-                    if not is_on_open_filesystem(evidence_fs, f.partition_index):
-                        not_readable.setdefault(f.partition_index, []).append(f.path)
-                for partition_index, paths in not_readable.items():
-                    record_failed_copies(
-                        skip_record, callbacks, partition_index, paths,
-                        NO_INODE_REASON, "cache file",
-                    )
-                    without_inode_failed += len(paths)
-                if without_inode_failed and stats_collector:
-                    stats_collector.report_failed(
-                        evidence_id, self.metadata.name, files=without_inode_failed
-                    )
 
             # icat reads the image at the offset of the partition. Offset 0
             # is the start of the disk: a partition whose offset is not known
@@ -490,20 +464,94 @@ class CacheFirefoxExtractor(BaseExtractor):
                 strategy.unknown_offset_partitions(files_to_extract, evidence_fs),
                 UNKNOWN_OFFSET_REASON,
             )
-        else:
-            # Sequential and concurrent extraction read through one EvidenceFS
-            # handle bound to the open partition: the files of other
-            # partitions are skipped (#111).
-            current_partition = getattr(evidence_fs, '_partition_index', None)
-            if current_partition is not None:
-                skip_partitions(
-                    sorted({
-                        f.partition_index for f in files_to_extract
-                        if f.partition_index is not None
-                        and f.partition_index != current_partition
-                    }),
-                    OPEN_PARTITION_ONLY_REASON,
-                )
+
+        # Files of a partition that could not be opened when it was read
+        # (#92); they are under skipped_files, not among the files to copy
+        unavailable_count = 0
+
+        def record_partition_read(
+            listed_index: Optional[int], partition_fs, group: List[DiscoveredFile],
+        ) -> List[DiscoveredFile]:
+            """
+            Files that the file list gives without a partition number (-1, 0)
+            on an EWF image are read from the partition that
+            ``open_listed_partition`` opens for them, which is chosen
+            automatically. Their entries get that partition, so that every
+            entry has the partition it was read from; a note keeps the file
+            list's value (#92). Other groups are returned unchanged.
+            """
+            if partition_fs is evidence_fs or listed_index is None or listed_index >= 1:
+                return group
+            read_index = getattr(partition_fs, "partition_index", None)
+            if isinstance(read_index, bool) or not isinstance(read_index, int):
+                return group
+            if read_index == listed_index:
+                return group
+            note = (
+                f"{len(group)} cache file(s) that the file list gives without a "
+                f"partition number (partition {listed_index}) were read from "
+                f"partition {read_index}, the partition opened for them; their "
+                "entries have that partition"
+            )
+            callbacks.on_log(note, "warning")
+            LOGGER.warning(note)
+            skip_record.setdefault("notes", []).append(note)
+            return [dataclasses.replace(f, partition_index=read_index) for f in group]
+
+        def read_by_partition(
+            path_strategy: ExtractionStrategy, files: List[DiscoveredFile],
+        ) -> tuple[int, int]:
+            """
+            Copy ``files`` with a strategy that reads by path (sequential,
+            concurrent), one partition after the other (#92).
+
+            Each partition is read through ``open_listed_partition``: the
+            open partition's files from the open filesystem, another
+            partition's from a handle of that partition. A partition that
+            cannot be opened is skipped: a note, its files under
+            skipped_files, status partial. Before, these strategies read
+            only the open partition and skipped the others.
+
+            Each partition is a run of the strategy of its own, so a file
+            with the same content on two partitions is copied from both.
+
+            Returns:
+                (extracted, errors) over all partitions
+            """
+            nonlocal unavailable_count, deleted_partition_skipped
+            groups: Dict[Optional[int], List[DiscoveredFile]] = {}
+            for f in files:
+                groups.setdefault(f.partition_index, []).append(f)
+            # Rows without a partition first, then in ascending order
+            order = sorted(groups, key=lambda p: (p is not None, p if p is not None else 0))
+
+            total_extracted = 0
+            total_errors = 0
+            for partition_index in order:
+                if context.is_cancelled():
+                    break
+                group = groups[partition_index]
+                if len(order) > 1:
+                    callbacks.on_log(
+                        f"Reading {len(group)} cache file(s) of partition {partition_index}"
+                    )
+                try:
+                    with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                        group = record_partition_read(partition_index, partition_fs, group)
+                        group_extracted, group_errors = path_strategy.run(
+                            group, dataclasses.replace(context, evidence_fs=partition_fs),
+                        )
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        skip_record, callbacks, partition_index,
+                        [f.path for f in group], exc.reason, "cache file",
+                    )
+                    unavailable_count += len(group)
+                    deleted_partition_skipped += sum(1 for f in group if f.deleted)
+                    continue
+                total_extracted += group_extracted
+                total_errors += group_errors
+            return total_extracted, total_errors
 
         if strategy.name == "icat":
             def open_icat_conn():
@@ -526,14 +574,16 @@ class CacheFirefoxExtractor(BaseExtractor):
             icat_record.start(evidence_fs)
 
         try:
-            extracted, errors = strategy.run(files_to_extract, context)
-            if without_inode_on_open and not callbacks.is_cancelled():
+            if strategy.name == "icat":
+                extracted, errors = strategy.run(files_to_extract, context)
+            else:
+                extracted, errors = read_by_partition(strategy, files_to_extract)
+            if without_inode and not callbacks.is_cancelled():
                 callbacks.on_log(
-                    f"Reading {len(without_inode_on_open)} cache file(s) without an inode "
-                    "from the open partition"
+                    f"Reading {len(without_inode)} cache file(s) without an inode by path"
                 )
-                more_extracted, more_errors = SequentialExtractionStrategy().run(
-                    without_inode_on_open, context
+                more_extracted, more_errors = read_by_partition(
+                    SequentialExtractionStrategy(), without_inode
                 )
                 extracted += more_extracted
                 errors += more_errors
@@ -564,9 +614,7 @@ class CacheFirefoxExtractor(BaseExtractor):
 
         # A cache file that could not be copied leaves the run partial (#90,
         # #111): one note with the count. Files the strategy tried have their
-        # manifest entry with the error. Files without an inode that icat
-        # cannot read have their own note and failed_files entries, and were
-        # reported to the statistics above.
+        # manifest entry with the error.
         if copy_errors:
             note = f"Failed to copy {copy_errors} cache file(s); their entries under files give the error"
             callbacks.on_log(note, "warning")
@@ -583,9 +631,9 @@ class CacheFirefoxExtractor(BaseExtractor):
         # entry for every file copied before the cancel and the notes,
         # skipped_files and failed_files recorded so far.
         if callbacks.is_cancelled():
-            # Files of skipped partitions and files that cannot be read
-            # have their own notes; the count is of the files to copy
-            to_copy = len(files_to_extract) + len(without_inode_on_open)
+            # Files of skipped partitions have their own notes; the count
+            # is of the files to copy
+            to_copy = len(files_to_extract) + len(without_inode) - unavailable_count
             note = (
                 f"Extraction cancelled: {extracted} of {to_copy} "
                 "cache file(s) copied before the cancel"
@@ -604,7 +652,7 @@ class CacheFirefoxExtractor(BaseExtractor):
             extraction_mode=strategy.name,
             total_discovered=len(discovered_files),
             total_extracted=extracted,
-            total_errors=errors + without_inode_failed,
+            total_errors=errors,
             duration_seconds=duration,
             hash_mode=hash_mode,
             status="ok",
@@ -645,7 +693,7 @@ class CacheFirefoxExtractor(BaseExtractor):
                 status="success" if skip_record["status"] == "ok" else "partial",
             )
 
-        return extracted > 0 or (copy_errors + without_inode_failed) == 0
+        return extracted > 0 or copy_errors == 0
 
     def _discover_cache_files(
         self,

@@ -27,7 +27,6 @@ from core.statistics_collector import StatisticsCollector
 from extractors._shared.output_reuse import has_reusable_output
 from extractors.browser.firefox.cache import CacheFirefoxExtractor
 from extractors.browser.firefox.cache import extractor as cache_extractor
-from extractors.browser.firefox.cache.extractor import OPEN_PARTITION_ONLY_REASON
 from extractors.browser.firefox.cache.manifest import ManifestWriter
 from extractors.browser.firefox.cache.strategies import (
     ConcurrentExtractionStrategy,
@@ -131,8 +130,8 @@ def run_strategy(name: str, evidence_fs, out: Path, monkeypatch, paths=(ENTRY_A,
         strategy = ConcurrentExtractionStrategy(max_workers=2)
         # Every worker reads through the open filesystem
         monkeypatch.setattr(
-            ConcurrentExtractionStrategy, "_get_worker_fs",
-            lambda self, evidence_fs, e01_path: evidence_fs,
+            ConcurrentExtractionStrategy, "_open_worker_fs",
+            lambda self, evidence_fs: (evidence_fs, False),
         )
     files = [
         DiscoveredFile(path=path, partition_index=1)
@@ -345,12 +344,20 @@ class TestExceptionDuringCopy:
     def test_skipped_partition_is_kept(
         self, tmp_path, output_dir, case_context, evidence_db, collector, monkeypatch,
     ):
-        """Sequential: a file of another partition is skipped before the copy."""
-        root = tmp_path / "partition1"
+        """
+        Sequential: partition 2 cannot be opened and is skipped; the copy of
+        the open partition 3, read after it (#92), fails.
+        """
+        root = tmp_path / "partition3"
         for path in (ENTRY_A, ENTRY_B):
             write_file(root, path, b"entry")
-            add_to_file_list(evidence_db, case_context.evidence_id, "/" + path, 1)
+            add_to_file_list(evidence_db, case_context.evidence_id, "/" + path, 3)
         add_to_file_list(evidence_db, case_context.evidence_id, "/" + ENTRY_C, 2)
+
+        def fake_open_ewf_partition(ewf_paths, partition_index=-1):
+            raise RuntimeError("bad superblock")
+
+        monkeypatch.setattr("core.evidence_fs.open_ewf_partition", fake_open_ewf_partition)
         monkeypatch.setattr(
             CacheFirefoxExtractor, "_select_strategy",
             lambda self, evidence_fs, files, worker_count: SequentialExtractionStrategy(),
@@ -358,17 +365,18 @@ class TestExceptionDuringCopy:
         monkeypatch.setattr(SequentialExtractionStrategy, "run", raising_run)
 
         ok, callbacks = run_extraction(
-            PartitionFS(root, 1, EWF_PATHS), output_dir, case_context
+            PartitionFS(root, 3, EWF_PATHS), output_dir, case_context
         )
 
         partial = assert_error_run(ok, output_dir, collector)
+        reason = "the partition could not be opened (RuntimeError: bad superblock)"
         assert partial["skipped_files"] == [{
             "logical_path": ENTRY_C,
             "partition_index": 2,
-            "reason": OPEN_PARTITION_ONLY_REASON,
+            "reason": reason,
         }]
         assert partial["notes"] == [
-            f"Skipped 1 cache file(s) on partition 2: {OPEN_PARTITION_ONLY_REASON}",
+            f"Skipped 1 cache file(s) on partition 2: {reason}",
             "Extraction failed: RuntimeError: disk gone",
         ]
         assert "failed_files" not in partial
@@ -381,8 +389,9 @@ class TestExceptionDuringCopy:
         self, tmp_path, output_dir, case_context, evidence_db, collector, monkeypatch,
     ):
         """
-        icat: partition 3 has no known offset and is skipped; a file of
-        partition 2 has no inode and is recorded as failed. Both before the copy.
+        icat: partition 3 has no known offset and is skipped before the copy.
+        A file of partition 2 without an inode is read by path after the
+        icat copy (#92); the exception comes first, so it is not read.
         """
         monkeypatch.setattr(cache_extractor, "icat_available", lambda: True)
         monkeypatch.setattr(icat_module, "get_sleuthkit_bin", lambda name: f"/usr/bin/{name}")
@@ -415,13 +424,8 @@ class TestExceptionDuringCopy:
             "partition_index": 3,
             "reason": UNKNOWN_OFFSET_REASON,
         }]
-        assert partial["failed_files"] == [{
-            "logical_path": without_inode.lstrip("/"),
-            "partition_index": 2,
-            "reason": NO_INODE_REASON,
-        }]
-        assert sorted(partial["notes"][:-1]) == sorted([
-            f"Failed to copy 1 cache file(s) on partition 2: {NO_INODE_REASON}",
+        assert "failed_files" not in partial
+        assert partial["notes"][:-1] == [
             f"Skipped 1 cache file(s) on partition 3: {UNKNOWN_OFFSET_REASON}",
-        ])
+        ]
         assert evidence_fs.read_paths == []

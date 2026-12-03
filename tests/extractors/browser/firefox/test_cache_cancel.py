@@ -27,7 +27,6 @@ from core.statistics_collector import StatisticsCollector
 from extractors._shared.output_reuse import has_reusable_output, last_run_manifest
 from extractors.browser.firefox.cache import CacheFirefoxExtractor
 from extractors.browser.firefox.cache import extractor as cache_extractor
-from extractors.browser.firefox.cache.extractor import OPEN_PARTITION_ONLY_REASON
 from extractors.browser.firefox.cache.ingestion import CacheIngestionHandler
 from extractors.browser.firefox.cache.manifest import ManifestWriter
 from extractors.browser.firefox.cache.strategies import (
@@ -71,10 +70,12 @@ def entry_path(number: int) -> str:
 
 
 class CancellingFS(PartitionFS):
-    """Open partition 1 of an EWF image that cancels the run after some reads."""
+    """Open partition (1 by default) of an EWF image that cancels the run after some reads."""
 
-    def __init__(self, root: Path, cancel_after_reads: int, unreadable=()) -> None:
-        super().__init__(root, 1, EWF_PATHS)
+    def __init__(
+        self, root: Path, cancel_after_reads: int, unreadable=(), partition_index: int = 1,
+    ) -> None:
+        super().__init__(root, partition_index, EWF_PATHS)
         self.cancel = threading.Event()
         self._cancel_after_reads = cancel_after_reads
         self._unreadable = {path.lstrip("/") for path in unreadable}
@@ -106,13 +107,15 @@ def output_dir(case_context):
     return evidence_dir / "cache_firefox"
 
 
-def add_entries(root: Path, conn, evidence_id: int, count: int) -> list[str]:
-    """``count`` cache files with different content on partition 1, with inodes."""
+def add_entries(
+    root: Path, conn, evidence_id: int, count: int, partition_index: int = 1,
+) -> list[str]:
+    """``count`` cache files with different content on a partition, with inodes."""
     paths = []
     for number in range(1, count + 1):
         path = entry_path(number)
         write_file(root, path.lstrip("/"), f"cache entry {number}".encode())
-        add_to_file_list(conn, evidence_id, path, 1, inode=str(1000 + number))
+        add_to_file_list(conn, evidence_id, path, partition_index, inode=str(1000 + number))
         paths.append(path)
     return paths
 
@@ -161,7 +164,7 @@ def run(evidence_fs, output_dir, case_context, cancel: threading.Event, worker_c
     return ok, callbacks
 
 
-def assert_cancelled_run(ok, output_dir, collector, total: int) -> dict:
+def assert_cancelled_run(ok, output_dir, collector, total: int, partition_index: int = 1) -> dict:
     """The checks every cancelled copy must pass; returns the partial manifest."""
     run_dir = output_dir / RUN_ID
     assert ok is False
@@ -180,7 +183,7 @@ def assert_cancelled_run(ok, output_dir, collector, total: int) -> dict:
     assert on_disk == {entry["extracted_path"] for entry in copied}
     for entry in copied:
         assert entry["sha256"]
-        assert entry["partition_index"] == 1
+        assert entry["partition_index"] == partition_index
 
     collector.finish_run.assert_called_once()
     assert collector.finish_run.call_args.kwargs["status"] == "cancelled"
@@ -223,8 +226,8 @@ class TestCancelDuringCopy:
         use_strategy(monkeypatch, ConcurrentExtractionStrategy(max_workers=4))
         # Every worker reads through the open filesystem
         monkeypatch.setattr(
-            ConcurrentExtractionStrategy, "_get_worker_fs",
-            lambda self, evidence_fs, e01_path: evidence_fs,
+            ConcurrentExtractionStrategy, "_open_worker_fs",
+            lambda self, evidence_fs: (evidence_fs, False),
         )
 
         ok, _callbacks = run(evidence_fs, output_dir, case_context, evidence_fs.cancel, worker_count=4)
@@ -290,24 +293,37 @@ class TestCancelDuringCopy:
     def test_skipped_and_failed_files_are_kept(
         self, tmp_path, output_dir, case_context, evidence_db, collector, monkeypatch,
     ):
-        """The cancelled manifest keeps the notes and lists of skipped and failed files."""
-        root = tmp_path / "partition1"
-        paths = add_entries(root, evidence_db, case_context.evidence_id, 5)
+        """The cancelled manifest keeps the notes and lists of skipped and failed files.
+
+        Partition 2 cannot be opened and is read before the open partition 3,
+        so its files are skipped before the cancel (#92).
+        """
+        root = tmp_path / "partition3"
+        paths = add_entries(root, evidence_db, case_context.evidence_id, 5, partition_index=3)
         other_partition = entry_path(99)
         add_to_file_list(evidence_db, case_context.evidence_id, other_partition, 2, inode="2099")
+
+        def fake_open_ewf_partition(ewf_paths, partition_index=-1):
+            raise RuntimeError("bad superblock")
+
+        monkeypatch.setattr("core.evidence_fs.open_ewf_partition", fake_open_ewf_partition)
         # The first file cannot be read
-        evidence_fs = CancellingFS(root, cancel_after_reads=3, unreadable=[paths[0]])
+        evidence_fs = CancellingFS(
+            root, cancel_after_reads=3, unreadable=[paths[0]], partition_index=3,
+        )
         use_strategy(monkeypatch, SequentialExtractionStrategy())
 
         ok, _callbacks = run(evidence_fs, output_dir, case_context, evidence_fs.cancel)
 
-        partial = assert_cancelled_run(ok, output_dir, collector, total=5)
+        partial = assert_cancelled_run(ok, output_dir, collector, total=5, partition_index=3)
         assert [e["success"] for e in partial["files"]] == [False, True, True]
         assert partial["files"][0]["source_path"] == paths[0].lstrip("/")
         [skipped] = partial["skipped_files"]
         assert skipped["partition_index"] == 2
         assert skipped["logical_path"] == other_partition.lstrip("/")
-        assert skipped["reason"] == OPEN_PARTITION_ONLY_REASON
+        assert skipped["reason"] == (
+            "the partition could not be opened (RuntimeError: bad superblock)"
+        )
         assert len(partial["notes"]) == 3
         assert "partition 2" in partial["notes"][0]
         assert partial["notes"][1] == (
@@ -382,8 +398,8 @@ class TestConcurrentStrategyCancel:
             files.append(DiscoveredFile(path=path.lstrip("/"), partition_index=1))
         evidence_fs = PartitionFS(root, 1, EWF_PATHS)
         monkeypatch.setattr(
-            ConcurrentExtractionStrategy, "_get_worker_fs",
-            lambda self, evidence_fs, e01_path: evidence_fs,
+            ConcurrentExtractionStrategy, "_open_worker_fs",
+            lambda self, evidence_fs: (evidence_fs, False),
         )
         out = tmp_path / "out"
         out.mkdir()

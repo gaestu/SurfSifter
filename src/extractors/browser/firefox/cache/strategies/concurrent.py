@@ -11,9 +11,14 @@ import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Tuple
 
 from core.logging import get_logger
+from extractors._shared.file_list_discovery import (
+    close_partition_handle,
+    get_ewf_paths_from_evidence_fs,
+    open_partition_handle,
+)
 from .base import (
     ExtractionStrategy,
     ExtractionContext,
@@ -28,10 +33,6 @@ from .base import (
 )
 
 LOGGER = get_logger("extractors.cache_firefox.strategies.concurrent")
-
-
-# Thread-local storage for per-worker EvidenceFS handles
-_thread_local = threading.local()
 
 
 class ConcurrentExtractionStrategy(ExtractionStrategy):
@@ -92,10 +93,9 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
 
         total = len(files)
 
+        # The filesystem of the partition the files are on: the extractor
+        # runs this strategy once per partition (#92)
         evidence_fs = context.evidence_fs
-        # Get E01 path (prefer ewf_paths[0], fallback to source_path)
-        ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
-        e01_path = ewf_paths[0] if ewf_paths else getattr(evidence_fs, 'source_path', None)
 
         # Create work queue
         work_queue: queue.Queue = queue.Queue(maxsize=WORK_QUEUE_SIZE)
@@ -131,9 +131,16 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
 
         def worker():
             """Worker function that processes files from queue."""
-            # Get or create per-worker EvidenceFS handle
-            worker_fs = self._get_worker_fs(evidence_fs, e01_path)
+            # A handle of the worker's own, closed when the worker ends
+            worker_fs, own_handle = self._open_worker_fs(evidence_fs)
+            try:
+                process_queue(worker_fs)
+            finally:
+                if own_handle:
+                    close_partition_handle(worker_fs, getattr(worker_fs, "partition_index", None))
 
+        def process_queue(worker_fs):
+            """Copy the files of the queue with ``worker_fs`` up to the sentinel."""
             while True:
                 try:
                     item = work_queue.get(timeout=0.5)
@@ -215,41 +222,37 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
 
         return extracted_count[0], error_count[0]
 
-    def _get_worker_fs(self, evidence_fs: Any, e01_path: Optional[str]) -> Any:
+    def _open_worker_fs(self, evidence_fs: Any) -> Tuple[Any, bool]:
         """
-        Get or create per-worker EvidenceFS handle.
+        Open the worker's own handle of the partition of ``evidence_fs``.
+
+        PyEWF/PyTSK3 handles must not be shared between threads, so each
+        worker of an EWF image opens the partition again with
+        ``open_partition_handle``, which checks that the handle is of that
+        partition (#92: the partition is not always the open one). Without
+        EWF paths or a partition index, or if the open fails, the worker
+        uses ``evidence_fs`` itself, as before.
 
         Args:
-            evidence_fs: Main EvidenceFS instance
-            e01_path: Path to E01 image (if applicable)
+            evidence_fs: Filesystem of the partition the files are on
 
         Returns:
-            Worker-local EvidenceFS handle
+            (filesystem, True if it is the worker's own handle to close)
         """
-        # Check thread-local storage
-        if hasattr(_thread_local, 'evidence_fs'):
-            return _thread_local.evidence_fs
-
-        # For E01 images, create new handle per worker
-        if e01_path:
-            try:
-                from core.evidence_fs import PyEwfTskFS, find_ewf_segments
-                # Get all segment paths for the E01 image
-                segments = find_ewf_segments(Path(e01_path))
-                # Get partition_index from main evidence_fs if available
-                partition_index = getattr(evidence_fs, '_partition_index', None)
-                worker_fs = PyEwfTskFS(segments, partition_index=partition_index)
-                _thread_local.evidence_fs = worker_fs
-                return worker_fs
-            except Exception as e:
-                LOGGER.warning("Failed to create per-worker EvidenceFS: %s", e)
-                # Fall back to shared handle
-                _thread_local.evidence_fs = evidence_fs
-                return evidence_fs
-
-        # For mounted filesystems, use shared handle
-        _thread_local.evidence_fs = evidence_fs
-        return evidence_fs
+        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
+        partition_index = getattr(evidence_fs, "partition_index", None)
+        if (
+            ewf_paths is None
+            or isinstance(partition_index, bool)
+            or not isinstance(partition_index, int)
+        ):
+            return evidence_fs, False
+        try:
+            return open_partition_handle(ewf_paths, partition_index), True
+        except Exception as e:
+            LOGGER.warning("Failed to create per-worker EvidenceFS: %s", e)
+            # Fall back to shared handle
+            return evidence_fs, False
 
     def _extract_single(
         self,

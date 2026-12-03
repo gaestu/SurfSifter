@@ -9,17 +9,21 @@ cover its two ways of reading another partition than the open one:
   0, the start of the disk. It is skipped: a note, its files under
   ``skipped_files``, status ``partial``; icat is not run for them. Rows
   without a partition number (-1) are read at offset 0, as before.
-- Without ``icat`` (sequential and concurrent extraction) only the open
-  partition is read. The files of other partitions used to be left out with
-  an info line, and the run ended ``ok``. They are skipped in the same way.
+- Without ``icat`` (sequential and concurrent extraction) the files are read
+  by path, one partition after the other: the open partition's from the open
+  filesystem, another partition's from a handle of that partition (#92).
+  Before #111 the files of other partitions were left out with an info line
+  and the run ended ``ok``; #111 listed them under ``skipped_files``. A
+  partition that cannot be opened is skipped: a note, ``skipped_files``,
+  ``partial``.
 
 A cache file that could not be copied leaves the run ``partial`` (#90): one
 note with the count; each file keeps its manifest entry with the error.
 
 icat reads a file by its inode. A file without an inode in the file list is
-read through the open filesystem if it is on the open partition; otherwise
-it is listed under ``failed_files`` with a note (#111). It used to be left
-out without a record. Inode 0 counts as no inode: on NTFS it is ``$MFT``,
+read by path from its own partition, like the files of a run without icat
+(#92; before, only on the open partition, and the others were listed under
+``failed_files``, #111). Inode 0 counts as no inode: on NTFS it is ``$MFT``,
 which icat used to copy under the cache file's path (#119).
 """
 from __future__ import annotations
@@ -34,8 +38,8 @@ from core.evidence_fs import MountedFS
 from core.statistics_collector import StatisticsCollector
 from extractors.browser.firefox.cache import CacheFirefoxExtractor
 from extractors.browser.firefox.cache import extractor as cache_extractor
-from extractors.browser.firefox.cache.extractor import OPEN_PARTITION_ONLY_REASON
 from extractors.browser.firefox.cache.strategies import (
+    ConcurrentExtractionStrategy,
     IcatExtractionStrategy,
     SequentialExtractionStrategy,
 )
@@ -54,6 +58,7 @@ from tests.fixtures.file_list_discovery import (
     PartitionFS,
     add_to_file_list,
     mock_callbacks,
+    patch_open_ewf_partition,
     write_file,
 )
 
@@ -105,6 +110,42 @@ def output_dir(case_context):
 
 
 @pytest.fixture
+def handles(monkeypatch, roots):
+    """Partitions open from their folders; every handle opened, in order."""
+    opened = []
+
+    def fake_open_ewf_partition(ewf_paths, partition_index=-1):
+        fs = PartitionFS(roots[partition_index], partition_index, ewf_paths)
+        opened.append(fs)
+        return fs
+
+    monkeypatch.setattr("core.evidence_fs.open_ewf_partition", fake_open_ewf_partition)
+    return opened
+
+
+@pytest.fixture
+def open_partitions(monkeypatch, roots):
+    """Partitions open from their folders; maps partition index -> last handle opened."""
+    return patch_open_ewf_partition(monkeypatch, roots)
+
+
+@pytest.fixture
+def broken_partitions(monkeypatch):
+    """No partition can be opened; records the partitions asked for."""
+    calls = []
+
+    def fake_open_ewf_partition(ewf_paths, partition_index=-1):
+        calls.append(partition_index)
+        raise RuntimeError("bad superblock")
+
+    monkeypatch.setattr("core.evidence_fs.open_ewf_partition", fake_open_ewf_partition)
+    return calls
+
+
+OPEN_FAILED_REASON = "the partition could not be opened (RuntimeError: bad superblock)"
+
+
+@pytest.fixture
 def opened(monkeypatch):
     """No partition may be opened: the strategies read the open one or the image."""
     calls = []
@@ -117,7 +158,7 @@ def opened(monkeypatch):
     return calls
 
 
-def run(partition, output_dir, case_context):
+def run(partition, output_dir, case_context, callbacks=None):
     config = {
         "evidence_id": case_context.evidence_id,
         "evidence_label": case_context.evidence_label,
@@ -126,10 +167,14 @@ def run(partition, output_dir, case_context):
         "run_id": RUN_ID,
         "hash_mode": "extraction",
     }
-    callbacks = mock_callbacks()
+    callbacks = callbacks or mock_callbacks()
     ok = CacheFirefoxExtractor().run_extraction(partition, output_dir, config, callbacks)
     manifest = json.loads((output_dir / RUN_ID / "manifest.json").read_text())
     return ok, manifest, callbacks
+
+
+def copied_content(output_dir, entry) -> bytes:
+    return (output_dir / RUN_ID / entry["extracted_path"]).read_bytes()
 
 
 def finish_status(collector) -> str:
@@ -314,10 +359,11 @@ class TestIcatFilesWithoutInode:
         assert finish_status(collector) == "success"
         assert opened == []
 
-    def test_file_of_another_partition_is_recorded_as_failed(
+    def test_file_of_another_partition_is_read_from_that_partition(
         self, roots, partition, output_dir, case_context, evidence_db, collector,
-        icat_runs, opened, monkeypatch,
+        icat_runs, open_partitions, monkeypatch,
     ):
+        """Before #92: listed under failed_files (no inode), not read."""
         list_partitions(monkeypatch, [
             {"index": 1, "offset": PARTITION_1_SECTORS * 512},
             {"index": 2, "offset": 4096 * 512},
@@ -331,24 +377,46 @@ class TestIcatFilesWithoutInode:
         callbacks.on_error.assert_not_called()
         assert manifest["extraction_mode"] == "icat"
         assert len(icat_runs) == 5
-        # Not read: not with icat, and not from the open partition
+        # Read from partition 2, not from the open partition
         assert partition.read_paths == []
-        assert opened == []
-        assert manifest["status"] == "partial"
-        assert manifest["failed_files"] == [{
-            "logical_path": ENTRY_P2.lstrip("/"),
-            "partition_index": 2,
-            "reason": NO_INODE_REASON,
-        }]
-        assert manifest["notes"] == [
-            f"Failed to copy 1 cache file(s) on partition 2: {NO_INODE_REASON}"
-        ]
-        assert manifest["total_errors"] == 1
-        assert len(manifest["files"]) == 5
+        assert list(open_partitions) == [2]
+        assert [Path(p).name for p in open_partitions[2].read_paths] == [Path(ENTRY_P2).name]
+        assert open_partitions[2].closed is True
+        [entry] = [e for e in manifest["files"] if e["source_path"] == ENTRY_P2.lstrip("/")]
+        assert entry["success"] is True
+        assert entry["partition_index"] == 2
+        assert "inode" not in entry
+        assert copied_content(output_dir, entry) == f"partition 2: {ENTRY_P2}".encode()
+        assert len(manifest["files"]) == 6
+        assert manifest["status"] == "ok"
+        assert manifest["total_errors"] == 0
+        assert "failed_files" not in manifest
         assert "skipped_files" not in manifest
+        assert finish_status(collector) == "success"
+        collector.report_failed.assert_not_called()
+
+    def test_partition_that_cannot_be_opened_is_skipped(
+        self, roots, partition, output_dir, case_context, evidence_db, collector,
+        icat_runs, broken_partitions, monkeypatch,
+    ):
+        list_partitions(monkeypatch, [
+            {"index": 1, "offset": PARTITION_1_SECTORS * 512},
+            {"index": 2, "offset": 4096 * 512},
+        ])
+        add_inode_entries(roots, evidence_db, case_context.evidence_id, 5)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2)
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        assert len(icat_runs) == 5
+        assert broken_partitions == [2]
+        assert partition.read_paths == []
+        assert manifest["status"] == "partial"
+        assert_skipped(manifest, 2, [ENTRY_P2], OPEN_FAILED_REASON)
+        assert len(manifest["files"]) == 5
+        assert "failed_files" not in manifest
         assert finish_status(collector) == "partial"
-        collector.report_failed.assert_called_once()
-        assert collector.report_failed.call_args.kwargs == {"files": 1}
 
     def test_strategy_gives_every_file_without_inode_an_entry(self, tmp_path):
         """Before: no entry; with no inode at all, (0, n) and nothing written."""
@@ -412,9 +480,9 @@ class TestIcatInodeZero:
         assert opened == []
 
     @ZERO_INODES
-    def test_file_of_another_partition_is_recorded_as_failed(
+    def test_file_of_another_partition_is_read_from_that_partition(
         self, roots, partition, output_dir, case_context, evidence_db, collector,
-        icat_runs, opened, monkeypatch, zero_inode,
+        icat_runs, open_partitions, monkeypatch, zero_inode,
     ):
         list_partitions(monkeypatch, [
             {"index": 1, "offset": PARTITION_1_SECTORS * 512},
@@ -429,15 +497,16 @@ class TestIcatInodeZero:
         assert len(icat_runs) == 5
         assert "0" not in [inode for inode, _ in icat_runs]
         assert partition.read_paths == []
-        assert manifest["status"] == "partial"
-        assert manifest["failed_files"] == [{
-            "logical_path": ENTRY_P2.lstrip("/"),
-            "partition_index": 2,
-            "reason": NO_INODE_REASON,
-        }]
-        assert len(manifest["files"]) == 5
-        assert finish_status(collector) == "partial"
-        assert opened == []
+        assert [Path(p).name for p in open_partitions[2].read_paths] == [Path(ENTRY_P2).name]
+        [entry] = [e for e in manifest["files"] if e["source_path"] == ENTRY_P2.lstrip("/")]
+        assert entry["success"] is True
+        assert entry["partition_index"] == 2
+        assert "inode" not in entry
+        # The copy is the cache file, not what icat gives for inode 0
+        assert copied_content(output_dir, entry) == f"partition 2: {ENTRY_P2}".encode()
+        assert manifest["status"] == "ok"
+        assert "failed_files" not in manifest
+        assert finish_status(collector) == "success"
 
     def test_strategy_does_not_run_icat_for_inode_zero(self, tmp_path, monkeypatch):
         """The strategy itself never passes inode 0 to icat."""
@@ -535,30 +604,184 @@ def without_icat(monkeypatch):
     )
 
 
+@pytest.fixture(params=["sequential", "concurrent"])
+def path_strategy(request, monkeypatch):
+    """Each strategy that reads by path; the name of the one selected."""
+    if request.param == "sequential":
+        strategy = SequentialExtractionStrategy()
+    else:
+        strategy = ConcurrentExtractionStrategy(max_workers=2)
+    monkeypatch.setattr(
+        CacheFirefoxExtractor, "_select_strategy",
+        lambda self, evidence_fs, files, worker_count: strategy,
+    )
+    return request.param
+
+
 class TestWithoutIcat:
-    def test_files_of_another_partition_are_skipped(
+    """Sequential and concurrent extraction read every partition (#92)."""
+
+    def test_files_of_another_partition_are_read(
         self, partition, output_dir, case_context, evidence_db, collector,
-        without_icat, opened,
+        path_strategy, handles,
     ):
-        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1, inode="101")
-        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2, inode="202")
+        """Before: the file of partition 2 was skipped (#111) or left out (before #111)."""
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2)
 
         ok, manifest, callbacks = run(partition, output_dir, case_context)
 
         assert ok is True
         callbacks.on_error.assert_not_called()
-        assert manifest["extraction_mode"] == "sequential"
+        assert manifest["extraction_mode"] == path_strategy
+        assert manifest["status"] == "ok"
+        assert manifest["total_discovered"] == 2
+        assert manifest["total_extracted"] == 2
+        assert manifest["total_errors"] == 0
+        assert "skipped_files" not in manifest
+        assert "notes" not in manifest or manifest["notes"] == []
+        by_path = {e["source_path"]: e for e in manifest["files"]}
+        assert {p: e["partition_index"] for p, e in by_path.items()} == {
+            ENTRY_P1.lstrip("/"): 1,
+            ENTRY_P2.lstrip("/"): 2,
+        }
+        assert all(e["success"] for e in manifest["files"])
+        # Each copy is the file of its own partition
+        assert copied_content(output_dir, by_path[ENTRY_P1.lstrip("/")]) == (
+            f"partition 1: {ENTRY_P1}".encode()
+        )
+        assert copied_content(output_dir, by_path[ENTRY_P2.lstrip("/")]) == (
+            f"partition 2: {ENTRY_P2}".encode()
+        )
+        # Every handle opened is closed again
+        assert handles
+        assert all(fs.closed for fs in handles)
+        read = {
+            Path(path).name: fs.partition_index for fs in handles for path in fs.read_paths
+        }
+        if path_strategy == "sequential":
+            # The open partition is read from the open filesystem, partition 2
+            # from a handle of its own
+            assert [Path(p).name for p in partition.read_paths] == [Path(ENTRY_P1).name]
+            assert [fs.partition_index for fs in handles] == [2]
+            assert read == {Path(ENTRY_P2).name: 2}
+        else:
+            # Each worker reads through a handle of its own, of the partition
+            # of the files (two workers per partition, plus the handle that
+            # opens partition 2 for the run)
+            assert partition.read_paths == []
+            assert sorted(fs.partition_index for fs in handles) == [1, 1, 2, 2, 2]
+            assert read == {Path(ENTRY_P1).name: 1, Path(ENTRY_P2).name: 2}
+        assert finish_status(collector) == "success"
+
+    def test_partition_that_cannot_be_opened_is_skipped(
+        self, partition, output_dir, case_context, evidence_db, collector,
+        path_strategy, broken_partitions,
+    ):
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2)
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        callbacks.on_error.assert_not_called()
+        assert 2 in broken_partitions
         assert manifest["status"] == "partial"
-        assert_skipped(manifest, 2, [ENTRY_P2], OPEN_PARTITION_ONLY_REASON)
-        # The file of partition 2 is not read from the open partition
-        assert [Path(p).name for p in partition.read_paths] == [Path(ENTRY_P1).name]
+        assert_skipped(manifest, 2, [ENTRY_P2], OPEN_FAILED_REASON)
+        # Never read from the open partition in its place
+        assert all(Path(p).name != Path(ENTRY_P2).name for p in partition.read_paths)
         assert [(e["partition_index"], e["success"]) for e in manifest["files"]] == [(1, True)]
+        assert manifest["total_errors"] == 0
+        assert "failed_files" not in manifest
         assert finish_status(collector) == "partial"
-        assert opened == []
+
+    def test_same_file_on_two_partitions_is_copied_from_both(
+        self, roots, partition, output_dir, case_context, evidence_db, collector,
+        path_strategy, open_partitions,
+    ):
+        """Same path and same content on two partitions: two copies, each with its partition."""
+        write_file(roots[2], ENTRY_P1.lstrip("/"), f"partition 1: {ENTRY_P1}".encode())
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 2)
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        assert manifest["status"] == "ok"
+        entries = sorted(manifest["files"], key=lambda e: e["partition_index"])
+        assert [(e["partition_index"], e["success"]) for e in entries] == [(1, True), (2, True)]
+        assert entries[0]["extracted_path"] != entries[1]["extracted_path"]
+        assert entries[0]["sha256"] == entries[1]["sha256"]
+        for entry in entries:
+            assert copied_content(output_dir, entry) == f"partition 1: {ENTRY_P1}".encode()
+        assert finish_status(collector) == "success"
+
+    def test_row_without_partition_number_records_the_partition_read(
+        self, roots, partition, output_dir, case_context, evidence_db, collector,
+        path_strategy, monkeypatch,
+    ):
+        """
+        An older file list row without a partition number (-1) on an EWF image
+        is read from the partition opened for it (chosen automatically, here
+        2); the entry has that partition, a note keeps the listed value.
+        """
+        def fake_open_ewf_partition(ewf_paths, partition_index=-1):
+            index = 2 if partition_index == -1 else partition_index
+            return PartitionFS(roots[index], index, ewf_paths)
+
+        monkeypatch.setattr("core.evidence_fs.open_ewf_partition", fake_open_ewf_partition)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_NO_PARTITION, -1)
+
+        ok, manifest, callbacks = run(partition, output_dir, case_context)
+
+        assert ok is True
+        assert manifest["status"] == "ok"
+        [entry] = manifest["files"]
+        assert entry["success"] is True
+        assert entry["partition_index"] == 2
+        assert copied_content(output_dir, entry) == f"partition 2: {ENTRY_NO_PARTITION}".encode()
+        assert manifest["notes"] == [
+            "1 cache file(s) that the file list gives without a partition number "
+            "(partition -1) were read from partition 2, the partition opened for "
+            "them; their entries have that partition"
+        ]
+        assert finish_status(collector) == "success"
+
+    def test_cancel_stops_before_the_next_partition(
+        self, partition, output_dir, case_context, evidence_db, collector,
+        without_icat, open_partitions,
+    ):
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1)
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P2, 2)
+        callbacks = mock_callbacks()
+        # Cancelled once the file of partition 1 is read
+        callbacks.is_cancelled = Mock(side_effect=lambda: bool(partition.read_paths))
+        config = {
+            "evidence_id": case_context.evidence_id,
+            "evidence_label": case_context.evidence_label,
+            "case_root": case_context.case_dir,
+            "case_db_path": case_context.case_db_path,
+            "run_id": RUN_ID,
+            "hash_mode": "extraction",
+        }
+
+        ok = CacheFirefoxExtractor().run_extraction(partition, output_dir, config, callbacks)
+
+        assert ok is False
+        assert open_partitions == {}
+        run_dir = output_dir / RUN_ID
+        assert not (run_dir / "manifest.json").exists()
+        partial = json.loads((run_dir / "manifest.partial.json").read_text())
+        assert partial["status"] == "cancelled"
+        assert partial["notes"][-1] == (
+            "Extraction cancelled: 1 of 2 cache file(s) copied before the cancel"
+        )
+        assert [e["partition_index"] for e in partial["files"]] == [1]
+        assert finish_status(collector) == "cancelled"
 
     def test_open_partition_only_is_unchanged(
         self, partition, output_dir, case_context, evidence_db, collector,
-        without_icat, opened,
+        path_strategy, handles,
     ):
         """Control: the files of the open partition are read, nothing is skipped."""
         add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_P1, 1, inode="101")
@@ -566,6 +789,14 @@ class TestWithoutIcat:
         ok, manifest, callbacks = run(partition, output_dir, case_context)
 
         assert ok is True
+        if path_strategy == "sequential":
+            # Read from the open filesystem; no partition is opened
+            assert handles == []
+            assert [Path(p).name for p in partition.read_paths] == [Path(ENTRY_P1).name]
+        else:
+            # The workers open handles of the open partition only, and close them
+            assert [fs.partition_index for fs in handles] == [1, 1]
+            assert all(fs.closed for fs in handles)
         assert manifest["status"] == "ok"
         assert "skipped_files" not in manifest
         assert [(e["partition_index"], e["success"]) for e in manifest["files"]] == [(1, True)]
