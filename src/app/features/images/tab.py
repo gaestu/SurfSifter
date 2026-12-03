@@ -5,7 +5,6 @@ Workers extracted to separate module.
 
 from __future__ import annotations
 
-import hashlib
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -1747,40 +1746,16 @@ class ImagesTab(QWidget):
 
     def _get_thumbnail_path(self, row: Dict[str, Any]) -> Optional[Path]:
         """
-        Get cached thumbnail path for an image.
+        Thumbnail of an image for the preview dialog, at the size of the Grid.
 
-        Validates thumbnail file has actual content (not empty placeholder).
+        Taken from the Grid model, whatever view the preview was opened
+        from: the cache keeps one file per size, and the preview enlarges
+        the thumbnail, so the 32 px file of the Table would not do. The file
+        is generated when it is not cached yet.
         """
         if not self.case_data:
             return None
-
-        cache_base = self.case_folder or self.case_data.case_folder
-        if cache_base is None:
-            return None
-
-        rel_path = row.get("rel_path")
-        if not rel_path:
-            return None
-
-        # Match thumbnailer's key generation
-        image_path = self.case_data.resolve_image_path(
-            rel_path,
-            evidence_id=self.evidence_id,
-            discovered_by=row.get("discovered_by"),
-        )
-        if image_path is None:
-            return None
-        key = hashlib.md5(str(image_path).encode("utf-8")).hexdigest()
-        thumb_path = cache_base / ".thumbs" / f"{key}.jpg"
-
-        # Validate thumbnail has actual content (not empty placeholder)
-        if thumb_path.exists():
-            try:
-                if thumb_path.stat().st_size >= 100:  # Minimum valid JPEG size
-                    return thumb_path
-            except OSError:
-                pass
-        return None
+        return self.model.thumbnail_path(row)
 
     # ---------------------------------------------------------------
     # Phase 2: Checkbox Tagging

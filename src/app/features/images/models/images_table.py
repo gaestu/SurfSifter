@@ -373,4 +373,8 @@ class ImagesTableModel(QAbstractTableModel):
         if image_path is None or not image_path.exists():
             return None
         cache_dir = cache_base / ".thumbs"
-        return ensure_thumbnail(image_path, cache_dir, size=(self.thumb_size, self.thumb_size))
+        # Nothing but the thumbnail cache writes to .thumbs, so the cache
+        # files of earlier versions can be removed from it
+        return ensure_thumbnail(
+            image_path, cache_dir, size=(self.thumb_size, self.thumb_size), remove_unsized=True
+        )

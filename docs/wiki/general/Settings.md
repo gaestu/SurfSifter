@@ -14,7 +14,7 @@ Settings are auto-saved when you click **Save** in the Preferences dialog. Unkno
 ## Preferences tabs
 
 ### General
-- **Thumbnail size** — pixel size for image thumbnails throughout the UI (default: 180 px).
+- **Thumbnail size** — pixel size of the thumbnails in the Images Grid (default: 180 px). The Table, the Clusters view and the Download tab use fixed sizes. After a change the Grid shows thumbnails made for the new size (they are generated the first time a size is used).
 - **Open config directory** — opens the configuration folder in your file manager.
 
 ### Tools
