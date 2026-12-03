@@ -70,9 +70,6 @@ class SequentialExtractionStrategy(ExtractionStrategy):
 
         evidence_fs = context.evidence_fs
 
-        # Track extracted hashes for dedup
-        extracted_hashes: set = set()
-
         for i, file in enumerate(files):
             # Check cancellation (uses unified is_cancelled() method)
             if context.is_cancelled():
@@ -83,7 +80,6 @@ class SequentialExtractionStrategy(ExtractionStrategy):
                 file=file,
                 evidence_fs=evidence_fs,
                 context=context,
-                extracted_hashes=extracted_hashes,
             )
 
             # Write to manifest
@@ -113,16 +109,18 @@ class SequentialExtractionStrategy(ExtractionStrategy):
         file: DiscoveredFile,
         evidence_fs: Any,
         context: ExtractionContext,
-        extracted_hashes: set,
     ) -> ExtractionResult:
         """
         Extract a single file.
+
+        Every file read is copied, also one whose content is the same as
+        that of a file already copied: it is a cache entry of its own
+        (e.g. the same URL in another profile), as with icat (#128).
 
         Args:
             file: File to extract
             evidence_fs: EvidenceFS instance
             context: Extraction context
-            extracted_hashes: Set of already extracted SHA256 hashes
 
         Returns:
             ExtractionResult
@@ -133,7 +131,7 @@ class SequentialExtractionStrategy(ExtractionStrategy):
             output_filename = Path(file.path).name
             output_path = context.output_dir / output_filename
 
-            # Handle duplicates
+            # A name already in the run folder gets a counter
             counter = 0
             while output_path.exists():
                 counter += 1
@@ -228,22 +226,7 @@ class SequentialExtractionStrategy(ExtractionStrategy):
                     partition_index=file.partition_index,
                 )
 
-            # Before the hash is recorded: a copy that fails after it is
-            # removed, and its content must not count as copied (#125)
             profile = extract_profile_from_path(file.path)
-
-            # Check for duplicate content (only when hashing is enabled)
-            if sha256 is not None and sha256 in extracted_hashes:
-                # Remove duplicate
-                output_path.unlink()
-                return ExtractionResult(
-                    success=False,
-                    source_path=file.path,
-                    error="Duplicate content (SHA256)",
-                    partition_index=file.partition_index,
-                )
-            if sha256 is not None:
-                extracted_hashes.add(sha256)
 
             return ExtractionResult(
                 success=True,

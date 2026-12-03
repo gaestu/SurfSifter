@@ -512,8 +512,9 @@ class CacheFirefoxExtractor(BaseExtractor):
             skipped_files, status partial. Before, these strategies read
             only the open partition and skipped the others.
 
-            Each partition is a run of the strategy of its own, so a file
-            with the same content on two partitions is copied from both.
+            Each partition is a run of the strategy of its own. Every file
+            is copied, also one whose content is the same as that of
+            another file, on its partition or another one (#128).
 
             Returns:
                 (extracted, errors) over all partitions

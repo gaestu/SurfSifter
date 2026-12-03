@@ -181,8 +181,7 @@ class TestFailedReadLeavesNoFile:
     def test_error_after_the_copy_leaves_no_file(self, name, evidence, out, monkeypatch):
         """
         An error after the copy also gives an entry without extracted_path.
-        Its content does not count as copied: a file with the same content
-        is still copied, not dropped as a duplicate.
+        A file with the same content is still copied.
         """
         module = sequential_module if name == "sequential" else concurrent_module
         same_as_a = f"{CACHE_DIR}/{'D' * 40}"

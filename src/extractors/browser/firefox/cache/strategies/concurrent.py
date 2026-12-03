@@ -100,10 +100,6 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
         # Create work queue
         work_queue: queue.Queue = queue.Queue(maxsize=WORK_QUEUE_SIZE)
 
-        # Track extracted files for dedup
-        extracted_hashes: set = set()
-        hash_lock = threading.Lock()
-
         # Thread-safe filename collision tracking
         used_filenames: set = set()
         filename_lock = threading.Lock()
@@ -163,8 +159,6 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                     file=file,
                     worker_fs=worker_fs,
                     context=context,
-                    extracted_hashes=extracted_hashes,
-                    hash_lock=hash_lock,
                     used_filenames=used_filenames,
                     filename_lock=filename_lock,
                 )
@@ -259,20 +253,20 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
         file: DiscoveredFile,
         worker_fs: Any,
         context: ExtractionContext,
-        extracted_hashes: set,
-        hash_lock: threading.Lock,
         used_filenames: set,
         filename_lock: threading.Lock,
     ) -> ExtractionResult:
         """
         Extract a single file.
 
+        Every file read is copied, also one whose content is the same as
+        that of a file already copied: it is a cache entry of its own
+        (e.g. the same URL in another profile), as with icat (#128).
+
         Args:
             file: File to extract
             worker_fs: Worker-local EvidenceFS
             context: Extraction context
-            extracted_hashes: Set of already extracted SHA256 hashes
-            hash_lock: Lock for hash set access
             used_filenames: Set of already used filenames (thread-safe)
             filename_lock: Lock for filename set access
 
@@ -360,23 +354,7 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                     partition_index=file.partition_index,
                 )
 
-            # Before the hash is recorded: a copy that fails after it is
-            # removed, and its content must not count as copied (#125)
             profile = extract_profile_from_path(file.path)
-
-            # Check for duplicate content (only when hashing is enabled)
-            with hash_lock:
-                if sha256 is not None and sha256 in extracted_hashes:
-                    # Remove duplicate
-                    output_path.unlink()
-                    return ExtractionResult(
-                        success=False,
-                        source_path=file.path,
-                        error="Duplicate content (SHA256)",
-                        partition_index=file.partition_index,
-                    )
-                if sha256 is not None:
-                    extracted_hashes.add(sha256)
 
             return ExtractionResult(
                 success=True,
