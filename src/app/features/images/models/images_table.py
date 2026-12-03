@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QIcon, QPixmap
 
 if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess
@@ -128,7 +128,9 @@ class ImagesTableModel(QAbstractTableModel):
                         return icon
                     thumb = self._ensure_thumbnail(row)
                     if thumb is not None:
-                        icon = QIcon(str(thumb))
+                        # From a pixmap: an icon made from the file path is scaled to
+                        # the full icon size by Qt, whatever the proportions (JPEG)
+                        icon = QIcon(QPixmap(str(thumb)))
                         self._thumb_cache[int(image_id)] = icon
                         return icon
             # Checkbox on thumbnail column

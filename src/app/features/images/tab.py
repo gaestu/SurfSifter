@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QMenu,
 )
-from PySide6.QtGui import QDesktopServices, QPainter
+from PySide6.QtGui import QDesktopServices, QPainter, QPalette, QPen
 
 from app.common.dialogs import TagArtifactsDialog, HashListSelectorDialog, ImagePreviewDialog
 from app.data import STATS_IMAGES, STATS_PROCESS_LOG
@@ -70,10 +70,36 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
     CHECKBOX_MARGIN = 4
     BADGE_SIZE = 18
     BADGE_MARGIN = 4
+    # Space around the icon in a cell, and between the icon and a text line
+    CELL_MARGIN = 4
+    TEXT_GAP = 4
+    SELECTION_FRAME = 2
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        """The same cell for every item: the icon size of the view plus a margin.
+
+        The views use uniform item sizes: Qt asks for the size of one item
+        (the last one) and uses it for every cell. The default hint follows
+        the thumbnail of that item: a small or wide image, or one without a
+        thumbnail, made all cells too small and the other images were cut.
+        """
+        icon_size = option.decorationSize
+        width = icon_size.width() + 2 * self.CELL_MARGIN
+        height = icon_size.height() + 2 * self.CELL_MARGIN
+        if index.data(Qt.DisplayRole):
+            # One line of text below the icon (the Clusters view). The width
+            # stays that of the icon: a longer text is shortened with "…".
+            height += option.fontMetrics.height() + self.TEXT_GAP
+        return QSize(width, height)
 
     def initStyleOption(self, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         """Initialize style option, suppressing Qt's default checkbox rendering."""
+        icon_box = QSize(option.decorationSize)
         super().initStyleOption(option, index)
+        # Qt shrinks the decoration size to the size of the thumbnail. Every
+        # item keeps the full icon box instead: the thumbnail is centred in
+        # it, and a text line below is at the same height in every cell.
+        option.decorationSize = icon_box
         # Clear the check state so Qt doesn't draw its own checkbox
         # We handle checkbox rendering ourselves in paint()
         option.checkState = Qt.Unchecked
@@ -81,8 +107,26 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         """Paint the item with checkbox overlay and browser badge."""
-        # Draw the base item (thumbnail) - checkbox suppressed via initStyleOption
-        super().paint(painter, option, index)
+        # Draw the base item (thumbnail) - checkbox suppressed via initStyleOption.
+        # The style puts the icon box one pixel below the top of the rect it
+        # is given; moved down, the box has the same margin above as at the
+        # sides (and, without a text line, as below).
+        base_option = QStyleOptionViewItem(option)
+        base_option.rect = option.rect.adjusted(0, self.CELL_MARGIN - 1, 0, 0)
+        super().paint(painter, base_option, index)
+
+        # A frame around a selected cell. The style marks the selection on
+        # the text line and tints the thumbnail; a cell without text has no
+        # such line, and a small thumbnail shows little of the tint.
+        if option.state & QStyle.State_Selected:
+            painter.save()
+            pen = QPen(option.palette.color(QPalette.Highlight))
+            pen.setWidth(self.SELECTION_FRAME)
+            pen.setJoinStyle(Qt.MiterJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+            painter.restore()
 
         # Get check state from model
         check_state = index.data(Qt.CheckStateRole)
