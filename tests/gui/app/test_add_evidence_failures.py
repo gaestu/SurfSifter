@@ -6,6 +6,9 @@ after the evidence is recorded (building its tab, setting up the Extractors
 tab) does not record it again: the row stays, the message names the step
 that failed, and the tab built so far is discarded together with the URL
 loaders it started (left running, they aborted the process at exit).
+The sub-tab whose setup failed is not yet part of that tab; it is shut down
+and deleted on its own (issue #124: left to the garbage collector, it
+crashed the GUI suite at random).
 
 A shown ``MainWindow`` with a fixture case adds a small fake ``.E01`` file;
 the partition detection and the automatic file list are replaced.
@@ -26,6 +29,7 @@ import app.main as main_module
 from app.features.downloads.subtab_available import AvailableDownloadsPanel
 from app.features.extraction import ExtractionTab
 from app.features.images import ImagesTab
+from app.features.tags import TagsTab
 from app.features.urls import UrlsTab
 from app.services.query_loader import CancellableQueryWorker
 from tests.fixtures.url_fixtures import build_url_fixture_case
@@ -91,9 +95,6 @@ def env(qtbot, tmp_path, monkeypatch):
         QFileDialog, "getOpenFileNames", staticmethod(lambda *a, **k: ([str(p) for p in selected], ""))
     )
 
-    # Sub-tabs whose setup was made to fail; deleted at the end
-    failed_tabs: List[object] = []
-
     # URL loaders started from here on
     loaders: List[CancellableQueryWorker] = []
     original_start = CancellableQueryWorker.start
@@ -130,7 +131,6 @@ def env(qtbot, tmp_path, monkeypatch):
     e.warnings = warnings
     e.file_list_runs = file_list_runs
     e.loaders = loaders
-    e.failed_tabs = failed_tabs
     e.qtbot = qtbot
     e.monkeypatch = monkeypatch
     yield e
@@ -139,14 +139,6 @@ def env(qtbot, tmp_path, monkeypatch):
     QThreadPool.globalInstance().waitForDone(10000)
     QCoreApplication.processEvents()
     window.deleteLater()
-    # A sub-tab whose setup failed was never added to the evidence tab, so the
-    # window does not delete it. Left to Python's garbage collector, its
-    # widgets are deleted in the collector's order and in whichever thread
-    # collects, which crashed the interpreter at random in a later test
-    # (segmentation fault in QAbstractItemView::~QAbstractItemView).
-    for tab in failed_tabs:
-        if shiboken6.isValid(tab):
-            tab.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
@@ -162,17 +154,25 @@ def _new_rows(env) -> list:
     return [row for row in rows if row[0] not in env.case.evidence_ids]
 
 
-def _fail_for_new_evidence(env, cls, name: str) -> None:
-    """Make ``cls.name(evidence_id, ...)`` raise for evidences the case did not have."""
+def _fail_for_new_evidence(env, cls, name: str, *, after_original: bool = False) -> list:
+    """Make ``cls.name(evidence_id, ...)`` raise for evidences the case did not have.
+
+    With ``after_original`` the original method runs first (and may start a
+    loader). Returns the list of instances made to fail.
+    """
     original = getattr(cls, name)
+    failed: list = []
 
     def failing(self, evidence_id=None, *args, **kwargs):
         if evidence_id is not None and int(evidence_id) not in env.case.evidence_ids:
-            env.failed_tabs.append(self)
+            failed.append(self)
+            if after_original:
+                original(self, evidence_id, *args, **kwargs)
             raise RuntimeError("simulated failure")
         return original(self, evidence_id, *args, **kwargs)
 
     env.monkeypatch.setattr(cls, name, failing)
+    return failed
 
 
 def _assert_loaders_stopped(env) -> None:
@@ -296,3 +296,65 @@ def test_build_failure_discards_the_partly_built_tab(env):
     assert shut_down == [new_id]
     assert new_id not in window._evidence_log_widgets
     _assert_loaders_stopped(env)
+
+
+@pytest.mark.parametrize(
+    "failing_cls, after_original, expected_shut_down",
+    [
+        # Fails before its own setup; the URLs tab was added before it
+        (ImagesTab, False, ["ImagesTab", "UrlsTab"]),
+        # Fails after its set_evidence started a URL loader (#106 note)
+        (UrlsTab, True, ["UrlsTab"]),
+        # A later sub-tab without shutdown(); URLs and Images were added before it
+        (TagsTab, True, ["UrlsTab", "ImagesTab"]),
+    ],
+    ids=["images", "urls-after-starting-a-loader", "tags"],
+)
+def test_failed_sub_tab_is_shut_down_and_deleted(env, failing_cls, after_original, expected_shut_down):
+    """A sub-tab whose setup fails is shut down and deleted (issue #124).
+
+    It was never added to the evidence tab, so discarding that tab did not
+    reach it; left to the garbage collector, it crashed the GUI suite.
+    """
+    window = env.window
+    failed = _fail_for_new_evidence(env, failing_cls, "set_evidence", after_original=after_original)
+
+    shut_down: List[object] = []
+    for cls in (UrlsTab, ImagesTab):
+        def spy_shutdown(self, _original=cls.shutdown):
+            shut_down.append(self)
+            return _original(self)
+
+        env.monkeypatch.setattr(cls, "shutdown", spy_shutdown)
+
+    added_pages: List[object] = []
+    original_discard = main_module.MainWindow._discard_evidence_tab
+
+    def spy_discard(self, evidence_tabs):
+        added_pages.extend(evidence_tabs.widget(i) for i in range(evidence_tabs.count()))
+        return original_discard(self, evidence_tabs)
+
+    env.monkeypatch.setattr(main_module.MainWindow, "_discard_evidence_tab", spy_discard)
+
+    env.window._add_evidence_dialog()
+
+    assert [title for title, _ in env.warnings] == ["Evidence Tab Failed"]
+    assert "simulated failure" in env.warnings[0][1]
+    assert env.window.main_tabs.count() == 2
+    rows = _new_rows(env)
+    assert len(rows) == 1
+    assert rows[0][0] not in window._evidence_log_widgets
+
+    assert len(failed) == 1
+    failed_tab = failed[0]
+    assert all(page is not failed_tab for page in added_pages)
+    # The failed sub-tab first, then the pages added before it, as before
+    assert [type(tab).__name__ for tab in shut_down] == expected_shut_down
+    if hasattr(failing_cls, "shutdown"):
+        assert shut_down[0] is failed_tab
+    assert env.loaders, "the URLs tab of the new evidence started no loader"
+    _assert_loaders_stopped(env)
+
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert not shiboken6.isValid(failed_tab)
+    assert added_pages and not any(shiboken6.isValid(page) for page in added_pages)

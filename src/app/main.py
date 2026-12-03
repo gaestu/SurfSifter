@@ -6,9 +6,10 @@ import sqlite3
 import sys
 import time
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, QThreadPool, QCoreApplication, QEvent, QMargins, QRect, QUrl, Signal, QObject, QTimer
 from PySide6.QtWidgets import (
@@ -140,7 +141,9 @@ class MainWindow(QMainWindow):
 
         # Removed global log widget - using per-evidence logs instead
         # Keeping minimal log_widget for backward compatibility with other code
-        self.log_widget = QTextEdit()
+        # Child of the window, so it is deleted with it and not left to
+        # Python's garbage collector (issue #124)
+        self.log_widget = QTextEdit(self)
         self.log_widget.setVisible(False)  # Not displayed anywhere
         self.log_widget.setReadOnly(True)
         self._evidence_tabs = {}  # Map evidence_id -> tab_index
@@ -464,7 +467,9 @@ class MainWindow(QMainWindow):
         If building fails, the background work that the sub-tabs built so
         far started is stopped and the widget is discarded before the error
         is raised again: it is never added to the window, so closing the
-        window would not stop that work (issue #106).
+        window would not stop that work (issue #106). The sub-tab whose
+        setup failed is not yet a page of it; ``_fill_evidence_tab`` shuts
+        it down and deletes it itself (issue #124).
         """
         # Guard: case must be open before building evidence tabs
         assert self.case_path is not None, "case_path must be set before building evidence tabs"
@@ -500,6 +505,29 @@ class MainWindow(QMainWindow):
         self._shutdown_evidence_tab(evidence_tabs)
         evidence_tabs.deleteLater()
 
+    @contextmanager
+    def _discard_sub_tab_on_failure(self, sub_tab: QWidget) -> Iterator[None]:
+        """Shut down and delete ``sub_tab`` if its setup in the block raises.
+
+        A sub-tab is created without a parent and added to the evidence tab
+        only after its setup, so discarding the partly built evidence tab
+        reaches neither it nor the work its setup started. Left without a
+        parent, it would be destroyed by Python's garbage collector at a
+        random moment and in any thread, which can crash the application
+        (issue #124). The error is raised again unchanged.
+        """
+        try:
+            yield
+        except Exception:
+            try:
+                self._shutdown_sub_tab(sub_tab)
+                sub_tab.deleteLater()
+            except Exception:
+                self.logger.exception(
+                    "Could not discard the %s whose setup failed", type(sub_tab).__name__
+                )
+            raise
+
     def _fill_evidence_tab(
         self,
         evidence_tabs: QTabWidget,
@@ -523,14 +551,17 @@ class MainWindow(QMainWindow):
             self.case_data,
             self.tool_registry,  # Pass tool registry for tool availability checking
         )
-        extraction_tab.extraction_started.connect(self._on_extraction_started)
-        extraction_tab.extraction_finished.connect(
-            lambda name, success, message, tabs=evidence_tabs: self._on_extraction_finished(
-                tabs, name, success, message
+        # Each setup runs in _discard_sub_tab_on_failure: a sub-tab is added
+        # only after it, and one whose setup fails is deleted there (#124)
+        with self._discard_sub_tab_on_failure(extraction_tab):
+            extraction_tab.extraction_started.connect(self._on_extraction_started)
+            extraction_tab.extraction_finished.connect(
+                lambda name, success, message, tabs=evidence_tabs: self._on_extraction_finished(
+                    tabs, name, success, message
+                )
             )
-        )
-        extraction_tab.log_message.connect(self._on_extraction_log_message)  # (evidence_id, message)
-        extraction_tab.data_changed.connect(lambda: self._on_data_changed(evidence_tabs))
+            extraction_tab.log_message.connect(self._on_extraction_log_message)  # (evidence_id, message)
+            extraction_tab.data_changed.connect(lambda: self._on_data_changed(evidence_tabs))
         evidence_tabs.addTab(extraction_tab, "Extractors")
 
         # 3. File List (NEW in, moved after Extractors)
@@ -540,8 +571,9 @@ class MainWindow(QMainWindow):
             case_path, evidence_id, case_db_path,
             defer_load=defer_load
         )
-        if self.case_data:
-            file_list_tab.set_case_data(self.case_data)
+        with self._discard_sub_tab_on_failure(file_list_tab):
+            if self.case_data:
+                file_list_tab.set_case_data(self.case_data)
         evidence_tabs.addTab(file_list_tab, "File List")
 
         # 4. Browser/Cache Inventory (NEW)
@@ -560,86 +592,95 @@ class MainWindow(QMainWindow):
         # 5. URLs - supports lazy loading
         from app.features.urls import UrlsTab
         urls_tab = UrlsTab()
-        urls_tab.set_page_size(self.settings.general.url_page_size)
-        urls_tab.page_size_changed.connect(self._on_url_page_size_changed)
-        # downloadRequested signal removed - downloads now handled in Download tab
-        if self.case_data:
-            urls_tab.set_case_data(self.case_data, defer_load=defer_load)
-        urls_tab.set_evidence(evidence_id, defer_load=defer_load, evidence_label=evidence_label)  # pass label
+        with self._discard_sub_tab_on_failure(urls_tab):
+            urls_tab.set_page_size(self.settings.general.url_page_size)
+            urls_tab.page_size_changed.connect(self._on_url_page_size_changed)
+            # downloadRequested signal removed - downloads now handled in Download tab
+            if self.case_data:
+                urls_tab.set_case_data(self.case_data, defer_load=defer_load)
+            urls_tab.set_evidence(evidence_id, defer_load=defer_load, evidence_label=evidence_label)  # pass label
         evidence_tabs.addTab(urls_tab, "URLs")
 
         # 6. Images - supports lazy loading
         from app.features.images import ImagesTab
         images_tab = ImagesTab()
-        images_tab.set_thumbnail_size(self.settings.general.thumbnail_size)
-        images_tab.hashLookupFinished.connect(
-            lambda tabs=evidence_tabs: self._on_hash_lookup_finished(tabs)
-        )
-        if self.case_data:
-            images_tab.set_case_data(self.case_data, case_folder=self.case_path, defer_load=defer_load)
-        images_tab.set_evidence(evidence_id, defer_load=defer_load)
+        with self._discard_sub_tab_on_failure(images_tab):
+            images_tab.set_thumbnail_size(self.settings.general.thumbnail_size)
+            images_tab.hashLookupFinished.connect(
+                lambda tabs=evidence_tabs: self._on_hash_lookup_finished(tabs)
+            )
+            if self.case_data:
+                images_tab.set_case_data(self.case_data, case_folder=self.case_path, defer_load=defer_load)
+            images_tab.set_evidence(evidence_id, defer_load=defer_load)
         evidence_tabs.addTab(images_tab, "Images")
 
         # 7. OS Artifacts - supports lazy loading
         from app.features.os_artifacts import OSArtifactsTab
         os_tab = OSArtifactsTab()
-        if self.case_data:
-            os_tab.set_case_data(self.case_data, defer_load=defer_load)
-        os_tab.set_evidence(evidence_id, defer_load=defer_load)
-        os_tab.set_db_manager(db_manager, evidence_label)
-        # Embed DPAPI Decrypt as a subtab inside OS Artifacts
-        from app.features.dpapi import DPAPITab
-        dpapi_tab = DPAPITab(parent=os_tab)
-        dpapi_tab.set_db_manager(db_manager)
-        if self.case_data:
-            dpapi_tab.set_case_data(self.case_data, defer_load=True)
-        dpapi_tab.set_evidence(evidence_id, evidence_label, defer_load=True)
-        os_tab.add_subtab(dpapi_tab, "🔐 DPAPI")
+        with self._discard_sub_tab_on_failure(os_tab):
+            if self.case_data:
+                os_tab.set_case_data(self.case_data, defer_load=defer_load)
+            os_tab.set_evidence(evidence_id, defer_load=defer_load)
+            os_tab.set_db_manager(db_manager, evidence_label)
+            # Embed DPAPI Decrypt as a subtab inside OS Artifacts (a child of
+            # os_tab from the start, so it is deleted with it)
+            from app.features.dpapi import DPAPITab
+            dpapi_tab = DPAPITab(parent=os_tab)
+            dpapi_tab.set_db_manager(db_manager)
+            if self.case_data:
+                dpapi_tab.set_case_data(self.case_data, defer_load=True)
+            dpapi_tab.set_evidence(evidence_id, evidence_label, defer_load=True)
+            os_tab.add_subtab(dpapi_tab, "🔐 DPAPI")
         evidence_tabs.addTab(os_tab, "OS Artifacts")
 
         # 8. Timeline - supports lazy loading
         from app.features.timeline import TimelineTab
         timeline_tab = TimelineTab()
-        if self.case_data:
-            timeline_tab.set_case_data(self.case_data, defer_load=defer_load)
-        timeline_tab.set_evidence(evidence_id, defer_load=defer_load)
+        with self._discard_sub_tab_on_failure(timeline_tab):
+            if self.case_data:
+                timeline_tab.set_case_data(self.case_data, defer_load=defer_load)
+            timeline_tab.set_evidence(evidence_id, defer_load=defer_load)
         evidence_tabs.addTab(timeline_tab, "Timeline")
 
         # 9. Download (Refactored with 3 subtabs)
         from app.features.downloads import DownloadTab
         download_tab = DownloadTab(evidence_id, self.case_data, case_path)
-        download_tab.download_started.connect(self._on_download_started_from_tab)
-        download_tab.download_paused.connect(self._on_download_paused)
-        download_tab.download_cancelled.connect(self._on_download_cancelled)
+        with self._discard_sub_tab_on_failure(download_tab):
+            download_tab.download_started.connect(self._on_download_started_from_tab)
+            download_tab.download_paused.connect(self._on_download_paused)
+            download_tab.download_cancelled.connect(self._on_download_cancelled)
         evidence_tabs.addTab(download_tab, "Download")
 
         # 10. Reports
         from app.features.reports import ReportsTab
         reports_tab = ReportsTab()
-        reports_tab.manage_text_blocks_requested.connect(
-            lambda: self._open_preferences_dialog(initial_tab="Text Blocks")
-        )
-        # Set global default branding settings from preferences
-        reports_tab.set_default_settings(self.settings.reports, self.settings_file.parent)
-        # Set database manager for section persistence, then case data and evidence
-        reports_tab.set_database_manager(db_manager)
-        if self.case_data:
-            reports_tab.set_case_data(self.case_data)
-        reports_tab.set_evidence(evidence_id, evidence_label)
+        with self._discard_sub_tab_on_failure(reports_tab):
+            reports_tab.manage_text_blocks_requested.connect(
+                lambda: self._open_preferences_dialog(initial_tab="Text Blocks")
+            )
+            # Set global default branding settings from preferences
+            reports_tab.set_default_settings(self.settings.reports, self.settings_file.parent)
+            # Set database manager for section persistence, then case data and evidence
+            reports_tab.set_database_manager(db_manager)
+            if self.case_data:
+                reports_tab.set_case_data(self.case_data)
+            reports_tab.set_evidence(evidence_id, evidence_label)
         evidence_tabs.addTab(reports_tab, "Reports")
 
         # 11. Screenshots
         from app.features.screenshots import ScreenshotsTab
         screenshots_tab = ScreenshotsTab(self.case_data, case_path, db_manager)
-        screenshots_tab.set_evidence(evidence_id, evidence_label)
+        with self._discard_sub_tab_on_failure(screenshots_tab):
+            screenshots_tab.set_evidence(evidence_id, evidence_label)
         evidence_tabs.addTab(screenshots_tab, "Screenshots")
 
         # 12. Tags
         tags_tab = TagsTab()
-        # IMPORTANT: Set case_data BEFORE evidence_id to ensure reload() has data access
-        if self.case_data:
-            tags_tab.set_case_data(self.case_data)
-        tags_tab.set_evidence(evidence_id, evidence_label)
+        with self._discard_sub_tab_on_failure(tags_tab):
+            # IMPORTANT: Set case_data BEFORE evidence_id to ensure reload() has data access
+            if self.case_data:
+                tags_tab.set_case_data(self.case_data)
+            tags_tab.set_evidence(evidence_id, evidence_label)
         evidence_tabs.addTab(tags_tab, "Tags")
 
         # 13. Audit - includes Statistics, Warnings, and Logs subtabs
@@ -3000,17 +3041,23 @@ class MainWindow(QMainWindow):
         if evidence_tab_widget is None or not hasattr(evidence_tab_widget, 'count'):
             return
         for j in range(evidence_tab_widget.count()):
-            tab = evidence_tab_widget.widget(j)
-            for method_name in ('shutdown', 'cancel_tasks'):
-                method = getattr(tab, method_name, None)
-                if method is None:
-                    continue
-                try:
-                    method()
-                except Exception as e:
-                    self.logger.warning(
-                        "Error during %s of %s: %s", method_name, type(tab).__name__, e
-                    )
+            self._shutdown_sub_tab(evidence_tab_widget.widget(j))
+
+    def _shutdown_sub_tab(self, tab: Optional[QWidget]) -> None:
+        """Call ``shutdown()`` and ``cancel_tasks()`` of one sub-tab where available.
+
+        A failing call is logged and does not stop the other.
+        """
+        for method_name in ('shutdown', 'cancel_tasks'):
+            method = getattr(tab, method_name, None)
+            if method is None:
+                continue
+            try:
+                method()
+            except Exception as e:
+                self.logger.warning(
+                    "Error during %s of %s: %s", method_name, type(tab).__name__, e
+                )
 
     def _shutdown_all_evidence_tabs(self) -> None:
         """Stop the background work of all evidence tabs (case switch, window close)."""

@@ -534,7 +534,11 @@ def test_unnotified_write_seen_by_flat_view_reloads_hidden_tree(qtbot, make_tab,
     assert tab._grouped_stale
 
     tab.group_checkbox.setChecked(True)
-    qtbot.waitUntil(lambda: len(calls.groups) == 2 and model.group_state(0) == LOADED, timeout=10000)
+    # The groups are empty while the tree reloads (group_state(0) would raise)
+    qtbot.waitUntil(
+        lambda: len(calls.groups) == 2 and model.group_count() > 0 and model.group_state(0) == LOADED,
+        timeout=10000,
+    )
     assert "Elsewhere" in model.data(model.index(0, 7, model.index(0, 0)))
 
 
