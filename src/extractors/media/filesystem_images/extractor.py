@@ -5,7 +5,8 @@ Main extractor class for extracting images from evidence filesystem
 with full path context and timestamp preservation.
 
 Removed slow filesystem walker fallback. Now requires file_list table.
-        Fails with clear error if file_list empty and SleuthKit unavailable.
+Without a file list, or when it cannot be read, the run ends with status
+error (#123); the file list is not generated here.
 Zero-content detection for OneDrive/sparse files that extract as all zeros.
 Discovery manifest (files_to_extract.csv + discovery_summary.json) for debugging.
 Sparse file detection for OneDrive "Files On-Demand" placeholders.
@@ -25,7 +26,7 @@ import time
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, Set, TYPE_CHECKING
 from uuid import uuid4
 
 from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout
@@ -48,9 +49,13 @@ from core.database import (
 )
 from extractors._shared.carving.processor import ParallelImageProcessor
 from extractors._shared.file_list_discovery import (
+    FileListError,
+    FileListQueryError,
     PartitionUnavailable,
+    abort_on_file_list_error,
     open_listed_partition,
     record_skipped_partition,
+    require_file_list,
 )
 from core.statistics_collector import StatisticsCollector
 
@@ -69,6 +74,23 @@ def _format_size(size_bytes: int) -> str:
         return f"{size_bytes} B"
 
 
+def _file_list_rows(evidence_conn, query: str, params: List[Any]) -> Iterator[Any]:
+    """
+    Rows of a file_list query.
+
+    Raises:
+        FileListQueryError: If the query or reading its rows fails with a
+            database error (#123). Errors raised by the caller's loop body
+            are not caught here.
+    """
+    try:
+        for row in evidence_conn.execute(query, params):
+            yield row
+    except sqlite3.Error as exc:
+        LOGGER.error("file_list query failed: %s", exc)
+        raise FileListQueryError(str(exc)) from exc
+
+
 def generate_run_id() -> str:
     """Generate unique run ID for this extraction."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -82,7 +104,7 @@ class FilesystemImagesExtractor(BaseExtractor):
 
     Key features:
     - Requires file_list table for discovery (- walker removed)
-    - Auto-generates file_list via SleuthKit fls for EWF images
+    - Ends with status error without a file list or on a file list database error
     - Optional signature verification during extraction
     - Flags extension/signature mismatches as forensically interesting
     - Zero-content detection for OneDrive/sparse placeholders
@@ -419,6 +441,15 @@ class FilesystemImagesExtractor(BaseExtractor):
 
             owns_connection: If True, caller must close the connection.
                             If False, connection is managed externally (from config's db_manager).
+
+            All five are None / False if there is no case or evidence to
+            open: then there is no file list.
+
+        Raises:
+            FileListQueryError: If reading the case database fails with a
+                database error, or the evidence database cannot be opened
+                (#123). That is not "no file list": whether there is one is
+                unknown.
         """
         evidence_id = config.get("evidence_id")
         evidence_label = config.get("evidence_label")
@@ -428,13 +459,20 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Fast path: use db_manager from config if available
         # Connection lifecycle is managed by the caller's db_manager
         ext_db_manager = config.get("db_manager")
+        ext_db_error: Optional[Exception] = None
         if ext_db_manager is not None and evidence_id is not None and evidence_label is not None:
             try:
                 evidence_conn = ext_db_manager.get_evidence_conn(evidence_id, evidence_label)
                 # Return owns_connection=False - caller's db_manager owns this connection
                 return None, evidence_conn, evidence_id, evidence_label, False
             except Exception as exc:
-                callbacks.on_log(f"db_manager connection failed, falling back: {exc}", level="debug")
+                # Tried once more below with a DatabaseManager of our own
+                ext_db_error = exc
+                callbacks.on_log(
+                    f"Opening the evidence database through the case's database manager "
+                    f"failed, opening it directly: {exc}",
+                    level="debug",
+                )
 
         if case_root and not isinstance(case_root, Path):
             case_root = Path(case_root)
@@ -468,25 +506,38 @@ class FilesystemImagesExtractor(BaseExtractor):
                         evidence_label = label
                         break
             except sqlite3.Error as exc:
-                callbacks.on_log(f"File list lookup failed to read case database: {exc}", level="warning")
+                LOGGER.error("Reading the evidences of the case database failed: %s", exc)
+                raise FileListQueryError(str(exc)) from exc
 
-        if case_root is None or case_db_path is None:
-            return None, None, None, None, False
-        if evidence_id is None or evidence_label is None:
-            callbacks.on_log(
-                "File list lookup skipped: unable to resolve evidence ID/label",
-                level="warning",
-            )
+        if case_root is None or case_db_path is None or evidence_id is None or evidence_label is None:
+            if ext_db_error is not None:
+                # The case's database manager could not open the evidence
+                # database, and there is no case database to try again with
+                LOGGER.error("Opening the evidence database failed: %s", ext_db_error)
+                raise FileListQueryError(str(ext_db_error)) from ext_db_error
+            if case_root is not None and case_db_path is not None:
+                callbacks.on_log(
+                    "File list lookup skipped: unable to resolve evidence ID/label",
+                    level="warning",
+                )
             return None, None, None, None, False
 
+        db_manager = None
         try:
             db_manager = DatabaseManager(case_root, case_db_path=case_db_path)
             evidence_conn = db_manager.get_evidence_conn(evidence_id, evidence_label)
             # owns_connection=True - we created the db_manager, so we own it
             return db_manager, evidence_conn, evidence_id, evidence_label, True
         except Exception as exc:
-            callbacks.on_log(f"File list lookup skipped: {exc}", level="warning")
-            return None, None, None, None, False
+            if db_manager is not None:
+                try:
+                    db_manager.close_all()
+                except Exception:
+                    pass
+            # Not "no file list": the database that holds it could not be
+            # opened (SQLite error, failed schema check, unusable label)
+            LOGGER.error("Opening the evidence database failed: %s", exc)
+            raise FileListQueryError(str(exc)) from exc
 
     def _collect_tasks_from_file_list(
         self,
@@ -535,8 +586,7 @@ class FilesystemImagesExtractor(BaseExtractor):
               {ntfs_filter}
         """
 
-        cursor = evidence_conn.execute(query, params)
-        for row in cursor:
+        for row in _file_list_rows(evidence_conn, query, params):
             if callbacks.is_cancelled():
                 return tasks, tasks_by_partition, processed, found, True
 
@@ -702,8 +752,10 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         Workflow:
         1. Query file_list table for image candidates (requires pre-populated file_list)
-           - If file_list empty and EWF image: auto-generate via SleuthKit fls
-           - If file_list unavailable: fail with clear error message
+           - The file list is the only source; it is not generated here
+             (#123). Without one, or when it cannot be read, the run ends
+             with status ``error`` through ``abort_on_file_list_error``.
+           - A cancel during discovery ends the run with ``cancelled``.
         2. For each image (parallel extraction phase):
            - Compute MD5/SHA256 via streaming
            - Optionally verify signature matches extension
@@ -723,7 +775,6 @@ class FilesystemImagesExtractor(BaseExtractor):
         from core.evidence_fs import PyEwfTskFS
         from core.config import ParallelConfig
         from extractors.image_signatures import SUPPORTED_IMAGE_EXTENSIONS
-        from extractors.system.file_list import SleuthKitFileListGenerator
 
         run_id = generate_run_id()
         evidence_id = config.get("evidence_id", 1)
@@ -813,7 +864,6 @@ class FilesystemImagesExtractor(BaseExtractor):
         callbacks.on_step("Phase 1: Discovering images...")
         tasks: List[ExtractionTask] = []
         tasks_by_partition: Dict[int, List[ExtractionTask]] = {}
-        used_file_list = False
         discovery_cancelled = False
 
         file_list_extensions = sorted(extensions or SUPPORTED_IMAGE_EXTENSIONS)
@@ -822,6 +872,28 @@ class FilesystemImagesExtractor(BaseExtractor):
         file_list_evidence_id = None
         file_list_evidence_label = None
         file_list_owns_conn = False  # Track if we need to close the connection
+
+        def discovery_manifest(cancelled: bool) -> Dict[str, Any]:
+            """Manifest of a run that ends in discovery: nothing extracted."""
+            return {
+                "run_id": run_id,
+                "extractor": self.metadata.name,
+                "extractor_version": self.VERSION,
+                "extraction_time": datetime.now(timezone.utc).isoformat(),
+                "total_files": 0,
+                "total_bytes": 0,
+                "error_count": 0,
+                "was_cancelled": cancelled,
+                "config": {
+                    "include_patterns": include_patterns,
+                    "exclude_patterns": exclude_patterns,
+                    "min_size_bytes": min_size,
+                    "max_size_bytes": max_size,
+                    "use_signature_detection": use_signatures,
+                    "preserve_folder_structure": preserve_structure,
+                },
+                "files": [],
+            }
 
         try:
             file_list_manager, file_list_conn, file_list_evidence_id, file_list_evidence_label, file_list_owns_conn = (
@@ -832,86 +904,47 @@ class FilesystemImagesExtractor(BaseExtractor):
             if not isinstance(evidence_fs, PyEwfTskFS):
                 allowed_partitions = {0, -1}
 
-            if file_list_conn is not None and file_list_evidence_id is not None:
-                cursor = file_list_conn.execute(
-                    "SELECT COUNT(*) FROM file_list WHERE evidence_id = ?",
-                    (file_list_evidence_id,),
+            # The file list is the only source, and it is not generated here
+            # (#123): without one the run ends with "File list required" as
+            # in every other extractor that uses it (#91). Generate it with
+            # the File List extractor, which records the run (#104, #105).
+            file_list_count = require_file_list(file_list_conn, file_list_evidence_id)
+
+            callbacks.on_step(f"Phase 1: Querying file_list ({file_list_count:,} entries)...")
+            callbacks.on_log(
+                f"Using file_list table for discovery ({file_list_count:,} entries)",
+                level="info",
+            )
+            LOGGER.info(
+                "Starting file_list discovery: %d total entries, filtering for %d extensions",
+                file_list_count, len(file_list_extensions)
+            )
+            tasks, tasks_by_partition, _, _, discovery_cancelled = (
+                self._collect_tasks_from_file_list(
+                    file_list_conn,
+                    file_list_evidence_id,
+                    include_patterns,
+                    exclude_patterns,
+                    min_size,
+                    max_size,
+                    file_list_extensions,
+                    allowed_partitions,
+                    callbacks,
                 )
-                file_list_count = cursor.fetchone()[0]
-
-                if file_list_count > 0:
-                    callbacks.on_step(f"Phase 1: Querying file_list ({file_list_count:,} entries)...")
-                    callbacks.on_log(
-                        f"Using file_list table for discovery ({file_list_count:,} entries)",
-                        level="info",
-                    )
-                    LOGGER.info(
-                        "Starting file_list discovery: %d total entries, filtering for %d extensions",
-                        file_list_count, len(file_list_extensions)
-                    )
-                    tasks, tasks_by_partition, _, _, discovery_cancelled = (
-                        self._collect_tasks_from_file_list(
-                            file_list_conn,
-                            file_list_evidence_id,
-                            include_patterns,
-                            exclude_patterns,
-                            min_size,
-                            max_size,
-                            file_list_extensions,
-                            allowed_partitions,
-                            callbacks,
-                        )
-                    )
-                    used_file_list = True
-                elif isinstance(evidence_fs, PyEwfTskFS):
-                    generator = SleuthKitFileListGenerator(
-                        file_list_conn,
-                        file_list_evidence_id,
-                        evidence_fs.ewf_paths,
-                    )
-                    if generator.fls_available:
-                        callbacks.on_step("Phase 1: Generating file list (fls)...")
-
-                        def fls_progress(processed: int, part_idx: int, message: str) -> None:
-                            callbacks.on_step(f"Phase 1: Generating file list... {message}")
-
-                        result = generator.generate(progress_callback=fls_progress)
-                        if result.success:
-                            callbacks.on_log(
-                                f"File list generated with fls: {result.total_files:,} files",
-                                level="info",
-                            )
-                            tasks, tasks_by_partition, _, _, discovery_cancelled = (
-                                self._collect_tasks_from_file_list(
-                                    file_list_conn,
-                                    file_list_evidence_id,
-                                    include_patterns,
-                                    exclude_patterns,
-                                    min_size,
-                                    max_size,
-                                    file_list_extensions,
-                                    allowed_partitions,
-                                    callbacks,
-                                )
-                            )
-                            used_file_list = True
-                        else:
-                            callbacks.on_log(
-                                f"fls file list generation failed: {result.error_message}",
-                                level="warning",
-                            )
-                    else:
-                        # fls not available and no file_list - cannot proceed
-                        error_msg = (
-                            "File list required for image extraction. "
-                            "Run 'Generate File List' extractor first, "
-                            "or install SleuthKit (fls) for automatic generation."
-                        )
-                        callbacks.on_error(error_msg)
-                        LOGGER.error(error_msg)
-                        if stats:
-                            stats.finish_run(evidence_id, self.metadata.name, "failed")
-                        return False
+            )
+            # The loop checks for a cancel per row only; a cancel during the
+            # query with no matching row would otherwise end "No images found"
+            if not discovery_cancelled and callbacks.is_cancelled():
+                discovery_cancelled = True
+        except FileListError as exc:
+            # No file list, a database error in a file list query, or an
+            # evidence database that cannot be opened: status error, manifest,
+            # statistics finished (#97, #123)
+            return abort_on_file_list_error(
+                exc, "images", discovery_manifest(False), output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
         finally:
             # Only close resources we own
             if file_list_manager is not None:
@@ -925,19 +958,22 @@ class FilesystemImagesExtractor(BaseExtractor):
                     pass
 
         if discovery_cancelled:
-            callbacks.on_log("Discovery cancelled by user", level="warning")
-            return False
-
-        if not used_file_list:
-            # No file_list and not an EWF image (or fls failed) - cannot proceed
-            error_msg = (
-                "File list required for image extraction. "
-                "Run 'Generate File List' extractor first to populate the file_list table."
-            )
-            callbacks.on_error(error_msg)
-            LOGGER.error(error_msg)
-            if stats:
-                stats.finish_run(evidence_id, self.metadata.name, "failed")
+            # Same outcome as a cancel during the copy: a cancelled run is not
+            # reused or ingested (#96, #123)
+            note = "Discovery cancelled by user"
+            callbacks.on_log(note, level="warning")
+            LOGGER.info("Extraction cancelled during discovery")
+            manifest_data = discovery_manifest(True)
+            manifest_data["status"] = "cancelled"
+            manifest_data["notes"] = [note]
+            try:
+                (output_dir / "manifest.json").write_text(
+                    json.dumps(manifest_data, indent=2), encoding="utf-8"
+                )
+            finally:
+                # Also when the manifest cannot be written: the run must not stay open
+                if stats:
+                    stats.finish_run(evidence_id, self.metadata.name, "cancelled")
             return False
 
         if not tasks:
@@ -1341,7 +1377,7 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Notes and skipped_files of partitions that cannot be read (#111)
         partition_record: Dict[str, Any] = {"status": "ok"}
 
-        if used_file_list and isinstance(evidence_fs, PyEwfTskFS) and tasks_by_partition:
+        if isinstance(evidence_fs, PyEwfTskFS) and tasks_by_partition:
             partition_keys = sorted(tasks_by_partition.keys())
             use_partition_prefix = len(partition_keys) > 1
 

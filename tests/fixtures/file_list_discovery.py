@@ -34,10 +34,13 @@ OWN_CONNECTION = {
     "cache_firefox": "tests/extractors/browser/firefox/test_cache_file_list_errors.py",
 }
 
-# Extractors that query the file list with their own SQL and use only the
-# partition helpers (#111), with the file that tests them. They are not file
-# list extractors in the sense of the tests over all extractors: they generate
-# a missing file list themselves and have their own error texts.
+# Extractors that query the file list with their own SQL on a connection they
+# open from the run config's db_manager, with the file that tests their
+# partition handling (#111). They are not file list extractors in the sense
+# of the tests over all extractors, which pass the connection in the config.
+# Filesystem Images ends a run without a file list or with a file list
+# database error as they do (#123); that is tested in
+# tests/extractors/media/test_filesystem_images_file_list_errors.py.
 PARTITION_HELPERS_ONLY = {
     "filesystem_images": "tests/extractors/media/test_filesystem_images_partitions.py",
 }
@@ -150,6 +153,18 @@ ARTIFACT_PATHS = [
 
 
 _FILE_LIST_QUERY = re.compile(r"\bFROM\s+file_list\b", re.IGNORECASE)
+
+# Texts with which an extractor reports a missing file list or announces a
+# search of the open partition. None of them may appear for a database error.
+MISSING_FILE_LIST_TEXT = re.compile(
+    r"file[_ ]list[^.]*\b(empty|not available|unavailable|not populated)\b"
+    r"|no file list"
+    r"|falling back"
+    r"|filesystem (scan|discovery)"
+    r"|single[- ]partition"
+    r"|run (the )?'?file[_ ]list",
+    re.IGNORECASE,
+)
 
 
 def _uses_file_list(extractor) -> bool:

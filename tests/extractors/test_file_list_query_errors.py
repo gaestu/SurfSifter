@@ -19,6 +19,7 @@ import pytest
 
 from core.statistics_collector import StatisticsCollector
 from tests.fixtures.file_list_discovery import (
+    MISSING_FILE_LIST_TEXT,
     EWF_PATHS,
     OWN_CONNECTION,
     FileListFailure,
@@ -57,18 +58,6 @@ KNOWN_FILE_LIST_EXTRACTORS = {
     # System
     "system_jump_lists", "system_registry", "system_dpapi_decrypt", "system_macos_plist",
 }
-
-# Texts with which an extractor reports a missing file list or announces a
-# search of the open partition. None of them may appear for a database error.
-_MISSING_FILE_LIST_TEXT = re.compile(
-    r"file[_ ]list[^.]*\b(empty|not available|unavailable|not populated)\b"
-    r"|no file list"
-    r"|falling back"
-    r"|filesystem (scan|discovery)"
-    r"|single[- ]partition"
-    r"|run (the )?'?file[_ ]list",
-    re.IGNORECASE,
-)
 
 _COUNT_QUERY = re.compile(r"\bCOUNT\s*\(", re.IGNORECASE)
 
@@ -155,9 +144,9 @@ def test_database_error_ends_the_run_with_error(
     assert callbacks.on_error.call_args.args[1] == failure_notes[0]
 
     # It is not reported as a missing file list
-    misleading = [text for text in logged_texts(callbacks) if _MISSING_FILE_LIST_TEXT.search(text)]
+    misleading = [text for text in logged_texts(callbacks) if MISSING_FILE_LIST_TEXT.search(text)]
     assert not misleading, misleading
-    assert not [note for note in manifest["notes"] if _MISSING_FILE_LIST_TEXT.search(note)]
+    assert not [note for note in manifest["notes"] if MISSING_FILE_LIST_TEXT.search(note)]
 
     # The open partition is not searched in place of the file list
     assert fs.scanned_patterns == []

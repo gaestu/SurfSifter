@@ -4,13 +4,13 @@ Source: `src/extractors/media/`
 
 ## Overview
 - Scope: Filesystem image extraction plus image carving (Foremost, Scalpel).
-- Extraction: FilesystemImages copies images discovered via `file_list` (or SleuthKit `fls` for EWF); carvers run external tools against mounted/EWF sources.
+- Extraction: FilesystemImages copies images discovered via `file_list`; carvers run external tools against mounted/EWF sources.
 - Ingestion: Computes perceptual hashes/EXIF (and thumbnails) and stores images with discovery records in the evidence DB; writes extracted_files audit records when available.
 
 ## Extractors
 ### FilesystemImagesExtractor
 - Purpose: Extract image files from the evidence filesystem with path/timestamp context.
-- Extraction (source): Evidence filesystem; discovery requires `file_list` table and may auto-generate via SleuthKit `fls` for EWF images; fails if `file_list` is missing.
+- Extraction (source): Evidence filesystem; discovery requires the `file_list` table and does not generate it. Without a file list the run stops with status `error` and "File list required", like the browser extractors (see Workflow and Behavior → File list); run **File List** first. If the file list cannot be read because of a database error, or the evidence or case database cannot be opened, the run stops with status `error` and `File list discovery for images failed (database error): …`. A cancel while the file list is read ends the run with `cancelled`. In all three cases `manifest.json` is written with the reason, nothing is extracted, and **Run All** extracts again (#123).
 - Extraction (selection): Filters by extension list (config or `SUPPORTED_IMAGE_EXTENSIONS`), include/exclude glob patterns, and min/max size; normalizes Windows backslashes for pattern matching.
 - Extraction (processing): Copies files to `output_dir/extracted`, computes MD5/SHA256, records MACB timestamps/inode, optional signature verification, and skips sparse/OneDrive placeholders.
 - Outputs: `manifest.json`, `files_to_extract.csv`, `discovery_summary.json`, extracted files under `extracted/`, plus `extracted_files` audit rows.

@@ -41,7 +41,7 @@
 - A partition named as not listed (`Partitions: ... not listed: ...`) without a `partial` run is usually one without a file system, such as the Microsoft reserved partition. A BitLocker or damaged partition looks the same, so check such a partition yourself.
 
 **Symptom:** An extractor stops with "File list required": "No file list for this evidence. The extractor finds files through the file list and does not search the filesystem. Run the File List extractor first."
-- The evidence has no file list. The Chromium, Firefox, Tor State, Safari and IE / Edge Legacy extractors, Jump Lists, Registry Reader, DPAPI Decrypt and macOS Plist Reader find their files only through the file list and do not search the image themselves, so nothing was extracted. **Audit → Statistics** shows the run as `ERROR`, and `manifest.json` of the run has the same text as a note.
+- The evidence has no file list. The Chromium, Firefox, Tor State, Safari and IE / Edge Legacy extractors, Jump Lists, Registry Reader, DPAPI Decrypt, macOS Plist Reader and Filesystem Images find their files only through the file list and do not search the image themselves, so nothing was extracted. **Audit → Statistics** shows the run as `ERROR`, and `manifest.json` of the run has the same text as a note.
 - On an E01 image the file list is generated when the image is added. It is missing when `fls` was not found, when the generation failed or was cancelled, or when `extraction.auto_generate_file_list` is off. Run **File List** in the Extraction tab (the File List row there shows whether the file list has entries), then run the extractor again with **Run Extraction** or **Run All**. Both extract again: the output of a run that ended with an error is not reused. **Run All** runs File List before the other extractors.
 - On directory evidence there is no file list, and **File List** cannot run (see below). These extractors cannot be used on directory evidence.
 - A file list that exists but has no file for the extractor is not an error: the extractor finds nothing and does not search the image instead.
@@ -52,7 +52,7 @@
 - `no such table: file_list`: the evidence database has no file list table. It is damaged or was not created by SurfSifter; running the extractor again does not help.
 - To repeat the run, use **Run Extraction** or **Run All**. Both extract again: the output of a run that ended with an error is not reused (Extraction tab → When output is reused).
 - **Audit → Statistics** shows the run as `ERROR`. `processing.log` has an entry for the failed query (`file_list query failed` or `file_list availability check failed`) and one for the run that ended. The reason is also a note in `manifest.json` of the run; Firefox Cache writes it to `manifest.partial.json` and writes no `manifest.json`.
-- Firefox Cache opens the evidence database itself. It reports a database that it cannot open in the same way, with the reason after "(database error)".
+- Firefox Cache and Filesystem Images open the evidence database themselves. They report a database that they cannot open, or a case database that they cannot read, in the same way, with the reason after "(database error)".
 
 **Symptom:** **File List** cannot run: "No file list is available for directory evidence".
 - `fls` reads a disk image, not a folder, so directory evidence has no file list. Extractors that need the file list stop there with "File list required" and extract nothing; extractors that do not use it, such as the carvers, still run. See Workflow and Behavior → Partitions.
