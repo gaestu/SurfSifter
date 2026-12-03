@@ -83,7 +83,7 @@ from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_browser_di
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
@@ -666,11 +666,13 @@ class ChromiumSessionsExtractor(BaseExtractor):
         # Convert FileListMatch objects to extractor's expected format
         files_by_partition: Dict[int, List[Dict]] = {}
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_index, matches in result.matches_by_partition.items():
             files_list = []
+            embedded_paths = root_paths.for_partition(partition_index)
             for match in matches:
                 # Detect browser from path
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue  # Skip if browser not in selection

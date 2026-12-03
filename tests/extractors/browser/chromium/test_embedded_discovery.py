@@ -26,9 +26,14 @@ from extractors.browser.chromium._embedded_discovery import (
     _merge_discovery_results,
     discover_artifacts_with_embedded_roots,
     discover_embedded_roots,
+    EmbeddedRootPathIndex,
     get_embedded_root_paths,
 )
-from extractors.browser.chromium._patterns import CHROMIUM_ARTIFACTS, get_patterns_for_root
+from extractors.browser.chromium._patterns import (
+    CHROMIUM_ARTIFACTS,
+    EmbeddedRootPaths,
+    get_patterns_for_root,
+)
 
 
 @pytest.fixture
@@ -869,3 +874,51 @@ def test_folders_are_looked_up_only_at_the_length_of_a_root():
     below = f"{root}/Default/History"
     assert index.find(FileListMatch(file_path=below, file_name="History", partition_index=1), suffix_regex) == [0]
     assert index._absolute[1].lookups == 1
+
+
+# ---------------------------------------------------------------------------
+# Root paths per partition for the browser detection (#130)
+# ---------------------------------------------------------------------------
+
+class TestEmbeddedRootPathIndex:
+    """EmbeddedRootPathIndex gives the roots of get_embedded_root_paths, normalised once."""
+
+    ROOTS = [
+        EmbeddedRoot("/ProgramData/A/User Data", 1, ["cookies", "history"], 2),
+        EmbeddedRoot("/ProgramData/B/User Data", 2, ["cookies", "history"], 2),
+        EmbeddedRoot("/ProgramData/C/User Data", 1, ["cookies", "history"], 2),
+        EmbeddedRoot("/ProgramData/D/User Data", None, ["cookies", "history"], 2),
+        EmbeddedRoot("/ProgramData/E/User Data", 0, ["cookies", "history"], 2),
+        EmbeddedRoot("", 2, ["cookies", "history"], 2),
+    ]
+
+    @pytest.mark.parametrize("partition_index", [None, 0, 1, 2, 3, -1])
+    def test_same_roots_as_get_embedded_root_paths(self, partition_index):
+        index = EmbeddedRootPathIndex(self.ROOTS)
+        expected = EmbeddedRootPaths(get_embedded_root_paths(self.ROOTS, partition_index))
+
+        paths = index.for_partition(partition_index)
+
+        assert isinstance(paths, EmbeddedRootPaths)
+        assert paths._roots == expected._roots
+
+    def test_partitions(self):
+        index = EmbeddedRootPathIndex(self.ROOTS)
+        # None: every root, also the one without a partition
+        assert len(index.for_partition(None)) == 5
+        assert index.for_partition(1)._roots == {"programdata/a/user data", "programdata/c/user data"}
+        assert index.for_partition(0)._roots == {"programdata/e/user data"}
+        # A root without a partition is not a root of a numbered partition
+        assert all("programdata/d/user data" not in index.for_partition(p)._roots for p in (0, 1, 2))
+        assert not index.for_partition(7)
+
+    @pytest.mark.parametrize("roots", [None, []])
+    def test_without_roots(self, roots):
+        index = EmbeddedRootPathIndex(roots)
+        assert not index.for_partition(None)
+        assert not index.for_partition(1)
+
+    def test_paths_of_a_partition_are_built_once(self):
+        index = EmbeddedRootPathIndex(self.ROOTS)
+        assert index.for_partition(1) is index.for_partition(1)
+        assert index.for_partition(None) is index.for_partition(None)

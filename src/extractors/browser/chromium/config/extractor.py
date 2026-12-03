@@ -30,7 +30,7 @@ from ....widgets import BrowserConfigWidget
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     discover_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
@@ -429,6 +429,8 @@ class ChromiumConfigExtractor(BaseExtractor):
         embedded_roots = discover_embedded_roots(
             evidence_conn, evidence_id, callbacks=callbacks
         )
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
 
         for file_type, artifact, filenames in (
             ("preferences", "preferences", ["Preferences"]),
@@ -461,7 +463,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                     result.matches_by_partition[partition],
                     key=lambda match: (match.file_path, match.inode or 0),
                 )
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition)
+                embedded_paths = root_paths.for_partition(partition)
                 for match in matches:
                     key = (partition, match.file_path)
                     if key in seen:

@@ -52,7 +52,7 @@ from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from ._schemas import (
     ENGAGEMENT_SETTING_KEYS,
@@ -554,9 +554,11 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
             # Embedded roots left out of the search (#109)
             discovery_notes.extend(discovered.notes)
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_index, matches in discovered.matches_by_partition.items():
             files_by_partition.setdefault(partition_index, [])
-            embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
+            embedded_paths = root_paths.for_partition(partition_index)
 
             for match in matches:
                 path_str = match.file_path

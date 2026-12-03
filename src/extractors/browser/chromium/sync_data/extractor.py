@@ -74,7 +74,7 @@ from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from ._parsers import parse_chromium_sync
 from core.logging import get_logger
@@ -680,10 +680,12 @@ class ChromiumSyncDataExtractor(BaseExtractor):
             LOGGER.info("discover_from_file_list: %s", result.get_partition_summary())
 
             # Convert FileListMatch objects to our file_info dicts
+            # Root paths per partition, normalised once (#130)
+            root_paths = EmbeddedRootPathIndex(embedded_roots)
             for partition_index, matches in result.matches_by_partition.items():
+                embedded_paths = root_paths.for_partition(partition_index)
                 for match in matches:
                     # Determine browser from path
-                    embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
                     browser_key = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
                     if not browser_key:
                         LOGGER.debug("Could not identify browser for: %s", match.file_path)

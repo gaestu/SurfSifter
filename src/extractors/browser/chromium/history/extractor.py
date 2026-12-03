@@ -59,7 +59,7 @@ from .._patterns import (
 )
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from .._parsers import (
     parse_history_visits,
@@ -638,11 +638,13 @@ class ChromiumHistoryExtractor(BaseExtractor):
         # Convert FileListMatch objects to extractor's expected format
         files_by_partition: Dict[int, List[Dict]] = {}
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_index, matches in result.matches_by_partition.items():
             files_list = []
+            embedded_paths = root_paths.for_partition(partition_index)
             for match in matches:
                 # Detect browser from path
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue  # Skip if browser not in selection

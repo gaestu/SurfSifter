@@ -48,7 +48,7 @@ from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from ._schemas import (
     CHROMIUM_PERMISSION_TYPES,
@@ -544,9 +544,11 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         # Group by partition with full file info
         files_by_partition: Dict[Optional[int], List[Dict]] = {}
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition, matches in result.matches_by_partition.items():
             files_by_partition.setdefault(partition, [])
-            embedded_paths = get_embedded_root_paths(embedded_roots, partition)
+            embedded_paths = root_paths.for_partition(partition)
 
             for match in matches:
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)

@@ -64,7 +64,7 @@ from .._parsers import (
 )
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 # Local parser with schema warning support
 from ._parser import parse_bookmarks_json, get_bookmark_stats
@@ -488,9 +488,11 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             discovery_notes.extend(result.notes)
 
         files_by_partition: Dict[Optional[int], List[tuple]] = {}
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_index, matches in result.matches_by_partition.items():
             files_by_partition.setdefault(partition_index, [])
-            embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
+            embedded_paths = root_paths.for_partition(partition_index)
 
             for match in matches:
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)

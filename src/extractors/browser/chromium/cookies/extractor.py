@@ -66,7 +66,7 @@ from .._parsers import (
 )
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 # Use local parsers for cookie-specific handling with schema warnings
 from ._parsers import parse_cookies, get_cookie_stats
@@ -520,9 +520,11 @@ class ChromiumCookiesExtractor(BaseExtractor):
         # Group by partition with browser info
         files_by_partition: Dict[Optional[int], List[tuple]] = {}
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition, matches in result.matches_by_partition.items():
             files_by_partition.setdefault(partition, [])
-            embedded_paths = get_embedded_root_paths(embedded_roots, partition)
+            embedded_paths = root_paths.for_partition(partition)
 
             for match in matches:
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)

@@ -55,7 +55,7 @@ from .._embedded_discovery import (
     EmbeddedRoot,
     discover_artifacts_with_embedded_roots,
     discover_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
@@ -561,11 +561,13 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             # recorded once (#109)
             record_discovery_notes(manifest_data, callbacks, result.notes)
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         # Lowest partition first: the order of the manifest and of ingestion
         # does not depend on the order of the file list query (#112)
         for partition_index, matches in sorted(result.matches_by_partition.items()):
             # The databases to copy: no journal files, selected browsers only
-            embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
+            embedded_paths = root_paths.for_partition(partition_index)
             databases: List[tuple] = []
             for match in matches:
                 path_str = match.file_path

@@ -19,7 +19,7 @@ from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     discover_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from extractors._shared.file_list_discovery import glob_to_sql_like, require_file_list
 
@@ -80,6 +80,8 @@ def discover_storage_multi_partition(
         if storage_configs
         else []
     )
+    # Root paths per partition, normalised once (#130)
+    root_paths = EmbeddedRootPathIndex(embedded_roots)
 
     for storage_type in storage_configs:
         # Build patterns using _patterns.py
@@ -114,6 +116,7 @@ def discover_storage_multi_partition(
         # Group by storage directory (parent of the matched files)
         for partition_idx, matches in result.matches_by_partition.items():
             seen_dirs: Set[str] = set()
+            embedded_paths = root_paths.for_partition(partition_idx)
 
             for match in matches:
                 # Get parent directory (the LevelDB directory)
@@ -124,7 +127,6 @@ def discover_storage_multi_partition(
                 seen_dirs.add(dir_path)
 
                 # Detect browser from path
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition_idx)
                 browser = detect_browser_from_path(dir_path, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue  # Skip browsers not in selection

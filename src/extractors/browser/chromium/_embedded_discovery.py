@@ -23,7 +23,12 @@ from ..._shared.file_list_discovery import (
     discover_from_file_list,
     glob_to_sql_like,
 )
-from ._patterns import CHROMIUM_BROWSERS, get_root_relative_patterns, normalize_root_path
+from ._patterns import (
+    CHROMIUM_BROWSERS,
+    EmbeddedRootPaths,
+    get_root_relative_patterns,
+    normalize_root_path,
+)
 
 if TYPE_CHECKING:
     from ...callbacks import ExtractorCallbacks
@@ -340,6 +345,40 @@ def get_embedded_root_paths(
             continue
         roots.append(root.root_path)
     return roots
+
+
+class EmbeddedRootPathIndex:
+    """
+    Root paths of the embedded roots by partition, for
+    ``detect_browser_from_path`` (#130).
+
+    Build it once per discovery. ``for_partition(p)`` holds the roots that
+    ``get_embedded_root_paths(roots, p)`` gives: every root for ``None``,
+    otherwise the roots with that partition number. Each partition's paths
+    are normalised once here, not once per file.
+    """
+
+    __slots__ = ("_all", "_by_partition", "_empty")
+
+    def __init__(self, embedded_roots: Optional[Iterable[EmbeddedRoot]]):
+        all_paths: List[str] = []
+        paths_by_partition: Dict[int, List[str]] = {}
+        for root in embedded_roots or ():
+            all_paths.append(root.root_path)
+            if root.partition_index is not None:
+                paths_by_partition.setdefault(root.partition_index, []).append(root.root_path)
+        self._all = EmbeddedRootPaths(all_paths)
+        self._by_partition = {
+            partition_index: EmbeddedRootPaths(paths)
+            for partition_index, paths in paths_by_partition.items()
+        }
+        self._empty = EmbeddedRootPaths()
+
+    def for_partition(self, partition_index: Optional[int]) -> EmbeddedRootPaths:
+        """Root paths for the files of a partition (all roots for None)."""
+        if partition_index is None:
+            return self._all
+        return self._by_partition.get(partition_index, self._empty)
 
 
 def _merge_discovery_results(
