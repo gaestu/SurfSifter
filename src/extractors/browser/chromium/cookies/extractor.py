@@ -51,6 +51,7 @@ from ...._shared.file_list_discovery import (
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from .._patterns import (
@@ -228,9 +229,11 @@ class ChromiumCookiesExtractor(BaseExtractor):
         # Find the cookie files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium cookie databases")
 
+        discovery_notes: List[str] = []
         try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers, callbacks
+                evidence_conn, evidence_id, browsers, callbacks,
+                discovery_notes=discovery_notes,
             )
         except FileListError as exc:
             return abort_on_file_list_error(
@@ -238,6 +241,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -463,7 +468,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[Optional[int], List[tuple]]:
         """
         Discover cookie files across all partitions using file_list table.
@@ -500,6 +506,9 @@ class ChromiumCookiesExtractor(BaseExtractor):
             filename_patterns=["Cookies"],
             path_patterns=sorted(path_patterns),
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         callbacks.on_log(
             f"Multi-partition discovery: {result.total_matches} files across "

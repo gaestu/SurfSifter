@@ -58,14 +58,17 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
     record_failed_copies,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS
 from .._patterns import get_artifact_patterns
 from .._embedded_discovery import (
+    EmbeddedRoot,
     discover_artifacts_with_embedded_roots,
     discover_embedded_roots,
     get_embedded_root_paths,
+    skipped_root_note,
 )
 from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
@@ -233,10 +236,13 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         # without a file list row of an extension file is not searched.
         # File list paths that select each partition, for the skip record
         paths_by_partition: Dict[Optional[int], List[str]] = {}
+        # Embedded roots too long for a file list query
+        skipped_roots: List[EmbeddedRoot] = []
         try:
             partitions = self._discover_relevant_partitions(
                 evidence_conn, evidence_id, browsers_to_search,
                 paths_by_partition=paths_by_partition,
+                skipped_roots=skipped_roots,
             )
             embedded_roots_all = discover_embedded_roots(evidence_conn, evidence_id)
         except FileListError as exc:
@@ -245,6 +251,13 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
+        # Every embedded root of a partition that is opened is searched on
+        # the partition, also one the file list search left out. A root on a
+        # partition that is not opened is missed: the run is partial (#109).
+        record_discovery_notes(manifest_data, callbacks, [
+            skipped_root_note(root) for root in skipped_roots
+            if root.partition_index not in partitions
+        ])
 
         preferences_data = {"extensions": {}, "files_parsed": []}
         extensions: List[Dict[str, Any]] = []
@@ -809,6 +822,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         paths_by_partition: Optional[Dict[Optional[int], List[str]]] = None,
+        skipped_roots: Optional[List[EmbeddedRoot]] = None,
     ) -> List[Optional[int]]:
         """
         Find partitions containing extension manifests or Preferences files.
@@ -817,7 +831,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         and no partition is searched.
 
         If ``paths_by_partition`` is given, the file list paths found on each
-        partition are added to it.
+        partition are added to it. If ``skipped_roots`` is given, the embedded
+        roots that the search left out are added to it (#109).
 
         Raises:
             FileListMissingError: If the evidence has no file list
@@ -846,6 +861,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 artifact=artifact,
                 filename_patterns=filenames,
                 path_patterns=sorted(path_patterns) if path_patterns else None,
+                skipped_roots=skipped_roots,
             )
             partitions.update(result.matches_by_partition.keys())
             if paths_by_partition is not None:

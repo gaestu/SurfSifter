@@ -50,6 +50,7 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     require_file_list,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from .._parsers import detect_browser_from_path, extract_profile_from_path
@@ -211,11 +212,13 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         # Find the files through the file list, the only source (#91). Without
         # a file list, or after a database error, the run ends with an error
         # and a manifest that says so.
+        discovery_notes: List[str] = []
         try:
             file_count = require_file_list(evidence_conn, evidence_id)
             callbacks.on_log(f"Using file_list discovery ({file_count} files indexed)", "info")
             ts_files = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks,
+                discovery_notes=discovery_notes,
             )
         except FileListError as exc:
             return abort_on_file_list_error(
@@ -223,6 +226,8 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Report discovered files (always, even if 0)
         if stats:
@@ -517,6 +522,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> List[Dict]:
         """
         Discover TransportSecurity files across ALL partitions using file_list.
@@ -545,6 +551,9 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
             filename_patterns=filename_patterns,
             path_patterns=sorted(path_patterns),
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         callbacks.on_log(
             f"Multi-partition discovery: {result.total_matches} files across "

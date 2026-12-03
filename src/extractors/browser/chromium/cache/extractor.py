@@ -978,6 +978,10 @@ class CacheSimpleExtractor(BaseExtractor):
                 )
 
                 partitions.update(result.matches_by_partition.keys())
+                # The partition of every embedded root is searched, and the
+                # root on it. A root that this search left out (result.notes,
+                # path too long for a query) is therefore not missed, and the
+                # run is not partial for it (#109).
                 partitions.update(
                     root.partition_index for root in embedded_roots if root.partition_index is not None
                 )

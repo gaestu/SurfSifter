@@ -51,6 +51,7 @@ from ...._shared.file_list_discovery import (
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS
@@ -201,13 +202,15 @@ class ChromiumStorageExtractor(BaseExtractor):
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
         # Find the storage folders through the file list, the only source (#91)
+        discovery_notes: List[str] = []
         try:
             storage_by_partition = discover_storage_multi_partition(
                 evidence_conn,
                 evidence_id,
                 browsers_to_search,
                 config,
-                callbacks
+                callbacks,
+                discovery_notes=discovery_notes,
             )
         except FileListError as exc:
             return abort_on_file_list_error(
@@ -215,6 +218,9 @@ class ChromiumStorageExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
+        # Embedded roots the search left out make the run partial; each
+        # storage type gives the same note, which is recorded once (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Flatten for counting and manifest
         all_locations = []

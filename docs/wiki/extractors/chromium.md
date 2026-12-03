@@ -5,6 +5,7 @@ Source: `src/extractors/browser/chromium/`
 ## Overview
 - Scope: 17 Chromium family extractors for Chrome, Chromium, Edge, Brave, and Opera (stable plus beta/dev/canary/nightly/GX where listed in chromium/_patterns), plus embedded Chromium/CEF/CefSharp artifact recovery.
 - Extraction: Uses chromium/_patterns path globs to locate profile artifacts in the file list, on all partitions; several extractors copy companion WAL/journal/shm files and write per-run manifests. The filesystem is not searched: without a file list a run stops with "File list required" (see Workflow and Behavior → Partitions).
+- Embedded Chromium roots: the extractors also search the profiles of applications with their own Chromium (CEF/CefSharp), found in the file list by their History, Cookies, Preferences and similar files. A root whose path is too long for a file list query (more than about 40,000 bytes in the search pattern) is left out of the search. The run then names it in the run log and in manifest.json ("Embedded Chromium root on partition N not searched through the file list …") and ends `partial`. Exceptions: Cache searches every embedded root on its partition, so it misses nothing; Extensions does the same when it opens the root's partition for another extension or Preferences file.
 - Ingestion: Parses SQLite/JSON/SNSS/LevelDB artifacts, converts WebKit/Chrome timestamps to ISO 8601, and inserts into evidence DB via core.database helpers (plus cross-posts to urls/images where implemented).
 
 ## Extractors
@@ -131,7 +132,7 @@ Source: `src/extractors/browser/chromium/`
 ### ChromiumEmbeddedArtifactsExtractor
 - Purpose: Extract debug.log and related artifacts from embedded Chromium/CEF/CefSharp applications found outside standard browsers.
 - Extraction (source): debug.log files discovered near embedded Chromium root paths detected via fingerprinting (configuration files, cache structure signals) using file_list table.
-- Extraction (behavior): Uses signal-based detection to identify non-browser CEF/CefSharp instances; copies debug.log files with collision-safe filenames (partition index + MD5 hash prefix).
+- Extraction (behavior): Uses signal-based detection to identify non-browser CEF/CefSharp instances; looks for debug.log in each root, one folder below it and in its parent folder, matching the root paths literally (a `%`, `_` or `*` in a folder name is no wildcard); copies debug.log files with collision-safe filenames (partition index + MD5 hash prefix). A root whose path is too long for a file list query is left out with a note, and the run ends `partial` (see Overview).
 - Ingestion (transform + store): Parses Chromium debug.log format, extracting CONSOLE source URLs and navigation events with timestamps; inserts into urls with discovered_by="embedded_debuglog" and provenance="embedded_chromium_debuglog".
 - Outputs: manifest.json plus copied debug.log files; urls and process_log entries.
 - Notes: Requires the file list like the other Chromium extractors (without one: "File list required", status `error`); recovers thousands of JavaScript execution origins unique to debug.log; returns status="skipped" if no embedded roots found.

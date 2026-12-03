@@ -47,6 +47,7 @@ from ...._shared.file_list_discovery import (
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
@@ -217,9 +218,11 @@ class ChromiumBookmarksExtractor(BaseExtractor):
 
         # Find the bookmark files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium bookmark files")
+        discovery_notes: List[str] = []
         try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers, callbacks
+                evidence_conn, evidence_id, browsers, callbacks,
+                discovery_notes=discovery_notes,
             )
         except FileListError as exc:
             return abort_on_file_list_error(
@@ -227,6 +230,8 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats_collector,
             )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         bookmark_files: List[tuple] = []
         for partition_files in files_by_partition.values():
@@ -446,6 +451,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[Optional[int], List[tuple]]:
         """
         Discover bookmark files across all partitions via file_list.
@@ -476,6 +482,9 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             filename_patterns=["Bookmarks"],
             path_patterns=sorted(path_patterns),
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         files_by_partition: Dict[Optional[int], List[tuple]] = {}
         for partition_index, matches in result.matches_by_partition.items():

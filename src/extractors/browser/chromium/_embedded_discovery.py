@@ -8,6 +8,7 @@ helpers to run artifact discovery with embedded-root scoped patterns.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 from dataclasses import dataclass, replace
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
@@ -203,6 +204,30 @@ def _dedupe_patterns(patterns: Iterable[str]) -> List[str]:
     return ordered
 
 
+def skipped_root_note(root: EmbeddedRoot) -> str:
+    """
+    Note for an embedded root that is left out of a file list search because
+    its path is too long for a query (``MAX_EMBEDDED_PATTERN_BYTES``).
+
+    Files below the root may exist; ``record_discovery_notes`` puts the note
+    into the run log and the manifest and makes the run ``partial`` (#109).
+    """
+    # The SHA-256 of the whole path tells apart two roots whose paths start
+    # alike and have the same length: each gets its own note
+    path_hash = hashlib.sha256(root.root_path.encode("utf-8", "surrogatepass")).hexdigest()
+    return (
+        f"Embedded Chromium root on partition {root.partition_index} not searched "
+        f"through the file list: its path is too long for a query "
+        f"({len(root.root_path)} characters, starts with {root.root_path[:80]!r}, "
+        f"SHA-256 of the path {path_hash[:16]})"
+    )
+
+
+def is_pattern_too_long(pattern: str) -> bool:
+    """Return True if a LIKE pattern is too long to be queried (see MAX_EMBEDDED_PATTERN_BYTES)."""
+    return len(pattern.encode("utf-8")) > MAX_EMBEDDED_PATTERN_BYTES
+
+
 def discover_embedded_roots(evidence_conn, evidence_id: int) -> List[EmbeddedRoot]:
     """
     Discover embedded Chromium roots from file_list using multi-signal matching.
@@ -308,13 +333,18 @@ def discover_artifacts_with_embedded_roots(
     artifact: str,
     filename_patterns: Optional[List[str]] = None,
     path_patterns: Optional[List[str]] = None,
+    skipped_roots: Optional[List[EmbeddedRoot]] = None,
 ) -> Tuple[FileListDiscoveryResult, List[EmbeddedRoot]]:
     """
     Discover artifact files via file_list, including embedded Chromium roots.
 
+    A root whose patterns are too long for a query is left out of the search.
+    It is named in the result's ``notes`` (``skipped_root_note``), which the
+    caller records with ``record_discovery_notes`` (#109). If
+    ``skipped_roots`` is given, each root left out is also added to it.
+
     Returns:
         Tuple of (merged FileListDiscoveryResult, discovered embedded roots).
-        A root that could not be searched is named in the result's ``notes``.
 
     Raises:
         FileListQueryError: If one of the file_list queries fails.
@@ -357,14 +387,12 @@ def discover_artifacts_with_embedded_roots(
         if not embedded_patterns:
             continue
 
-        if any(len(p.encode("utf-8")) > MAX_EMBEDDED_PATTERN_BYTES for p in embedded_patterns):
-            note = (
-                f"Embedded Chromium root on partition {root.partition_index} not searched "
-                f"through the file list: its path is too long for a query "
-                f"({len(root.root_path)} characters, starts with {root.root_path[:80]!r})"
-            )
+        if any(is_pattern_too_long(p) for p in embedded_patterns):
+            note = skipped_root_note(root)
             LOGGER.warning(note)
             merged_result = replace(merged_result, notes=merged_result.notes + [note])
+            if skipped_roots is not None:
+                skipped_roots.append(root)
             continue
 
         embedded_result = discover_from_file_list(

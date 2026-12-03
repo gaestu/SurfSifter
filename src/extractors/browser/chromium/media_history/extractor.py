@@ -60,6 +60,7 @@ from ...._shared.file_list_discovery import (
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from .._embedded_discovery import (
@@ -222,9 +223,11 @@ class MediaHistoryExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
 
         # Find the files through the file list, the only source (#91)
+        discovery_notes: List[str] = []
         try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks,
+                discovery_notes=discovery_notes,
             )
         except FileListError as exc:
             return abort_on_file_list_error(
@@ -232,6 +235,8 @@ class MediaHistoryExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Flatten for counting
         all_media_files = []
@@ -647,7 +652,8 @@ class MediaHistoryExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[int, List[Dict]]:
         """
         Discover Media History files across ALL partitions using file_list.
@@ -688,6 +694,9 @@ class MediaHistoryExtractor(BaseExtractor):
             filename_patterns=["Media History"],
             path_patterns=sorted(path_patterns) if path_patterns else None,
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         if result.is_empty:
             callbacks.on_log("No Media History files found in file_list", "info")

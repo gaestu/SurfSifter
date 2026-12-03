@@ -50,15 +50,21 @@ from ...._shared.file_list_discovery import (
     require_file_list,
     open_listed_partition,
     PartitionUnavailable,
+    FileListDiscoveryResult,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
+from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._embedded_discovery import (
     discover_embedded_roots,
     EmbeddedRoot,
+    is_pattern_too_long,
+    skipped_root_note,
 )
 from ._debuglog import parse_debuglog, extract_urls
 from core.logging import get_logger
+from core.database.helpers.sql_utils import escape_like
 from core.database import (
     insert_urls,
     delete_urls_by_run,
@@ -222,9 +228,10 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             }
             for r in embedded_roots
         ]
+        # Root paths come from the evidence and can be very long (#109, #111)
         callbacks.on_log(
             f"Found {len(embedded_roots)} embedded root(s): "
-            + ", ".join(r.root_path for r in embedded_roots),
+            + log_safe(", ".join(r.root_path for r in embedded_roots), EVIDENCE_TEXT_LIMIT),
             "info",
         )
 
@@ -233,39 +240,55 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
 
         root_path_patterns = []
         seen_patterns: set[str] = set()
+        skipped_notes: List[str] = []
         for root in embedded_roots:
             norm = root.root_path.replace("\\", "/").rstrip("/")
-            # Search inside and one level below the root
-            for pat in (
-                f"{norm}/debug.log",
-                f"{norm}/%/debug.log",
-            ):
-                if pat not in seen_patterns:
-                    seen_patterns.add(pat)
-                    root_path_patterns.append(pat)
             # CefSharp/CEF writes debug.log to the application working
             # directory which is often the *parent* of the browser data
             # root (e.g. /Application/debug.log when root is /Application/cache).
             parent = norm.rsplit("/", 1)[0] if "/" in norm else ""
+            # The paths are matched literally: a % or _ in a folder name is
+            # no wildcard (#109)
+            root_patterns = [
+                # Inside and one level below the root
+                f"{escape_like(norm)}/debug.log",
+                f"{escape_like(norm)}/%/debug.log",
+            ]
             if parent:
-                pat = f"{parent}/debug.log"
+                root_patterns.append(f"{escape_like(parent)}/debug.log")
+            if any(is_pattern_too_long(pat) for pat in root_patterns):
+                # A path too long for a query would fail the query for every
+                # root; this root is left out and the run is partial (#109)
+                note = skipped_root_note(root)
+                LOGGER.warning(note)
+                skipped_notes.append(note)
+                continue
+            for pat in root_patterns:
                 if pat not in seen_patterns:
                     seen_patterns.add(pat)
                     root_path_patterns.append(pat)
+        record_discovery_notes(manifest, callbacks, skipped_notes)
 
-        try:
-            result = discover_from_file_list(
-                evidence_conn,
-                evidence_id,
-                filename_patterns=["debug.log"],
-                path_patterns=root_path_patterns,
-                exclude_deleted=True,
-            )
-        except FileListError as exc:
-            return abort_on_file_list_error(
-                exc, "debug.log files", manifest, output_dir, callbacks,
-                extractor_name=self.metadata.name, evidence_id=evidence_id,
-            )
+        if root_path_patterns:
+            try:
+                result = discover_from_file_list(
+                    evidence_conn,
+                    evidence_id,
+                    filename_patterns=["debug.log"],
+                    path_patterns=root_path_patterns,
+                    exclude_deleted=True,
+                    # Escaped literal paths: a * in a folder name is no glob
+                    path_patterns_are_like=True,
+                )
+            except FileListError as exc:
+                return abort_on_file_list_error(
+                    exc, "debug.log files", manifest, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                )
+        else:
+            # Every root was left out. Without path patterns the query would
+            # match every debug.log of the evidence.
+            result = FileListDiscoveryResult()
 
         if result.is_empty:
             callbacks.on_log("No debug.log found near embedded roots", "info")

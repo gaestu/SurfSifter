@@ -21,6 +21,7 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     require_file_list,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from ....base import BaseExtractor, ExtractorMetadata
@@ -159,12 +160,14 @@ class ChromiumConfigExtractor(BaseExtractor):
 
         # Find the config files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium config files")
+        discovery_notes: List[str] = []
         try:
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn,
                 evidence_id,
                 browsers_to_search,
                 callbacks,
+                discovery_notes=discovery_notes,
             )
         except FileListError as exc:
             return abort_on_file_list_error(
@@ -172,6 +175,8 @@ class ChromiumConfigExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         total_files = sum(len(files) for files in files_by_partition.values())
         if stats:
@@ -403,6 +408,7 @@ class ChromiumConfigExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[Optional[int], List[Dict[str, Any]]]:
         """
         Discover config files across partitions using file_list.
@@ -435,6 +441,9 @@ class ChromiumConfigExtractor(BaseExtractor):
                 filename_patterns=filenames,
                 path_patterns=sorted(set(path_patterns)),
             )
+            if discovery_notes is not None:
+                # Embedded roots left out of the search (#109)
+                discovery_notes.extend(result.notes)
             callbacks.on_log(
                 f"{file_type} discovery: {result.total_matches} files across "
                 f"{len(result.partitions_with_matches)} partition(s)",

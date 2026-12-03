@@ -39,6 +39,7 @@ from ...._shared.file_list_discovery import (
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from ...._shared.timestamps import webkit_to_datetime
@@ -184,9 +185,11 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
         # Find the Preferences files through the file list, the only source (#91)
+        discovery_notes: List[str] = []
         try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks,
+                discovery_notes=discovery_notes,
             )
         except FileListError as exc:
             return abort_on_file_list_error(
@@ -194,6 +197,8 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -490,7 +495,8 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[Optional[int], List[Dict]]:
         """
         Discover Preferences files across all partitions using file_list table.
@@ -525,6 +531,9 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             filename_patterns=["Preferences"],
             path_patterns=sorted(path_patterns),
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         callbacks.on_log(
             f"Multi-partition discovery: {result.total_matches} files across "

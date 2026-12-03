@@ -67,6 +67,7 @@ from ...._shared.file_list_discovery import (
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from ...._shared.extraction_warnings import (
@@ -246,11 +247,9 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
-        for note in discovery_notes:
-            # Session files there may be missing
-            callbacks.on_log(note, "warning")
-            manifest_data["notes"].append(note)
-            manifest_data["status"] = "partial"
+        # Session files below an embedded root the search left out may be
+        # missing (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Flatten for counting
         all_session_files = []

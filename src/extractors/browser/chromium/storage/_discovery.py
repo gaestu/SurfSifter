@@ -34,6 +34,7 @@ def discover_storage_multi_partition(
     browsers: List[str],
     config: Dict[str, Any],
     callbacks: "ExtractorCallbacks",
+    discovery_notes: Optional[List[str]] = None,
 ) -> Dict[int, List[Dict]]:
     """
     Discover storage directories across ALL partitions.
@@ -47,6 +48,8 @@ def discover_storage_multi_partition(
         browsers: List of browser keys to search
         config: Extraction config
         callbacks: Extractor callbacks
+        discovery_notes: If given, the notes of the search (embedded roots
+            it left out, #109) are added to it, for record_discovery_notes
 
     Returns:
         Dict mapping partition_index -> list of storage location dicts;
@@ -92,6 +95,8 @@ def discover_storage_multi_partition(
             filename_patterns=filename_pats,
             path_patterns=combined_patterns if combined_patterns else None,
         )
+        if discovery_notes is not None:
+            discovery_notes.extend(result.notes)
 
         if result.is_empty:
             callbacks.on_log(f"No {storage_type} found in file_list", "debug")

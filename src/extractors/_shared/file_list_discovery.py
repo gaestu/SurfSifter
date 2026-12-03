@@ -85,6 +85,7 @@ __all__ = [
     "record_skipped_partition",
     "record_failed_copy",
     "record_failed_copies",
+    "record_discovery_notes",
     "open_listed_partition",
     "open_partition_handle",
     "close_partition_handle",
@@ -350,11 +351,15 @@ def _build_filename_clause(
 def _build_path_clause(
     path_patterns: List[str],
     params: List,
+    patterns_are_like: bool = False,
 ) -> str:
     """
     Build SQL clause for path matching.
 
-    Path patterns are SQL LIKE patterns (use % for wildcards).
+    Path patterns are SQL LIKE patterns (use % for wildcards). A pattern with
+    ``*`` and no ``%`` is taken for a glob and converted, unless
+    ``patterns_are_like``: then every pattern is used as given, so that a
+    ``*`` in an escaped literal path stays a ``*`` (#109).
     """
     if not path_patterns:
         return ""
@@ -364,7 +369,7 @@ def _build_path_clause(
         # Path patterns are expected to be SQL LIKE format
         # Support both % (SQL style) and * (glob style)
         sql_pattern = pattern
-        if '*' in pattern and '%' not in pattern:
+        if not patterns_are_like and '*' in pattern and '%' not in pattern:
             sql_pattern = glob_to_sql_like(pattern)
 
         # Ensure patterns without a leading slash or wildcard still match
@@ -412,6 +417,7 @@ def discover_from_file_list(
     extension_filter: Optional[List[str]] = None,
     exclude_deleted: bool = True,
     partition_filter: Optional[Set[int]] = None,
+    path_patterns_are_like: bool = False,
 ) -> FileListDiscoveryResult:
     """
     Query file_list for matching artifacts across ALL partitions.
@@ -430,6 +436,10 @@ def discover_from_file_list(
             Examples: [".sqlite", ".db", ".json"]
         exclude_deleted: If True (default), exclude deleted files
         partition_filter: If provided, only return matches from these partitions
+        path_patterns_are_like: If True, path patterns are SQL LIKE patterns
+            only (with ``ESCAPE '\\'``) and never converted from a glob. For
+            patterns built from evidence paths with ``escape_like``, in which
+            a ``*`` is part of a name (#109).
 
     Returns:
         FileListDiscoveryResult with matches grouped by partition_index.
@@ -486,6 +496,7 @@ def discover_from_file_list(
                     extension_filter,
                     exclude_deleted,
                     partition_filter,
+                    path_patterns_are_like,
                 )
 
                 LOGGER.debug("file_list discovery query: %s", query)
@@ -659,6 +670,7 @@ def _build_discovery_query(
     extension_filter: Optional[List[str]],
     exclude_deleted: bool,
     partition_filter: Optional[Set[int]],
+    path_patterns_are_like: bool = False,
 ) -> Tuple[str, List]:
     """Build one file_list query and its parameters."""
     params: List = [evidence_id]
@@ -675,7 +687,7 @@ def _build_discovery_query(
 
     # Add path clause
     if path_patterns:
-        query_parts.append(_build_path_clause(path_patterns, params))
+        query_parts.append(_build_path_clause(path_patterns, params, path_patterns_are_like))
 
     # Add extension clause
     if extension_filter:
@@ -899,6 +911,49 @@ def record_skipped_partition(
         ]
 
     return note
+
+
+def record_discovery_notes(
+    manifest_data: Dict[str, Any],
+    callbacks,
+    notes: Sequence[str],
+) -> List[str]:
+    """
+    Record the parts of a file list search that were left out
+    (``FileListDiscoveryResult.notes``), for example an embedded Chromium
+    root whose path is too long for a query (#109).
+
+    For each note that the manifest does not have yet:
+
+    - a warning in the run log;
+    - the note in the manifest;
+    - status ``partial``, if the status was ``ok``.
+
+    A note that the manifest already has is not added again: an extractor
+    that searches for several artifacts gets the same note from each search.
+    The search itself has written the note to the application log.
+
+    Args:
+        manifest_data: Manifest of the run (or a record with ``status`` and
+            ``notes`` that becomes the manifest)
+        callbacks: Extractor callbacks (``on_log``)
+        notes: Notes of the search
+
+    Returns:
+        The notes that were added
+    """
+    recorded = manifest_data.setdefault("notes", [])
+    added: List[str] = []
+    for note in notes:
+        if note in recorded:
+            continue
+        # The note can hold a path from the evidence (#111)
+        callbacks.on_log(log_safe(note, EVIDENCE_TEXT_LIMIT), "warning")
+        recorded.append(note)
+        added.append(note)
+    if added and manifest_data.get("status") == "ok":
+        manifest_data["status"] = "partial"
+    return added
 
 
 def record_failed_copy(

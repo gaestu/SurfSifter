@@ -43,6 +43,7 @@ from ...._shared.file_list_discovery import (
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
+    record_discovery_notes,
     record_skipped_partition,
 )
 from .._patterns import (
@@ -537,6 +538,11 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             filename_patterns=filename_patterns,
             path_patterns=sorted(path_patterns) if path_patterns else None,
         )
+        if manifest_data is not None:
+            # Embedded roots left out of the search make the run partial;
+            # the search for top sites gives the same note again, which is
+            # recorded once (#109)
+            record_discovery_notes(manifest_data, callbacks, result.notes)
 
         # Lowest partition first: the order of the manifest and of ingestion
         # does not depend on the order of the file list query (#112)
