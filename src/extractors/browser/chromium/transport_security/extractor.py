@@ -61,6 +61,7 @@ from .._embedded_discovery import (
 )
 from core.database import (
     delete_hsts_by_run,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_hsts_entries,
     update_inventory_ingestion_status,
@@ -374,6 +375,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         total_hsts = 0
 
         # Clear previous data for this run (using helper)
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = delete_hsts_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d HSTS entries from previous run %s", deleted, run_id)

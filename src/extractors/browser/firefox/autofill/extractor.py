@@ -71,6 +71,7 @@ from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_autofill_entries,
     insert_credentials,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_autofill_by_run,
@@ -722,6 +723,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
         """Clear autofill data from a previous run."""
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = 0
         deleted += delete_autofill_by_run(evidence_conn, evidence_id, run_id)
         deleted += delete_credentials_by_run(evidence_conn, evidence_id, run_id)

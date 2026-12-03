@@ -16,6 +16,7 @@ from core.database import (
     delete_bookmarks_by_run,
     delete_urls_by_run,
     insert_bookmarks,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -272,6 +273,7 @@ class SafariReadingListExtractor(BaseExtractor):
             return counts
 
         callbacks.on_step("Initializing Safari reading list ingestion")
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
         delete_urls_by_run(evidence_conn, evidence_id, run_id)
 

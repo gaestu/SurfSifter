@@ -52,6 +52,7 @@ from .._patterns import (
 from core.logging import get_logger
 from core.database import (
     insert_bookmark_row,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -363,6 +364,7 @@ class EdgeReadingListExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         evidence_label = config.get("evidence_label", "")
 
         files = manifest_data.get("files", [])

@@ -91,6 +91,7 @@ from core.database import (
     insert_session_windows,
     insert_session_tabs,
     insert_session_tab_histories,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_sessions_by_run,
@@ -447,6 +448,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
         all_url_data: List[Dict] = []
 
         # Clear previous data for this run
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d session records from previous run %s", deleted, run_id)

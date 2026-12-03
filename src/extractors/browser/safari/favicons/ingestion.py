@@ -14,6 +14,7 @@ from core.database import (
     delete_favicon_mappings_by_run,
     delete_favicons_by_run,
     delete_urls_by_run,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_favicon_mappings,
     insert_favicon_with_status,
@@ -268,6 +269,7 @@ class FaviconsIngestionHandler:
         return stats
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
         delete_favicons_by_run(evidence_conn, evidence_id, run_id)
         delete_urls_by_run(evidence_conn, evidence_id, run_id)

@@ -46,6 +46,7 @@ from core.database import (
     insert_urls,
     insert_browser_history_rows,
     insert_cookies,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -482,6 +483,7 @@ class BrowserCarverExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         browser_files = manifest_data.get("browser_files", [])
 
         # Start statistics tracking for ingestion - use run_id from manifest

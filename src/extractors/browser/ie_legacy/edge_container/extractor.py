@@ -61,6 +61,7 @@ from core.logging import get_logger
 from core.database import (
     insert_browser_history_rows,
     insert_urls,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     insert_cookie_row,
@@ -415,6 +416,7 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         evidence_label = config.get("evidence_label", "")
         files = manifest_data.get("files", [])
 

@@ -72,6 +72,7 @@ from extractors._shared.extraction_warnings import (
 from core.logging import get_logger
 from core.database import (
     insert_cookie_row,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -562,6 +563,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
 
         Ensures idempotent re-ingestion without duplicate records.
         """
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         try:
             deleted = delete_cookies_by_run(evidence_conn, evidence_id, run_id)
             if deleted > 0:

@@ -80,6 +80,7 @@ from ._parsers import parse_chromium_sync
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 from core.database import (
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -589,6 +590,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         Uses run-based deletion to preserve extraction history across multiple runs.
         This allows comparing results from different extraction sessions.
         """
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         try:
             # Delete sync data from this specific run
             sync_deleted = delete_sync_data_by_run(evidence_conn, evidence_id, run_id)

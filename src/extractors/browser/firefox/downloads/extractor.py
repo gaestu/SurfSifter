@@ -56,6 +56,7 @@ from ._parsers import (
 from core.logging import get_logger
 from core.database import (
     insert_browser_download_row,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -391,6 +392,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
 
         # Delete previous downloads from this run (for re-ingestion)
         callbacks.on_step("Cleaning previous run data")
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         try:
             deleted = delete_browser_downloads_by_run(evidence_conn, evidence_id, run_id)
             if deleted > 0:

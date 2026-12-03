@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 from core.logging import get_logger
 from core.database import (
     insert_urls,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     insert_image_with_discovery,
@@ -278,12 +279,11 @@ class CacheIngestionHandler:
         # Delete firefox_cache_index entries from previous run
         deleted += delete_firefox_cache_index_by_run(evidence_conn, evidence_id, run_id)
 
-        # Delete inventory entries from previous run
-        cursor = evidence_conn.execute(
-            "DELETE FROM browser_cache_inventory WHERE evidence_id = ? AND run_id = ?",
-            (evidence_id, run_id),
+        # Delete inventory entries from previous run. The run id can be the
+        # batch run id of Run All or empty, so only this extractor's rows.
+        deleted += delete_browser_inventory_by_run(
+            evidence_conn, evidence_id, run_id, artifact_types=("cache_firefox",)
         )
-        deleted += cursor.rowcount
 
         if deleted > 0:
             LOGGER.info("Cleared %d records from previous run %s", deleted, run_id)

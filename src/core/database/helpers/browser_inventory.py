@@ -8,11 +8,12 @@ Extracted from db.py during database refactor.
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 __all__ = [
     "insert_browser_inventory",
     "update_inventory_ingestion_status",
+    "delete_browser_inventory_by_run",
     "get_browser_inventory",
     "get_latest_browser_inventory",
 ]
@@ -133,6 +134,46 @@ def update_inventory_ingestion_status(
         (status, urls_parsed, records_parsed, notes, inventory_id),
     )
     conn.commit()  # Persist ingestion status update immediately
+
+
+def delete_browser_inventory_by_run(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    run_id: str,
+    *,
+    artifact_types: Optional[Iterable[str]] = None,
+) -> int:
+    """
+    Delete the inventory rows of one extraction run of one evidence.
+
+    Extractors call this before they ingest a run again, so that each
+    extracted file has one inventory row per run (#95).
+
+    Args:
+        conn: SQLite connection to evidence database
+        evidence_id: Evidence ID
+        run_id: Extraction run ID whose rows are deleted
+        artifact_types: Only delete rows of these artifact types. Pass it
+            when the run ID is shared by several extractors (the IE/Edge
+            Legacy WebCache extractors ingest one manifest), so that one
+            extractor does not delete the rows of another. An empty
+            iterable deletes nothing.
+
+    Returns:
+        Number of rows deleted
+    """
+    sql = "DELETE FROM browser_cache_inventory WHERE evidence_id = ? AND run_id = ?"
+    params: List[Any] = [evidence_id, run_id]
+    if artifact_types is not None:
+        types = list(dict.fromkeys(artifact_types))
+        if not types:
+            return 0
+        sql += f" AND artifact_type IN ({', '.join('?' for _ in types)})"
+        params.extend(types)
+
+    with conn:
+        cursor = conn.execute(sql, params)
+    return cursor.rowcount
 
 
 def get_browser_inventory(conn: sqlite3.Connection, evidence_id: int) -> List[Dict[str, Any]]:

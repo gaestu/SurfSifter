@@ -64,6 +64,7 @@ from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_site_engagements,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_site_engagement_by_run,
@@ -644,6 +645,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
         run_id: str
     ) -> None:
         """Clear data from previous run with same run_id."""
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         try:
             delete_site_engagement_by_run(evidence_conn, evidence_id, run_id)
         except Exception as e:

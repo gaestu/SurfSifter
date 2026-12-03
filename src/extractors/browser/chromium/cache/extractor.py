@@ -97,6 +97,7 @@ from ...._shared.extraction_warnings import (
 )
 from core.logging import get_logger
 from core.database import (
+    delete_browser_inventory_by_run,
     insert_image_with_discovery,
     insert_urls,
     insert_browser_inventory,
@@ -1457,6 +1458,7 @@ class CacheSimpleExtractor(BaseExtractor):
         manifest_path = manifests[-1]
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
 
         if manifest_data.get("status") == "error":
             # Nothing was extracted; keep the run's error status and reason

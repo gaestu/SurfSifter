@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QLabel, QWidget
 
 from core.database import (
     delete_extensions_by_run,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_extensions,
     update_inventory_ingestion_status,
@@ -358,6 +359,7 @@ class SafariExtensionsExtractor(BaseExtractor):
             return counts
 
         callbacks.on_step("Initializing Safari extensions ingestion")
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_extensions_by_run(evidence_conn, evidence_id, run_id)
 
         warning_collector = ExtractionWarningCollector(

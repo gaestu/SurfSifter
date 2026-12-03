@@ -48,6 +48,7 @@ from core.logging import get_logger
 from core.database import (
     insert_browser_history_row,
     insert_browser_history_rows,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -206,6 +207,8 @@ class IEHistoryExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+        # The WebCache extractors share this run id: delete only this extractor's rows.
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("history",))
         evidence_label = config.get("evidence_label", "")
 
         # Filter to WebCache database files only

@@ -35,6 +35,7 @@ from .._parsers import parse_cookies, get_cookie_stats
 
 from core.logging import get_logger
 from core.database import (
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -282,6 +283,8 @@ class SafariCookiesExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
+        # The run id falls back to "unknown": delete only this extractor's rows.
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("cookies",))
         evidence_label = config.get("evidence_label", "")
 
         collector = StatisticsCollector.get_instance()

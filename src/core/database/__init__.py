@@ -433,6 +433,7 @@ from .helpers import (
     # Browser Inventory
     insert_browser_inventory,
     update_inventory_ingestion_status,
+    delete_browser_inventory_by_run,
     get_browser_inventory,
     get_latest_browser_inventory,
     # Browser Config
@@ -936,6 +937,7 @@ __all__ = [
     # Browser Inventory
     "insert_browser_inventory",
     "update_inventory_ingestion_status",
+    "delete_browser_inventory_by_run",
     "get_browser_inventory",
     "get_latest_browser_inventory",
     # Browser Config

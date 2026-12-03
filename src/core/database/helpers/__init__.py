@@ -27,7 +27,7 @@ Exports:
 - Storage: local_storage, session_storage, indexeddb, tokens, identifiers
 - Sync Data: insert_sync_data*, get_sync_data*
 - Favicons: insert_favicon*, get_favicons*, favicon_mappings, top_sites
-- Browser Inventory: get_browser_inventory
+- Browser Inventory: insert_browser_inventory, get_browser_inventory, delete_browser_inventory_by_run
 - Browser Config: insert_browser_config*, get_browser_config*, delete_browser_config_by_run
 - Batch Operations: get_evidence_table_counts, purge_evidence_data
 - OS Indicators: insert_os_indicator*, get_os_indicators*, platform_detections
@@ -548,6 +548,7 @@ from .favicons import (
 from .browser_inventory import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
+    delete_browser_inventory_by_run,
     get_browser_inventory,
     get_latest_browser_inventory,
 )
@@ -1068,6 +1069,7 @@ __all__ = [
     # Browser Inventory
     "insert_browser_inventory",
     "update_inventory_ingestion_status",
+    "delete_browser_inventory_by_run",
     "get_browser_inventory",
     "get_latest_browser_inventory",
     # Batch Operations

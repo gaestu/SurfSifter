@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QLabel, QWidget
 from core.database import (
     delete_top_sites_by_run,
     delete_urls_by_run,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_top_sites,
     insert_urls,
@@ -273,6 +274,7 @@ class SafariTopSitesExtractor(BaseExtractor):
             return counts
 
         callbacks.on_step("Initializing Safari top sites ingestion")
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_top_sites_by_run(evidence_conn, evidence_id, run_id)
         delete_urls_by_run(evidence_conn, evidence_id, run_id)
 

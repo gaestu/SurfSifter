@@ -48,6 +48,7 @@ from ._parsers import parse_safari_localstorage, parse_safari_indexeddb
 from core.logging import get_logger
 from core.database import (
     insert_urls,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     insert_local_storages,
@@ -402,6 +403,7 @@ class SafariStorageExtractor(BaseExtractor):
                 return {"local_storage": 0, "indexeddb": 0}
 
             # Clear previous data for this run (idempotent re-ingestion)
+            delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
             delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
             delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
             delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)

@@ -67,6 +67,7 @@ from ._parsers import parse_firefox_sync
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 from core.database import (
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -586,6 +587,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
         Uses run-based deletion to preserve extraction history across multiple runs.
         """
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         try:
             # Delete sync data from this specific run
             sync_deleted = delete_sync_data_by_run(evidence_conn, evidence_id, run_id)

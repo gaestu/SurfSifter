@@ -87,6 +87,7 @@ from core.database import (
     delete_urls_by_run,
     insert_hsts_entries,
     delete_hsts_by_run,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -1146,6 +1147,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
 
         Uses exact run_id match to avoid clearing data from other runs.
         """
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         try:
             # Delete URLs with exact run_id match
             url_deleted = delete_urls_by_run(evidence_conn, evidence_id, run_id)

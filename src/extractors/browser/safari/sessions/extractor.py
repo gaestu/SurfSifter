@@ -46,6 +46,7 @@ from core.database import (
     insert_closed_tabs,
     delete_sessions_by_run,
     insert_urls,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -305,6 +306,8 @@ class SafariSessionsExtractor(BaseExtractor):
         discovered_by = self.metadata.name
         url_records: List[Dict[str, Any]] = []
 
+        # The run id falls back to "unknown": delete only this extractor's rows.
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("sessions",))
         deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d existing Safari session records for run_id=%s", deleted, run_id)

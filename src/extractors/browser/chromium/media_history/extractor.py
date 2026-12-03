@@ -81,6 +81,7 @@ from core.logging import get_logger
 from core.database import (
     insert_media_playbacks,
     insert_media_sessions,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_media_by_run,
@@ -849,6 +850,7 @@ class MediaHistoryExtractor(BaseExtractor):
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
         """Clear media history data from a previous run."""
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = delete_media_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d media records from previous run %s", deleted, run_id)

@@ -63,7 +63,7 @@ from ._patterns import (
 from ._parsers import parse_torrc, parse_state_file, parse_cached_file
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
-from core.database import insert_browser_inventory, update_inventory_ingestion_status
+from core.database import delete_browser_inventory_by_run, insert_browser_inventory, update_inventory_ingestion_status
 from core.database.helpers.browser_config import (
     insert_browser_configs,
     insert_tor_states,
@@ -532,6 +532,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
         """Clear data from a previous run with the same run_id."""
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = 0
         deleted += delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
         deleted += delete_tor_state_by_run(evidence_conn, evidence_id, run_id)

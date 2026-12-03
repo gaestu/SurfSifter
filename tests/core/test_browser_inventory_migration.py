@@ -5,6 +5,7 @@ Validates:
 - Migration 0002 creates browser_cache_inventory table correctly
 - insert_browser_inventory() helper function
 - update_inventory_ingestion_status() helper function
+- delete_browser_inventory_by_run() helper function (issue #95)
 - Table schema and indexes
 """
 
@@ -16,7 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from core.database import insert_browser_inventory, update_inventory_ingestion_status
+from core.database import (
+    delete_browser_inventory_by_run,
+    insert_browser_inventory,
+    update_inventory_ingestion_status,
+)
 from core.database import DatabaseManager, EVIDENCE_MIGRATIONS_DIR
 
 
@@ -377,3 +382,85 @@ class TestBrowserInventoryHelpers:
         ok_count = cursor.fetchone()[0]
 
         assert ok_count == 2
+
+
+class TestDeleteBrowserInventoryByRun:
+    """delete_browser_inventory_by_run() deletes one run of one evidence (#95)."""
+
+    @pytest.fixture
+    def evidence_conn(self, tmp_path):
+        case_folder = tmp_path / "case"
+        case_folder.mkdir()
+        db_manager = DatabaseManager(case_folder, case_db_path=case_folder / "test_surfsifter.sqlite")
+        conn = db_manager.get_evidence_conn(1, "test_evidence")
+        yield conn
+        db_manager.close_all()
+
+    @staticmethod
+    def _add(conn, evidence_id, run_id, artifact_type):
+        insert_browser_inventory(
+            conn=conn,
+            evidence_id=evidence_id,
+            browser="chrome",
+            artifact_type=artifact_type,
+            run_id=run_id,
+            extracted_path=f"{run_id}/{artifact_type}",
+            extraction_status="ok",
+            extraction_timestamp_utc="2026-01-01T00:00:00+00:00",
+            logical_path=f"C:\\{artifact_type}",
+        )
+
+    @staticmethod
+    def _remaining(conn):
+        return sorted(
+            tuple(row) for row in conn.execute(
+                "SELECT evidence_id, run_id, artifact_type FROM browser_cache_inventory"
+            )
+        )
+
+    @pytest.fixture
+    def rows(self, evidence_conn):
+        for evidence_id, run_id in ((1, "run_a"), (1, "run_b"), (2, "run_a")):
+            for artifact_type in ("history", "cookies"):
+                self._add(evidence_conn, evidence_id, run_id, artifact_type)
+        return evidence_conn
+
+    def test_deletes_only_the_run_of_the_evidence(self, rows):
+        deleted = delete_browser_inventory_by_run(rows, 1, "run_a")
+
+        assert deleted == 2
+        assert self._remaining(rows) == [
+            (1, "run_b", "cookies"),
+            (1, "run_b", "history"),
+            (2, "run_a", "cookies"),
+            (2, "run_a", "history"),
+        ]
+
+    def test_artifact_types_limit_the_delete(self, rows):
+        deleted = delete_browser_inventory_by_run(rows, 1, "run_a", artifact_types=("history",))
+
+        assert deleted == 1
+        assert (1, "run_a", "cookies") in self._remaining(rows)
+        assert (1, "run_a", "history") not in self._remaining(rows)
+        assert len(self._remaining(rows)) == 5
+
+    def test_several_artifact_types(self, rows):
+        deleted = delete_browser_inventory_by_run(
+            rows, 1, "run_a", artifact_types=["history", "cookies", "history"]
+        )
+
+        assert deleted == 2
+        assert len(self._remaining(rows)) == 4
+
+    def test_empty_artifact_types_delete_nothing(self, rows):
+        assert delete_browser_inventory_by_run(rows, 1, "run_a", artifact_types=()) == 0
+        assert len(self._remaining(rows)) == 6
+
+    def test_unknown_run_deletes_nothing(self, rows):
+        assert delete_browser_inventory_by_run(rows, 1, "run_x") == 0
+        assert len(self._remaining(rows)) == 6
+
+    def test_delete_is_committed(self, rows):
+        delete_browser_inventory_by_run(rows, 1, "run_a")
+
+        assert not rows.in_transaction
