@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from core.database import FaviconInsert
 from extractors.browser.chromium.favicons import ChromiumFaviconsExtractor
 from extractors.browser.chromium.favicons._parsers import (
     parse_favicons_database,
@@ -318,10 +319,10 @@ class TestChromiumFaviconsDbParsing:
         output_dir.mkdir()
 
         # Mock the db functions where they're imported from (core.database)
-        with patch("core.database.insert_favicon") as mock_insert:
+        with patch("core.database.insert_favicon_with_status") as mock_insert:
             with patch("core.database.insert_favicon_mappings") as mock_insert_mappings:
                 with patch("core.database.insert_image_with_discovery"):
-                    mock_insert.return_value = 1
+                    mock_insert.return_value = FaviconInsert(1, True)
                     mock_insert_mappings.return_value = 1
 
                     favicon_count, mapping_count, url_list = parse_favicons_database(

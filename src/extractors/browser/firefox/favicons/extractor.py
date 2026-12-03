@@ -307,10 +307,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         Parse extracted databases and ingest into evidence database.
         """
-        from core.database import (
-            insert_favicon, insert_favicon_mappings,
-            delete_favicons_by_run, insert_urls
-        )
+        from core.database import delete_favicons_by_run
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -608,7 +605,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         Returns:
             Tuple of (favicon_count, mapping_count, url_count, image_count)
         """
-        from core.database import insert_favicon, insert_favicon_mappings, insert_urls
+        from core.database import insert_favicon_mappings, insert_favicon_with_status, insert_urls
 
         favicon_count = 0
         mapping_count = 0
@@ -637,7 +634,10 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             icon_id_map: Dict[int, int] = {}  # original_id -> favicon_id
 
             for icon in icons:
-                favicon_id = insert_favicon(
+                # An icon already stored from this database writes no row;
+                # its pages are mapped to the existing row, but it is not
+                # counted again (#116).
+                favicon_id, inserted = insert_favicon_with_status(
                     evidence_conn, evidence_id,
                     browser=browser,
                     icon_url=icon["icon_url"],
@@ -657,7 +657,8 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                 )
 
                 if favicon_id:
-                    favicon_count += 1
+                    if inserted:
+                        favicon_count += 1
                     icon_id_map[icon["id"]] = favicon_id
 
                     # Collect icon URL for batch insert

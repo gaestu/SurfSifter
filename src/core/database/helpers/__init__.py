@@ -524,7 +524,9 @@ from .firefox_cache_index import (
 
 # Favicons
 from .favicons import (
+    FaviconInsert,
     insert_favicon,
+    insert_favicon_with_status,
     insert_favicons,
     get_favicons,
     get_favicon_by_hash,
@@ -1045,7 +1047,9 @@ __all__ = [
     "delete_synced_devices_by_run",
     "get_sync_stats",
     # Favicons
+    "FaviconInsert",
     "insert_favicon",
+    "insert_favicon_with_status",
     "insert_favicons",
     "get_favicons",
     "get_favicon_by_hash",

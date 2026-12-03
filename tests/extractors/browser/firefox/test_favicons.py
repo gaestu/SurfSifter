@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from core.database import FaviconInsert
 from extractors.browser.firefox.favicons import FirefoxFaviconsExtractor
 from tests.fixtures.file_list_discovery import add_to_file_list
 from extractors.browser.firefox.favicons._parsers import (
@@ -737,7 +738,7 @@ class TestFirefoxFaviconsUrlIntegration:
         def capture_urls(conn, evidence_id, urls):
             inserted_urls.extend(urls)
 
-        with patch("core.database.insert_favicon", return_value=1):
+        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
             with patch("core.database.insert_favicon_mappings", return_value=1):
                 with patch("core.database.insert_urls", side_effect=capture_urls):
                     with patch("core.database.insert_image_with_discovery", return_value=(1, True)):
@@ -788,7 +789,7 @@ class TestFirefoxFaviconsUrlIntegration:
         def capture_urls(conn, evidence_id, urls):
             inserted_urls.extend(urls)
 
-        with patch("core.database.insert_favicon", return_value=1):
+        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
             with patch("core.database.insert_favicon_mappings", return_value=1):
                 with patch("core.database.insert_urls", side_effect=capture_urls):
                     with patch("core.database.insert_image_with_discovery", return_value=(1, True)):
@@ -841,7 +842,7 @@ class TestFirefoxFaviconsImageIntegration:
             image_inserts.append({"image": image_data, "discovery": discovery_data})
             return (len(image_inserts), True)
 
-        with patch("core.database.insert_favicon", return_value=1):
+        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):
@@ -878,7 +879,7 @@ class TestFirefoxFaviconsImageIntegration:
             image_inserts.append({"image": image_data, "discovery": discovery_data})
             return (len(image_inserts), True)
 
-        with patch("core.database.insert_favicon", return_value=1):
+        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):
@@ -915,7 +916,7 @@ class TestFirefoxFaviconsImageIntegration:
             image_inserts.append({"image": image_data, "discovery": discovery_data})
             return (len(image_inserts), True)
 
-        with patch("core.database.insert_favicon", return_value=1):
+        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):
@@ -961,7 +962,7 @@ class TestFirefoxFaviconsImageIntegration:
             image_inserts.append({"image": image_data, "discovery": discovery_data})
             return (len(image_inserts), True)
 
-        with patch("core.database.insert_favicon", return_value=1):
+        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):
@@ -1005,7 +1006,7 @@ class TestFirefoxFaviconsDiskStorage:
         output_dir = tmp_path / "output"
         output_dir.mkdir()
 
-        with patch("core.database.insert_favicon", return_value=1):
+        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", return_value=(1, True)):
@@ -1048,7 +1049,7 @@ class TestFirefoxFaviconsDiskStorage:
         def capture_thumbnail(image_path, output_path, size=256):
             thumbnail_calls.append({"image": image_path, "output": output_path, "size": size})
 
-        with patch("core.database.insert_favicon", return_value=1):
+        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", return_value=(1, True)):
@@ -1129,7 +1130,7 @@ class TestFirefoxFaviconsDiskStorage:
             image_data_captured.append(image_data)
             return (len(image_data_captured), True)
 
-        with patch("core.database.insert_favicon", return_value=1):
+        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):

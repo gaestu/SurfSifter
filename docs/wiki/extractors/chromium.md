@@ -76,7 +76,7 @@ Source: `src/extractors/browser/chromium/`
 ### ChromiumFaviconsExtractor
 - Purpose: Extract favicon icons and top sites data.
 - Extraction (source): Favicons and Top Sites SQLite DBs via get_artifact_patterns("favicons"/"top_sites"); copies DBs and companion WAL/journal/shm.
-- Ingestion (transform + store): Parses favicon_bitmaps/favicons/icon_mapping and top_sites/thumbnails, hashes icons, inserts via insert_favicon/insert_favicon_mappings/insert_top_sites, cross-posts favicon images to images table and URLs to urls.
+- Ingestion (transform + store): Parses favicon_bitmaps/favicons/icon_mapping and top_sites/thumbnails, hashes icons, inserts via insert_favicon_with_status/insert_favicon_mappings/insert_top_sites (an icon stored once per source database is counted once, #116), cross-posts favicon images to images table and URLs to urls.
 - Outputs: Copied DBs, manifest.json, icon files under output_dir/icons/, and extracted_files audit records.
 - Special behavior: Skips icons > 1MB; deduplicates icons via SHA256 within one source database (browser, path and partition), so the same icon in two databases, for example the same path on two partitions, gets a row for each; copies a database at the same path on two partitions from both, named with `_p<partition>_`; computes pHash for images table.
 - Notes: Supports legacy thumbnails table; uses WebKit timestamp conversion for favicon times.

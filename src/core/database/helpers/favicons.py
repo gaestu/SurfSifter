@@ -8,14 +8,16 @@ Extracted from db.py during database refactor.
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
 from .generic import delete_by_run, get_rows, insert_row, insert_rows
 
 __all__ = [
     # Favicons
+    "FaviconInsert",
     "insert_favicon",
+    "insert_favicon_with_status",
     "insert_favicons",
     "get_favicons",
     "get_favicon_by_hash",
@@ -40,13 +42,24 @@ __all__ = [
 # Favicons
 # ============================================================================
 
+class FaviconInsert(NamedTuple):
+    """Result of :func:`insert_favicon_with_status`."""
+
+    favicon_id: Optional[int]
+    """Id of the written row, or of the existing row of a deduplicated icon.
+    None when no row was written and no row with the same key exists."""
+
+    inserted: bool
+    """True only when this call wrote a row."""
+
+
 def insert_favicon(
     conn: sqlite3.Connection,
     evidence_id: int,
     browser: str,
     icon_url: str,
     **kwargs,
-) -> int:
+) -> Optional[int]:
     """
     Insert a single favicon entry.
 
@@ -55,6 +68,9 @@ def insert_favicon(
     idx_favicons_dedup_source, #112). The same icon in another database, for
     example the same path on another partition, gets a row of its own.
     Icon data is stored on disk only (not in DB) - use extracted_path for location.
+
+    Use :func:`insert_favicon_with_status` to know whether a row was written,
+    for example to count the favicons of a run (#116).
 
     Args:
         conn: SQLite connection to evidence database
@@ -72,7 +88,36 @@ def insert_favicon(
             - logical_path, forensic_path, notes
 
     Returns:
-        Row ID of inserted favicon (or existing if deduplicated)
+        Row ID of inserted favicon (or existing if deduplicated); None when
+        no row was written and no row with the same key exists
+    """
+    return insert_favicon_with_status(
+        conn, evidence_id, browser, icon_url, **kwargs
+    ).favicon_id
+
+
+def insert_favicon_with_status(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    browser: str,
+    icon_url: str,
+    **kwargs,
+) -> FaviconInsert:
+    """
+    Insert a single favicon entry and tell whether a row was written.
+
+    Takes the same arguments as :func:`insert_favicon`. ``favicons`` is
+    written with INSERT OR IGNORE, so an icon that is already stored with the
+    same key (idx_favicons_dedup_source) writes no row; its existing row is
+    returned with ``inserted=False``. Callers count only ``inserted`` rows and
+    map pages to ``favicon_id`` (#116).
+
+    A row is also ignored when a NOT NULL column is empty (for example no
+    source path). ``favicon_id`` is then None, unless a row with the same key
+    exists; it is never the id of a row of another key.
+
+    Returns:
+        FaviconInsert(favicon_id, inserted)
     """
     record = {
         "browser": browser,
@@ -94,14 +139,20 @@ def insert_favicon(
         "forensic_path": kwargs.get("forensic_path"),
         "notes": kwargs.get("notes"),
     }
-    insert_row(conn, TABLE_SCHEMAS["favicons"], evidence_id, record)
+    row_id = insert_row(conn, TABLE_SCHEMAS["favicons"], evidence_id, record)
 
-    # Return the ID (may be existing row if deduplicated by sha256). The
-    # lookup uses the key of idx_favicons_dedup_source, so the row is the one
-    # of this source database and never one of another browser, path or
+    # changes() counts the rows of this INSERT only (not of triggers). After
+    # an ignored INSERT OR IGNORE it is 0, while lastrowid still holds the id
+    # of an earlier insert on this connection.
+    if conn.execute("SELECT changes()").fetchone()[0] > 0:
+        return FaviconInsert(row_id, True)
+
+    # Ignored: return the existing row of a deduplicated icon. The lookup
+    # uses the key of idx_favicons_dedup_source, so the row is the one of
+    # this source database and never one of another browser, path or
     # partition (#112).
     sha256 = kwargs.get("icon_sha256")
-    if sha256:
+    if sha256 and record["source_path"] is not None:
         partition_index = record["partition_index"]
         row = conn.execute(
             "SELECT id FROM favicons WHERE evidence_id = ? AND browser = ?"
@@ -115,8 +166,9 @@ def insert_favicon(
                 sha256,
             ),
         ).fetchone()
-        return row[0] if row else conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if row:
+            return FaviconInsert(row[0], False)
+    return FaviconInsert(None, False)
 
 
 def insert_favicons(conn: sqlite3.Connection, evidence_id: int, favicons: Iterable[Dict[str, Any]]) -> int:
