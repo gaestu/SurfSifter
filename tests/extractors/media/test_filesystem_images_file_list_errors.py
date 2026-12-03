@@ -443,3 +443,36 @@ class TestCancelDuringDiscovery:
         assert manifest["status"] == "cancelled"
         assert finish_status(collector) == "cancelled"
         assert_not_reused(extractor, output_dir, "cancelled")
+
+
+class TestNoImagesFound:
+    @pytest.mark.parametrize("evidence", ["ewf-image", "directory"])
+    def test_finishes_the_statistics_run(
+        self, evidence, request, evidence_db, case_context, tmp_path, collector,
+    ):
+        """A file list without a matching image: status ok, statistics success.
+
+        Regression: the statistics run stayed open and the manifest had no status.
+        """
+        fs = request.getfixturevalue("ewf_image" if evidence == "ewf-image" else "directory_evidence")
+        partition_index = 1 if evidence == "ewf-image" else 0
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Users/alice/readme.txt", partition_index)
+
+        ok, extractor, output_dir, callbacks = run(fs, _ConnManager(evidence_db), case_context, tmp_path)
+
+        assert ok is True
+        manifest = read_manifest(output_dir)
+        assert manifest["status"] == "ok"
+        assert manifest["was_cancelled"] is False
+        assert manifest["notes"] == ["No image in the file list matches the selected formats, patterns and size limits (deleted files are not searched)"]
+        assert_nothing_extracted(output_dir, manifest)
+        callbacks.on_error.assert_not_called()
+
+        collector.start_run.assert_called_once()
+        collector.report_discovered.assert_called_once_with(
+            case_context.evidence_id, "filesystem_images", files=0,
+        )
+        assert finish_status(collector) == "success"
+        # Reused by Run All, like any other ok run (#96)
+        assert has_reusable_output(extractor, output_dir) is True
+        assert unusable_run_status(output_dir) is None

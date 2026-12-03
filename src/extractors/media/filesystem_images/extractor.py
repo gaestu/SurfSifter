@@ -978,27 +978,20 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         if not tasks:
             callbacks.on_log("No images found")
-            # Write empty manifest
-            manifest_data = {
-                "run_id": run_id,
-                "extractor": self.metadata.name,
-                "extractor_version": self.VERSION,
-                "extraction_time": datetime.now(timezone.utc).isoformat(),
-                "total_files": 0,
-                "total_bytes": 0,
-                "error_count": 0,
-                "config": {
-                    "include_patterns": include_patterns,
-                    "exclude_patterns": exclude_patterns,
-                    "min_size_bytes": min_size,
-                    "max_size_bytes": max_size,
-                    "use_signature_detection": use_signatures,
-                    "preserve_folder_structure": preserve_structure,
-                },
-                "files": [],
-            }
+            # The file list was searched in full and has no matching image:
+            # status ok, statistics success with 0 files. The statistics run
+            # used to stay open, and the manifest had no status (#123).
+            manifest_data = discovery_manifest(False)
+            manifest_data["status"] = "ok"
+            manifest_data["notes"] = ["No image in the file list matches the selected formats, patterns and size limits (deleted files are not searched)"]
             manifest_path = output_dir / "manifest.json"
-            manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+            try:
+                manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+            finally:
+                # Also when the manifest cannot be written: the run must not stay open
+                if stats:
+                    stats.report_discovered(evidence_id, self.metadata.name, files=0)
+                    stats.finish_run(evidence_id, self.metadata.name, "success")
             return True
 
         # Calculate total estimated size for logging
