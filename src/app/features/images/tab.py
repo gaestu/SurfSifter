@@ -1483,12 +1483,15 @@ class ImagesTab(QWidget):
 
     def _on_hash_check_progress(self, current: int, total: int) -> None:
         """Update hash check progress dialog."""
-        if total > 0:
+        # shutdown() sets the attribute to None
+        dialog = getattr(self, "_hash_check_progress", None)
+        if total > 0 and dialog is not None:
             progress = int((current / total) * 100)
-            self._hash_check_progress.setValue(progress)
-            self._hash_check_progress.setLabelText(
-                f"Checking images... {progress}%"
-            )
+            # setValue() of a modal dialog that is shown processes events, so
+            # _on_hash_check_finished can run inside it: label first, nothing
+            # after.
+            dialog.setLabelText(f"Checking images... {progress}%")
+            dialog.setValue(progress)
 
     def _on_hash_check_finished(self, results: dict) -> None:
         """Handle hash check completion."""

@@ -9,7 +9,7 @@ import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, QThreadPool, QCoreApplication, QEvent, QMargins, QRect, QUrl, Signal, QObject, QTimer
 from PySide6.QtWidgets import (
@@ -179,6 +179,14 @@ class MainWindow(QMainWindow):
         # Background case loading (Phase 2)
         self._case_load_task: Optional[CaseLoadTask] = None
         self._case_load_progress: Optional[QProgressDialog] = None
+        # Number of the case load in progress. Every signal of a load carries
+        # the number it was started with; Cancel and a new load change it, so
+        # what a cancelled or replaced load still reports is ignored.
+        self._case_load_generation = 0
+        # > 0 while _on_case_load_progress is inside QProgressDialog.setValue()
+        self._case_load_set_value_depth = 0
+        # Result or error handler calls that arrived inside setValue()
+        self._case_load_deferred: List[Callable[[], None]] = []
 
         self._setup_ui()
         self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
@@ -197,6 +205,13 @@ class MainWindow(QMainWindow):
         self._shutdown_overview_loader()
         if self.case_data is not None:
             discard_case_stats_cache(self.case_data.db_path)
+
+        # A case load that is still running: cancel it and ignore what it
+        # still reports (its signals stay connected after the window is gone)
+        if self._case_load_task is not None:
+            self._case_load_task.cancel()
+            self._case_load_task = None
+        self._case_load_generation += 1
 
         # Wait for thread pool to finish (with timeout)
         LOGGER.info("Waiting for background tasks to complete...")
@@ -1021,25 +1036,48 @@ class MainWindow(QMainWindow):
         self._case_load_progress.setMinimumDuration(200)  # Show after 200ms
         self._case_load_progress.canceled.connect(self._on_case_load_cancelled)
 
-        # Connect signals
-        self._case_load_task.signals.progress.connect(self._on_case_load_progress)
-        self._case_load_task.signals.result.connect(self._on_case_load_result)
-        self._case_load_task.signals.error.connect(self._on_case_load_error)
+        # Connect signals, each with the number of this load
+        self._case_load_generation += 1
+        generation = self._case_load_generation
+        signals = self._case_load_task.signals
+        signals.progress.connect(
+            lambda percent, message, gen=generation: self._on_case_load_progress(percent, message, gen)
+        )
+        signals.result.connect(
+            lambda result, gen=generation: self._on_case_load_result(result, gen)
+        )
+        signals.error.connect(
+            lambda error, traceback_str, gen=generation: self._on_case_load_error(error, traceback_str, gen)
+        )
 
         # Start the background task
         self.logger.info("Starting background case load for %s", case_path)
         start_task(self._case_load_task)
 
-    def _on_case_load_progress(self, percent: int, message: str) -> None:
+    def _on_case_load_progress(self, percent: int, message: str, generation: int) -> None:
         """Handle progress updates from case loading task."""
         progress = self._case_load_progress
-        if progress is None:
+        if progress is None or self._case_load_is_stale(generation):
             return
-        # setValue() of a modal dialog processes events: the load result can
-        # be delivered inside it and close the dialog (_case_load_progress is
-        # then None), so the label is set first, on a local reference.
+        # setValue() of a modal dialog that is shown processes events: the
+        # load result, an error or a Cancel can be delivered inside it, and
+        # _case_load_progress is then None. So the label is set first, on a
+        # local reference, and nothing follows setValue() that uses the
+        # dialog. While the depth is not 0 the result and error handlers only
+        # leave their call in _case_load_deferred; it is posted to the event
+        # loop when the outermost setValue() has returned, so the case UI and
+        # the message boxes are not created from in here. A counter, because
+        # a second progress signal can arrive inside the first.
         progress.setLabelText(message)
-        progress.setValue(percent)
+        self._case_load_set_value_depth += 1
+        try:
+            progress.setValue(percent)
+        finally:
+            self._case_load_set_value_depth -= 1
+            if not self._case_load_set_value_depth and self._case_load_deferred:
+                deferred, self._case_load_deferred = self._case_load_deferred, []
+                for call in deferred:
+                    QTimer.singleShot(0, self, call)
 
     def _on_case_load_cancelled(self) -> None:
         """Handle cancellation of case loading."""
@@ -1047,10 +1085,34 @@ class MainWindow(QMainWindow):
             self._case_load_task.cancel()
         self._case_load_progress = None
         self._case_load_task = None
+        # What this load still reports is ignored from here on
+        self._case_load_generation += 1
         self.logger.info("Case loading cancelled by user")
 
-    def _on_case_load_error(self, error: str, traceback_str: str) -> None:
+    def _case_load_is_stale(self, generation: int) -> bool:
+        """Whether a signal belongs to a load that was cancelled or replaced by a newer one."""
+        return generation != self._case_load_generation
+
+    def _defer_case_load_outcome(self, handler: Callable[..., None], *args: Any) -> bool:
+        """Keep ``handler(*args)`` for later when called inside ``QProgressDialog.setValue()``.
+
+        Returns True when the call was kept and the handler must return.
+        ``_on_case_load_progress`` posts it once ``setValue()`` has returned.
+        The later call checks the number of the load again, so a Cancel
+        before it is noticed.
+        """
+        if not self._case_load_set_value_depth:
+            return False
+        self._case_load_deferred.append(lambda: handler(*args))
+        return True
+
+    def _on_case_load_error(self, error: str, traceback_str: str, generation: int) -> None:
         """Handle error from case loading task."""
+        if self._case_load_is_stale(generation):
+            self.logger.info("Error of a cancelled case load dropped: %s", error)
+            return
+        if self._defer_case_load_outcome(self._on_case_load_error, error, traceback_str, generation):
+            return
         # Disconnect and close progress dialog
         if self._case_load_progress:
             try:
@@ -1067,8 +1129,17 @@ class MainWindow(QMainWindow):
         )
         self.logger.error("Case load error: %s\n%s", error, traceback_str)
 
-    def _on_case_load_result(self, result: CaseLoadResult) -> None:
+    def _on_case_load_result(self, result: CaseLoadResult, generation: int) -> None:
         """Handle successful completion of case loading."""
+        if self._case_load_is_stale(generation):
+            # Cancel was pressed, or another load started, before this
+            # result was handled
+            if result.db_manager is not None:
+                result.db_manager.close_all()
+            self.logger.info("Result of a cancelled case load dropped")
+            return
+        if self._defer_case_load_outcome(self._on_case_load_result, result, generation):
+            return
         # Close and clean up progress dialog
         # Disconnect canceled signal first to prevent spurious "cancelled by user" log
         if self._case_load_progress:

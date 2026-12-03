@@ -887,10 +887,14 @@ class FileListTab(QWidget):
 
     def _update_match_progress(self, current, total):
         """Update match progress dialog."""
-        if total > 0:
+        # shutdown() sets the attribute to None
+        dialog = getattr(self, "progress_dialog", None)
+        if total > 0 and dialog is not None:
             progress = int((current / total) * 100)
-            self.progress_dialog.setValue(progress)
-            self.progress_dialog.setLabelText(f"Matching... {progress}%")
+            # setValue() of a modal dialog that is shown processes events, so
+            # _match_finished can run inside it: label first, nothing after.
+            dialog.setLabelText(f"Matching... {progress}%")
+            dialog.setValue(progress)
 
     def _match_finished(self, results):
         """Handle match completion."""
