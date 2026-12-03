@@ -238,13 +238,16 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         paths_by_partition: Dict[Optional[int], List[str]] = {}
         # Embedded roots too long for a file list query
         skipped_roots: List[EmbeddedRoot] = []
+        # Discovered once for the run, by the call below (#100)
+        embedded_roots_all: List[EmbeddedRoot] = []
         try:
             partitions = self._discover_relevant_partitions(
                 evidence_conn, evidence_id, browsers_to_search,
                 paths_by_partition=paths_by_partition,
                 skipped_roots=skipped_roots,
+                embedded_roots_found=embedded_roots_all,
+                callbacks=callbacks,
             )
-            embedded_roots_all = discover_embedded_roots(evidence_conn, evidence_id)
         except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "extension files", manifest_data, output_dir, callbacks,
@@ -823,6 +826,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         browsers: List[str],
         paths_by_partition: Optional[Dict[Optional[int], List[str]]] = None,
         skipped_roots: Optional[List[EmbeddedRoot]] = None,
+        embedded_roots_found: Optional[List[EmbeddedRoot]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
     ) -> List[Optional[int]]:
         """
         Find partitions containing extension manifests or Preferences files.
@@ -834,11 +839,19 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         partition are added to it. If ``skipped_roots`` is given, the embedded
         roots that the search left out are added to it (#109).
 
+        The embedded Chromium roots are discovered once, here, and added to
+        ``embedded_roots_found`` if it is given (#100); with ``callbacks``,
+        their number goes to the evidence log.
+
         Raises:
             FileListMissingError: If the evidence has no file list
             FileListQueryError: If a file_list query failed
         """
         require_file_list(evidence_conn, evidence_id)
+
+        embedded_roots = discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
+        if embedded_roots_found is not None:
+            embedded_roots_found.extend(embedded_roots)
 
         partitions: set[Optional[int]] = set()
         for artifact, filenames in (
@@ -862,6 +875,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 filename_patterns=filenames,
                 path_patterns=sorted(path_patterns) if path_patterns else None,
                 skipped_roots=skipped_roots,
+                embedded_roots=embedded_roots,
             )
             partitions.update(result.matches_by_partition.keys())
             if paths_by_partition is not None:

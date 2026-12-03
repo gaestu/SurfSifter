@@ -503,6 +503,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
             evidence_conn,
             evidence_id=evidence_id,
             artifact="cookies",
+            callbacks=callbacks,
             filename_patterns=["Cookies"],
             path_patterns=sorted(path_patterns),
         )

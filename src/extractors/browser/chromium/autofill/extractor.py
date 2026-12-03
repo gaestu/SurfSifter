@@ -554,6 +554,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="autofill",
+            callbacks=callbacks,
             filename_patterns=["Web Data", "Login Data"],
             path_patterns=sorted(path_patterns),
         )

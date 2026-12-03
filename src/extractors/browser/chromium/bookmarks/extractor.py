@@ -479,6 +479,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="bookmarks",
+            callbacks=callbacks,
             filename_patterns=["Bookmarks"],
             path_patterns=sorted(path_patterns),
         )

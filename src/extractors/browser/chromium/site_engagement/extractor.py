@@ -546,6 +546,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="preferences",
+            callbacks=callbacks,
             filename_patterns=["Preferences"],
             path_patterns=sorted(path_patterns),
         )

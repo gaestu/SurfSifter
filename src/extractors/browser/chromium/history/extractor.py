@@ -617,6 +617,7 @@ class ChromiumHistoryExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="history",
+            callbacks=callbacks,
             filename_patterns=["History"],
             path_patterns=sorted(path_patterns) if path_patterns else None,
         )

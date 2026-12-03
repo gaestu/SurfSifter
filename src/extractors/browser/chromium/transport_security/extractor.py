@@ -548,6 +548,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="transport_security",
+            callbacks=callbacks,
             filename_patterns=filename_patterns,
             path_patterns=sorted(path_patterns),
         )

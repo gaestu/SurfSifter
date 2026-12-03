@@ -421,25 +421,44 @@ def get_patterns_for_root(root_path: str, artifact: str, flat_profile: bool = Fa
     Returns:
         List of glob patterns anchored under root_path.
     """
-    if artifact not in CHROMIUM_ARTIFACTS:
-        raise ValueError(f"Unknown artifact: {artifact}. Valid: {list(CHROMIUM_ARTIFACTS.keys())}")
+    relative_patterns = get_root_relative_patterns(artifact, flat_profile=flat_profile)
 
-    normalized_root = str(root_path).replace("\\", "/").rstrip("/")
+    normalized_root = normalize_root_path(root_path)
     if not normalized_root:
         return []
 
+    return [f"{normalized_root}/{pattern}" for pattern in relative_patterns]
+
+
+def normalize_root_path(root_path: str) -> str:
+    """Root path as the patterns of ``get_patterns_for_root`` start with it."""
+    return str(root_path).replace("\\", "/").rstrip("/")
+
+
+def get_root_relative_patterns(artifact: str, flat_profile: bool = False) -> List[str]:
+    """
+    Artifact glob patterns relative to a profile root, without the root.
+
+    ``get_patterns_for_root(root, ...)`` is ``root + "/" + pattern`` for each
+    of these, in the same order. They are the same for every root, so one
+    file list query with them can search many roots at once (#100).
+
+    Args:
+        artifact: Artifact key (history, cookies, bookmarks, etc.)
+        flat_profile: If True, artifacts are directly under the root; if
+            False, patterns include PROFILE_PATTERNS.
+    """
+    if artifact not in CHROMIUM_ARTIFACTS:
+        raise ValueError(f"Unknown artifact: {artifact}. Valid: {list(CHROMIUM_ARTIFACTS.keys())}")
+
     artifact_paths = CHROMIUM_ARTIFACTS[artifact]
-    patterns: List[str] = []
-
     if artifact in ROOT_SCOPED_ARTIFACTS or flat_profile:
-        for artifact_path in artifact_paths:
-            patterns.append(f"{normalized_root}/{artifact_path}")
-    else:
-        for profile_pattern in PROFILE_PATTERNS:
-            for artifact_path in artifact_paths:
-                patterns.append(f"{normalized_root}/{profile_pattern}/{artifact_path}")
-
-    return patterns
+        return list(artifact_paths)
+    return [
+        f"{profile_pattern}/{artifact_path}"
+        for profile_pattern in PROFILE_PATTERNS
+        for artifact_path in artifact_paths
+    ]
 
 
 def get_patterns(browser: str, artifact: str) -> List[str]:

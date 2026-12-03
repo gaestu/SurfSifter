@@ -29,6 +29,7 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
+    discover_embedded_roots,
     get_embedded_root_paths,
 )
 from .._parsers import detect_browser_from_path, extract_profile_from_path
@@ -424,6 +425,10 @@ class ChromiumConfigExtractor(BaseExtractor):
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
         files_by_partition: Dict[Optional[int], List[Dict[str, Any]]] = {}
         seen: set[tuple[Optional[int], str]] = set()
+        # Once per run for both artifacts (#100)
+        embedded_roots = discover_embedded_roots(
+            evidence_conn, evidence_id, callbacks=callbacks
+        )
 
         for file_type, artifact, filenames in (
             ("preferences", "preferences", ["Preferences"]),
@@ -434,12 +439,13 @@ class ChromiumConfigExtractor(BaseExtractor):
                 for pattern in get_artifact_patterns(browser, artifact):
                     path_patterns.append(glob_to_sql_like(pattern))
 
-            result, embedded_roots = discover_artifacts_with_embedded_roots(
+            result, _ = discover_artifacts_with_embedded_roots(
                 evidence_conn,
                 evidence_id,
                 artifact=artifact,
                 filename_patterns=filenames,
                 path_patterns=sorted(set(path_patterns)),
+                embedded_roots=embedded_roots,
             )
             if discovery_notes is not None:
                 # Embedded roots left out of the search (#109)

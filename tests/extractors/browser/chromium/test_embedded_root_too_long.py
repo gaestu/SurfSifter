@@ -17,9 +17,7 @@ helper is covered without a change here.
 """
 from __future__ import annotations
 
-import inspect
 import json
-from functools import lru_cache
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -32,9 +30,16 @@ from extractors.browser.chromium._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     skipped_root_note,
 )
+from tests.fixtures.embedded_roots import (
+    EMBEDDED_ARTIFACTS,
+    EXTRACTORS,
+    KNOWN_EMBEDDED_ROOT_EXTRACTORS,
+    SHORT_ROOT,
+    add_root,
+    embedded_root_extractor_names,
+    run_extractor,
+)
 from tests.fixtures.file_list_discovery import (
-    EWF_PATHS,
-    PartitionFS,
     add_to_file_list,
     logged_texts,
     mock_callbacks,
@@ -44,64 +49,11 @@ from tests.fixtures.file_list_discovery import (
 # Escaped for LIKE, each "_" becomes "\_": the patterns of this root are
 # longer than MAX_EMBEDDED_PATTERN_BYTES (40,000), the root path itself is not
 LONG_ROOT = "/ProgramData/" + "_" * 25_000 + "/User Data"
-SHORT_ROOT = "/ProgramData/App/User Data"
-
-# Files of every Chromium artifact, below an embedded root
-ROOT_FILES = [
-    "Default/History",
-    "Default/Cookies",
-    "Default/Network/Cookies",
-    "Default/Sessions/Session_1",
-    "Default/Preferences",
-    "Default/Web Data",
-    "Default/Login Data",
-    "Default/Favicons",
-    "Default/Top Sites",
-    "Default/Bookmarks",
-    "Default/Media History",
-    "Default/Network/TransportSecurity",
-    "Default/Local Storage/leveldb/CURRENT",
-    "Default/Extensions/abcdefghijklmnopabcdefghijklmnop/1.0/manifest.json",
-    "Default/Cache/Cache_Data/index",
-    "debug.log",
-]
 
 NOTE_TEXT = "not searched through the file list"
 
-# Extractors whose package uses the helper; the source scan must find at
-# least these
-KNOWN_EMBEDDED_ROOT_EXTRACTORS = {
-    "chromium_autofill", "chromium_bookmarks", "cache_simple", "chromium_config",
-    "chromium_cookies", "chromium_downloads", "chromium_extensions",
-    "chromium_favicons", "chromium_history", "media_history", "chromium_permissions",
-    "chromium_sessions", "chromium_site_engagement", "chromium_browser_storage",
-    "chromium_sync_data", "chromium_transport_security",
-}
-
 # Searches every embedded root on the partition of the root (see above)
 SEARCHES_ROOT_ON_PARTITION = {"cache_simple"}
-
-# Builds its own patterns from the roots (#109)
-EMBEDDED_ARTIFACTS = "chromium_embedded_artifacts"
-
-
-@lru_cache(maxsize=1)
-def _embedded_root_extractor_names() -> tuple[str, ...]:
-    """Names of the registered extractors whose package uses the helper."""
-    from extractors.extractor_registry import ExtractorRegistry
-
-    names = []
-    for extractor in ExtractorRegistry().get_all():
-        package_dir = Path(inspect.getfile(type(extractor))).parent
-        if any(
-            "discover_artifacts_with_embedded_roots" in path.read_text(encoding="utf-8")
-            for path in package_dir.rglob("*.py")
-        ):
-            names.append(extractor.metadata.name)
-    return tuple(sorted(names))
-
-
-EXTRACTORS = sorted(set(_embedded_root_extractor_names()) | {EMBEDDED_ARTIFACTS})
 
 
 @pytest.fixture
@@ -110,32 +62,6 @@ def collector(monkeypatch):
     recorder = Mock()
     monkeypatch.setattr(StatisticsCollector, "_instance", recorder)
     return recorder
-
-
-def _add_root(conn, evidence_id: int, root: str, partition_index: int = 1) -> None:
-    for rel_path in ROOT_FILES:
-        add_to_file_list(conn, evidence_id, f"{root}/{rel_path}", partition_index)
-
-
-def _run(extractor_registry, name, case_context, conn, tmp_path):
-    root = tmp_path / "partition1"
-    root.mkdir(exist_ok=True)
-    fs = PartitionFS(root, 1, EWF_PATHS)
-    output_dir = tmp_path / "output" / name
-    output_dir.mkdir(parents=True)
-    callbacks = mock_callbacks()
-    config = {
-        "evidence_id": case_context.evidence_id,
-        "evidence_label": case_context.evidence_label,
-        "evidence_conn": conn,
-    }
-    ok = extractor_registry.get(name).run_extraction(fs, output_dir, config, callbacks)
-    # Extensions copies the manifest.json of each extension into its folder
-    manifests = [output_dir / "manifest.json"]
-    if not manifests[0].exists():
-        manifests = sorted(output_dir.rglob("manifest.json"))
-    assert len(manifests) == 1, f"{name}: expected one manifest.json, found {manifests}"
-    return ok, json.loads(manifests[0].read_text()), callbacks, fs
 
 
 def _root_notes(texts):
@@ -152,7 +78,7 @@ def _warnings(callbacks):
 def test_known_extractors_are_covered(extractor_registry_names):
     """The source scan finds every extractor known to use the helper."""
     assert KNOWN_EMBEDDED_ROOT_EXTRACTORS <= set(extractor_registry_names)
-    assert KNOWN_EMBEDDED_ROOT_EXTRACTORS <= set(_embedded_root_extractor_names())
+    assert KNOWN_EMBEDDED_ROOT_EXTRACTORS <= set(embedded_root_extractor_names())
     assert EMBEDDED_ARTIFACTS in extractor_registry_names
 
 
@@ -160,9 +86,9 @@ def test_known_extractors_are_covered(extractor_registry_names):
 def test_root_left_out_of_the_search_is_reported(
     name, extractor_registry, case_context, evidence_db, tmp_path, collector,
 ):
-    _add_root(evidence_db, case_context.evidence_id, LONG_ROOT)
+    add_root(evidence_db, case_context.evidence_id, LONG_ROOT)
 
-    ok, manifest, callbacks, _ = _run(extractor_registry, name, case_context, evidence_db, tmp_path)
+    ok, manifest, callbacks, _ = run_extractor(extractor_registry, name, case_context, evidence_db, tmp_path)
 
     # A root too long for a query does not end the run with an error
     assert ok is True, manifest["notes"]
@@ -192,9 +118,9 @@ def test_root_left_out_of_the_search_is_reported(
 def test_run_without_such_a_root_has_no_note(
     name, extractor_registry, case_context, evidence_db, tmp_path, collector,
 ):
-    _add_root(evidence_db, case_context.evidence_id, SHORT_ROOT)
+    add_root(evidence_db, case_context.evidence_id, SHORT_ROOT)
 
-    _, manifest, callbacks, _ = _run(extractor_registry, name, case_context, evidence_db, tmp_path)
+    _, manifest, callbacks, _ = run_extractor(extractor_registry, name, case_context, evidence_db, tmp_path)
 
     assert _root_notes(manifest["notes"]) == []
     assert _root_notes(logged_texts(callbacks)) == []
@@ -207,7 +133,7 @@ def test_run_without_embedded_roots_keeps_its_status(
     """No embedded root and no artifact: the status is that of a run before #109."""
     add_to_file_list(evidence_db, case_context.evidence_id, "/Data/readme.txt", 1)
 
-    ok, manifest, callbacks, _ = _run(extractor_registry, name, case_context, evidence_db, tmp_path)
+    ok, manifest, callbacks, _ = run_extractor(extractor_registry, name, case_context, evidence_db, tmp_path)
 
     assert ok is True
     assert manifest["status"] in ("ok", "skipped")
@@ -221,9 +147,9 @@ def test_run_without_embedded_roots_keeps_its_status(
 def test_cache_searches_the_root_on_its_partition(
     extractor_registry, case_context, evidence_db, tmp_path, collector,
 ):
-    _add_root(evidence_db, case_context.evidence_id, LONG_ROOT)
+    add_root(evidence_db, case_context.evidence_id, LONG_ROOT)
 
-    _, manifest, _, fs = _run(extractor_registry, "cache_simple", case_context, evidence_db, tmp_path)
+    _, manifest, _, fs = run_extractor(extractor_registry, "cache_simple", case_context, evidence_db, tmp_path)
 
     assert _root_notes(manifest["notes"]) == []
     assert any(LONG_ROOT.strip("/") in pattern for pattern in fs.scanned_patterns)
@@ -233,7 +159,7 @@ def test_extensions_searches_the_root_when_its_partition_is_opened(
     extractor_registry, case_context, evidence_db, tmp_path, collector,
 ):
     """Another extension on the root's partition: the partition is opened and the root searched there."""
-    _add_root(evidence_db, case_context.evidence_id, LONG_ROOT)
+    add_root(evidence_db, case_context.evidence_id, LONG_ROOT)
     chrome_manifest = (
         "/Users/a/AppData/Local/Google/Chrome/User Data/Default/Extensions/"
         "bcdefghijklmnopabcdefghijklmnopa/1.0/manifest.json"
@@ -244,7 +170,7 @@ def test_extensions_searches_the_root_when_its_partition_is_opened(
         json.dumps({"name": "Test", "version": "1.0", "manifest_version": 3}).encode(),
     )
 
-    _, manifest, _, fs = _run(
+    _, manifest, _, fs = run_extractor(
         extractor_registry, "chromium_extensions", case_context, evidence_db, tmp_path,
     )
 
@@ -256,7 +182,7 @@ def test_extensions_reports_a_root_on_another_partition(
     extractor_registry, case_context, evidence_db, tmp_path, collector,
 ):
     """A partition is opened, but not the root's: the root is missed."""
-    _add_root(evidence_db, case_context.evidence_id, LONG_ROOT, partition_index=2)
+    add_root(evidence_db, case_context.evidence_id, LONG_ROOT, partition_index=2)
     chrome_manifest = (
         "/Users/a/AppData/Local/Google/Chrome/User Data/Default/Extensions/"
         "bcdefghijklmnopabcdefghijklmnopa/1.0/manifest.json"
@@ -267,7 +193,7 @@ def test_extensions_reports_a_root_on_another_partition(
         json.dumps({"name": "Test", "version": "1.0", "manifest_version": 3}).encode(),
     )
 
-    _, manifest, _, _ = _run(
+    _, manifest, _, _ = run_extractor(
         extractor_registry, "chromium_extensions", case_context, evidence_db, tmp_path,
     )
 
@@ -315,7 +241,7 @@ def test_embedded_artifacts_matches_root_paths_literally(
     ]:
         _add_debug_log(evidence_db, evidence_id, tmp_path, path)
 
-    ok, manifest, _, _ = _run(
+    ok, manifest, _, _ = run_extractor(
         extractor_registry, EMBEDDED_ARTIFACTS, case_context, evidence_db, tmp_path,
     )
 
@@ -342,7 +268,7 @@ def test_embedded_artifacts_keeps_a_star_in_a_root_path_literal(
     ]:
         _add_debug_log(evidence_db, evidence_id, tmp_path, path)
 
-    ok, manifest, _, _ = _run(
+    ok, manifest, _, _ = run_extractor(
         extractor_registry, EMBEDDED_ARTIFACTS, case_context, evidence_db, tmp_path,
     )
 
@@ -361,7 +287,7 @@ def test_embedded_artifacts_leaves_out_a_root_too_long_for_a_query(
     _add_embedded_root(evidence_db, evidence_id, SHORT_ROOT)
     _add_debug_log(evidence_db, evidence_id, tmp_path, f"{SHORT_ROOT}/debug.log")
 
-    ok, manifest, callbacks, _ = _run(
+    ok, manifest, callbacks, _ = run_extractor(
         extractor_registry, EMBEDDED_ARTIFACTS, case_context, evidence_db, tmp_path,
     )
 
@@ -386,7 +312,7 @@ def test_embedded_artifacts_runs_no_query_without_a_root_to_search(
     _add_embedded_root(evidence_db, evidence_id, long_root)
     _add_debug_log(evidence_db, evidence_id, tmp_path, "/Other/debug.log")
 
-    ok, manifest, _, _ = _run(
+    ok, manifest, _, _ = run_extractor(
         extractor_registry, EMBEDDED_ARTIFACTS, case_context, evidence_db, tmp_path,
     )
 
@@ -405,9 +331,9 @@ def test_two_roots_that_start_alike_get_a_note_each(
     """Same partition, same length, same first 80 characters: two notes, not one."""
     prefix = "/ProgramData/" + "_" * 25_000
     for app in ("AppA", "AppB"):
-        _add_root(evidence_db, case_context.evidence_id, f"{prefix}/{app}/User Data")
+        add_root(evidence_db, case_context.evidence_id, f"{prefix}/{app}/User Data")
 
-    _, manifest, callbacks, _ = _run(
+    _, manifest, callbacks, _ = run_extractor(
         extractor_registry, "chromium_history", case_context, evidence_db, tmp_path,
     )
 
@@ -465,8 +391,8 @@ def test_record_discovery_notes_logs_evidence_text_safely():
 
 def test_discovery_gives_the_roots_left_out(evidence_db, case_context):
     evidence_id = case_context.evidence_id
-    _add_root(evidence_db, evidence_id, LONG_ROOT, partition_index=2)
-    _add_root(evidence_db, evidence_id, SHORT_ROOT, partition_index=1)
+    add_root(evidence_db, evidence_id, LONG_ROOT, partition_index=2)
+    add_root(evidence_db, evidence_id, SHORT_ROOT, partition_index=1)
     skipped: list[EmbeddedRoot] = []
 
     result, roots = discover_artifacts_with_embedded_roots(

@@ -86,6 +86,7 @@ from .._patterns import (
     get_stable_browsers,
 )
 from .._embedded_discovery import (
+    EmbeddedRoot,
     discover_artifacts_with_embedded_roots,
     discover_embedded_roots,
     get_embedded_root_paths,
@@ -604,6 +605,8 @@ class CacheSimpleExtractor(BaseExtractor):
         # without a file list row of a cache file is not searched.
         # File list paths that select each partition, for the skip record
         paths_by_partition: Dict[Optional[int], List[str]] = {}
+        # Discovered once for the run, by the call below (#100)
+        discovered_embedded_roots: List[EmbeddedRoot] = []
         try:
             # First the call that requires the file list
             partition_indices = self._discover_cache_partitions(
@@ -613,8 +616,9 @@ class CacheSimpleExtractor(BaseExtractor):
                 include_disk_cache=include_disk_cache,
                 include_cache_storage=include_cache_storage,
                 paths_by_partition=paths_by_partition,
+                embedded_roots_found=discovered_embedded_roots,
+                callbacks=callbacks,
             )
-            discovered_embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
         except Exception as e:
             # No file list, or which partitions hold cache data is unknown:
             # no filesystem is searched in its place.
@@ -931,6 +935,8 @@ class CacheSimpleExtractor(BaseExtractor):
         include_disk_cache: bool,
         include_cache_storage: bool = False,
         paths_by_partition: Optional[Dict[Optional[int], List[str]]] = None,
+        embedded_roots_found: Optional[List[EmbeddedRoot]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
     ) -> List[Optional[int]]:
         """Discover partitions that likely contain Chromium cache artifacts.
 
@@ -944,11 +950,19 @@ class CacheSimpleExtractor(BaseExtractor):
         If ``paths_by_partition`` is given, the file list paths found on each
         partition are added to it.
 
+        The embedded Chromium roots are discovered once, here, and added to
+        ``embedded_roots_found`` if it is given (#100); with ``callbacks``,
+        their number goes to the evidence log.
+
         Raises:
             FileListMissingError: If the evidence has no file list
             FileListQueryError: If the file_list query failed
         """
         require_file_list(evidence_conn, evidence_id)
+
+        embedded_roots = discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
+        if embedded_roots_found is not None:
+            embedded_roots_found.extend(embedded_roots)
 
         chromium_browsers = [b for b in browsers if b in CHROMIUM_BROWSERS]
         partitions: set = set()
@@ -975,6 +989,7 @@ class CacheSimpleExtractor(BaseExtractor):
                     artifact="cache",
                     filename_patterns=["index", "the-real-index", "f_*", "data_*"],
                     path_patterns=sorted(path_patterns),
+                    embedded_roots=embedded_roots,
                 )
 
                 partitions.update(result.matches_by_partition.keys())

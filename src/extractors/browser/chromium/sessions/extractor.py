@@ -639,6 +639,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="sessions",
+            callbacks=callbacks,
             filename_patterns=[
                 "Current Session",
                 "Last Session",

@@ -207,7 +207,10 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         callbacks.on_log(f"file_list contains {count:,} records", "info")
 
         try:
-            embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
+            # Logs the number of roots, with a warning above the limit (#100)
+            embedded_roots = discover_embedded_roots(
+                evidence_conn, evidence_id, callbacks=callbacks
+            )
         except FileListError as exc:
             return abort_on_file_list_error(
                 exc, "embedded Chromium roots", manifest, output_dir, callbacks,
@@ -230,7 +233,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         ]
         # Root paths come from the evidence and can be very long (#109, #111)
         callbacks.on_log(
-            f"Found {len(embedded_roots)} embedded root(s): "
+            "Embedded root paths: "
             + log_safe(", ".join(r.root_path for r in embedded_roots), EVIDENCE_TEXT_LIMIT),
             "info",
         )

@@ -52,7 +52,9 @@ from .._patterns import (
 )
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
+    EmbeddedRoot,
     discover_artifacts_with_embedded_roots,
+    discover_embedded_roots,
     get_embedded_root_paths,
 )
 from ....widgets import BrowserConfigWidget
@@ -193,6 +195,14 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         callbacks.on_step("Scanning for favicon databases")
 
         try:
+            # Once per run for favicons and top sites (#100); without a file
+            # list, the first search below ends the run as before
+            embedded_roots = (
+                discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
+                if evidence_conn is not None
+                else None
+            )
+
             # Discover and copy favicon databases
             favicon_dbs = self._discover_and_copy_databases(
                 evidence_fs,
@@ -203,6 +213,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 evidence_conn=evidence_conn,
                 evidence_id=evidence_id,
                 manifest_data=manifest_data,
+                embedded_roots=embedded_roots,
             )
             manifest_data["files"].extend(favicon_dbs)
             favicon_db_count = len(favicon_dbs)
@@ -219,6 +230,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 evidence_conn=evidence_conn,
                 evidence_id=evidence_id,
                 manifest_data=manifest_data,
+                embedded_roots=embedded_roots,
             )
             manifest_data["files"].extend(top_sites_dbs)
             top_sites_db_count = len(top_sites_dbs)
@@ -500,9 +512,13 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         evidence_conn=None,
         evidence_id: Optional[int] = None,
         manifest_data: Optional[Dict[str, Any]] = None,
+        embedded_roots: Optional[List[EmbeddedRoot]] = None,
     ) -> List[Dict]:
         """
         Discover and copy databases for a given artifact type.
+
+        ``embedded_roots`` are the roots discovered once for the run; if
+        None, they are discovered here (#100).
 
         The databases are found through the file list, the only source: no
         filesystem is searched. Databases of a partition that cannot be
@@ -537,6 +553,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             artifact=artifact_type,
             filename_patterns=filename_patterns,
             path_patterns=sorted(path_patterns) if path_patterns else None,
+            embedded_roots=embedded_roots,
         )
         if manifest_data is not None:
             # Embedded roots left out of the search make the run partial;

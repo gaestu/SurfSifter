@@ -18,6 +18,7 @@ from .._patterns import CHROMIUM_BROWSERS, get_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
+    discover_embedded_roots,
     get_embedded_root_paths,
 )
 from extractors._shared.file_list_discovery import glob_to_sql_like, require_file_list
@@ -73,6 +74,13 @@ def discover_storage_multi_partition(
     if config.get("indexeddb", True):
         storage_configs.append("indexeddb")
 
+    # Discovered once for all storage types (#100)
+    embedded_roots = (
+        discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
+        if storage_configs
+        else []
+    )
+
     for storage_type in storage_configs:
         # Build patterns using _patterns.py
         combined_patterns = _build_storage_path_patterns(browsers, storage_type)
@@ -88,12 +96,13 @@ def discover_storage_multi_partition(
         if storage_type == "local_storage":
             filename_pats.append("*.localstorage")
 
-        result, embedded_roots = discover_artifacts_with_embedded_roots(
+        result, _ = discover_artifacts_with_embedded_roots(
             evidence_conn,
             evidence_id,
             artifact=storage_type,
             filename_patterns=filename_pats,
             path_patterns=combined_patterns if combined_patterns else None,
+            embedded_roots=embedded_roots,
         )
         if discovery_notes is not None:
             discovery_notes.extend(result.notes)
