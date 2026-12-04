@@ -145,8 +145,13 @@ def discover_storage_multi_partition(
                 # Determine storage format based on path
                 storage_format = _detect_storage_format(file_path, storage_type)
 
-                # Extract origin from modern storage paths
-                origin = _extract_origin_from_storage_path(file_path) if storage_format == "modern_ls" else None
+                # Origin from the folder of modern Local Storage and of
+                # IndexedDB (storage/default/<origin>/ls|idb/, #139)
+                origin = (
+                    _extract_origin_from_storage_path(file_path)
+                    if storage_format in ("modern_ls", "indexeddb")
+                    else None
+                )
 
                 loc = {
                     "logical_path": file_path,
@@ -334,13 +339,14 @@ def extract_storage_file(
 
         if storage_type == "local_storage":
             if storage_format == "modern_ls":
-                origin_safe = loc.get("origin", "unknown")
+                origin_safe = loc.get("origin") or "unknown"
                 origin_safe = origin_safe.replace("://", "_").replace(".", "_").replace("/", "_").replace(":", "_")
                 dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_ls_{origin_safe}.sqlite"
             else:
                 dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_webappsstore.sqlite"
         else:
-            origin_safe = loc.get("origin", "unknown")
+            # A file whose folder gives no origin is copied too (#139)
+            origin_safe = loc.get("origin") or "unknown"
             origin_safe = origin_safe.replace("://", "_").replace(".", "_").replace("/", "_").replace(":", "_")
             dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_indexeddb_{origin_safe}.sqlite"
 

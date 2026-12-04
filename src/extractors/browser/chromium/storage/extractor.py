@@ -377,9 +377,12 @@ class ChromiumStorageExtractor(BaseExtractor):
             insert_session_storages, delete_session_storage_by_run,
             insert_indexeddb_database, insert_indexeddb_entries,
             delete_indexeddb_entries_by_run, delete_indexeddb_databases_by_run,
-            insert_image_with_discovery,
+            insert_image_with_discovery, delete_discoveries_by_run,
             insert_urls, delete_urls_by_run, delete_extraction_warnings_by_run,
         )
+        from core.database.helpers.transactions import write_transaction
+        from extractors._shared.log_text import log_safe
+        from ._parsers import INDEXEDDB_IMAGE_SOURCE, indexeddb_origin_to_url
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -457,8 +460,12 @@ class ChromiumStorageExtractor(BaseExtractor):
         delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
         delete_session_storage_by_run(evidence_conn, evidence_id, run_id)
         delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
-        # Its databases too, once they are written (#132)
         delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
+        # Images carved from IndexedDB values: their discoveries of this run
+        # (the image rows are shared by every source and stay, #132)
+        delete_discoveries_by_run(
+            evidence_conn, evidence_id, run_id, discovered_by=[INDEXEDDB_IMAGE_SOURCE]
+        )
         delete_urls_by_run(evidence_conn, evidence_id, run_id)
         delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
@@ -474,7 +481,11 @@ class ChromiumStorageExtractor(BaseExtractor):
         local_count = 0
         session_count = 0
         indexeddb_count = 0
+        indexeddb_database_count = 0
         image_count = 0
+        # IndexedDB databases and images that could not be written (#139)
+        failed_databases = 0
+        failed_images = 0
 
         # Collect ALL URLs (no deduplication - forensic completeness)
         url_records: List[Dict[str, Any]] = []
@@ -542,39 +553,89 @@ class ChromiumStorageExtractor(BaseExtractor):
                         warning_collector=warning_collector,
                     )
                     for db_record, entries, extracted_images in db_records:
+                        # A database row and its entries are one unit: both
+                        # or neither (#139)
                         try:
-                            db_id = insert_indexeddb_database(evidence_conn, evidence_id, db_record)
-                            if entries:
+                            with write_transaction(evidence_conn):
+                                db_id = insert_indexeddb_database(
+                                    evidence_conn,
+                                    evidence_id,
+                                    browser=db_record.get("browser") or browser,
+                                    origin=db_record.get("origin") or "",
+                                    database_name=db_record.get("database_name") or "",
+                                    profile=db_record.get("profile"),
+                                    version=db_record.get("database_version"),
+                                    object_stores=db_record.get("object_stores"),
+                                    total_entries=db_record.get("total_entries", len(entries)),
+                                    run_id=run_id,
+                                    source_path=db_record.get("source_path") or "",
+                                    partition_index=db_record.get("partition_index"),
+                                    fs_type=db_record.get("fs_type"),
+                                    logical_path=db_record.get("logical_path"),
+                                    forensic_path=db_record.get("forensic_path"),
+                                    notes=db_record.get("notes"),
+                                )
                                 for entry in entries:
                                     entry["database_id"] = db_id
-                                insert_indexeddb_entries(evidence_conn, evidence_id, entries)
-                                indexeddb_count += len(entries)
-
-                            # Collect origin as URL (no deduplication)
-                            origin = db_record.get("origin", "")
-                            if origin:
-                                url = self._indexeddb_origin_to_url(origin)
-                                if url:
-                                    url_records.append(self._build_url_record(
-                                        url, browser, "indexeddb", loc, run_id,
-                                        context=f"IndexedDB: {db_record.get('database_name', '')}"
-                                    ))
-
-                            # Insert images (with deduplication via UNIQUE constraint)
-                            for img_tuple in extracted_images:
-                                try:
-                                    image_data, discovery_data = img_tuple
-                                    insert_image_with_discovery(
-                                        evidence_conn, evidence_id, image_data, discovery_data
-                                    )
-                                    image_count += 1
-                                except Exception as img_err:
-                                    if "UNIQUE constraint" not in str(img_err):
-                                        LOGGER.warning("Failed to insert image: %s", img_err)
+                                written = insert_indexeddb_entries(
+                                    evidence_conn, evidence_id, entries, commit=False
+                                )
                         except Exception as e:
                             LOGGER.error("Failed to insert IndexedDB: %s", e)
+                            if evidence_conn.in_transaction:
+                                # The rollback failed: any later commit on this connection would
+                                # store the half-written database. Stop here, write nothing more
+                                # (no warnings, no statistics), as the Sync Data extractors (#134).
+                                callbacks.on_error(
+                                    "IndexedDB ingestion stopped",
+                                    "A database could not be written and its transaction could not be rolled back",
+                                )
+                                raise
+                            failed_databases += 1
+                            callbacks.on_log(
+                                "IndexedDB database not written: "
+                                f"{log_safe(db_record.get('origin_identifier') or db_record.get('origin'))} "
+                                f"/ {log_safe(db_record.get('database_name'))} "
+                                f"({log_safe(db_record.get('source_path'))}, partition "
+                                f"{db_record.get('partition_index')}): {log_safe(e)}",
+                                "warning",
+                            )
+                            continue
+                        indexeddb_database_count += 1
+                        indexeddb_count += written
+
+                        # Collect origin as URL (no deduplication)
+                        url = indexeddb_origin_to_url(db_record.get("origin_identifier"))
+                        if url:
+                            url_records.append(self._build_url_record(
+                                url, browser, "indexeddb", loc, run_id,
+                                context=f"IndexedDB: {db_record.get('database_name', '')}"
+                            ))
+
+                        # Images carved from the values; the image row is
+                        # shared by every source (one per SHA-256), the
+                        # discovery row says where this one was stored
+                        for image_data, discovery_data in extracted_images:
+                            discovery_data["extractor_version"] = self.metadata.version
+                            try:
+                                before = evidence_conn.total_changes
+                                insert_image_with_discovery(
+                                    evidence_conn, evidence_id, image_data, discovery_data
+                                )
+                                if evidence_conn.total_changes > before:
+                                    image_count += 1
+                            except Exception as img_err:
+                                failed_images += 1
+                                LOGGER.warning("Failed to insert image: %s", img_err)
+                                callbacks.on_log(
+                                    "IndexedDB image not written: "
+                                    f"{log_safe(discovery_data.get('cache_key'))}: {log_safe(img_err)}",
+                                    "warning",
+                                )
 
             except Exception as e:
+                if evidence_conn.in_transaction:
+                    raise  # a database transaction left open, see above
                 LOGGER.error("Failed to parse storage %s: %s", loc.get("extracted_path"), e)
                 callbacks.on_log(f"Failed to parse {storage_type}: {e}", "error")
 
@@ -599,6 +660,7 @@ class ChromiumStorageExtractor(BaseExtractor):
 
         # Report ingested counts and finish
         total_records = local_count + session_count + indexeddb_count
+        status = "partial" if failed_databases or failed_images else "success"
         if stats:
             stats.report_ingested(
                 evidence_id, self.metadata.name,
@@ -606,12 +668,31 @@ class ChromiumStorageExtractor(BaseExtractor):
                 local_storage=local_count,
                 session_storage=session_count,
                 indexeddb=indexeddb_count,
+                indexeddb_databases=indexeddb_database_count,
+                images=image_count,
                 urls=url_count,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_databases or failed_images:
+                stats.report_failed(
+                    evidence_id, self.metadata.name,
+                    indexeddb_databases=failed_databases,
+                    images=failed_images,
+                )
+            stats.finish_run(evidence_id, self.metadata.name, status=status)
 
+        if indexeddb_database_count or indexeddb_count:
+            callbacks.on_log(
+                f"Ingested {indexeddb_database_count} IndexedDB databases with {indexeddb_count} entries",
+                "info",
+            )
         if image_count > 0:
             callbacks.on_log(f"Extracted {image_count} images from IndexedDB blobs", "info")
+        if failed_databases or failed_images:
+            callbacks.on_log(
+                f"{failed_databases} IndexedDB databases and {failed_images} images could not be "
+                "written (see the warnings above)",
+                "warning",
+            )
 
         return {
             "local_storage": local_count,
@@ -680,42 +761,3 @@ class ChromiumStorageExtractor(BaseExtractor):
             "context": context or f"{browser} {storage_type}",
             "notes": f"Origin from {browser.title()} {storage_type.replace('_', ' ').title()} (partition {loc.get('partition_index', 0)})",
         }
-
-    def _indexeddb_origin_to_url(self, origin_str: str) -> Optional[str]:
-        """Convert IndexedDB origin format to a URL.
-
-        IndexedDB origins have format like:
-        - https_example.com_0@1  -> https://example.com
-        - http_localhost_8080@2  -> http://localhost:8080
-        """
-        if not origin_str:
-            return None
-
-        # Remove the @N suffix (IndexedDB database version marker)
-        if "@" in origin_str:
-            origin_str = origin_str.rsplit("@", 1)[0]
-
-        # Split by underscore: scheme_domain_port
-        parts = origin_str.split("_")
-        if len(parts) < 2:
-            return None
-
-        scheme = parts[0]
-        # Rejoin middle parts (domain might have underscores)
-        rest = "_".join(parts[1:])
-
-        # Check if last underscore-separated part is a port
-        last_underscore_idx = rest.rfind("_")
-        if last_underscore_idx > 0:
-            potential_port = rest[last_underscore_idx + 1:]
-            if potential_port.isdigit() and potential_port != "0":
-                domain = rest[:last_underscore_idx]
-                port = potential_port
-                return f"{scheme}://{domain}:{port}"
-            elif potential_port == "0":
-                # Port 0 means default port (omit from URL)
-                domain = rest[:last_underscore_idx]
-                return f"{scheme}://{domain}"
-
-        # No port found, whole rest is domain
-        return f"{scheme}://{rest}"

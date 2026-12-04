@@ -128,6 +128,8 @@ Source: `src/extractors/browser/chromium/`
 - Ingestion (transform + store): Requires ccl_chromium_reader; parses LevelDB-based storage, inserts via insert_local_storages/insert_session_storages/insert_indexeddb_database/insert_indexeddb_entries, extracts IndexedDB blob images via insert_image_with_discovery, and inserts storage origins to urls.
 - Outputs: Copied storage directories, manifest.json, optional indexeddb_images directory, and extracted_files audit records.
 - Special behavior: Configurable excerpt_size/include_deleted/extract_images; parses and normalizes origin URLs (including IndexedDB origin format).
+- IndexedDB: one `indexeddb_databases` row per database (origin as URL, e.g. `https://example.com`; the stored identifier such as `https_example.com_0` in `notes`; object store names; number of records) and one `indexeddb_entries` row per record pointing at it. Keys are written decoded (text, numbers, dates in UTC ISO 8601, binary as `0x…`, arrays as JSON); a key that is not text has `key_type=<type>` in `notes`. A database and its records are written together; one that cannot be written is named in the run log, counted as failed, and the ingestion ends `partial`.
+- Images in IndexedDB values: saved as `<run id>/indexeddb_images/<sha256 prefix>.<ext>` in the output folder, discovery source `browser_storage_indexeddb` with the IndexedDB folder (`fs_path`), partition, origin (`cache_url`), `<origin identifier>/<database>/<object store>/<key>` (`cache_key`) and browser, profile, database, object store, key and key type (`source_metadata_json`).
 - Notes: Ingestion aborts with error if LevelDB dependency is missing.
 
 ### ChromiumEmbeddedArtifactsExtractor

@@ -304,9 +304,20 @@ def insert_indexeddb_entry(
     insert_row(conn, TABLE_SCHEMAS["indexeddb_entries"], evidence_id, record)
 
 
-def insert_indexeddb_entries(conn: sqlite3.Connection, evidence_id: int, entries: Iterable[Dict[str, Any]]) -> int:
-    """Insert multiple IndexedDB entries in batch."""
-    return insert_rows(conn, TABLE_SCHEMAS["indexeddb_entries"], evidence_id, entries)
+def insert_indexeddb_entries(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    entries: Iterable[Dict[str, Any]],
+    *,
+    commit: bool = True,
+) -> int:
+    """Insert multiple IndexedDB entries in batch.
+
+    With ``commit=False`` the rows are written in the caller's open
+    transaction, so that a database row and its entries can be written as
+    one unit (#139).
+    """
+    return insert_rows(conn, TABLE_SCHEMAS["indexeddb_entries"], evidence_id, entries, commit=commit)
 
 
 def get_indexeddb_entries(

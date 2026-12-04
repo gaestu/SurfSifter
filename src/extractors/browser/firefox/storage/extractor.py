@@ -335,6 +335,8 @@ class FirefoxStorageExtractor(BaseExtractor):
             insert_storage_tokens, delete_storage_tokens_by_run,
             insert_storage_identifiers, delete_storage_identifiers_by_run,
         )
+        from core.database.helpers.transactions import write_transaction
+        from extractors._shared.log_text import log_safe
         from .analyzer import StorageValueAnalyzer
         from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
@@ -380,7 +382,7 @@ class FirefoxStorageExtractor(BaseExtractor):
             delete_storage_tokens_by_run(evidence_conn, evidence_id, run_id)
             delete_storage_identifiers_by_run(evidence_conn, evidence_id, run_id)
             # Ingesting the run again replaces its URLs, e-mail addresses,
-            # IndexedDB databases (once they are written) and warnings (#132).
+            # IndexedDB databases and warnings (#132).
             delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
             delete_urls_by_run(evidence_conn, evidence_id, run_id)
             delete_emails_by_run(evidence_conn, evidence_id, run_id)
@@ -407,6 +409,9 @@ class FirefoxStorageExtractor(BaseExtractor):
 
             local_count = 0
             indexeddb_count = 0
+            indexeddb_database_count = 0
+            # IndexedDB databases that could not be written (#139)
+            failed_databases = 0
 
             # Accumulators for analyzed artifacts
             all_urls = []
@@ -472,25 +477,68 @@ class FirefoxStorageExtractor(BaseExtractor):
                         )
 
                         for db_record, entries in db_results:
+                            db_origin = db_record.get("origin") or origin or ""
+                            # A database row and its entries are one unit:
+                            # both or neither (#139)
                             try:
-                                db_id = insert_indexeddb_database(evidence_conn, evidence_id, db_record)
-                                if entries:
+                                with write_transaction(evidence_conn):
+                                    db_id = insert_indexeddb_database(
+                                        evidence_conn,
+                                        evidence_id,
+                                        browser=db_record.get("browser") or browser,
+                                        origin=db_origin,
+                                        database_name=db_record.get("database_name") or "",
+                                        profile=db_record.get("profile") or profile,
+                                        version=db_record.get("database_version"),
+                                        object_stores=db_record.get("object_stores"),
+                                        total_entries=db_record.get("total_entries", len(entries)),
+                                        run_id=run_id,
+                                        source_path=db_record.get("source_path") or "",
+                                        partition_index=db_record.get("partition_index"),
+                                        fs_type=db_record.get("fs_type"),
+                                        logical_path=db_record.get("logical_path"),
+                                        forensic_path=db_record.get("forensic_path"),
+                                        notes=db_record.get("notes"),
+                                    )
                                     for entry in entries:
                                         entry["database_id"] = db_id
-                                    insert_indexeddb_entries(evidence_conn, evidence_id, entries)
-                                    indexeddb_count += len(entries)
-
-                                    # Analyze IndexedDB values (no limit!)
-                                    if analyzer:
-                                        self._analyze_indexeddb_entries(
-                                            entries, analyzer, loc, run_id, browser, profile,
-                                            db_record.get("origin", origin),
-                                            all_urls, all_emails, all_tokens, all_identifiers
-                                        )
+                                    written = insert_indexeddb_entries(
+                                        evidence_conn, evidence_id, entries, commit=False
+                                    )
                             except Exception as e:
                                 LOGGER.error("Failed to insert IndexedDB: %s", e)
+                                if evidence_conn.in_transaction:
+                                    # The rollback failed: any later commit on this connection would
+                                    # store the half-written database. Stop here, write nothing more
+                                    # (no warnings, no statistics), as the Sync Data extractors (#134).
+                                    callbacks.on_error(
+                                        "IndexedDB ingestion stopped",
+                                        "A database could not be written and its transaction could not be rolled back",
+                                    )
+                                    raise
+                                failed_databases += 1
+                                callbacks.on_log(
+                                    "IndexedDB database not written: "
+                                    f"{log_safe(db_origin)} / {log_safe(db_record.get('database_name'))} "
+                                    f"({log_safe(db_record.get('source_path'))}, partition "
+                                    f"{db_record.get('partition_index')}): {log_safe(e)}",
+                                    "warning",
+                                )
+                                continue
+                            indexeddb_database_count += 1
+                            indexeddb_count += written
+
+                            # Analyze IndexedDB values (no limit!)
+                            if analyzer and entries:
+                                self._analyze_indexeddb_entries(
+                                    entries, analyzer, loc, run_id, browser, profile,
+                                    db_origin,
+                                    all_urls, all_emails, all_tokens, all_identifiers
+                                )
 
                 except Exception as e:
+                    if evidence_conn.in_transaction:
+                        raise  # a database transaction left open, see above
                     LOGGER.error("Failed to parse storage %s: %s", loc.get("extracted_path"), e)
                     callbacks.on_log(f"Failed to parse {storage_type}: {e}", "error")
 
@@ -533,12 +581,30 @@ class FirefoxStorageExtractor(BaseExtractor):
                     records=total,
                     local_storage=local_count,
                     indexeddb=indexeddb_count,
+                    indexeddb_databases=indexeddb_database_count,
                     urls=url_count,
                     emails=email_count,
                     tokens=token_count,
                     identifiers=identifier_count,
                 )
-                stats.finish_run(evidence_id, self.metadata.name, "success")
+                if failed_databases:
+                    stats.report_failed(
+                        evidence_id, self.metadata.name, indexeddb_databases=failed_databases
+                    )
+                stats.finish_run(
+                    evidence_id, self.metadata.name, "partial" if failed_databases else "success"
+                )
+
+            if indexeddb_database_count or indexeddb_count:
+                callbacks.on_log(
+                    f"Ingested {indexeddb_database_count} IndexedDB databases with {indexeddb_count} entries",
+                    "info",
+                )
+            if failed_databases:
+                callbacks.on_log(
+                    f"{failed_databases} IndexedDB databases could not be written (see the warnings above)",
+                    "warning",
+                )
 
             callbacks.on_log(
                 f"Analyzed: {url_count} URLs, {email_count} emails, {token_count} tokens, {identifier_count} identifiers",
@@ -555,9 +621,12 @@ class FirefoxStorageExtractor(BaseExtractor):
             }
 
         finally:
-            # Ensure warnings are always flushed, even on error
+            # Ensure warnings are always flushed, even on error; not while a
+            # transaction is left open after a failed rollback (its commit
+            # would store a half-written database)
             try:
-                warning_collector.flush_to_database(evidence_conn)
+                if not evidence_conn.in_transaction:
+                    warning_collector.flush_to_database(evidence_conn)
             except Exception:
                 pass
 

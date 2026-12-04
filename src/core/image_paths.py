@@ -23,7 +23,9 @@ IMAGE_SOURCE_SUBDIRS: Mapping[str, Optional[str]] = {
     "cache_blockfile_orphan": "cache_simple",
     "cache_appcache": "cache_simple",
     "cache_firefox": "cache_firefox",
-    "browser_storage_indexeddb": "browser_storage",
+    # Chromium Browser Storage carves images from IndexedDB values into
+    # its own output folder (#139)
+    "browser_storage_indexeddb": "chromium_browser_storage",
     "chromium_browser_storage": "chromium_browser_storage",
     "media_history": "media_history",
     "safari": "safari",

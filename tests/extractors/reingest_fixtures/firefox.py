@@ -378,10 +378,10 @@ FIXTURES = {
     "firefox_transport_security": ReingestFixture(transport_security, ("hsts_entries", "extraction_warnings")),
     "firefox_config": ReingestFixture(config, ("browser_config", "extraction_warnings")),
     "firefox_sessions": ReingestFixture(sessions, ("session_tabs", "urls")),
-    # Its IndexedDB records are not written today (insert_indexeddb_database()
-    # is called with the wrong arguments, a known fault outside #132), so
-    # indexeddb_databases is not a main table here.
-    "firefox_browser_storage": ReingestFixture(browser_storage, ("local_storage", "urls", "extraction_warnings")),
+    "firefox_browser_storage": ReingestFixture(
+        browser_storage,
+        ("local_storage", "indexeddb_databases", "indexeddb_entries", "urls", "extraction_warnings"),
+    ),
     "firefox_extensions": ReingestFixture(extensions, ("browser_extensions",)),
     "tor_state": ReingestFixture(tor_state, ("tor_state", "extraction_warnings")),
     "cache_firefox": ReingestFixture(cache, ("urls", "firefox_cache_index")),

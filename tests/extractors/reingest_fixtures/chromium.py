@@ -308,6 +308,7 @@ def _leveldb_log(path: Path, puts, sequence: int = 1) -> None:
 
 def browser_storage(out: Path, mp):
     from ccl_chromium_reader.ccl_chromium_indexeddb import IndexedDb
+    from PIL import Image
 
     local_storage = out / "chrome_Default_p1_aaa_local_storage"
     local_storage.mkdir()
@@ -323,7 +324,8 @@ def browser_storage(out: Path, mp):
         (b"map-7-skey", "svalue".encode("utf-16-le")),
         (b"map-7-skey2", "svalue2".encode("utf-16-le")),
     ])
-    # IndexedDB: one origin, one database, one object store, two records
+    # IndexedDB: one origin, one database, one object store, three records;
+    # the third holds an image (an ArrayBuffer with a PNG)
     indexeddb_root = out / "chrome_Default_p1_ccc_indexeddb"
     indexeddb = indexeddb_root / "https_idb.example_0.indexeddb.leveldb"
     indexeddb.mkdir(parents=True)
@@ -344,6 +346,12 @@ def browser_storage(out: Path, mp):
     for key, text in (("k1", "value one"), ("k2", "value two")):
         encoded_key = b"\x01" + _varint(len(key)) + key.encode("utf-16-be")
         puts.append((IndexedDb.make_prefix(1, 1, 1, []) + encoded_key, b"\x01" + b"\xff" + _varint(17) + v8_string(text)))
+    image_buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), (10, 200, 10)).save(image_buffer, "PNG")
+    png = image_buffer.getvalue()
+    encoded_key = b"\x01" + _varint(3) + "img".encode("utf-16-be")
+    puts.append((IndexedDb.make_prefix(1, 1, 1, []) + encoded_key,
+                 b"\x01" + b"\xff" + _varint(17) + b"\xff\x0f" + b"B" + _varint(len(png)) + png))
     _leveldb_log(indexeddb / "000003.log", puts)
 
     def location(name, storage_type, logical_path):
@@ -466,10 +474,11 @@ FIXTURES = {
     "chromium_config": ReingestFixture(config, ("browser_config", "extraction_warnings")),
     "chromium_transport_security": ReingestFixture(transport_security, ("hsts_entries", "extraction_warnings")),
     "chromium_sessions": ReingestFixture(sessions, ("session_tabs", "urls")),
-    # Its IndexedDB records are not written today (insert_indexeddb_database()
-    # is called with the wrong arguments, a known fault outside #132), so
-    # indexeddb_databases is not a main table here.
-    "chromium_browser_storage": ReingestFixture(browser_storage, ("local_storage", "session_storage")),
+    "chromium_browser_storage": ReingestFixture(
+        browser_storage,
+        ("local_storage", "session_storage", "indexeddb_databases", "indexeddb_entries", "urls",
+         "images", "image_discoveries"),
+    ),
     "chromium_extensions": ReingestFixture(extensions, ("browser_extensions",)),
     "chromium_embedded_artifacts": ReingestFixture(embedded_artifacts, ("urls",)),
     # Cache entries without a time of their own get the time of the ingestion

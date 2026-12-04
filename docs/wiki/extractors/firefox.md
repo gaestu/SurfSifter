@@ -133,6 +133,7 @@ Source: `src/extractors/browser/firefox/`
 - Ingestion (transform + store): Parses legacy/modern LocalStorage and IndexedDB metadata/entries, inserts via insert_local_storages and insert_indexeddb_database/insert_indexeddb_entries, and analyzes values with StorageValueAnalyzer to insert urls/emails/storage_tokens/storage_identifiers (clears prior run data).
 - Outputs: Copied storage files + manifest.json + extracted_files audit records; local_storage/indexeddb rows; urls/emails/tokens/identifiers rows when analysis enabled.
 - Special behavior: Optional Snappy decompression for modern LocalStorage; analysis is configurable (urls/emails/tokens/identifiers) with excerpt sizing.
+- IndexedDB: the origin comes from the folder (`storage/default/<origin>/idb/`), else from the file's `database` table. One `indexeddb_databases` row per file (name, version, object store names, number of records) and one `indexeddb_entries` row per record pointing at it; rows from `index_data` or old `object_data_*` tables have `source=…` in `notes`. A database and its records are written together; one that cannot be written is named in the run log, counted as failed, and the ingestion ends `partial`. Keys and values are written as the text of their stored bytes (Firefox encodes keys and compresses values), so the value analysis finds only what is readable in them.
 - Notes: Alias FirefoxBrowserStorageExtractor for backward compatibility.
 
 ### FirefoxTorStateExtractor
