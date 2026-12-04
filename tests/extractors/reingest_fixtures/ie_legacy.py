@@ -249,10 +249,7 @@ FIXTURES = {
     "ie_tab_recovery": ReingestFixture(tab_recovery, ("browser_history", "urls")),
     "ie_typed_urls": ReingestFixture(typed_urls, ("urls",)),
     "edge_legacy_container": ReingestFixture(edge_container, ("browser_history", "cookies", "local_storage", "urls")),
-    # Writes no reading list entry today: its insert_bookmark_row() call
-    # passes date_added instead of date_added_utc (known fault, not fixed in
-    # #132). Only its inventory row shows that the run was ingested.
-    "edge_reading_list": ReingestFixture(reading_list, ("browser_cache_inventory",)),
+    "edge_reading_list": ReingestFixture(reading_list, ("bookmarks", "urls")),
     "ie_webcache": ReingestFixture(
         _webcache_only, writes_nothing="IE WebCache only extracts; the four WebCache extractors ingest its output",
     ),

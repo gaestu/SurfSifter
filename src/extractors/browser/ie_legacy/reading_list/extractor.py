@@ -35,6 +35,7 @@ from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.log_text import log_safe
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -381,7 +382,9 @@ class EdgeReadingListExtractor(BaseExtractor):
             collector.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
         total_entries = 0
+        failed_entries = 0
         failed_files = 0
+        urls_failed = False
         all_url_records = []  # Collect URLs for unified urls table
 
         callbacks.on_progress(0, len(files), "Parsing Reading List files")
@@ -392,6 +395,7 @@ class EdgeReadingListExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry.get('user', 'unknown')} entries")
 
+            inventory_id = None
             try:
                 extracted_path = Path(file_entry["extracted_path"])
                 if not extracted_path.is_absolute():
@@ -420,7 +424,7 @@ class EdgeReadingListExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                entries, url_records = self._parse_reading_list_file(
+                entries, failed, first_error, url_records = self._parse_reading_list_file(
                     extracted_path,
                     file_entry,
                     run_id,
@@ -432,20 +436,48 @@ class EdgeReadingListExtractor(BaseExtractor):
                 # Collect URLs for batch insert
                 all_url_records.extend(url_records)
 
+                # A file whose entries were parsed but not (all) written must
+                # not end "ok" with fewer records (#138)
+                if not failed:
+                    file_status, notes = "ok", None
+                else:
+                    file_status = "partial" if entries else "error"
+                    notes = (
+                        f"{failed} of {entries + failed} Reading List entries "
+                        f"not inserted; first error: {first_error}"
+                    )
                 update_inventory_ingestion_status(
                     evidence_conn,
                     inventory_id=inventory_id,
-                    status="ok",
+                    status=file_status,
                     records_parsed=entries,
+                    notes=notes,
                 )
 
                 total_entries += entries
+                failed_entries += failed
 
             except Exception as e:
-                error_msg = f"Failed to parse {file_entry.get('extracted_path')}: {e}"
+                error_msg = f"Failed to parse {log_safe(file_entry.get('extracted_path'))}: {log_safe(e)}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
+                if inventory_id is not None:
+                    # An unreadable file does not end "ok" with 0 records (#138)
+                    try:
+                        update_inventory_ingestion_status(
+                            evidence_conn,
+                            inventory_id=inventory_id,
+                            status="error",
+                            notes=str(e),
+                        )
+                    except Exception as status_error:
+                        message = (
+                            f"Failed to mark {log_safe(file_entry.get('extracted_path'))} "
+                            f"as error in the Browser Inventory: {log_safe(status_error)}"
+                        )
+                        LOGGER.warning(message)
+                        callbacks.on_log(message, "warning")
 
         # Cross-post URLs to unified urls table for analysis
         if all_url_records:
@@ -453,7 +485,13 @@ class EdgeReadingListExtractor(BaseExtractor):
                 insert_urls(evidence_conn, evidence_id, all_url_records)
                 LOGGER.debug("Cross-posted %d Reading List URLs to urls table", len(all_url_records))
             except Exception as e:
-                LOGGER.debug("Failed to cross-post Reading List URLs: %s", e)
+                urls_failed = True
+                message = (
+                    f"Failed to write {len(all_url_records)} Reading List URLs "
+                    f"to the urls table: {log_safe(e)}"
+                )
+                LOGGER.warning(message)
+                callbacks.on_log(message, "warning")
 
         evidence_conn.commit()
 
@@ -461,12 +499,21 @@ class EdgeReadingListExtractor(BaseExtractor):
             collector.report_ingested(evidence_id, self.metadata.name, records=total_entries)
             if failed_files:
                 collector.report_failed(evidence_id, self.metadata.name, files=failed_files)
-            status = "success" if failed_files == 0 else "partial"
+            if failed_entries:
+                collector.report_failed(evidence_id, self.metadata.name, records=failed_entries)
+            clean = not (failed_files or failed_entries or urls_failed)
+            status = "success" if clean else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
-        callbacks.on_log(f"Ingested {total_entries} Reading List entries, {len(all_url_records)} URLs", "info")
+        urls_written = 0 if urls_failed else len(all_url_records)
+        summary = f"Ingested {total_entries} Reading List entries, {urls_written} URLs"
+        if failed_entries:
+            summary += f"; {failed_entries} entries not inserted"
+            callbacks.on_log(summary, "warning")
+        else:
+            callbacks.on_log(summary, "info")
 
-        return {"bookmarks": total_entries, "urls": len(all_url_records)}
+        return {"bookmarks": total_entries, "urls": urls_written}
 
     # =========================================================================
     # Private Helper Methods
@@ -498,15 +545,20 @@ class EdgeReadingListExtractor(BaseExtractor):
         evidence_id: int,
         evidence_conn,
         callbacks: ExtractorCallbacks,
-    ) -> tuple[int, List[Dict]]:
+    ) -> tuple[int, int, Optional[str], List[Dict]]:
         """
         Parse a Reading List file.
 
         Attempts JSON, XML, and plain text parsing.
-        Reading List entries are stored as bookmarks.
+        Reading List entries are stored as bookmarks. A file that cannot be
+        read raises, so the caller records it as failed.
+
+        Each entry whose bookmark row cannot be written is counted and named
+        in the run log (#138); its URL is not cross-posted.
 
         Returns:
-            Tuple of (bookmarks_inserted, url_records_for_urls_table)
+            Tuple of (bookmarks_inserted, entries_failed, first_error,
+            url_records_for_urls_table)
         """
         from urllib.parse import urlparse
 
@@ -517,88 +569,99 @@ class EdgeReadingListExtractor(BaseExtractor):
 
         url_records = []  # Collect URLs for dual-write
 
+        content = file_path.read_bytes()
+
+        # Try UTF-8, UTF-16, fallback to latin-1
         try:
-            content = file_path.read_bytes()
-
-            # Try UTF-8, UTF-16, fallback to latin-1
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
             try:
-                text = content.decode("utf-8")
+                text = content.decode("utf-16-le")
             except UnicodeDecodeError:
-                try:
-                    text = content.decode("utf-16-le")
-                except UnicodeDecodeError:
-                    text = content.decode("latin-1", errors="replace")
+                text = content.decode("latin-1", errors="replace")
 
-            entries = []
+        entries = []
 
-            # Try JSON first
+        # Try JSON first
+        try:
+            data = json.loads(text)
+            entries = self._extract_from_json(data)
+        except json.JSONDecodeError:
+            pass
+
+        # Try XML if JSON failed
+        if not entries:
             try:
-                data = json.loads(text)
-                entries = self._extract_from_json(data)
-            except json.JSONDecodeError:
+                root = ET.fromstring(text)
+                entries = self._extract_from_xml(root)
+            except ET.ParseError:
                 pass
 
-            # Try XML if JSON failed
-            if not entries:
+        # Try plain text URL extraction if structured parsing failed
+        if not entries:
+            entries = self._extract_urls_from_text(text)
+
+        # Insert entries as bookmarks
+        inserted = 0
+        failed = 0
+        first_error: Optional[str] = None
+        for entry in entries:
+            url = entry.get("url", "")
+            if not url:
+                continue
+
+            date_unparsed = entry.get("date_unparsed")
+            try:
+                insert_bookmark_row(
+                    evidence_conn,
+                    evidence_id=evidence_id,
+                    browser="edge_legacy",
+                    profile=user,
+                    title=entry.get("title", "Reading List Item"),
+                    url=url,
+                    date_added_utc=entry.get("date_added"),
+                    folder_path="Reading List",
+                    source_path=source_path,
+                    discovered_by=discovered_by,
+                    run_id=run_id,
+                    partition_index=partition_index,
+                    notes=(
+                        f"date_added (unparsed): {date_unparsed}"
+                        if date_unparsed is not None else None
+                    ),
+                )
+            except Exception as e:
+                failed += 1
+                if first_error is None:
+                    first_error = str(e)
+                message = (
+                    f"Reading List entry not inserted: {log_safe(url)} "
+                    f"in {log_safe(source_path)}: {log_safe(e)}"
+                )
+                LOGGER.warning(message)
+                callbacks.on_log(message, "warning")
+                continue
+
+            inserted += 1
+
+            # Collect URL for unified urls table (dual-write)
+            if not url.startswith(("javascript:", "data:")):
                 try:
-                    root = ET.fromstring(text)
-                    entries = self._extract_from_xml(root)
-                except ET.ParseError:
+                    parsed = urlparse(url)
+                    url_records.append({
+                        "url": url,
+                        "domain": parsed.netloc or None,
+                        "scheme": parsed.scheme or None,
+                        "discovered_by": discovered_by,
+                        "run_id": run_id,
+                        "source_path": source_path,
+                        "context": f"reading_list:edge_legacy:{user}",
+                        "first_seen_utc": entry.get("date_added"),
+                    })
+                except Exception:
                     pass
 
-            # Try plain text URL extraction if structured parsing failed
-            if not entries:
-                entries = self._extract_urls_from_text(text)
-
-            # Insert entries as bookmarks
-            inserted = 0
-            for entry in entries:
-                url = entry.get("url", "")
-                if not url:
-                    continue
-
-                try:
-                    insert_bookmark_row(
-                        evidence_conn,
-                        evidence_id=evidence_id,
-                        browser="edge_legacy",
-                        profile=user,
-                        title=entry.get("title", "Reading List Item"),
-                        url=url,
-                        date_added=entry.get("date_added"),
-                        folder_path="Reading List",
-                        source_path=source_path,
-                        discovered_by=discovered_by,
-                        run_id=run_id,
-                        partition_index=partition_index,
-                    )
-                    inserted += 1
-
-                    # Collect URL for unified urls table (dual-write)
-                    if not url.startswith(("javascript:", "data:")):
-                        try:
-                            parsed = urlparse(url)
-                            url_records.append({
-                                "url": url,
-                                "domain": parsed.netloc or None,
-                                "scheme": parsed.scheme or None,
-                                "discovered_by": discovered_by,
-                                "run_id": run_id,
-                                "source_path": source_path,
-                                "context": f"reading_list:edge_legacy:{user}",
-                                "first_seen_utc": entry.get("date_added"),
-                            })
-                        except Exception:
-                            pass
-
-                except Exception as e:
-                    LOGGER.debug("Failed to insert reading list entry: %s", e)
-
-            return inserted, url_records
-
-        except Exception as e:
-            LOGGER.error("Failed to parse Reading List file %s: %s", file_path, e)
-            return 0, []
+        return inserted, failed, first_error, url_records
 
     def _extract_from_json(self, data: Any) -> List[Dict]:
         """Extract reading list entries from JSON data."""
@@ -614,7 +677,7 @@ class EdgeReadingListExtractor(BaseExtractor):
                 entries.append({
                     "url": url,
                     "title": title or "",
-                    "date_added": self._parse_timestamp(date),
+                    **self._date_fields(date),
                 })
 
             # Recursively check nested structures
@@ -641,7 +704,7 @@ class EdgeReadingListExtractor(BaseExtractor):
                 entries.append({
                     "url": url,
                     "title": title or "",
-                    "date_added": self._parse_timestamp(date),
+                    **self._date_fields(date),
                 })
 
         return entries
@@ -665,36 +728,89 @@ class EdgeReadingListExtractor(BaseExtractor):
 
         return entries
 
+    def _date_fields(self, value: Any) -> Dict[str, Optional[str]]:
+        """
+        Date of an entry: ``date_added`` in UTC ISO 8601, and
+        ``date_unparsed``, the raw value when it is present but cannot be
+        read as a date (kept in the bookmark row's notes, #138).
+        """
+        date_added = self._parse_timestamp(value)
+        unparsed = None
+        # 0 means "no date", as in the browsers
+        if date_added is None and value is not None and str(value).strip() not in ("", "0"):
+            # Text as stored; a JSON object or list as JSON, not Python repr
+            unparsed = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        return {"date_added": date_added, "date_unparsed": unparsed}
+
     def _parse_timestamp(self, value: Any) -> Optional[str]:
-        """Parse various timestamp formats to ISO string."""
-        if not value:
+        """
+        Parse a timestamp to the UTC ISO 8601 form of the other bookmark
+        extractors (``2021-03-04T10:00:00+00:00``).
+
+        Numbers (and digit strings) are Unix seconds, Unix milliseconds or
+        WebKit microseconds by size. Other strings are read as ISO 8601; one
+        without a zone is taken as UTC. Returns None for a value that is
+        empty or cannot be read as a date.
+        """
+        if value is None or isinstance(value, bool):
             return None
 
         if isinstance(value, str):
-            # Already ISO format
-            if "T" in value or "-" in value:
-                return value
-            # Try Unix timestamp string
+            text = value.strip()
+            if not text:
+                return None
+            if text.isdigit():
+                try:
+                    number = int(text)
+                except ValueError:
+                    # Over Python's int() digit limit; not a date, and not ISO
+                    # text either (fromisoformat() would read it as one)
+                    return None
+                return self._parse_number(number)
             try:
-                ts = int(value)
-                return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
-            except (ValueError, OSError):
-                pass
+                number = float(text)
+            except ValueError:
+                return self._parse_iso(text)
+            return self._parse_number(number)
 
-        elif isinstance(value, (int, float)):
-            try:
-                # Unix timestamp
-                if value < 1e12:
-                    return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
-                # Milliseconds
-                elif value < 1e15:
-                    return datetime.fromtimestamp(value / 1000, tz=timezone.utc).isoformat()
-                # WebKit timestamp (microseconds since 1601)
-                else:
-                    from .._timestamps import webkit_to_datetime
-                    dt = webkit_to_datetime(int(value))
-                    return dt.isoformat() if dt else None
-            except (ValueError, OSError, OverflowError):
-                pass
+        if isinstance(value, (int, float)):
+            return self._parse_number(value)
 
         return None
+
+    @staticmethod
+    def _parse_iso(text: str) -> Optional[str]:
+        """ISO 8601 text to UTC ISO 8601; no zone is taken as UTC."""
+        if text[-1:] in ("Z", "z"):
+            # datetime.fromisoformat() reads "Z" only from Python 3.11
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        try:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat()
+        except (ValueError, OverflowError):
+            return None
+
+    @staticmethod
+    def _parse_number(value: Any) -> Optional[str]:
+        """Unix seconds, Unix milliseconds or WebKit microseconds by size."""
+        if not value:
+            return None
+        try:
+            # Unix timestamp
+            if value < 1e12:
+                return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
+            # Milliseconds
+            elif value < 1e15:
+                return datetime.fromtimestamp(value / 1000, tz=timezone.utc).isoformat()
+            # WebKit timestamp (microseconds since 1601)
+            else:
+                from .._timestamps import webkit_to_datetime
+                dt = webkit_to_datetime(int(value))
+                return dt.isoformat() if dt else None
+        except (ValueError, OSError, OverflowError):
+            return None

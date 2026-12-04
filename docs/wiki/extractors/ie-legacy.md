@@ -101,7 +101,8 @@ Source: `src/extractors/browser/ie_legacy/`
 - Extraction (source): ReadingList and related feeds patterns under Edge UWP paths; copied per partition/user.
 - Ingestion (transform + store): Attempts JSON, XML, then plain-text URL extraction; inserts bookmarks (folder_path "Reading List") and cross-posts urls.
 - Outputs: Copied Reading List files, manifest.json, extracted_files audit; bookmarks and urls rows.
-- Special behavior: Timestamp parsing accepts ISO, Unix seconds, milliseconds, and WebKit-style microseconds; skips javascript/data URLs for urls table.
+- Special behavior: Dates are stored in UTC ISO 8601 (`+00:00`). ISO 8601 text is converted to UTC; text without a time zone is taken as UTC. Numbers (also as text) are read as Unix seconds, milliseconds or WebKit microseconds by size. A date that cannot be read is left empty, and its stored text goes to the bookmark's notes (`date_added (unparsed): …`). javascript/data URLs are skipped for the urls table.
+- Failures: an entry that cannot be written is named in the run log and counted as failed; the file's Browser Inventory row ends `partial` (or `error` when no entry was written), with the count in its notes. A file that cannot be read ends `error`. A failed write to the urls table is a warning. Each of these makes the run end `partial`.
 - Notes: Legacy Edge only; no external tools required.
 
 ## Patterns
