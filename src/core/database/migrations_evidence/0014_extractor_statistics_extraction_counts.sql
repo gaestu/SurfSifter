@@ -1,0 +1,24 @@
+-- Extractor statistics: failed and skipped counts of the extraction (issue #141).
+--
+-- Extraction and ingestion share one row per extractor and evidence. Every
+-- ingestion continued the row and added its counts to those already stored,
+-- so a run ingested twice showed twice its records. When an ingestion
+-- starts, its counts are now set back: `ingested` is cleared, and `failed`
+-- and `skipped` are set back to the counts of the extraction. These are
+-- kept in two columns of their own (JSON, like `failed` and `skipped`):
+--
+--   extraction_failed   failed counts reported by the extraction
+--   extraction_skipped  skipped counts reported by the extraction
+--
+-- NULL means unknown: rows written before this migration until the
+-- extractor is extracted again. For such a row that was already ingested,
+-- `failed` and `skipped` are left as they are; `ingested` is still cleared.
+-- Stored counts are not repaired: they are corrected at the next ingestion.
+--
+-- Marker migration: SQLite has no ADD COLUMN IF NOT EXISTS, so the columns
+-- are added by core.database.manager._ensure_extractor_statistics_extraction_counts_columns,
+-- which runs after the migrations whenever an evidence database is opened.
+--
+-- Migration 0014: extractor_statistics_extraction_counts
+
+SELECT 1;

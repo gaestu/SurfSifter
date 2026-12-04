@@ -419,6 +419,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_dpapi_decrypt_columns(conn)
         # Per-phase run outcome in extractor statistics (issue #102)
         _ensure_extractor_statistics_phase_columns(conn)
+        # Failed and skipped counts of the extraction in extractor statistics (issue #141)
+        _ensure_extractor_statistics_extraction_counts_columns(conn)
         # Partition and entry type in the hsts_entries unique key (issue #94)
         _ensure_hsts_entries_key(conn)
         # Partition of the source file in os_indicators (issue #93)
@@ -923,6 +925,33 @@ def _ensure_extractor_statistics_phase_columns(conn: sqlite3.Connection) -> None
     existing = {row[1] for row in conn.execute("PRAGMA table_info(extractor_statistics)")}
     needs_commit = False
     for col_name in ("extraction_status", "ingestion_status"):
+        if col_name not in existing:
+            conn.execute(
+                f"ALTER TABLE extractor_statistics ADD COLUMN {col_name} TEXT DEFAULT NULL"
+            )
+            LOGGER.info("Added %s column to extractor_statistics", col_name)
+            needs_commit = True
+
+    if needs_commit:
+        conn.commit()
+
+
+def _ensure_extractor_statistics_extraction_counts_columns(conn: sqlite3.Connection) -> None:
+    """
+    Ensure extractor_statistics has the extraction's failed and skipped counts
+    (marker migration 0014, issue #141).
+
+    NULL means unknown (rows written before the migration).
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "extractor_statistics" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(extractor_statistics)")}
+    needs_commit = False
+    for col_name in ("extraction_failed", "extraction_skipped"):
         if col_name not in existing:
             conn.execute(
                 f"ALTER TABLE extractor_statistics ADD COLUMN {col_name} TEXT DEFAULT NULL"

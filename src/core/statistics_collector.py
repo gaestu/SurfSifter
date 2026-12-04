@@ -51,6 +51,16 @@ def combine_run_status(extraction_status: Optional[str], ingestion_status: str) 
     return ingestion_status
 
 
+def _dump_counts(counts: Optional[Dict[str, int]]) -> Optional[str]:
+    """JSON of a counts dict for storage; None (unknown) stays None."""
+    return None if counts is None else json.dumps(counts)
+
+
+def _load_counts(value: Optional[str]) -> Optional[Dict[str, int]]:
+    """Counts dict from storage; NULL (unknown) stays None."""
+    return None if value is None else json.loads(value or "{}")
+
+
 @dataclass
 class ExtractorRunStats:
     """Statistics for a single extractor run."""
@@ -74,6 +84,12 @@ class ExtractorRunStats:
     # ingestion, then the status the ingestion finished with.
     extraction_status: Optional[str] = None
     ingestion_status: Optional[str] = None
+    # Failed and skipped counts of the extraction (issue #141). ``failed``
+    # and ``skipped`` hold these plus the counts of the last ingestion; an
+    # ingestion that starts sets them back to these. None: unknown (rows
+    # written before migration 0014, until the extractor is extracted again).
+    extraction_failed: Optional[Dict[str, int]] = None
+    extraction_skipped: Optional[Dict[str, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for database storage."""
@@ -91,6 +107,8 @@ class ExtractorRunStats:
             "skipped": json.dumps(self.skipped),
             "extraction_status": self.extraction_status,
             "ingestion_status": self.ingestion_status,
+            "extraction_failed": _dump_counts(self.extraction_failed),
+            "extraction_skipped": _dump_counts(self.extraction_skipped),
         }
 
     @classmethod
@@ -111,6 +129,8 @@ class ExtractorRunStats:
             skipped=json.loads(row["skipped"] or "{}"),
             extraction_status=row.get("extraction_status"),
             ingestion_status=row.get("ingestion_status"),
+            extraction_failed=_load_counts(row.get("extraction_failed")),
+            extraction_skipped=_load_counts(row.get("extraction_skipped")),
         )
 
 
@@ -233,6 +253,8 @@ class StatisticsCollector(QObject):
 
         If the existing run was already finished (e.g., extraction completed),
         resets status to "running" and clears finished_at to indicate active ingestion.
+        The counts of an earlier ingestion of the run are set back, so the
+        statistics show the counts of this ingestion only (issue #141).
 
         Use this instead of start_run() for ingestion to preserve extraction stats.
         """
@@ -262,9 +284,12 @@ class StatisticsCollector(QObject):
             except Exception as exc:
                 LOGGER.warning("Failed to load stats from DB for continue_run: %s", exc)
 
-        # No existing run anywhere - start fresh (ingestion-only scenario)
+        # No existing run anywhere - start fresh (ingestion-only scenario).
+        # No extraction counted anything for this run.
         self.start_run(evidence_id, evidence_label, extractor_name, run_id)
         stats = self._cache[key]
+        stats.extraction_failed = {}
+        stats.extraction_skipped = {}
         stats.ingestion_status = "running"
         self._persist(stats)
 
@@ -272,14 +297,18 @@ class StatisticsCollector(QObject):
         """
         Continue an existing run, resetting status if it was finished.
 
-        Preserves discovery stats, start time and the extraction outcome, but
-        resets finished state so UI shows "running" during ingestion phase.
+        Preserves discovery stats, the extraction's failed/skipped counts,
+        start time and the extraction outcome, but resets finished state so UI
+        shows "running" during ingestion phase, and sets back the counts of an
+        earlier ingestion (see _reset_counts_for_ingestion()).
         Marks the run as an ingestion so that finish_run() combines its
         outcome with the extraction's.
         """
         # Update run_id if different
         if stats.run_id != run_id:
             stats.run_id = run_id
+
+        self._reset_counts_for_ingestion(stats)
 
         # If run was already finished (extraction complete), reset to running
         # This ensures UI shows active state during ingestion
@@ -296,6 +325,39 @@ class StatisticsCollector(QObject):
         self.stats_updated.emit(stats.evidence_id, stats.extractor_name)
         LOGGER.debug("Continuing existing run: evidence=%d, extractor=%s, run_id=%s",
                     stats.evidence_id, stats.extractor_name, run_id)
+
+    @staticmethod
+    def _reset_counts_for_ingestion(stats: ExtractorRunStats) -> None:
+        """
+        Set back the counts of an earlier ingestion when an ingestion starts.
+
+        Each ingestion of a run replaces its rows (issue #132), so the
+        statistics show the counts of the last ingestion, not their sum
+        (issue #141):
+
+        - ``ingested`` is cleared;
+        - ``failed`` and ``skipped`` are set back to the counts of the
+          extraction. At the first ingestion after an extraction they hold
+          only the extraction's counts, which are kept for later ingestions.
+          If those are unknown (a row from before migration 0014 that was
+          already ingested), ``failed`` and ``skipped`` are left as they are.
+
+        ``discovered`` is reported by the extraction only and is not changed.
+        Must run before the ingestion sets ``ingestion_status``.
+        """
+        if stats.ingestion_status is None:
+            stats.extraction_failed = dict(stats.failed)
+            stats.extraction_skipped = dict(stats.skipped)
+        elif stats.extraction_failed is not None:
+            stats.failed = dict(stats.extraction_failed)
+            stats.skipped = dict(stats.extraction_skipped or {})
+        else:
+            LOGGER.debug(
+                "Failed/skipped counts of the extraction of %s (evidence %d) are not "
+                "known; earlier ingestion counts kept",
+                stats.extractor_name, stats.evidence_id,
+            )
+        stats.ingested = {}
 
     def finish_run(
         self,
@@ -329,6 +391,10 @@ class StatisticsCollector(QObject):
             stats.extraction_status = status
             stats.status = status
         else:
+            if stats.ingestion_status != "running":
+                # An ingestion that ended before continue_run() wrote
+                # nothing: the counts of an earlier one are not its own.
+                self._reset_counts_for_ingestion(stats)
             stats.ingestion_status = status
             stats.status = combine_run_status(stats.extraction_status, status)
             if stats.status != status:
@@ -405,7 +471,7 @@ class StatisticsCollector(QObject):
         extractor_name: str,
         **counts: int
     ) -> None:
-        """Report ingested item counts (additive)."""
+        """Report ingested item counts (additive within one ingestion)."""
         self._update_counts(evidence_id, extractor_name, "ingested", counts)
 
     def report_failed(
