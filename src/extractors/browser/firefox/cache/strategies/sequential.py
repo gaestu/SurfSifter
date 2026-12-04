@@ -20,9 +20,9 @@ from .base import (
     stream_copy_with_hash,
     stream_copy_with_hash_from_iterator,
     extract_profile_from_path,
-    remove_partial_output,
     CHUNK_SIZE,
 )
+from extractors._shared.listed_file_copy import remove_partial_output
 
 LOGGER = get_logger("extractors.cache_firefox.strategies.sequential")
 

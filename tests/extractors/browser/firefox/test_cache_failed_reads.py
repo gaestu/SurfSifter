@@ -24,6 +24,8 @@ from unittest.mock import Mock
 import pytest
 
 from core.statistics_collector import StatisticsCollector
+from extractors._shared import listed_file_copy
+from extractors._shared.listed_file_copy import remove_partial_output
 from extractors._shared.output_reuse import has_reusable_output
 from extractors.browser.firefox.cache import CacheFirefoxExtractor
 from extractors.browser.firefox.cache import extractor as cache_extractor
@@ -33,14 +35,12 @@ from extractors.browser.firefox.cache.strategies import (
     IcatExtractionStrategy,
     SequentialExtractionStrategy,
 )
-from extractors.browser.firefox.cache.strategies import base as base_module
 from extractors.browser.firefox.cache.strategies import concurrent as concurrent_module
 from extractors.browser.firefox.cache.strategies import icat as icat_module
 from extractors.browser.firefox.cache.strategies import sequential as sequential_module
 from extractors.browser.firefox.cache.strategies.base import (
     DiscoveredFile,
     ExtractionContext,
-    remove_partial_output,
 )
 from extractors.browser.firefox.cache.strategies.icat import (
     NO_INODE_REASON,
@@ -236,24 +236,25 @@ class TestRemovePartialOutput:
     def test_removes_the_file(self, tmp_path):
         path = tmp_path / "partial"
         path.write_bytes(b"x")
-        remove_partial_output(path)
+        assert remove_partial_output(path) is True
         assert not path.exists()
 
     def test_missing_file_is_ignored(self, tmp_path):
-        remove_partial_output(tmp_path / "missing")
+        assert remove_partial_output(tmp_path / "missing") is True
 
     def test_failed_removal_is_logged_not_raised(self, tmp_path, monkeypatch):
         logger = Mock()
-        monkeypatch.setattr(base_module, "LOGGER", logger)
+        # The helper is shared since #135 and logs under its own module
+        monkeypatch.setattr(listed_file_copy, "LOGGER", logger)
         # Removing a directory as a file fails with an OSError
         directory = tmp_path / "directory"
         directory.mkdir()
 
-        remove_partial_output(directory)
+        assert remove_partial_output(directory) is False
 
         assert directory.exists()
         logger.warning.assert_called_once()
-        assert logger.warning.call_args.args[1] == directory
+        assert logger.warning.call_args.args[1] == str(directory)
 
 
 class TestIcatFailureLeavesNoFile:

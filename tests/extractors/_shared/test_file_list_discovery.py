@@ -11,9 +11,19 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from core.evidence_fs import MountedFS
-from tests.fixtures.file_list_discovery import EWF_PATHS, PartitionFS, QueryRecorder, mock_callbacks
+from tests.fixtures.file_list_discovery import (
+    EWF_PATHS,
+    FileListFailure,
+    PartitionFS,
+    QueryRecorder,
+    add_to_file_list,
+    mock_callbacks,
+)
+from extractors._shared import file_list_discovery
 from extractors._shared.file_list_discovery import (
     FILE_LIST_ERROR_TITLE,
+    LISTED,
+    LISTED_DELETED,
     FILE_LIST_REQUIRED_MESSAGE,
     FILE_LIST_REQUIRED_TITLE,
     MAX_PATTERNS_PER_QUERY,
@@ -34,6 +44,7 @@ from extractors._shared.file_list_discovery import (
     get_ewf_paths_from_evidence_fs,
     get_open_partition_index,
     is_on_open_filesystem,
+    listed_file_states,
     open_listed_partition,
     open_partition_handle,
     open_partition_for_extraction,
@@ -1600,3 +1611,96 @@ class TestSqlLikeFileNamePattern:
         result = discover_from_file_list(evidence_db, 1, filename_patterns=["*.lnk"])
 
         assert [m.file_path for m in result.get_all_matches()] == ["/Users/a/Recent/report.lnk"]
+
+
+class TestListedFileStates:
+    """``listed_file_states``: which evidence paths the file list has (#135)."""
+
+    def _add(self, conn, path, partition_index, deleted=False):
+        conn.execute(
+            "INSERT INTO file_list (evidence_id, file_path, file_name, partition_index, deleted)"
+            " VALUES (1, ?, ?, ?, ?)",
+            (path, path.rsplit("/", 1)[-1], partition_index, 1 if deleted else 0),
+        )
+        conn.commit()
+
+    def test_allocated_deleted_and_absent(self, evidence_db):
+        self._add(evidence_db, "/x/a.js", 1)
+        self._add(evidence_db, "/x/b.js", 1, deleted=True)
+
+        states = listed_file_states(evidence_db, 1, 1, ["x/a.js", "x/b.js", "x/d.js"])
+
+        assert states == {"x/a.js": LISTED, "x/b.js": LISTED_DELETED}
+
+    @pytest.mark.parametrize("deleted_first", [True, False])
+    def test_an_allocated_row_wins_over_a_deleted_one(self, evidence_db, deleted_first):
+        """Rows without a partition and with 0 are both partition 0 on an E01."""
+        self._add(evidence_db, "/x/c.js", None if deleted_first else 0, deleted=deleted_first)
+        self._add(evidence_db, "/x/c.js", 0 if deleted_first else None, deleted=not deleted_first)
+
+        assert listed_file_states(evidence_db, 1, 0, ["x/c.js"]) == {"x/c.js": LISTED}
+
+    def test_folder_compared_without_case_and_normalised(self, evidence_db):
+        self._add(evidence_db, "/Users/A/AppData/Ext/js/bg.js", 1)
+        paths = ["users/a/appdata/ext/./lib/../js/bg.js", "Users\\A\\AppData\\Ext\\js\\bg.js"]
+
+        assert set(listed_file_states(evidence_db, 1, 1, paths)) == set(paths)
+
+    def test_name_in_another_case_is_found_in_lower_case(self, evidence_db):
+        self._add(evidence_db, "/x/bg.js", 1)
+        assert listed_file_states(evidence_db, 1, 1, ["x/BG.JS"]) == {"x/BG.JS": LISTED}
+
+    def test_partitions(self, evidence_db):
+        self._add(evidence_db, "/p2/a.js", 2)
+        self._add(evidence_db, "/null/a.js", None)
+        self._add(evidence_db, "/minus/a.js", -1)
+        paths = ["p2/a.js", "null/a.js", "minus/a.js"]
+
+        assert set(listed_file_states(evidence_db, 1, 1, paths)) == set()
+        assert set(listed_file_states(evidence_db, 1, 2, paths)) == {"p2/a.js"}
+        # On an EWF image a row without a partition is read as 0
+        assert set(listed_file_states(evidence_db, 1, 0, paths)) == {"null/a.js"}
+        # Directory evidence: every row without a partition number
+        assert set(listed_file_states(evidence_db, 1, -1, paths, directory_evidence=True)) == {
+            "null/a.js", "minus/a.js",
+        }
+
+    def test_name_sqlite_cannot_take_is_not_listed(self, evidence_db):
+        """A lone surrogate (a path that is not valid UTF-8) is skipped."""
+        self._add(evidence_db, "/x/a.js", 1)
+        recorder = QueryRecorder(evidence_db)
+
+        states = listed_file_states(recorder, 1, 1, ["x/b\udcff.js", "x/a.js"])
+
+        assert states == {"x/a.js": LISTED}
+        assert listed_file_states(evidence_db, 1, 1, ["x/b\udcff.js"]) == {}
+
+    def test_names_in_chunks_with_the_file_name_index(self, case_context, monkeypatch):
+        """On the real schema, SQLite reads the rows through the file_name index."""
+        conn = case_context.manager.get_evidence_conn(
+            case_context.evidence_id, case_context.evidence_label,
+        )
+        eid = case_context.evidence_id
+        try:
+            for i in range(5):
+                add_to_file_list(conn, eid, f"/x/s{i}.js", 1)
+            monkeypatch.setattr(file_list_discovery, "MAX_PATTERNS_PER_QUERY", 2)
+            recorder = QueryRecorder(conn)
+
+            states = listed_file_states(recorder, eid, 1, [f"x/s{i}.js" for i in range(5)])
+
+            assert len(states) == 5
+            assert len(recorder.queries) == 3
+            plan = " ".join(
+                str(tuple(row)) for row in conn.execute(
+                    "EXPLAIN QUERY PLAN " + recorder.queries[0], [eid, "s0.js", "s1.js"]
+                )
+            )
+            assert "idx_file_list_name" in plan
+        finally:
+            conn.close()
+
+    def test_database_error(self, evidence_db):
+        conn = FileListFailure(evidence_db, fail=lambda sql: True)
+        with pytest.raises(FileListQueryError):
+            listed_file_states(conn, 1, 1, ["x/a.js"])

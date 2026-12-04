@@ -36,8 +36,9 @@ from .file_list_discovery import (
     record_failed_copy,
     record_skipped_partition,
 )
+from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
 
-__all__ = ["copy_listed_files", "safe_name"]
+__all__ = ["copy_listed_files", "remove_partial_output", "safe_name"]
 
 LOGGER = get_logger("extractors._shared.listed_file_copy")
 
@@ -223,6 +224,38 @@ def _destination(
         )
     used_destinations[key] = source_path
     return dest_path, key
+
+
+def remove_partial_output(output_path: Path) -> bool:
+    """
+    Remove the output file of a copy that failed, if it was created.
+
+    A failed read or write can leave an empty or partly written file in the
+    run folder. Its manifest entry has the error and no output path, so the
+    file would be a copy of nothing that no entry points to (Firefox Cache
+    #125, Chromium Extensions #135). Only call this for a path chosen for
+    this copy.
+
+    A removal that fails is logged and not raised: the manifest entry keeps
+    the error of the copy.
+
+    Args:
+        output_path: Output file of the failed copy
+
+    Returns:
+        True if the file is gone (removed, or never created); False if it is
+        still there
+    """
+    try:
+        output_path.unlink(missing_ok=True)
+    except OSError as e:
+        # The output name can come from the evidence (script names, #135)
+        LOGGER.warning(
+            "Could not remove partial output file %s: %s",
+            log_safe(output_path, EVIDENCE_TEXT_LIMIT), log_safe(e, EVIDENCE_TEXT_LIMIT),
+        )
+        return False
+    return True
 
 
 def _copy_file(partition_fs, source_path: str, dest_path: Path) -> Dict[str, Any]:

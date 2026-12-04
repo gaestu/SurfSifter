@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import posixpath
 import re
 import sqlite3
 import threading
@@ -63,7 +64,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TY
 from core.logging import get_logger
 from .file_list_marks import is_realloc as _is_realloc
 from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
-from .path_utils import glob_pattern_to_regex
+from .path_utils import glob_pattern_to_regex, normalize_evidence_path
 
 if TYPE_CHECKING:
     from core.evidence_fs import PyEwfTskFS
@@ -76,6 +77,9 @@ __all__ = [
     "FileListQueryError",
     "discover_from_file_list",
     "discover_root_globs",
+    "listed_file_states",
+    "LISTED",
+    "LISTED_DELETED",
     "open_partition_for_extraction",
     "glob_to_sql_like",
     "get_ewf_paths_from_evidence_fs",
@@ -169,6 +173,11 @@ class FileListQueryError(FileListError):
     It must end the run with an error (see ``abort_on_file_list_error``). It
     must not be handled like "no file list" or "no match", and the open
     partition must not be searched in its place.
+
+    ``listed_file_states`` raises it too. That lookup is not discovery: it
+    checks files that could not be read, and a caller that gets the error
+    treats those files as present (failed copies, run ``partial``) instead
+    of ending the run (Chromium Extensions, #135).
     """
 
 
@@ -543,6 +552,136 @@ def discover_from_file_list(
     )
 
     return result
+
+
+# States of a path in the file list (``listed_file_states``)
+LISTED = "listed"
+LISTED_DELETED = "deleted"
+
+
+def _listing_key(path: str) -> str:
+    """Key under which a file list path and an evidence path are compared.
+
+    ``/`` between parts and a leading ``/`` (as ``fls`` writes), ``.`` and
+    ``..`` parts resolved, and lower case: NTFS, FAT and APFS (by default)
+    ignore case, and the folder part of an extractor's path can come from a
+    search pattern. ``lower()``, not ``casefold()``, as in
+    ``listed_file_copy._destination``.
+    """
+    return _normalized_path(path).lower()
+
+
+def _normalized_path(path: str) -> str:
+    """Evidence path with ``/`` between parts, a leading ``/`` and no ``.``
+    or ``..`` parts; the case is kept."""
+    return posixpath.normpath(normalize_evidence_path(str(path)))
+
+
+def _file_name(path: str) -> str:
+    """Last part of an evidence path, in the case it is given."""
+    return _normalized_path(path).rsplit("/", 1)[-1]
+
+
+def _is_sqlite_text(text: str) -> bool:
+    """True if ``text`` can be bound as an SQLite text parameter (UTF-8)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _same_listed_partition(
+    row_partition: int, partition_index: Optional[int], directory_evidence: bool
+) -> bool:
+    """True if a file list row (partition as ``_row_to_match`` gives it) is on
+    ``partition_index``. On directory evidence every row without a partition
+    number (NULL, 0, -1) describes the one filesystem (see
+    ``is_on_open_filesystem``)."""
+    wanted = 0 if partition_index is None else partition_index
+    if directory_evidence and wanted <= 0:
+        return row_partition <= 0
+    return row_partition == wanted
+
+
+def listed_file_states(
+    evidence_conn: sqlite3.Connection,
+    evidence_id: int,
+    partition_index: Optional[int],
+    paths: Sequence[str],
+    *,
+    directory_evidence: bool = False,
+) -> Dict[str, str]:
+    """
+    Look up evidence paths in the file list, deleted rows included.
+
+    For a file that could not be read, this tells whether the file list has
+    it: then it is on the evidence, also when its path cannot be opened
+    (#135). Rows are found by their exact file name (the ``file_name``
+    index, one query for up to MAX_PATTERNS_PER_QUERY names); folder and
+    name are then compared without case, see ``_listing_key``. A row counts
+    only on ``partition_index``, with NULL read as 0 as discovery reads it,
+    and on directory evidence every row without a partition number.
+
+    Args:
+        evidence_conn: Evidence database connection
+        evidence_id: Evidence ID of the file list rows
+        partition_index: Partition of the files
+        paths: Evidence paths, as the extractor reads them
+        directory_evidence: The evidence has no EWF paths
+
+    Returns:
+        For each path that the file list has: ``LISTED`` if a row of it is
+        not deleted, else ``LISTED_DELETED``. A path without a row is not in
+        the result.
+
+    Raises:
+        FileListQueryError: If a query fails. No partial result is returned.
+    """
+    wanted: Dict[str, List[str]] = {}
+    for path in paths:
+        wanted.setdefault(_listing_key(path), []).append(path)
+    # The file list has the name as it is on the disk. The name as given and
+    # its lower-case form are looked up; another case of a name is not found.
+    # A name that SQLite cannot take as text (a lone surrogate from a path
+    # that is not valid UTF-8) cannot be in the file list: it is not looked
+    # up, and its path is not listed.
+    lookup_names = sorted({
+        name
+        for path in paths
+        for name in (_file_name(path), _file_name(path).lower())
+        if name and _is_sqlite_text(name)
+    })
+
+    states: Dict[str, str] = {}
+    try:
+        for start in range(0, len(lookup_names), MAX_PATTERNS_PER_QUERY):
+            chunk = lookup_names[start:start + MAX_PATTERNS_PER_QUERY]
+            placeholders = ", ".join("?" for _ in chunk)
+            # "+evidence_id" keeps SQLite from reading every row of the
+            # evidence through its evidence_id indexes: the file_name index
+            # finds the few rows of these names. The result does not depend
+            # on the order of the rows.
+            query = (
+                "SELECT rowid, file_path, file_name, partition_index, inode, size_bytes,"
+                " extension, deleted, metadata FROM file_list"
+                f" WHERE +evidence_id = ? AND file_name IN ({placeholders})"
+            )
+            for row in evidence_conn.execute(query, [evidence_id, *chunk]):
+                match = _row_to_match(row)
+                if not _same_listed_partition(
+                    match.partition_index, partition_index, directory_evidence
+                ):
+                    continue
+                for path in wanted.get(_listing_key(match.file_path), []):
+                    if not match.deleted:
+                        states[path] = LISTED
+                    else:
+                        states.setdefault(path, LISTED_DELETED)
+    except sqlite3.Error as e:
+        LOGGER.error("file_list query failed: %s", e)
+        raise FileListQueryError(str(e)) from e
+    return states
 
 
 def discover_root_globs(

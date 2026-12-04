@@ -15,7 +15,12 @@ import pytest
 
 from core.evidence_fs import MountedFS
 from extractors._shared.file_list_discovery import NO_EWF_PATHS_REASON
-from extractors._shared.listed_file_copy import copy_listed_files, safe_name
+from extractors._shared import listed_file_copy
+from extractors._shared.listed_file_copy import (
+    copy_listed_files,
+    remove_partial_output,
+    safe_name,
+)
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -950,3 +955,25 @@ class TestSafeName:
         assert "/" not in result and "\\" not in result and "\x00" not in result
         assert not result.endswith((".", " "))
         assert (tmp_path / result).resolve().parent == tmp_path.resolve()
+
+
+class TestRemovePartialOutput:
+    """``remove_partial_output`` (moved here from Firefox Cache in #135)."""
+
+    def test_failed_removal_logs_escaped_text(self, tmp_path, monkeypatch):
+        """The output name can come from a manifest on the evidence."""
+        logger = Mock()
+        monkeypatch.setattr(listed_file_copy, "LOGGER", logger)
+        # Removing a folder as a file fails with an OSError naming the path
+        folder = tmp_path / "a\nb<i>.js"
+        folder.mkdir()
+
+        assert remove_partial_output(folder) is False
+
+        assert folder.exists()
+        logger.warning.assert_called_once()
+        args = logger.warning.call_args.args
+        assert all("\n" not in str(arg) and "<" not in str(arg) for arg in args)
+        assert "a\\nb\\x3ci\\x3e.js" in args[1]
+        # The OSError text names the path through repr(); its "<" is escaped too
+        assert "\\x3ci\\x3e.js" in args[2]

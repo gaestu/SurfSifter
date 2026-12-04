@@ -42,7 +42,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from PySide6.QtWidgets import QWidget, QLabel
 
@@ -54,6 +54,7 @@ from ...._shared.file_list_discovery import (
     require_file_list,
     glob_to_sql_like,
     get_ewf_paths_from_evidence_fs,
+    listed_file_states,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
@@ -89,12 +90,55 @@ from ._schemas import (
 from ._discovery import discover_extensions
 from ._output_names import relative_output_path
 from ._preferences import parse_all_preferences, merge_preferences_data
-from ._scripts import extract_extension_scripts, extract_extension_manifest
+from ._scripts import (
+    extract_extension_manifest,
+    extract_extension_scripts,
+    missing_scripts_log_line,
+)
 
 # Import warning support
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.browser.chromium.extensions")
+
+# Why a script whose output path would leave the extension folder is not
+# copied (#115)
+REFUSED_SCRIPT_REASON = (
+    "the script path leaves the output folder of the extension or is not a valid path"
+)
+
+
+def _record_failed_script(
+    manifest_data: Dict[str, Any],
+    callbacks: ExtractorCallbacks,
+    output_dir: Path,
+    source_path: str,
+    partition_index: Optional[int],
+    script_type: str,
+    error: str,
+    local_path: Optional[str] = None,
+) -> None:
+    """
+    Record a script of an extension that was not copied: a note and a run
+    log warning (``record_failed_copy``, run ``partial``) and a ``files``
+    entry with ``copy_status: error`` for the extracted files audit (#115,
+    #135). ``local_path`` is a partly written copy that could not be removed;
+    the entry then names it. The caller reports the count to the statistics.
+    """
+    record_failed_copy(manifest_data, callbacks, source_path, partition_index, error)
+    entry = {
+        "source_path": source_path,
+        "logical_path": source_path,
+        "partition_index": partition_index,
+        "type": script_type,
+        "artifact_type": "extension_script",
+        "copy_status": "error",
+        "error": error,
+    }
+    if local_path:
+        entry["path"] = local_path
+        entry["local_filename"] = relative_output_path(local_path, output_dir)
+    manifest_data["files"].append(entry)
 
 
 class ChromiumExtensionsExtractor(BaseExtractor):
@@ -418,6 +462,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         skipped_extensions[ext_partition_index].append(ext_info.get("source_path"))
                         continue
                     refused_scripts: List[str] = []
+                    failed_scripts: List[Dict[str, Any]] = []
+                    missing_scripts: List[Dict[str, Any]] = []
                     try:
                         with open_listed_partition(evidence_fs, ext_partition_index) as ext_fs:
                             ext_info = extract_extension_manifest(
@@ -430,8 +476,18 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                                 extracted_scripts = extract_extension_scripts(
                                     ext_fs, ext_info, ext_output_dir, callbacks,
                                     refused=refused_scripts,
+                                    failed=failed_scripts,
+                                    missing=missing_scripts,
+                                    file_list_lookup=self._file_list_lookup(
+                                        evidence_conn, evidence_id, ext_partition_index,
+                                        directory_evidence=ewf_paths is None,
+                                    ),
                                 )
                                 ext_info["extracted_scripts"] = extracted_scripts
+                                # Named in the manifest, not on the evidence:
+                                # recorded here and in the run log, the
+                                # status does not change (#135)
+                                ext_info["missing_scripts"] = missing_scripts
                     except PartitionUnavailable as exc:
                         skip_reasons[ext_partition_index] = exc.reason
                         skipped_extensions[ext_partition_index] = [ext_info.get("source_path")]
@@ -476,26 +532,36 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     # Scripts whose output path would leave the extension
                     # folder are not copied (#115)
                     for refused_path in refused_scripts:
-                        reason = (
-                            "the script path leaves the output folder of the extension"
-                            " or is not a valid path"
+                        _record_failed_script(
+                            manifest_data, callbacks, output_dir, refused_path,
+                            ext_partition_index, "script", REFUSED_SCRIPT_REASON,
                         )
-                        record_failed_copy(
-                            manifest_data, callbacks, refused_path, ext_partition_index, reason,
+
+                    # Scripts on the evidence that could not be read or
+                    # copied (#135)
+                    for failed_script in failed_scripts:
+                        _record_failed_script(
+                            manifest_data, callbacks, output_dir,
+                            failed_script["source_path"], ext_partition_index,
+                            failed_script["type"], failed_script["error"],
+                            local_path=failed_script.get("local_path"),
                         )
-                        manifest_data["files"].append({
-                            "source_path": refused_path,
-                            "logical_path": refused_path,
-                            "partition_index": ext_partition_index,
-                            "type": "script",
-                            "artifact_type": "extension_script",
-                            "copy_status": "error",
-                            "error": reason,
-                        })
-                    if stats and refused_scripts:
+                    failed_count = len(refused_scripts) + len(failed_scripts)
+                    if stats and failed_count:
                         stats.report_failed(
-                            evidence_id, self.metadata.name, files=len(refused_scripts)
+                            evidence_id, self.metadata.name, files=failed_count
                         )
+
+                    if missing_scripts:
+                        log_line = missing_scripts_log_line(ext_info, missing_scripts)
+                        callbacks.on_log(log_line, "info")
+                        LOGGER.info(log_line)
+
+                    if callbacks.is_cancelled():
+                        # A cancel during the scripts of the last extension
+                        # left scripts out; the loop checks only before the
+                        # next extension (#135)
+                        manifest_data["status"] = "cancelled"
 
                 except Exception as e:
                     error_msg = f"Failed to extract {ext_info.get('extension_id', 'unknown')}: {e}"
@@ -818,6 +884,30 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             risk_factors.append("Loaded in developer mode (unpacked)")
 
         return risk_factors
+
+    @staticmethod
+    def _file_list_lookup(
+        evidence_conn,
+        evidence_id: int,
+        partition_index: Optional[int],
+        *,
+        directory_evidence: bool,
+    ) -> Optional[Callable[[Sequence[str]], Dict[str, str]]]:
+        """
+        Lookup of script paths in the file list of an extension's partition,
+        for scripts that could not be read (#135). None without a database
+        connection: such scripts are then failed copies.
+        """
+        if evidence_conn is None:
+            return None
+
+        def lookup(paths):
+            return listed_file_states(
+                evidence_conn, evidence_id, partition_index, paths,
+                directory_evidence=directory_evidence,
+            )
+
+        return lookup
 
     def _discover_relevant_partitions(
         self,
