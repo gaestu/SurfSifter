@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sqlite3
+from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
@@ -1637,3 +1640,256 @@ class TestExtractAppPathExe:
     def test_empty_path(self, module: SystemSummaryModule):
         """Should return empty for empty path."""
         assert module._extract_app_path_exe("") == ""
+
+
+# ---------------------------------------------------------------------------
+# Network Profiles with registry paths (#143)
+# ---------------------------------------------------------------------------
+
+_PROFILES_KEY = "ROOT\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Profiles"
+_UNINSTALL_KEY = "ROOT\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+_TEMPLATE = (
+    Path(__file__).resolve().parents[2]
+    / "src" / "reports" / "modules" / "system_summary" / "template.html"
+)
+
+
+def _indicator_db(path: Path, rows: List[tuple]) -> sqlite3.Connection:
+    """An evidence database with only ``os_indicators`` (no partition column)."""
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE os_indicators (
+            id INTEGER PRIMARY KEY, evidence_id INTEGER, type TEXT, name TEXT,
+            value TEXT, path TEXT, hive TEXT, confidence TEXT,
+            detected_at_utc TEXT, provenance TEXT, extra_json TEXT
+        )
+    """)
+    conn.executemany(
+        """INSERT INTO os_indicators (evidence_id, type, name, value, path, hive, extra_json)
+           VALUES (1, ?, ?, ?, ?, ?, ?)""",
+        rows,
+    )
+    conn.commit()
+    return conn
+
+
+def _profile_rows(names: List[str]) -> List[tuple]:
+    """Indicator rows of network profiles, newest first in the report."""
+    rows = []
+    for i, name in enumerate(names):
+        key = f"{_PROFILES_KEY}\\{{6A3B4C5D-1E2F-4A5B-8C9D-0E1F2A3B{i:04d}}}"
+        rows += [
+            ("network:profile_name", "ProfileName", name, key + "\\ProfileName", "SOFTWARE", None),
+            ("network:profile_name_type", "NameType", "71", key + "\\NameType", "SOFTWARE", None),
+            ("network:profile_category", "Category", "1", key + "\\Category", "SOFTWARE", None),
+            ("network:profile_last_connected", "DateLastConnected",
+             f"2024-07-01 10:{i:02d}:00", key + "\\DateLastConnected", "SOFTWARE", None),
+            ("network:profile_created", "DateCreated",
+             f"2023-04-01 10:{i:02d}:00", key + "\\DateCreated", "SOFTWARE", None),
+        ]
+    return rows
+
+
+class _TableParser(HTMLParser):
+    """Rows of every table: ``(row group, row group class, row class, cells)``.
+
+    A cell is ``(tag, colspan, text)``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: List[List[tuple]] = []
+        self._group: tuple = ("", "")
+        self._row: Any = None
+        self._cell: Any = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "table":
+            self.tables.append([])
+        elif tag in ("thead", "tbody"):
+            self._group = (tag, attrs.get("class") or "")
+        elif tag == "tr":
+            self._row = (self._group[0], self._group[1], attrs.get("class") or "", [])
+        elif tag in ("td", "th"):
+            self._cell = [tag, int(attrs.get("colspan", "1")), []]
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cell is not None:
+            text = " ".join("".join(self._cell[2]).split())
+            self._row[3].append((self._cell[0], self._cell[1], text))
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            self.tables[-1].append(self._row)
+            self._row = None
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell[2].append(data)
+
+
+def _profile_table(html: str) -> List[tuple]:
+    parser = _TableParser()
+    parser.feed(html)
+    tables = [t for t in parser.tables if t and t[0][3][0][2] == "Profile Name"]
+    assert len(tables) == 1
+    return tables[0]
+
+
+class TestNetworkProfilesRegistryPaths:
+    """With Show Registry Paths on, the path of a profile is in a row of its own."""
+
+    NAMES = ["Home WiFi", "Corp-LAN", "Hotel_Guest_5G"]
+
+    @pytest.fixture
+    def db(self, tmp_path) -> sqlite3.Connection:
+        return _indicator_db(tmp_path / "profiles.sqlite", _profile_rows(self.NAMES))
+
+    def _render(self, module, db, show_paths):
+        return module.render(db, 1, {"sections": ["network"], "show_paths": show_paths})
+
+    def test_path_row_below_each_profile(self, module, db):
+        rows = _profile_table(self._render(module, db, True))
+
+        header = [r for r in rows if r[0] == "thead"]
+        assert [c[2] for c in header[0][3]] == [
+            "Profile Name", "Type", "Category", "Last Connected", "Created",
+        ]
+        assert header[1][3] == [("th", 5, "Registry Path")]
+
+        body = [r for r in rows if r[0] == "tbody"]
+        assert len(body) == 2 * len(self.NAMES)
+        # Newest first: the last profile was connected last
+        for i, name in enumerate(reversed(self.NAMES)):
+            profile, path = body[2 * i], body[2 * i + 1]
+            assert profile[3][0][2] == name
+            assert len(profile[3]) == 5
+            assert profile[2] == "" and path[2] == "profile-path-row"
+            # The path of the profile's key (the value is the first one read)
+            key = f"{_PROFILES_KEY}\\{{6A3B4C5D-1E2F-4A5B-8C9D-0E1F2A3B{len(self.NAMES) - 1 - i:04d}}}\\"
+            assert [(c[0], c[1]) for c in path[3]] == [("td", 5)]
+            assert path[3][0][2].startswith(key)
+            # The profile and its path are one row group, kept on one page
+            assert profile[1] == path[1] == "profile-entry"
+
+    def test_cell_texts_in_the_order_of_a_sixth_column(self, module, db):
+        """Read in document order, the cells are those of the former layout."""
+        rows = _profile_table(self._render(module, db, True))
+        texts = [c[2] for r in rows for c in r[3]]
+        assert texts[:6] == [
+            "Profile Name", "Type", "Category", "Last Connected", "Created", "Registry Path",
+        ]
+        assert len(texts) == 6 * (len(self.NAMES) + 1)
+        assert all(t.startswith(_PROFILES_KEY) for t in texts[11::6])
+
+    def test_no_path_row_without_paths(self, module, db):
+        html = self._render(module, db, False)
+        rows = _profile_table(html)
+        assert len(rows) == 1 + len(self.NAMES)
+        assert all(len(r[3]) == 5 and r[2] == "" for r in rows)
+        assert {r[1] for r in rows if r[0] == "tbody"} == {""}
+        assert '<tr class="profile-path-row">' not in html
+        assert "Registry Path" not in html
+
+
+class TestSystemSummaryStylesheet:
+    """Rules of the template that WeasyPrint must read (#143)."""
+
+    def test_no_break_word(self):
+        """``word-break: break-word`` is ignored by WeasyPrint."""
+        css = _TEMPLATE.read_text(encoding="utf-8")
+        assert "break-word" not in css
+        assert css.count("overflow-wrap: anywhere") == 5
+
+    def test_network_rows_not_excluded_from_the_row_rule(self):
+        css = _TEMPLATE.read_text(encoding="utf-8")
+        assert ":has(.col-network-type)" not in css
+
+
+def _cell_boxes(document, predicate):
+    """Layout boxes of the table cells the predicate accepts, with their page."""
+    from weasyprint.formatting_structure.boxes import TableCellBox
+
+    found = []
+
+    def walk(box, page_no):
+        if isinstance(box, TableCellBox) and predicate(box.element):
+            found.append((page_no, box))
+        for child in getattr(box, "children", None) or []:
+            walk(child, page_no)
+
+    for page_no, page in enumerate(document.pages):
+        # _page_box is the layout tree WeasyPrint's own tests read
+        walk(page._page_box, page_no)
+    return found
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("weasyprint") is None, reason="WeasyPrint not installed",
+)
+class TestRegistryPathsInPdf:
+    """Layout of the PDF the application builds, with registry paths shown."""
+
+    LONG_WORD = "AVeryLongNetworkProfileNameWithoutAnyBreakPointAtAll1234567890"
+
+    def _layout(self, db, sections, show_paths):
+        import weasyprint
+        from reports.generator import ReportBuilder
+        from reports.generator import TEMPLATES_DIR
+
+        html = SystemSummaryModule().render(
+            db, 1, {"sections": sections, "show_paths": show_paths},
+        )
+        builder = ReportBuilder(db, 1)
+        builder.set_title("Test")
+        builder.add_section("System", modules=[{"title": "System Summary", "rendered_html": html}])
+        return weasyprint.HTML(
+            string=builder.render_report_html(), base_url=str(TEMPLATES_DIR),
+        ).render()
+
+    def test_network_profiles(self, tmp_path):
+        names = [f"Profile {i}" for i in range(15)] + [self.LONG_WORD]
+        db = _indicator_db(tmp_path / "net.sqlite", _profile_rows(names))
+
+        with_paths = self._layout(db, ["network"], True)
+        without_paths = self._layout(db, ["network"], False)
+
+        def is_path(el):
+            return el.get("colspan") == "5" and el.tag == "td"
+
+        def is_name(el):
+            return "col-profile-name" in (el.get("class") or "") and el.tag == "td"
+
+        paths = _cell_boxes(with_paths, is_path)
+        profiles = _cell_boxes(with_paths, is_name)
+        assert len(paths) == len(profiles) == len(names)
+        # The path spans the table: before #143 it was about one character wide
+        assert min(box.width for _, box in paths) > 400
+        # A profile and its path are on the same page
+        assert [page for page, _ in profiles] == [page for page, _ in paths]
+        assert len({page for page, _ in paths}) > 1
+        # About as many pages as without paths (before #143: many times more)
+        assert len(with_paths.pages) <= 2 * len(without_paths.pages)
+
+    def test_installed_software_with_long_name(self, tmp_path):
+        """A name without a break point no longer takes the path column's width."""
+        import json
+
+        extra = json.dumps({"publisher": "LongPublisherNameWithoutAnyBreakPointAtAll"})
+        rows = [
+            ("system:installed_software", "DisplayName", name,
+             f"{_UNINSTALL_KEY}\\{{9A25302D-30C0-39D9-BD6F-21E6EC16007{i}}}\\DisplayName",
+             "SOFTWARE", extra)
+            for i, name in enumerate([self.LONG_WORD, "Google Chrome"])
+        ]
+        db = _indicator_db(tmp_path / "sw.sqlite", rows)
+
+        document = self._layout(db, ["installed_software"], True)
+
+        def is_path(el):
+            return "col-path" in (el.get("class") or "") and el.tag == "td"
+
+        paths = _cell_boxes(document, is_path)
+        assert len(paths) == 2
+        assert min(box.width for _, box in paths) > 40

@@ -247,6 +247,9 @@
         {# Network Profiles (as table with more details) #}
         {% if network_data.profiles %}
         <h5 class="subsection-title">{{ t.network_profiles | default('Network Profiles') }} ({{ network_data.profiles | length }})</h5>
+        {#- With registry paths, the path of a profile is in a row of its own
+           below the profile, over the full width: as a sixth column it is
+           left with about one character. #}
         <table class="system-table">
             <thead>
                 <tr>
@@ -255,11 +258,16 @@
                     <th class="col-category">{{ t.category | default('Category') }}</th>
                     <th class="col-last-connected">{{ t.last_connected | default('Last Connected') }}</th>
                     <th class="col-created">{{ t.created | default('Created') }}</th>
-                    {% if show_paths %}<th class="col-path">{{ t.registry_path | default('Registry Path') }}</th>{% endif %}
                 </tr>
+                {% if show_paths %}
+                <tr class="profile-path-row">
+                    <th class="col-path" colspan="5">{{ t.registry_path | default('Registry Path') }}</th>
+                </tr>
+                {% endif %}
             </thead>
-            <tbody>
+            {% if not show_paths %}<tbody>{% endif %}
                 {% for profile in network_data.profiles %}
+                {% if show_paths %}<tbody class="profile-entry">{% endif %}
                 <tr>
                     <td class="col-profile-name">{{ profile.name }}</td>
                     <td class="col-network-type">
@@ -286,10 +294,15 @@
                     </td>
                     <td class="col-last-connected">{{ profile.last_connected if profile.last_connected else '—' }}</td>
                     <td class="col-created">{{ profile.created if profile.created else '—' }}</td>
-                    {% if show_paths %}<td class="col-path">{{ profile.path if profile.path else '—' }}</td>{% endif %}
                 </tr>
+                {% if show_paths %}
+                <tr class="profile-path-row">
+                    <td class="col-path" colspan="5">{{ profile.path if profile.path else '—' }}</td>
+                </tr>
+                </tbody>
+                {% endif %}
                 {% endfor %}
-            </tbody>
+            {% if not show_paths %}</tbody>{% endif %}
         </table>
         {% endif %}
         
@@ -676,10 +689,15 @@
     page-break-inside: avoid;
 }
 
-/* Not in the network profile table: with registry paths shown its rows can be
-   taller than a page, and a row moved to a new page loses the table header */
-.module-system-summary .system-table:has(.col-network-type) tr {
-    page-break-inside: auto;
+/* Network profiles with registry paths: a profile and its path row are one
+   entry, kept on one page, with no line between them */
+.module-system-summary .system-table .profile-entry {
+    page-break-inside: avoid;
+}
+
+.module-system-summary .system-table .profile-path-row th,
+.module-system-summary .system-table .profile-path-row td {
+    border-top-style: hidden;
 }
 
 /* Info table columns */
@@ -690,7 +708,7 @@
 }
 
 .module-system-summary .info-table .col-value {
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 /* Path columns */
@@ -705,7 +723,7 @@
 /* Software table columns */
 .module-system-summary .software-table .col-software-name {
     max-width: 300px;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .module-system-summary .software-table .col-version {
@@ -720,7 +738,7 @@
 
 .module-system-summary .software-table .col-publisher {
     max-width: 200px;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .module-system-summary .forensic-highlight {
@@ -734,7 +752,7 @@
 /* Autostart table columns */
 .module-system-summary .autostart-table .col-entry-name {
     width: 180px;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .module-system-summary .autostart-table .col-command {
@@ -756,7 +774,7 @@
 /* Network profile table columns */
 .module-system-summary .col-profile-name {
     max-width: 200px;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .module-system-summary .col-network-type,
