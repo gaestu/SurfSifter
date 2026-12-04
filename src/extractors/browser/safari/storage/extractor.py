@@ -61,6 +61,9 @@ from core.database import (
     delete_storage_tokens_by_run,
     insert_storage_identifiers,
     delete_storage_identifiers_by_run,
+    delete_urls_by_run,
+    delete_emails_by_run,
+    delete_extraction_warnings_by_run,
 )
 
 if TYPE_CHECKING:
@@ -410,6 +413,11 @@ class SafariStorageExtractor(BaseExtractor):
             delete_storage_tokens_by_run(evidence_conn, evidence_id, run_id)
             delete_storage_identifiers_by_run(
                 evidence_conn, evidence_id, run_id
+            )
+            delete_urls_by_run(evidence_conn, evidence_id, run_id)
+            delete_emails_by_run(evidence_conn, evidence_id, run_id)
+            delete_extraction_warnings_by_run(
+                evidence_conn, evidence_id, self.metadata.name, run_id
             )
 
             excerpt_size = config.get("excerpt_size", 4096)

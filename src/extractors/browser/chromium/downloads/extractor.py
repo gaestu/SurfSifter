@@ -79,6 +79,7 @@ from ._schemas import (
     DANGER_TYPE_MAP,
 )
 from core.logging import get_logger
+from core.database import delete_extraction_warnings_by_run, delete_urls_by_run
 from core.database.helpers.browser_downloads import delete_browser_downloads_by_run
 
 LOGGER = get_logger("extractors.browser.chromium.downloads")
@@ -407,10 +408,16 @@ class ChromiumDownloadsExtractor(BaseExtractor):
 
         # Delete previous downloads from this run (for re-ingestion)
         callbacks.on_step("Cleaning previous run data")
+        # The run id falls back to "unknown": delete only this extractor's
+        # rows (#132).
         try:
-            delete_browser_downloads_by_run(evidence_conn, evidence_id, run_id)
+            delete_browser_downloads_by_run(
+                evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name]
+            )
         except Exception as e:
             LOGGER.debug("No previous run data to delete: %s", e)
+        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         total_downloads = 0
         total_complete = 0

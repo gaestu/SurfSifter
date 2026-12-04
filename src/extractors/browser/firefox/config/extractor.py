@@ -29,7 +29,12 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from .._patterns import FIREFOX_BROWSERS, detect_browser_from_path, extract_profile_from_path, get_artifact_patterns
 from ._parser import parse_firefox_pref_file
-from core.database import delete_browser_inventory_by_run, insert_browser_inventory, update_inventory_ingestion_status
+from core.database import (
+    delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    insert_browser_inventory,
+    update_inventory_ingestion_status,
+)
 from core.database.helpers.browser_config import delete_browser_config_by_run, insert_browser_configs
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
@@ -271,6 +276,8 @@ class FirefoxConfigExtractor(BaseExtractor):
 
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         total_records = 0
         buffered_records: List[Dict[str, Any]] = []

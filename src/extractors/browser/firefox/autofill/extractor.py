@@ -77,6 +77,7 @@ from core.database import (
     update_inventory_ingestion_status,
     delete_autofill_by_run,
     delete_credentials_by_run,
+    delete_extraction_warnings_by_run,
 )
 from core.database.helpers.deleted_form_history import (
     insert_deleted_form_history_entries,
@@ -725,6 +726,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
         deleted += delete_deleted_form_history_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d autofill records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _parse_autofill_file(
         self,

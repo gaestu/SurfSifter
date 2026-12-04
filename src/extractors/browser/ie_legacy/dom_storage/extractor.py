@@ -57,6 +57,7 @@ from core.logging import get_logger
 from core.database import (
     insert_local_storage,
     delete_browser_inventory_by_run,
+    delete_local_storage_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -368,6 +369,7 @@ class IEDOMStorageExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
+        delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
         evidence_label = config.get("evidence_label", "")
 
         collector = self._get_statistics_collector()

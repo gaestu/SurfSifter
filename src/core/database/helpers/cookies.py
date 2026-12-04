@@ -241,13 +241,22 @@ def get_distinct_cookie_browsers(conn: sqlite3.Connection, evidence_id: int) -> 
     return get_distinct_values(conn, TABLE_SCHEMAS["cookies"], evidence_id, "browser")
 
 
-def delete_cookies_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
+def delete_cookies_by_run(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    run_id: str,
+    *,
+    discovered_by: Optional[Iterable[str]] = None,
+) -> int:
     """
     Delete cookies from a specific extraction run.
 
-    Used for idempotent re-ingestion.
+    Used for idempotent re-ingestion. ``discovered_by`` limits the delete to
+    the rows of these extractors when the run ID can be shared (#132).
 
     Returns:
         Number of rows deleted
     """
-    return delete_by_run(conn, TABLE_SCHEMAS["cookies"], evidence_id, run_id)
+    return delete_by_run(
+        conn, TABLE_SCHEMAS["cookies"], evidence_id, run_id, discovered_by=discovered_by
+    )

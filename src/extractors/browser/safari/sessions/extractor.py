@@ -45,6 +45,7 @@ from core.database import (
     insert_session_tab_histories,
     insert_closed_tabs,
     delete_sessions_by_run,
+    delete_urls_by_run,
     insert_urls,
     delete_browser_inventory_by_run,
     insert_browser_inventory,
@@ -308,7 +309,8 @@ class SafariSessionsExtractor(BaseExtractor):
 
         # The run id falls back to "unknown": delete only this extractor's rows.
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("sessions",))
-        deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
+        deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id, discovered_by=[discovered_by])
+        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[discovered_by])
         if deleted > 0:
             LOGGER.info("Cleared %d existing Safari session records for run_id=%s", deleted, run_id)
 

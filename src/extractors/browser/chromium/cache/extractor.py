@@ -98,6 +98,8 @@ from ...._shared.extraction_warnings import (
 from core.logging import get_logger
 from core.database import (
     delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
     insert_image_with_discovery,
     insert_urls,
     insert_browser_inventory,
@@ -1459,6 +1461,10 @@ class CacheSimpleExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its URLs (Simple, Blockfile and
+        # AppCache) and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         if manifest_data.get("status") == "error":
             # Nothing was extracted; keep the run's error status and reason

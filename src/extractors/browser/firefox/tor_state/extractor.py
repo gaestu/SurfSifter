@@ -63,7 +63,12 @@ from ._patterns import (
 from ._parsers import parse_torrc, parse_state_file, parse_cached_file
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
-from core.database import delete_browser_inventory_by_run, insert_browser_inventory, update_inventory_ingestion_status
+from core.database import (
+    delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    insert_browser_inventory,
+    update_inventory_ingestion_status,
+)
 from core.database.helpers.browser_config import (
     insert_browser_configs,
     insert_tor_states,
@@ -538,6 +543,8 @@ class FirefoxTorStateExtractor(BaseExtractor):
         deleted += delete_tor_state_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _discover_files_multi_partition(
         self,

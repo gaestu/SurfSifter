@@ -376,7 +376,8 @@ class ChromiumStorageExtractor(BaseExtractor):
             insert_local_storages, delete_local_storage_by_run,
             insert_session_storages, delete_session_storage_by_run,
             insert_indexeddb_database, insert_indexeddb_entries,
-            delete_indexeddb_entries_by_run, insert_image_with_discovery,
+            delete_indexeddb_entries_by_run, delete_indexeddb_databases_by_run,
+            insert_image_with_discovery,
             insert_urls, delete_urls_by_run, delete_extraction_warnings_by_run,
         )
 
@@ -456,6 +457,8 @@ class ChromiumStorageExtractor(BaseExtractor):
         delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
         delete_session_storage_by_run(evidence_conn, evidence_id, run_id)
         delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
+        # Its databases too, once they are written (#132)
+        delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
         delete_urls_by_run(evidence_conn, evidence_id, run_id)
         delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 

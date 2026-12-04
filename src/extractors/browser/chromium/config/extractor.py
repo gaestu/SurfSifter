@@ -35,7 +35,12 @@ from .._embedded_discovery import (
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from ._parser import parse_local_state_config, parse_preferences_config
-from core.database import delete_browser_inventory_by_run, insert_browser_inventory, update_inventory_ingestion_status
+from core.database import (
+    delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    insert_browser_inventory,
+    update_inventory_ingestion_status,
+)
 from core.database.helpers.browser_config import (
     delete_browser_config_by_run,
     insert_browser_configs,
@@ -289,6 +294,8 @@ class ChromiumConfigExtractor(BaseExtractor):
 
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         total_records = 0
         callbacks.on_progress(0, len(files), "Parsing Chromium config files")

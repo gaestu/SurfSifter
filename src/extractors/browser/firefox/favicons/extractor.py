@@ -308,7 +308,12 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         Parse extracted databases and ingest into evidence database.
         """
-        from core.database import delete_favicon_mappings_by_run, delete_favicons_by_run
+        from core.database import (
+            delete_extraction_warnings_by_run,
+            delete_favicon_mappings_by_run,
+            delete_favicons_by_run,
+            delete_urls_by_run,
+        )
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -349,6 +354,9 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         # favicons (whose cascade removes only mappings of this run, #131)
         delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
         delete_favicons_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         favicon_count = 0
         mapping_count = 0

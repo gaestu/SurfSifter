@@ -68,6 +68,8 @@ from core.database import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_site_engagement_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
 )
 
 LOGGER = get_logger("extractors.browser.chromium.site_engagement")
@@ -650,6 +652,9 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
             delete_site_engagement_by_run(evidence_conn, evidence_id, run_id)
         except Exception as e:
             LOGGER.debug("Error clearing previous run: %s", e)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _parse_preferences_file(
         self,

@@ -78,8 +78,11 @@ def record_browser_files(
         return 0
 
     try:
-        # Clean up previous run records if re-extracting
-        deleted = delete_extracted_files_by_run(evidence_conn, evidence_id, run_id)
+        # Clean up previous run records if re-extracting. Only this
+        # extractor's: the run ID can be shared (Run All batch run ID, #132)
+        deleted = delete_extracted_files_by_run(
+            evidence_conn, evidence_id, run_id, extractor_name=extractor_name
+        )
         if deleted > 0:
             callbacks.on_log(
                 f"Cleaned up {deleted} previous extracted_files records",
@@ -224,8 +227,11 @@ def record_carved_files(
         return 0
 
     try:
-        # Clean up previous run records if re-extracting
-        deleted = delete_extracted_files_by_run(evidence_conn, evidence_id, run_id)
+        # Clean up previous run records if re-extracting. Only this
+        # extractor's: the run ID can be shared (Run All batch run ID, #132)
+        deleted = delete_extracted_files_by_run(
+            evidence_conn, evidence_id, run_id, extractor_name=extractor_name
+        )
         if deleted > 0:
             callbacks.on_log(
                 f"Cleaned up {deleted} previous extracted_files records",

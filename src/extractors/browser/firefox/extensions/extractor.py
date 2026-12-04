@@ -356,7 +356,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         - Inserts extension metadata into database
         - Deduplicates by (browser, profile, extension_id)
         """
-        from core.database import insert_extensions, delete_extensions_by_run
+        from core.database import insert_extensions, delete_extensions_by_run, delete_extraction_warnings_by_run
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -402,6 +402,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
         # Clear previous data for this run
         delete_extensions_by_run(evidence_conn, evidence_id, run_id)
+        # Its warnings too (#132)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         # Load known extensions reference list
         known_extensions = load_known_extensions()

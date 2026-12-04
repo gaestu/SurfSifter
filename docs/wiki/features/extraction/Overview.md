@@ -33,6 +33,21 @@ Each extractor writes its output to its own folder of the evidence, with a `mani
 - **Run Extraction** asks before it overwrites output that would be reused. The output of a run that ended `error` or `cancelled` is deleted without asking, so that no file of that run remains next to the new run's files; the evidence log records the deletion. A folder without `manifest.json` is left as it is: Chromium Cache resumes an interrupted run from its `manifest.partial.json`.
 - **Ingest Results** refuses the output of a run that ended `error` or `cancelled`: "The last extraction of … ended with status '…'. Run the extraction again.", followed by the reason from the notes of `manifest.json` (for example `Reason: File list discovery for … failed (database error): database is locked`). **Run All** skips its ingestion with the same message, without the reason.
 
+## When a run is ingested again
+
+A run is ingested again by **Ingest Results** on output that was ingested before, and by a **Run All** or case-wide run that reuses the output (see above).
+
+- Every extractor first deletes the rows of that run in the tables it writes, then writes them again. The run has the same rows afterwards as after its first ingestion. Rows of other runs and of other evidence stay.
+- Extractors that can share a run id delete only their own rows: the four IE/Edge Legacy extractors that read the WebCache extraction, extractors whose old output has no run id in its manifest (ingested as run `unknown`), and Firefox Cache under **Run All**.
+- Bulk Extractor and Swiftbeaver ask: **Overwrite** replaces everything the extractor wrote for the evidence (for Bulk Extractor, the artifact types and images it imports again); **Append** adds to what is there, also when the same output is ingested again.
+- The new rows have new ids:
+  - **A tag on a replaced row is lost.** The new row has no tag; the **Tags** tab still counts the old one. Tag the rows again.
+  - Matches of a replaced URL against reference lists are deleted with the URL. Run **Match Against Reference Lists** again.
+  - A download keeps its URL text and its own tag, but loses its link to the URL row.
+  - The timeline points at the old rows until it is built again.
+- The delete and the insert are not one transaction (except for Sync Data): an ingestion that fails after its delete leaves the run with fewer rows until it is ingested again.
+- A case from before this was fixed (#132) can hold a run's rows several times. They stay until that extractor's run is ingested again; then every copy of the run is removed and one set is written. This does not repair IE/Edge Legacy output whose manifest has no run id, or rows from earlier Bulk Extractor ingestions with **Append**.
+
 ## Run All summary
 
 When **Run All** ends, a dialog groups the extractors by how their run ended:

@@ -77,6 +77,7 @@ from core.database import (
     delete_autofill_profiles_by_run,
     delete_credentials_by_run,
     delete_credit_cards_by_run,
+    delete_extraction_warnings_by_run,
 )
 from core.database.helpers.autofill_ibans import (
     insert_autofill_ibans,
@@ -680,6 +681,8 @@ class ChromiumAutofillExtractor(BaseExtractor):
         deleted += delete_autofill_block_list_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d autofill records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _parse_autofill_file(
         self,

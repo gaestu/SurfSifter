@@ -224,6 +224,11 @@
           "type": "integer",
           "minimum": 0,
           "description": "Number of duplicate images skipped."
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of carved image files found."
         }
       },
       "additionalProperties": false

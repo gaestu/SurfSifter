@@ -16,7 +16,11 @@ from ...base import BaseExtractor, ExtractorMetadata, ExtractorCallbacks
 from core.tool_discovery import discover_tools
 from core.logging import get_logger
 from core.subprocess_env import clean_subprocess_env
-from core.database import insert_urls, delete_discoveries_by_run
+from core.database import (
+    insert_urls,
+    delete_discoveries_by_run,
+    delete_extracted_files_by_extractor,
+)
 from core.database.helpers.process_log import insert_process_log
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
 from extractors._shared.carving.processor import ParallelImageProcessor
@@ -638,7 +642,11 @@ class SwiftbeaverExtractor(BaseExtractor):
             "DELETE FROM image_discoveries WHERE evidence_id = ? AND discovered_by LIKE 'swiftbeaver%'",
             (evidence_id,)
         )
-        evidence_conn.commit()
+        # The audit records of the carved images too (#132): an output without
+        # a run ID in extraction_info.json gets a new run ID on every
+        # ingestion, so the delete by run when recording never finds them.
+        # Commits the deletes above too.
+        delete_extracted_files_by_extractor(evidence_conn, evidence_id, self.metadata.name)
 
     def _read_extraction_run_id(self, output_dir: Path) -> Optional[str]:
         """Read the run_id persisted by run_extraction, if available."""

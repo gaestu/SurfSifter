@@ -77,6 +77,7 @@ from extractors._shared.extraction_warnings import (
 )
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from core.database import delete_extraction_warnings_by_run
 from core.database.helpers.cookies import delete_cookies_by_run
 
 LOGGER = get_logger("extractors.browser.chromium.cookies")
@@ -354,11 +355,13 @@ class ChromiumCookiesExtractor(BaseExtractor):
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        # Delete previous run data before re-ingesting
+        # Delete previous run data before re-ingesting. The run id falls back
+        # to "unknown": delete only this extractor's rows (#132).
         try:
-            delete_cookies_by_run(evidence_conn, evidence_id, run_id)
+            delete_cookies_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         except Exception as e:
             LOGGER.debug("No previous run data to delete: %s", e)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         total_cookies = 0
         total_encrypted = 0

@@ -163,3 +163,60 @@ def test_can_run_ingestion_no_manifest(tmp_path: Path) -> None:
     ok, msg = extractor.can_run_ingestion(tmp_path)
     assert ok is False
     assert "manifest" in msg.lower()
+
+
+# =========================================================================
+# Ingestion Phase
+# =========================================================================
+
+
+def test_ingesting_a_run_again_replaces_its_warnings(tmp_path: Path, case_context, evidence_db) -> None:
+    """A second ingestion of the same run keeps one set of warnings (#132)."""
+    from core.database import insert_extraction_warning
+
+    extensions_plist = _plist_bytes({
+        "Installed Extensions": [
+            {
+                "Bundle Identifier": "com.test.ext",
+                "Archive File Name": "TestExt.safariextz",
+                "Enabled": True,
+                "Unexpected Key For Test": "x",
+            },
+        ]
+    })
+    evidence_fs = _FakeEvidenceFS({
+        "Users/testuser/Library/Safari/Extensions/Extensions.plist": extensions_plist,
+    })
+    evidence_id = case_context.evidence_id
+    _add_files_to_file_list(evidence_db, evidence_id, evidence_fs)
+    extractor = SafariExtensionsExtractor()
+    config = {"evidence_id": evidence_id, "evidence_label": "test", "evidence_conn": evidence_db}
+    assert extractor.run_extraction(evidence_fs, tmp_path / "safari_extensions", config, _Callbacks()) is True
+    output_dir = next((tmp_path / "safari_extensions").glob("*/manifest.json")).parent
+    run_id = json.loads((output_dir / "manifest.json").read_text())["run_id"]
+
+    # Warnings of another extractor with the same run id, and of another run, must stay.
+    insert_extraction_warning(evidence_db, evidence_id, run_id, "safari_history", "unknown_column", "other_extractor")
+    insert_extraction_warning(evidence_db, evidence_id, "other_run", "safari_extensions", "unknown_column", "other_run")
+
+    def snapshot():
+        warnings = evidence_db.execute(
+            "SELECT extractor_name, run_id, warning_type, item_name FROM extraction_warnings "
+            "WHERE evidence_id = ? ORDER BY extractor_name, run_id, item_name",
+            (evidence_id,),
+        ).fetchall()
+        extensions = evidence_db.execute(
+            "SELECT COUNT(*) FROM browser_extensions WHERE evidence_id = ? AND run_id = ?",
+            (evidence_id, run_id),
+        ).fetchone()[0]
+        return [tuple(row) for row in warnings], extensions
+
+    extractor.run_ingestion(output_dir, evidence_db, evidence_id, config, _Callbacks())
+    first = snapshot()
+    own = [w for w in first[0] if w[0] == "safari_extensions" and w[1] == run_id]
+    assert own, "the fixture must make the extractor write a warning"
+    assert {"other_extractor", "other_run"} <= {w[3] for w in first[0]}
+    assert first[1] == 1
+
+    extractor.run_ingestion(output_dir, evidence_db, evidence_id, config, _Callbacks())
+    assert snapshot() == first

@@ -49,7 +49,9 @@ from .._timestamps import filetime_to_iso, filetime_to_datetime
 from core.logging import get_logger
 from core.database import (
     insert_browser_download_row,
+    delete_browser_downloads_by_run,
     delete_browser_inventory_by_run,
+    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -210,6 +212,8 @@ class IEDownloadsExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", self._generate_run_id())
         # The WebCache extractors share this run id: delete only this extractor's rows.
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("downloads",))
+        delete_browser_downloads_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         evidence_label = config.get("evidence_label", "")
 
         # Filter to WebCache database files only

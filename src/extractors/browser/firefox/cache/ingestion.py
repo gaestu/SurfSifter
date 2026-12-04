@@ -23,6 +23,7 @@ from core.database import (
     delete_urls_by_run,
     insert_firefox_cache_index_entries,
     delete_firefox_cache_index_by_run,
+    delete_extraction_warnings_by_run,
 )
 from core.statistics_collector import StatisticsCollector
 from ...._shared.extraction_warnings import (
@@ -273,8 +274,17 @@ class CacheIngestionHandler:
         """
         deleted = 0
 
-        # Delete URLs from previous run
-        deleted += delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        # Delete URLs from previous run. The run id can be the batch run id
+        # of Run All, shared with Jump Lists and Bulk Extractor, or empty:
+        # only this extractor's rows (#132).
+        deleted += delete_urls_by_run(
+            evidence_conn, evidence_id, run_id, discovered_by=[self.extractor_name]
+        )
+
+        # Its warnings too (#132)
+        deleted += delete_extraction_warnings_by_run(
+            evidence_conn, evidence_id, self.extractor_name, run_id
+        )
 
         # Delete firefox_cache_index entries from previous run
         deleted += delete_firefox_cache_index_by_run(evidence_conn, evidence_id, run_id)

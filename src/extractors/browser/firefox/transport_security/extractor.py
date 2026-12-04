@@ -88,6 +88,7 @@ from core.database import (
     insert_hsts_entries,
     delete_hsts_by_run,
     delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -1162,6 +1163,8 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 )
         except Exception as e:
             LOGGER.warning("Failed to clear previous run data: %s", e)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods

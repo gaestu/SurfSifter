@@ -74,6 +74,7 @@ from core.logging import get_logger
 from core.database import (
     insert_cookie_row,
     delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -571,6 +572,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
                 LOGGER.info("Cleared %d cookies from previous run %s", deleted, run_id)
         except Exception as e:
             LOGGER.debug("No previous run data to delete: %s", e)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _discover_files_multi_partition(
         self,

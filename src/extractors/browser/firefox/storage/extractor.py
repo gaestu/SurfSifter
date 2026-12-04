@@ -329,8 +329,9 @@ class FirefoxStorageExtractor(BaseExtractor):
         from core.database import (
             insert_local_storages, delete_local_storage_by_run,
             insert_indexeddb_database, insert_indexeddb_entries,
-            delete_indexeddb_entries_by_run,
-            insert_urls, insert_emails,
+            delete_indexeddb_entries_by_run, delete_indexeddb_databases_by_run,
+            insert_urls, delete_urls_by_run, insert_emails, delete_emails_by_run,
+            delete_extraction_warnings_by_run,
             insert_storage_tokens, delete_storage_tokens_by_run,
             insert_storage_identifiers, delete_storage_identifiers_by_run,
         )
@@ -378,6 +379,12 @@ class FirefoxStorageExtractor(BaseExtractor):
             delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
             delete_storage_tokens_by_run(evidence_conn, evidence_id, run_id)
             delete_storage_identifiers_by_run(evidence_conn, evidence_id, run_id)
+            # Ingesting the run again replaces its URLs, e-mail addresses,
+            # IndexedDB databases (once they are written) and warnings (#132).
+            delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
+            delete_urls_by_run(evidence_conn, evidence_id, run_id)
+            delete_emails_by_run(evidence_conn, evidence_id, run_id)
+            delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
             excerpt_size = manifest_config.get("excerpt_size", 4096)
 

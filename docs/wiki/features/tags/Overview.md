@@ -27,3 +27,4 @@ Manage the tag list used across all artifacts in the case.
 
 ## Notes
 - Deleting a tag removes it from all artifacts.
+- Ingesting a run again replaces its rows, and the new rows have no tags. The usage count of a tag still includes the replaced rows. Tag the rows again after ingesting a run again (see Extraction → When a run is ingested again).

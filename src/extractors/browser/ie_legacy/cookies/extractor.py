@@ -63,6 +63,7 @@ from core.logging import get_logger
 from core.database import (
     insert_cookie_row,
     delete_browser_inventory_by_run,
+    delete_cookies_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -222,6 +223,7 @@ class IECookiesExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", self._generate_run_id())
         # The WebCache extractors share this run id: delete only this extractor's rows.
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("cookies",))
+        delete_cookies_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         evidence_label = config.get("evidence_label", "")
 
         # Filter to WebCache database files only

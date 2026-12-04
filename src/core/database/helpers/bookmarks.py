@@ -167,16 +167,25 @@ def get_bookmark_folders(conn: sqlite3.Connection, evidence_id: int) -> List[Dic
     return [dict(row) for row in rows]
 
 
-def delete_bookmarks_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
+def delete_bookmarks_by_run(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    run_id: str,
+    *,
+    discovered_by: Optional[Iterable[str]] = None,
+) -> int:
     """
     Delete bookmarks from a specific extraction run.
 
-    Used for idempotent re-ingestion.
+    Used for idempotent re-ingestion. ``discovered_by`` limits the delete to
+    the rows of these extractors when the run ID can be shared (#132).
 
     Returns:
         Number of rows deleted
     """
-    return delete_by_run(conn, TABLE_SCHEMAS["bookmarks"], evidence_id, run_id)
+    return delete_by_run(
+        conn, TABLE_SCHEMAS["bookmarks"], evidence_id, run_id, discovered_by=discovered_by
+    )
 
 
 def get_distinct_bookmark_browsers(conn: sqlite3.Connection, evidence_id: int) -> List[str]:

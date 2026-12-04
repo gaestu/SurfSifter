@@ -62,6 +62,7 @@ from .._embedded_discovery import (
 from core.database import (
     delete_hsts_by_run,
     delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     insert_hsts_entries,
     update_inventory_ingestion_status,
@@ -379,6 +380,8 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         deleted = delete_hsts_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d HSTS entries from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         callbacks.on_progress(0, len(files), "Parsing TransportSecurity files")
 

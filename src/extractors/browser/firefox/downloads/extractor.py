@@ -57,6 +57,8 @@ from core.logging import get_logger
 from core.database import (
     insert_browser_download_row,
     delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -399,6 +401,9 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                 LOGGER.debug("Deleted %d previous download records for run %s", deleted, run_id)
         except Exception as e:
             LOGGER.debug("No previous run data to delete: %s", e)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         if not files:
             callbacks.on_log("No files to ingest", "warning")

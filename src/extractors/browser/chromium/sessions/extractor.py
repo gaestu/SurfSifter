@@ -95,6 +95,8 @@ from core.database import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_sessions_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
     insert_urls,
 )
 from ...._shared.path_utils import normalize_evidence_path
@@ -452,6 +454,9 @@ class ChromiumSessionsExtractor(BaseExtractor):
         deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d session records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         callbacks.on_progress(0, len(files), "Parsing session files")
 

@@ -71,6 +71,7 @@ from ._parser import parse_bookmarks_json, get_bookmark_stats
 
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from core.database import delete_bookmarks_by_run, delete_extraction_warnings_by_run, delete_urls_by_run
 
 LOGGER = get_logger("extractors.browser.chromium.bookmarks")
 
@@ -333,6 +334,12 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
         evidence_label = config.get("evidence_label", "")
+
+        # Ingesting the run again replaces its rows (#132). The run id falls
+        # back to "unknown": delete only this extractor's rows.
+        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(

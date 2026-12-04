@@ -63,12 +63,15 @@ from core.logging import get_logger
 from core.database import (
     insert_browser_history_row,
     insert_browser_history_rows,
+    delete_browser_history_by_run,
     delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_search_terms import insert_search_terms
+from core.database.helpers.browser_search_terms import delete_search_terms_by_run, insert_search_terms
 
 
 LOGGER = get_logger("extractors.browser.firefox.history")
@@ -378,6 +381,11 @@ class FirefoxHistoryExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its rows (#132).
+        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
+        delete_search_terms_by_run(evidence_conn, evidence_id, run_id)
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
