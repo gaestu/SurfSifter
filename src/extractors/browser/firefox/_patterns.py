@@ -110,6 +110,11 @@ FIREFOX_BROWSERS: Dict[str, Dict[str, Any]] = {
             # macOS
             "Applications/Tor Browser.app/Contents/Resources/TorBrowser/Data/Browser",
             "Users/*/Applications/Tor Browser.app/Contents/Resources/TorBrowser/Data/Browser",
+            # macOS, data outside the application bundle: in the user's
+            # Library when the application is in /Applications, otherwise in a
+            # TorBrowser-Data folder next to the application
+            "Users/*/Library/Application Support/TorBrowser-Data/Browser",
+            "*/TorBrowser-Data/Browser",
             # Linux
             "home/*/tor-browser*/Browser/TorBrowser/Data/Browser",
             "home/*/.tor-browser/Browser/TorBrowser/Data/Browser",
@@ -379,7 +384,7 @@ def extract_profile_from_path(path: str) -> str:
     patterns = [
         r"Profiles/([^/]+)/",
         r"\.mozilla/firefox/([^/]+)/",
-        r"TorBrowser/Data/Browser/([^/]+)/",
+        r"TorBrowser[/-]Data/Browser/([^/]+)/",  # bundle, and macOS TorBrowser-Data
         r"(profile\.[^/]+)",  # Tor Browser profile.* (default, default-release, etc.)
     ]
 
@@ -391,12 +396,96 @@ def extract_profile_from_path(path: str) -> str:
     return "Default"
 
 
+# The layout of Tor Browser itself, lower case: the bundle on every system
+# (TorBrowser/Data/Browser, TorBrowser/Data/Tor) and the data folder outside
+# the application bundle on macOS (TorBrowser-Data/Browser, TorBrowser-Data/Tor).
+# No other browser has these folders in a row, so they count wherever they are.
+_TOR_LAYOUTS = (
+    ("torbrowser", "data", "browser"),
+    ("torbrowser", "data", "tor"),
+    ("torbrowser-data", "browser"),
+    ("torbrowser-data", "tor"),
+)
+# Folders Tor Browser is installed in or keeps its data in, lower case:
+# "Tor Browser" (Windows, Tails), "Tor Browser.app" (macOS), "TorBrowser.app"
+# (macOS, old bundles), ".tor-browser" (Linux), and the folders of the layouts
+# above on their own.
+_TOR_FOLDER_NAMES = frozenset({
+    "tor browser", "tor browser.app", "torbrowser", "torbrowser.app", "torbrowser-data", ".tor-browser",
+})
+# Linux bundle folder (tor-browser, tor-browser_en-US, tor-browser-linux64-13.0),
+# old macOS bundle (TorBrowser_en-US.app) and the Android package
+# (org.torproject.torbrowser, ..._alpha)
+_TOR_FOLDER_PREFIXES = ("tor-browser", "torbrowser_", "org.torproject.torbrowser")
+# The folder below one of these is the folder of a user. Its name says
+# nothing about the browser ("victor-browser", "mentor-browser").
+_USER_PARENT_FOLDERS = frozenset({"users", "home", "documents and settings"})
+# A Firefox profiles folder. What lies below it belongs to that Firefox
+# profile, whatever it is named (an extension "tor-browser-...@...").
+_FIREFOX_PROFILE_PARENTS = (("mozilla", "firefox"), (".mozilla", "firefox"), ("firefox", "profiles"))
+
+
+def is_tor_browser_path(path: str) -> bool:
+    """
+    Tell whether a path lies in a Tor Browser installation or its data folder.
+
+    The path is split into its components (case ignored, ``\\`` as ``/``).
+
+    1. The layout of Tor Browser counts wherever it is: the components
+       ``TorBrowser/Data/Browser`` or ``TorBrowser/Data/Tor`` in a row (the
+       bundle on every system), or ``TorBrowser-Data/Browser`` or
+       ``TorBrowser-Data/Tor`` (macOS, data outside the application). A
+       bundle stays a bundle in a folder named ``home`` or ``Mozilla/Firefox``.
+    2. Without that layout, the name of one folder decides: ``Tor Browser``,
+       ``Tor Browser.app``, ``TorBrowser``, ``TorBrowser.app``,
+       ``TorBrowser-Data`` or ``.tor-browser``, or a name that starts with
+       ``tor-browser``, ``TorBrowser_`` (old macOS bundles) or
+       ``org.torproject.torbrowser`` (Android).
+
+    For the second rule, two kinds of components are not looked at:
+
+    - the folder of the user (the one below ``Users``, ``home`` or
+      ``Documents and Settings``), so a user named ``mentor-browser`` or even
+      ``tor-browser`` does not make a Firefox profile a Tor Browser profile;
+    - everything from a Firefox profiles folder on (``Mozilla/Firefox``,
+      ``.mozilla/firefox``, ``Firefox/Profiles``): a file or folder inside a
+      Firefox profile is named by the profile's content, not by the browser.
+
+    A part of a longer name does not count (``victor-browser``).
+
+    Args:
+        path: File or folder path, relative or absolute
+
+    Returns:
+        True for a Tor Browser path
+    """
+    parts = [part for part in path.replace("\\", "/").lower().split("/") if part]
+
+    for layout in _TOR_LAYOUTS:
+        size = len(layout)
+        if any(tuple(parts[start:start + size]) == layout for start in range(len(parts) - size + 1)):
+            return True
+
+    for index in range(len(parts) - 1):
+        if (parts[index], parts[index + 1]) in _FIREFOX_PROFILE_PARENTS:
+            parts = parts[:index]
+            break
+
+    for index, part in enumerate(parts):
+        if index > 0 and parts[index - 1] in _USER_PARENT_FOLDERS:
+            continue
+        if part in _TOR_FOLDER_NAMES or part.startswith(_TOR_FOLDER_PREFIXES):
+            return True
+    return False
+
+
 def detect_browser_from_path(path: str) -> str:
     """
     Detect which Firefox-family browser from a file path.
 
     Detection logic:
-    - Tor Browser: Identified by "tor browser", "tor-browser", or "torbrowser" in path
+    - Tor Browser: Identified by the folders of its installation, see
+      is_tor_browser_path() (not by a part of a user name)
     - Firefox ESR: Identified by:
       - Profile name ending with ".default-esr" or containing "-esr"
       - Installation path containing "Firefox ESR" (enterprise deployments)
@@ -416,7 +505,7 @@ def detect_browser_from_path(path: str) -> str:
     path_lower = path.lower()
 
     # Tor Browser detection - most specific patterns first
-    if "tor browser" in path_lower or "tor-browser" in path_lower or "torbrowser" in path_lower:
+    if is_tor_browser_path(path):
         return "tor"
 
     # Firefox ESR detection - check installation path and profile naming

@@ -61,7 +61,7 @@ from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
 )
-from .._patterns import FIREFOX_BROWSERS
+from .._patterns import FIREFOX_BROWSERS, is_tor_browser_path
 from ._parsers import (
     decompress_session_file,
     parse_session_data,
@@ -89,7 +89,7 @@ LOGGER = get_logger("extractors.browser.firefox.sessions")
 PROFILE_PATTERNS = [
     re.compile(r"Profiles/([^/]+)/"),
     re.compile(r"\.mozilla/firefox/([^/]+)/"),
-    re.compile(r"TorBrowser/Data/Browser/([^/]+)/"),
+    re.compile(r"TorBrowser[/-]Data/Browser/([^/]+)/"),  # bundle, and macOS TorBrowser-Data
     re.compile(r"profile\.default"),
 ]
 
@@ -556,6 +556,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
                 path_patterns.extend([
                     "%Tor Browser%TorBrowser%Data%Browser%",
                     "%tor-browser%Browser%TorBrowser%",
+                    "%TorBrowser-Data%Browser%",  # macOS, data outside the application
                 ])
 
         # Query file_list
@@ -606,7 +607,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
         """Detect browser type from file path."""
         path_lower = path.lower()
 
-        if "tor browser" in path_lower or "tor-browser" in path_lower or "torbrowser" in path_lower:
+        if is_tor_browser_path(path):
             return "tor"
         elif "firefox" in path_lower or ".mozilla" in path_lower:
             return "firefox"

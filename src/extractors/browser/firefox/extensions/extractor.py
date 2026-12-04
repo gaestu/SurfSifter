@@ -55,7 +55,7 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from .._patterns import FIREFOX_BROWSERS, extract_profile_from_path
+from .._patterns import FIREFOX_BROWSERS, extract_profile_from_path, is_tor_browser_path
 from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
@@ -571,6 +571,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             # Tor Browser
             "%Tor Browser%TorBrowser%Data%Browser%",
             "%tor-browser%TorBrowser%Data%Browser%",
+            "%TorBrowser-Data%Browser%",  # macOS, data outside the application
         ]
 
         # Query file_list for extension JSON files
@@ -675,7 +676,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         """Detect Firefox browser variant from path."""
         path_lower = path.lower()
 
-        if "tor browser" in path_lower or "tor-browser" in path_lower:
+        if is_tor_browser_path(path):
             return "tor"
         elif ".default-esr" in path_lower or "firefox esr" in path_lower:
             return "firefox_esr"

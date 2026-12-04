@@ -659,7 +659,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         profile_patterns = [
             r'Profiles/([^/]+)/',
             r'\.mozilla/firefox/([^/]+)/',
-            r'TorBrowser/Data/Browser/([^/]+)/',
+            r'TorBrowser[/-]Data/Browser/([^/]+)/',  # bundle, and macOS TorBrowser-Data
         ]
 
         for pattern in profile_patterns:

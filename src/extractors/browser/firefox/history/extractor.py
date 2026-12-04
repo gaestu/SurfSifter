@@ -602,6 +602,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
             if browser == "tor":
                 path_patterns.append("%Tor Browser%TorBrowser%Data%Browser%")
                 path_patterns.append("%tor-browser%Browser%TorBrowser%Data%Browser%")
+                # macOS, data outside the application
+                path_patterns.append("%TorBrowser-Data%Browser%")
 
         # Remove duplicates
         path_patterns = list(set(path_patterns))

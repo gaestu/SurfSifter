@@ -51,6 +51,7 @@ from .._patterns import (
     get_all_browsers,
     extract_profile_from_path,
     detect_browser_from_path,
+    is_tor_browser_path,
 )
 from .._parsers import (
     parse_cookies,
@@ -600,6 +601,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
                 path_patterns.extend([
                     "%Tor Browser%TorBrowser%Data%Browser%",
                     "%tor-browser%TorBrowser%Data%Browser%",
+                    "%TorBrowser-Data%Browser%",  # macOS, data outside the application
                 ])
 
         # Remove duplicates
@@ -680,7 +682,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
         path_lower = path.lower()
 
         # Check for browser-specific path components
-        if "tor browser" in path_lower or "torbrowser" in path_lower or "tor-browser" in path_lower:
+        if is_tor_browser_path(path):
             return "tor"
         elif ".default-esr" in path_lower or "firefox esr" in path_lower:
             return "firefox_esr"

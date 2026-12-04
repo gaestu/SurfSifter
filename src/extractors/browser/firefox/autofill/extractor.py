@@ -571,6 +571,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
             # Tor Browser
             "%Tor Browser%TorBrowser%Data%Browser%",
             "%tor-browser%TorBrowser%Data%Browser%",
+            "%TorBrowser-Data%Browser%",  # macOS, data outside the application
         ]
 
         # Query file_list for autofill-related files

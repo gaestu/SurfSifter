@@ -48,6 +48,10 @@ TOR_DATA_ROOTS: List[str] = [
     # =========================================================================
     "Applications/Tor Browser.app/Contents/Resources/TorBrowser/Data/Tor",
     "Users/*/Applications/Tor Browser.app/Contents/Resources/TorBrowser/Data/Tor",
+    # Data outside the application bundle: in the user's Library when the
+    # application is in /Applications, otherwise next to the application
+    "Users/*/Library/Application Support/TorBrowser-Data/Tor",
+    "*/TorBrowser-Data/Tor",
 
     # =========================================================================
     # Linux
