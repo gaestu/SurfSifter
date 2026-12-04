@@ -98,9 +98,9 @@ Source: `src/extractors/browser/firefox/`
 ### FirefoxSyncDataExtractor
 - Purpose: Extract Firefox Sync account and device metadata.
 - Extraction (source): signedInUser.json via firefox/_patterns ("sync_data"); copied to output_dir with preview counts.
-- Ingestion (transform + store): Parses accountData (email/uid/displayName/verified/profilePath/device), derives synced_types, inserts into sync_data and synced_devices tables via SQL, and registers browser_inventory (clears prior run data).
+- Ingestion (transform + store): Parses accountData (email/uid/displayName/verified/profilePath/device), derives synced_types, inserts into sync_data and synced_devices tables, and registers browser_inventory. Ingesting a run again replaces its rows (with its schema warnings) in one transaction: if writing fails, nothing is written, the rows of the earlier ingestion stay and the run ends with error; a cancelled ingestion writes nothing and ends with cancelled. Such an ingestion reports 0 records; Audit → Statistics adds the counts of all ingestions of a run. Values the database cannot store as they are (invalid characters, numbers too large) are stored as text.
 - Outputs: Copied JSON + manifest.json + extracted_files audit records; sync_data/synced_devices rows; browser_inventory entries.
-- Special behavior: include_raw config controls raw_data JSON storage; handles missing accountData (logged out) gracefully.
+- Special behavior: include_raw config controls raw_data JSON storage; handles missing accountData (logged out) gracefully. An unexpected error while the files of the file list are prepared ends the extraction with error.
 - Notes: last_sync_time not available in signedInUser.json.
 
 ### FirefoxConfigExtractor

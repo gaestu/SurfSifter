@@ -100,10 +100,10 @@ Source: `src/extractors/browser/chromium/`
 
 ### ChromiumSyncDataExtractor
 - Purpose: Extract sync account and device metadata from Preferences.
-- Extraction (source): Preferences JSON via get_artifact_patterns("permissions"); copied with hashes and preview counts for accounts/devices.
+- Extraction (source): Preferences JSON via get_artifact_patterns("preferences"); copied with hashes and preview counts for accounts/devices.
 - Ingestion (transform + store): Parses account_info/google.services/sync and sync.devices, converts Chrome timestamps, inserts into sync_data and synced_devices (with optional raw_data if include_raw).
 - Outputs: Copied Preferences files, manifest.json, and extracted_files audit records.
-- Special behavior: Updates synced_types and last_sync_time across accounts; clears prior run data from sync tables.
+- Special behavior: Updates synced_types and last_sync_time across accounts. Ingesting a run again replaces its rows (sync_data, synced_devices, browser_inventory, schema warnings) in one transaction: if writing fails, nothing is written, the rows of the earlier ingestion stay and the run ends with error; a cancelled ingestion writes nothing and ends with cancelled. Such an ingestion reports 0 records; Audit → Statistics adds the counts of all ingestions of a run. Values the database cannot store as they are (invalid characters, numbers too large) are stored as text. An unexpected error while the files of the file list are prepared ends the extraction with error.
 - Notes: Uses _chrome_timestamp_to_iso for Windows-epoch timestamps.
 
 ### ChromiumTransportSecurityExtractor

@@ -114,6 +114,8 @@ def insert_extraction_warnings(
     conn: "sqlite3.Connection",
     evidence_id: int,
     warnings: List[Dict[str, Any]],
+    *,
+    commit: bool = True,
 ) -> int:
     """
     Insert multiple extraction warnings in a batch.
@@ -134,6 +136,8 @@ def insert_extraction_warnings(
         conn: Database connection
         evidence_id: Evidence ID
         warnings: List of warning dicts
+        commit: Commit at once (default). ``False`` leaves the rows in the
+            caller's open transaction (#134).
 
     Returns:
         Number of warnings inserted
@@ -168,7 +172,8 @@ def insert_extraction_warnings(
         """,
         rows,
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return len(rows)
 
 
@@ -419,6 +424,8 @@ def delete_extraction_warnings_by_run(
     evidence_id: int,
     extractor_name: str,
     run_id: str,
+    *,
+    commit: bool = True,
 ) -> int:
     """
     Delete all warnings for a specific extractor run.
@@ -430,6 +437,8 @@ def delete_extraction_warnings_by_run(
         evidence_id: Evidence ID
         extractor_name: Extractor name
         run_id: Run ID
+        commit: Commit at once (default). ``False`` deletes in the caller's
+            open transaction (#134).
 
     Returns:
         Number of warnings deleted
@@ -441,7 +450,8 @@ def delete_extraction_warnings_by_run(
         """,
         (evidence_id, extractor_name, run_id),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return cursor.rowcount
 
 

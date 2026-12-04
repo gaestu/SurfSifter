@@ -39,7 +39,7 @@ Forensic Value:
 - Multi-partition support using file_list discovery
 - Schema warning integration for unknown JSON keys
 - Use database helpers instead of raw SQL
-- Delete all data on re-run (not just by run_id)
+- Re-ingestion replaces only the rows of the same run, in one transaction
 - Partition-aware filenames to prevent overwrites
 """
 
@@ -58,7 +58,9 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
+    FILE_LIST_ERROR_TITLE,
     FileListError,
+    abort_extraction,
     abort_on_file_list_error,
     discover_from_file_list,
     glob_to_sql_like,
@@ -70,6 +72,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
@@ -84,12 +87,15 @@ from core.database import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from core.database.helpers.extraction_warnings import delete_extraction_warnings_by_run
+from core.database.helpers.sql_utils import bindable_record, bindable_value
 from core.database.helpers.sync_data import (
     insert_sync_datas,
     insert_synced_devices,
     delete_sync_data_by_run,
     delete_synced_devices_by_run,
 )
+from core.database.helpers.transactions import write_transaction
 
 LOGGER = get_logger("extractors.browser.chromium.sync_data")
 
@@ -229,6 +235,17 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
             )
+        except Exception as exc:
+            # Which Preferences files exist is unknown: the run must not end
+            # with the files found before the error, as if complete (#134)
+            LOGGER.error("File list discovery failed: %s", exc, exc_info=True)
+            return abort_extraction(
+                manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                error=FILE_LIST_ERROR_TITLE,
+                message=f"File list discovery for Preferences files failed: {exc}",
+                collector=stats,
+            )
         # Embedded roots the search left out make the run partial (#109)
         record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
@@ -352,7 +369,18 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks
     ) -> Dict[str, int]:
-        """Parse extracted Preferences and ingest sync data into database."""
+        """Parse extracted Preferences and ingest sync data into database.
+
+        Every file is parsed first; then the rows of an earlier ingestion of
+        the run are replaced in one transaction (#134). The counts returned
+        and reported to the statistics are the rows written.
+
+        A cancel writes nothing, keeps the rows of an earlier ingestion and
+        returns zero counts. A failed write is rolled back, so the earlier
+        rows stay; it is reported (``on_log`` and ``on_error``), the
+        statistics are finished with ``error`` and 0 records, and the error
+        is then raised again.
+        """
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
 
@@ -370,21 +398,9 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        # Clear previous run data (run-based deletion preserves extraction history)
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         if not files:
             callbacks.on_log("No files to ingest", "warning")
-            if stats:
-                stats.report_ingested(
-                    evidence_id, self.metadata.name,
-                    records=0,
-                    accounts=0,
-                )
-                stats.finish_run(evidence_id, self.metadata.name, status="success")
-            return {"accounts": 0, "devices": 0}
 
-        results = {"accounts": 0, "devices": 0}
         include_raw = config.get("include_raw", False)
 
         # Create warning collector for schema warnings
@@ -396,11 +412,16 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
         callbacks.on_progress(0, len(files), "Parsing Chromium sync data")
 
+        # Every file is parsed before anything is written: the earlier rows of
+        # the run are replaced in one transaction at the end (#134)
+        inventory_entries: List[Dict[str, Any]] = []
         accounts_batch: List[Dict[str, Any]] = []
         devices_batch: List[Dict[str, Any]] = []
+        ingestion_cancelled = False
 
         for i, file_entry in enumerate(files):
             if callbacks.is_cancelled():
+                ingestion_cancelled = True
                 break
 
             if file_entry.get("copy_status") == "error":
@@ -408,6 +429,9 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 continue
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} sync data")
+
+            # Inventory row of this file; _replace_run_rows writes it
+            inventory_entry: Optional[Dict[str, Any]] = None
 
             try:
                 extracted_path = Path(file_entry["extracted_path"])
@@ -418,26 +442,33 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                     callbacks.on_log(f"Missing file: {extracted_path}", "warning")
                     continue
 
-                # Record file in browser inventory for tracking
-                inventory_id = insert_browser_inventory(
-                    evidence_conn,
-                    evidence_id=evidence_id,
-                    browser=file_entry.get("browser", "unknown"),
-                    artifact_type="sync_data",
-                    run_id=run_id,
-                    extracted_path=str(extracted_path),
-                    extraction_status="ok",
-                    extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
-                    logical_path=file_entry.get("logical_path"),
-                    profile=file_entry.get("profile"),
-                    partition_index=file_entry.get("partition_index"),
-                    fs_type=file_entry.get("fs_type"),
-                    forensic_path=file_entry.get("forensic_path"),
-                    extraction_tool=manifest_data.get("extraction_tool"),
-                    file_size_bytes=file_entry.get("file_size_bytes"),
-                    file_md5=file_entry.get("md5"),
-                    file_sha256=file_entry.get("sha256"),
-                )
+                # Build the inventory row of this file
+                inventory_entry = {
+                    "values": dict(
+                        browser=file_entry.get("browser", "unknown"),
+                        artifact_type="sync_data",
+                        run_id=run_id,
+                        extracted_path=str(extracted_path),
+                        extraction_status="ok",
+                        extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
+                        logical_path=file_entry.get("logical_path"),
+                        profile=file_entry.get("profile"),
+                        partition_index=file_entry.get("partition_index"),
+                        fs_type=file_entry.get("fs_type"),
+                        forensic_path=file_entry.get("forensic_path"),
+                        extraction_tool=manifest_data.get("extraction_tool"),
+                        file_size_bytes=file_entry.get("file_size_bytes"),
+                        file_md5=file_entry.get("md5"),
+                        file_sha256=file_entry.get("sha256"),
+                    ),
+                    "status": "pending",
+                    "records_parsed": 0,
+                    "notes": None,
+                }
+                # Values that come from the evidence are made storable now:
+                # all rows of the run are written in one transaction (#134)
+                inventory_entry["values"] = bindable_record(inventory_entry["values"])
+                inventory_entries.append(inventory_entry)
 
                 content = extracted_path.read_text(encoding="utf-8", errors="replace")
                 data = json.loads(content)
@@ -456,7 +487,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
                 # Prepare account records for batch insert
                 for account in parsed.get("accounts", []):
-                    accounts_batch.append({
+                    accounts_batch.append(bindable_record({
                         "browser": browser,
                         "profile": profile,
                         "account_id": account.get("account_id", ""),
@@ -471,12 +502,11 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "source_path": source_path,
                         "partition_index": partition_index,
                         "run_id": run_id,
-                    })
-                    results["accounts"] += 1
+                    }))
 
                 # Prepare device records for batch insert
                 for device in parsed.get("devices", []):
-                    devices_batch.append({
+                    devices_batch.append(bindable_record({
                         "browser": browser,
                         "profile": profile,
                         "device_id": device.get("device_id", ""),
@@ -490,13 +520,12 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "source_path": source_path,
                         "partition_index": partition_index,
                         "run_id": run_id,
-                    })
-                    results["devices"] += 1
+                    }))
 
-                # Update inventory status with parsed counts
-                file_records = len(parsed.get("accounts", [])) + len(parsed.get("devices", []))
-                update_inventory_ingestion_status(
-                    evidence_conn, inventory_id=inventory_id, status="ok", records_parsed=file_records
+                # Inventory status with parsed counts
+                inventory_entry["status"] = "ok"
+                inventory_entry["records_parsed"] = (
+                    len(parsed.get("accounts", [])) + len(parsed.get("devices", []))
                 )
 
             except json.JSONDecodeError as e:
@@ -505,35 +534,58 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                     error=str(e),
                 )
                 callbacks.on_log(f"JSON parse error: {e}", "error")
-                if 'inventory_id' in locals():
-                    update_inventory_ingestion_status(evidence_conn, inventory_id=inventory_id, status="error", notes=str(e))
+                if inventory_entry is not None:
+                    inventory_entry["status"] = "error"
+                    inventory_entry["notes"] = bindable_value(str(e))
             except Exception as e:
                 error_msg = f"Failed to parse {file_entry['extracted_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_log(error_msg, "error")
-                if 'inventory_id' in locals():
-                    update_inventory_ingestion_status(evidence_conn, inventory_id=inventory_id, status="error", notes=str(e))
+                if inventory_entry is not None:
+                    inventory_entry["status"] = "error"
+                    inventory_entry["notes"] = bindable_value(str(e))
 
-        # Batch insert accounts and devices using helpers
+        if ingestion_cancelled:
+            # Nothing was written: the rows of an earlier ingestion stay (#134)
+            callbacks.on_log(
+                "Ingestion cancelled: nothing was written; the rows of an earlier "
+                "ingestion of this run, if there are any, are kept",
+                "warning",
+            )
+            if stats:
+                stats.report_ingested(evidence_id, self.metadata.name, records=0, accounts=0)
+                stats.finish_run(evidence_id, self.metadata.name, status="cancelled")
+            return {"accounts": 0, "devices": 0}
+
+        # The texts of the schema warnings come from the evidence too (#134)
+        warning_collector.make_bindable()
+
+        callbacks.on_step("Writing sync data")
         try:
-            if accounts_batch:
-                insert_sync_datas(evidence_conn, evidence_id, accounts_batch)
-            if devices_batch:
-                insert_synced_devices(evidence_conn, evidence_id, devices_batch)
-            evidence_conn.commit()
-        except Exception as e:
-            LOGGER.error("Failed to insert sync data: %s", e, exc_info=True)
-            callbacks.on_log(f"Database insert error: {e}", "error")
+            results = self._replace_run_rows(
+                evidence_conn, evidence_id, run_id,
+                inventory_entries, accounts_batch, devices_batch, warning_collector,
+            )
+        except Exception as exc:
+            # Rolled back: the rows of an earlier ingestion of the run stay,
+            # and no row of this ingestion was written (#134)
+            LOGGER.error("Failed to write sync data of run %s: %s", run_id, exc, exc_info=True)
+            message = (
+                "Writing to the database failed; nothing was written, and the rows of an "
+                "earlier ingestion of this run, if there are any, are kept: "
+                f"{log_safe(exc, EVIDENCE_TEXT_LIMIT)}"
+            )
+            try:
+                # on_log also reaches the evidence log in Run All, where
+                # on_error is not recorded
+                callbacks.on_log(f"Sync data ingestion failed: {message}", "error")
+                callbacks.on_error("Sync data ingestion failed", message)
+            finally:
+                # Also when a callback fails: the run must not stay running
+                self._finish_failed_ingestion(stats, evidence_conn, evidence_id)
+            raise
 
-        # Flush warnings to database
-        try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
-            if warning_count > 0:
-                LOGGER.info("Recorded %d extraction warnings", warning_count)
-        except Exception as e:
-            LOGGER.warning("Failed to flush warnings: %s", e)
-
-        # Report ingested counts and finish
+        # Report the rows written and finish
         if stats:
             stats.report_ingested(
                 evidence_id, self.metadata.name,
@@ -584,41 +636,95 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
         return f"pytsk3:{pytsk_version}"
 
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear data from previous run with same run_id.
+    def _replace_run_rows(
+        self,
+        evidence_conn,
+        evidence_id: int,
+        run_id: str,
+        inventory_entries: List[Dict[str, Any]],
+        accounts_batch: List[Dict[str, Any]],
+        devices_batch: List[Dict[str, Any]],
+        warning_collector: ExtractionWarningCollector,
+    ) -> Dict[str, int]:
+        """Replace the rows of the run in one transaction (#134).
 
-        Uses run-based deletion to preserve extraction history across multiple runs.
-        This allows comparing results from different extraction sessions.
+        Deletes the rows of an earlier ingestion of the run and writes the
+        inventory rows, accounts, devices and schema warnings of this one, in
+        one ``write_transaction``. On any error everything is rolled back, so
+        the earlier rows stay, and the error is passed on. No statistics are
+        written in the transaction: they share the connection and commit it.
+
+        Returns:
+            The number of account and device rows written
         """
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        try:
-            # Delete sync data from this specific run
-            sync_deleted = delete_sync_data_by_run(evidence_conn, evidence_id, run_id)
+        with write_transaction(evidence_conn):
+            self._clear_previous_run(evidence_conn, evidence_id, run_id)
 
-            # Delete synced devices from this specific run
-            devices_deleted = delete_synced_devices_by_run(evidence_conn, evidence_id, run_id)
-
-            # Delete warnings from this specific run
-            warnings_deleted = 0
-            try:
-                cursor = evidence_conn.execute(
-                    "DELETE FROM extraction_warnings WHERE evidence_id = ? AND run_id = ?",
-                    (evidence_id, run_id)
+            for entry in inventory_entries:
+                inventory_id = insert_browser_inventory(
+                    evidence_conn, evidence_id=evidence_id, commit=False, **entry["values"]
                 )
-                warnings_deleted = cursor.rowcount
-            except Exception:
-                # extraction_warnings table may not exist in older schemas
-                pass
-
-            evidence_conn.commit()
-
-            if sync_deleted > 0 or devices_deleted > 0 or warnings_deleted > 0:
-                LOGGER.info(
-                    "Cleared previous run data for evidence %d, run %s: %d sync, %d devices, %d warnings",
-                    evidence_id, run_id, sync_deleted, devices_deleted, warnings_deleted
+                update_inventory_ingestion_status(
+                    evidence_conn,
+                    inventory_id=inventory_id,
+                    status=entry["status"],
+                    records_parsed=entry["records_parsed"],
+                    notes=entry["notes"],
+                    commit=False,
                 )
-        except Exception as e:
-            LOGGER.warning("Failed to clear previous run data: %s", e)
+
+            accounts = insert_sync_datas(evidence_conn, evidence_id, accounts_batch, commit=False)
+            devices = insert_synced_devices(evidence_conn, evidence_id, devices_batch, commit=False)
+
+            warning_count = warning_collector.flush_to_database(evidence_conn, commit=False)
+
+        if warning_count > 0:
+            LOGGER.info("Recorded %d extraction warnings", warning_count)
+        return {"accounts": accounts, "devices": devices}
+
+    def _finish_failed_ingestion(self, stats, evidence_conn, evidence_id: int) -> None:
+        """Finish the statistics of a failed ingestion: 0 records, ``error``.
+
+        The statistics are written through the evidence connection of this
+        thread and committed. If the rollback failed and the transaction of
+        the ingestion is still open, that commit would store its rows: the
+        statistics are then left as they are (#134).
+        """
+        if not stats:
+            return
+        if evidence_conn.in_transaction:
+            LOGGER.error(
+                "%s: statistics of the failed ingestion not written, its transaction "
+                "is still open after the failed rollback",
+                self.metadata.name,
+            )
+            return
+        stats.report_ingested(evidence_id, self.metadata.name, records=0, accounts=0)
+        stats.finish_run(evidence_id, self.metadata.name, status="error")
+
+    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
+        """Delete the rows of an earlier ingestion of the run.
+
+        Run-based deletion keeps the rows of other runs. Called inside the
+        transaction of ``_replace_run_rows``: nothing is committed here, and
+        an error is passed on so that the transaction is rolled back (#134).
+        """
+        inventory_deleted = delete_browser_inventory_by_run(
+            evidence_conn, evidence_id, run_id, commit=False
+        )
+        sync_deleted = delete_sync_data_by_run(evidence_conn, evidence_id, run_id, commit=False)
+        devices_deleted = delete_synced_devices_by_run(evidence_conn, evidence_id, run_id, commit=False)
+        warnings_deleted = delete_extraction_warnings_by_run(
+            evidence_conn, evidence_id, self.metadata.name, run_id, commit=False
+        )
+
+        if inventory_deleted or sync_deleted or devices_deleted or warnings_deleted:
+            LOGGER.info(
+                "Deleting previous rows of evidence %d, run %s: %d inventory, %d sync, "
+                "%d devices, %d warnings",
+                evidence_id, run_id, inventory_deleted, sync_deleted, devices_deleted,
+                warnings_deleted,
+            )
 
     def _discover_files_multi_partition(
         self,
@@ -640,6 +746,8 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         Raises:
             FileListMissingError: If the evidence has no file list
             FileListQueryError: If the file_list query failed
+            Exception: Any other error is passed on as well: which files
+                exist is then unknown, and the run ends with an error (#134)
         """
         count = require_file_list(evidence_conn, evidence_id)
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
@@ -662,68 +770,60 @@ class ChromiumSyncDataExtractor(BaseExtractor):
             LOGGER.warning("No path patterns built for browsers: %s", browsers)
             return files_by_partition
 
-        try:
-            result, embedded_roots = discover_artifacts_with_embedded_roots(
-                evidence_conn,
-                evidence_id,
-                artifact="preferences",
-                callbacks=callbacks,
-                filename_patterns=["Preferences"],
-                path_patterns=sorted(path_patterns),
-            )
-            if discovery_notes is not None:
-                # Embedded roots left out of the search (#109)
-                discovery_notes.extend(result.notes)
+        result, embedded_roots = discover_artifacts_with_embedded_roots(
+            evidence_conn,
+            evidence_id,
+            artifact="preferences",
+            callbacks=callbacks,
+            filename_patterns=["Preferences"],
+            path_patterns=sorted(path_patterns),
+        )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
-            if result.is_empty:
-                LOGGER.info("No Preferences files found via file_list discovery")
-                return files_by_partition
+        if result.is_empty:
+            LOGGER.info("No Preferences files found via file_list discovery")
+            return files_by_partition
 
-            LOGGER.info("discover_from_file_list: %s", result.get_partition_summary())
+        LOGGER.info("discover_from_file_list: %s", result.get_partition_summary())
 
-            # Convert FileListMatch objects to our file_info dicts
-            # Root paths per partition, normalised once (#130)
-            root_paths = EmbeddedRootPathIndex(embedded_roots)
-            for partition_index, matches in result.matches_by_partition.items():
-                embedded_paths = root_paths.for_partition(partition_index)
-                for match in matches:
-                    # Determine browser from path
-                    browser_key = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
-                    if not browser_key:
-                        LOGGER.debug("Could not identify browser for: %s", match.file_path)
-                        continue
-                    if browser_key not in browsers and browser_key != "chromium_embedded":
-                        continue
+        # Convert FileListMatch objects to our file_info dicts
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
+        for partition_index, matches in result.matches_by_partition.items():
+            embedded_paths = root_paths.for_partition(partition_index)
+            for match in matches:
+                # Determine browser from path
+                browser_key = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
+                if not browser_key:
+                    LOGGER.debug("Could not identify browser for: %s", match.file_path)
+                    continue
+                if browser_key not in browsers and browser_key != "chromium_embedded":
+                    continue
 
-                    display_name = CHROMIUM_BROWSERS.get(browser_key, {}).get("display_name", "Embedded Chromium")
-                    profile = extract_profile_from_path(match.file_path) or "Default"
+                display_name = CHROMIUM_BROWSERS.get(browser_key, {}).get("display_name", "Embedded Chromium")
+                profile = extract_profile_from_path(match.file_path) or "Default"
 
-                    file_info = {
-                        "logical_path": match.file_path,
-                        "browser": browser_key,
-                        "profile": profile,
-                        "artifact_type": "sync_data",
-                        "display_name": display_name,
-                        "partition_index": partition_index,
-                        "inode": match.inode,
-                        "size_bytes": match.size_bytes,
-                    }
+                file_info = {
+                    "logical_path": match.file_path,
+                    "browser": browser_key,
+                    "profile": profile,
+                    "artifact_type": "sync_data",
+                    "display_name": display_name,
+                    "partition_index": partition_index,
+                    "inode": match.inode,
+                    "size_bytes": match.size_bytes,
+                }
 
-                    if partition_index not in files_by_partition:
-                        files_by_partition[partition_index] = []
-                    files_by_partition[partition_index].append(file_info)
+                if partition_index not in files_by_partition:
+                    files_by_partition[partition_index] = []
+                files_by_partition[partition_index].append(file_info)
 
-                    callbacks.on_log(
-                        f"Found {browser_key} Preferences (partition {partition_index}): {match.file_path}",
-                        "info"
-                    )
-
-        except FileListError:
-            # Which Preferences files exist is unknown; the run ends with an error
-            raise
-        except Exception as e:
-            LOGGER.error("Multi-partition discovery failed: %s", e, exc_info=True)
-            callbacks.on_log(f"Multi-partition discovery failed: {e}", "warning")
+                callbacks.on_log(
+                    f"Found {browser_key} Preferences (partition {partition_index}): {match.file_path}",
+                    "info"
+                )
 
         return files_by_partition
 

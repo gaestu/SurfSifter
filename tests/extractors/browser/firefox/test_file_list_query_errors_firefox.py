@@ -4,7 +4,8 @@ The contract for all extractors is in
 ``tests/extractors/test_file_list_query_errors.py``. These tests cover the
 places of the Firefox family that used to hide the database error:
 
-- Sync Data logged it and ended the run as "skipped";
+- Sync Data logged it and ended the run as "skipped" (any other
+  discovery error too, until #134);
 - Tor State searched the open partition in place of the file list, and
   ignored a failed query for its nested paths;
 - Bookmarks and Extensions run two queries; the second one can fail after
@@ -155,6 +156,56 @@ class TestSyncData:
         assert opened == {}
         callbacks.on_error.assert_not_called()
 
+    @pytest.mark.parametrize("failing", ["discover_from_file_list", "extract_profile_from_path"])
+    def test_unexpected_discovery_error_ends_with_error(
+        self, failing, partition, tmp_path, evidence_db, case_context, collector, monkeypatch
+    ):
+        """An error that is not a database error ends the run too (#134).
+
+        Before, it was logged as a warning and the run went on with the files
+        found so far, ending with ``ok`` (or ``skipped`` with none):
+        ``discover_from_file_list`` fails before any file is found,
+        ``extract_profile_from_path`` at the second of two files.
+        """
+        from extractors.browser.firefox.sync_data import extractor as sync_data_module
+        from extractors._shared.output_reuse import unusable_run_status
+
+        other_user = PROFILE.replace("/alice/", "/bob/")
+        for profile in (PROFILE, other_user):
+            list_and_write(evidence_db, case_context.evidence_id, partition, f"{profile}/signedInUser.json")
+
+        real = getattr(sync_data_module, failing)
+        calls = []
+
+        def fail_at_second_call(*args, **kwargs):
+            calls.append(args)
+            if failing == "discover_from_file_list" or len(calls) == 2:
+                raise ValueError("unexpected")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(sync_data_module, failing, fail_at_second_call)
+        extractor = FirefoxSyncDataExtractor()
+        output_dir = tmp_path / "output"
+
+        ok, manifest, callbacks = run(
+            extractor, partition, output_dir, evidence_db, case_context, browsers=["firefox"]
+        )
+
+        message = "File list discovery for sync data files failed: unexpected"
+        assert ok is False
+        assert manifest["status"] == "error"
+        assert manifest["notes"] == [message]
+        assert manifest["files"] == []
+        callbacks.on_error.assert_called_once_with(FILE_LIST_ERROR_TITLE, message)
+        assert not [text for text in logged(callbacks) if "Multi-partition discovery failed" in text]
+        # Nothing copied, the statistics finished once with error
+        assert partition.read_paths == []
+        assert sorted(path.name for path in output_dir.iterdir()) == ["manifest.json"]
+        collector.finish_run.assert_called_once()
+        assert collector.finish_run.call_args.kwargs == {"status": "error"}
+        collector.report_discovered.assert_not_called()
+        # The output is neither reused nor ingested (#96)
+        assert unusable_run_status(output_dir) == "error"
 
 class TestTorState:
     """Tor State checks the file list, then queries the nested paths, then the file names."""

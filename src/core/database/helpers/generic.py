@@ -80,8 +80,15 @@ def insert_rows(
     schema: TableSchema,
     evidence_id: int,
     records: Iterable[Dict[str, Any]],
+    *,
+    commit: bool = True,
 ) -> int:
-    """Generic batch insert for any artifact table."""
+    """Generic batch insert for any artifact table.
+
+    With ``commit=False`` the rows are written in the caller's open
+    transaction and neither committed nor rolled back here, so that the
+    caller can write several tables in one transaction (#134).
+    """
     columns = [c.name for c in schema.columns if c.name != "id"]
     placeholders = ", ".join("?" * len(columns))
     column_names = ", ".join(columns)
@@ -110,7 +117,13 @@ def insert_rows(
         return 0
 
     before = conn.total_changes
-    with conn:
+    if commit:
+        with conn:
+            conn.executemany(
+                f"{insert_sql} ({column_names}) VALUES ({placeholders})",
+                rows,
+            )
+    else:
         conn.executemany(
             f"{insert_sql} ({column_names}) VALUES ({placeholders})",
             rows,
@@ -221,17 +234,24 @@ def delete_by_run(
     schema: TableSchema,
     evidence_id: int,
     run_id: str,
+    *,
+    commit: bool = True,
 ) -> int:
-    """Delete rows by run_id for re-ingestion support."""
+    """Delete rows by run_id for re-ingestion support.
+
+    With ``commit=False`` the rows are deleted in the caller's open
+    transaction and neither committed nor rolled back here (#134).
+    """
     if not schema.supports_run_delete:
         raise ValueError(f"Table {schema.name} does not support run-based deletion")
 
+    sql = f"DELETE FROM {schema.name} WHERE evidence_id = ? AND run_id = ?"
     # rowcount excludes rows changed by triggers (e.g. URL search index, #62).
-    with conn:
-        cursor = conn.execute(
-            f"DELETE FROM {schema.name} WHERE evidence_id = ? AND run_id = ?",
-            (evidence_id, run_id),
-        )
+    if commit:
+        with conn:
+            cursor = conn.execute(sql, (evidence_id, run_id))
+    else:
+        cursor = conn.execute(sql, (evidence_id, run_id))
     return cursor.rowcount
 
 

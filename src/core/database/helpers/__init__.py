@@ -5,7 +5,8 @@ This package provides domain-specific CRUD operations for all artifact tables.
 
 Exports:
 - Generic CRUD: insert_rows, insert_row, get_rows, delete_by_run, get_distinct_values, get_count
-- SQL utilities: escape_like, LIKE_ESCAPE_CHAR
+- SQL utilities: escape_like, LIKE_ESCAPE_CHAR, bindable_value, bindable_record
+- Transactions: write_transaction
 - Statistics: upsert_extractor_statistics, get_extractor_statistics_*
 - Browser History: insert_browser_history*, get_browser_history*, delete_browser_history_by_run
 - Cookies: insert_cookie*, get_cookies, get_cookie_*, delete_cookies_by_run
@@ -45,7 +46,8 @@ from .generic import (
     insert_row,
     insert_rows,
 )
-from .sql_utils import LIKE_ESCAPE_CHAR, escape_like
+from .sql_utils import LIKE_ESCAPE_CHAR, bindable_record, bindable_value, escape_like
+from .transactions import write_transaction
 from .statistics import (
     delete_extractor_statistics_by_evidence,
     delete_extractor_statistics_by_run,
@@ -695,7 +697,11 @@ __all__ = [
     "insert_rows",
     # SQL utilities
     "LIKE_ESCAPE_CHAR",
+    "bindable_record",
+    "bindable_value",
     "escape_like",
+    # Transactions
+    "write_transaction",
     # Statistics
     "delete_extractor_statistics_by_evidence",
     "delete_extractor_statistics_by_run",

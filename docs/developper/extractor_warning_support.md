@@ -141,7 +141,8 @@ def _parse_bookmarks(self, data, source_file, warning_collector):
 | `add_unknown_token_type(token_type, source_file, artifact_type)` | Enum/type code not recognized |
 | `add_json_parse_error(filename, error)` | JSON file failed to parse |
 | `add_warning(warning_type, category, item_name, ...)` | Generic warning for any case |
-| `flush_to_database(conn)` | Save all collected warnings (call once at end) |
+| `flush_to_database(conn, *, commit=True)` | Save all collected warnings (call once at end); `commit=False` leaves the rows in the caller's open transaction |
+| `make_bindable()` | Make the texts of the collected warnings storable (invalid characters as escapes) before they are written in a transaction with other rows |
 
 ### Severity Guidelines
 
