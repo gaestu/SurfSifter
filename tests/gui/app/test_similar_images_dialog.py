@@ -356,14 +356,14 @@ def test_find_similar_opens_the_dialog_with_the_results_nearest_first(tab, opene
     assert [(name, int(distance)) for name, distance, _text in rows] == [
         (record["filename"], record["hamming_distance"]) for record in found
     ]
-    assert [int(distance) for _name, distance, _text in rows] == [0, 0, 1, 4, 8]
-    assert {name for name, _distance, _text in rows[:2]} == {"selected.jpg", "same_picture.png"}
-    assert rows[2:] == [
+    # Equal distances in the order the images were stored (#137)
+    assert rows == [
+        ("selected.jpg", "0", "identical"),
+        ("same_picture.png", "0", "identical"),
         ("<b>bold</b>.jpg", "1", "very similar"),
         ("resized.jpg", "4", "very similar"),
         ("cropped.jpg", "8", "similar"),
     ]
-    assert {text for _name, _distance, text in rows[:2]} == {"identical"}
     # Above the threshold: not listed
     assert "other.jpg" not in {name for name, _distance, _text in rows}
 

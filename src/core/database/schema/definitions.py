@@ -106,6 +106,7 @@ def _images_pre_insert(record: Dict[str, Any]) -> Dict[str, Any]:
     from datetime import datetime, timezone
 
     updated = dict(record)
+    # Still written; Find Similar no longer reads the column (#137)
     updated["phash_prefix"] = compute_phash_prefix(updated.get("phash"))
 
     # Map discovered_by to first_discovered_by for backward compat

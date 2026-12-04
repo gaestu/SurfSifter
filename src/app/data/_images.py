@@ -18,9 +18,17 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core.database.helpers.sql_utils import LIKE_ESCAPE_CHAR, escape_like
 from core.image_paths import resolve_case_image_path, safe_relative_artifact_path
-from core.phash import hamming_distance
+from core.logging import get_logger
+from core.phash import phash_matches, phash_to_int
 
 from ._base import BaseDataAccess
+
+# Below the "surfsifter" logger, so its lines reach processing.log
+logger = get_logger("app.data.images")
+
+# Image ids per query when the full rows of the Find Similar matches are read
+# (below the 999-variable limit of older SQLite builds)
+_SIMILAR_ROWS_CHUNK = 500
 
 # Issue #74: an image is tagged if it has an association to an existing tag
 # of its evidence (the definition of get_artifact_tags_str). CROSS JOIN keeps
@@ -57,7 +65,7 @@ class ImageQueryMixin(BaseDataAccess):
     - Image source/extension/hash dropdown data with caching
     - Single and batch image lookup
     - Path resolution with extractor mapping
-    - Similar image search via perceptual hash (two-phase: SQL prefix + Python Hamming)
+    - Similar image search via perceptual hash (every hash compared, #137)
     - Hash match listing for evidence/images
 
     All methods operate on the evidence database.
@@ -581,71 +589,79 @@ class ImageQueryMixin(BaseDataAccess):
         """
         Find images with perceptual hash similar to target.
 
-        Uses two-phase search for performance:
-        1. SQL prefix filter: Reduces candidates using phash_prefix index
-        2. Python Hamming: Exact distance on reduced set
+        Every image of the evidence that has a perceptual hash is compared
+        (#137). The hash of each image is compared with the target by the
+        number of differing bits; then the full rows of the matches are read.
+        Before #137 only images whose ``phash_prefix`` was within a numeric
+        range of the target's were compared, which left out images within
+        the threshold. The column is still written but no longer read here.
+
+        A stored hash that is not exactly 16 hex digits is not compared and
+        not returned; their number is logged once per search. An empty hash
+        counts as no hash.
 
         Args:
             evidence_id: Evidence ID
-            target_phash: Target perceptual hash (hex string)
-            threshold: Hamming distance threshold (0-64, typically ≤10)
+            target_phash: Target perceptual hash (16 hex digits). None or an
+                invalid hash returns an empty list.
+            threshold: Largest Hamming distance in bits that is returned
+                (0-64, typically ≤10)
 
         Returns:
-            List of image records sorted by distance (closest first)
+            List of image records (all ``images`` columns plus
+            ``hamming_distance``), sorted by distance, then by image id
         """
         # Guard: return empty list if evidence DB doesn't exist yet
         if not self._evidence_db_exists(evidence_id):
             return []
         if target_phash is None:
             return []
+        target = phash_to_int(target_phash)
+        if target is None:
+            logger.warning(
+                "Find Similar (evidence %s): the target perceptual hash is not "
+                "16 hex digits; no image compared",
+                evidence_id,
+            )
+            return []
 
-        # Compute target prefix for SQL filtering
-        try:
-            target_prefix = int(target_phash[:4], 16)
-        except (TypeError, ValueError):
-            # Invalid phash format, fall back to full scan
-            target_prefix = None
-
-        results = []
+        results: List[Dict[str, Any]] = []
         with self._use_evidence_conn(evidence_id):
             with self._connect() as conn:
-                if target_prefix is not None:
-                    # Phase 1: SQL prefix filter
-                    # Allow prefix difference based on threshold
-                    # Each hex char = 4 bits, so threshold/4 gives prefix tolerance
-                    prefix_range = max(1, threshold // 4) * 256  # 256 = 0x100
-                    prefix_min = max(0, target_prefix - prefix_range)
-                    prefix_max = min(65535, target_prefix + prefix_range)
+                # Only id and hash of every image: tuples, not sqlite3.Row
+                cursor = conn.cursor()
+                cursor.row_factory = None
+                cursor.execute(
+                    "SELECT id, phash FROM images "
+                    "WHERE evidence_id = ? AND phash IS NOT NULL AND phash != ''",
+                    (evidence_id,),
+                )
+                matches, skipped = phash_matches(target, cursor, threshold)
 
-                    cursor = conn.execute(
-                        """SELECT * FROM images
-                           WHERE evidence_id = ?
-                           AND phash IS NOT NULL
-                           AND phash_prefix IS NOT NULL
-                           AND phash_prefix BETWEEN ? AND ?""",
-                        (evidence_id, prefix_min, prefix_max)
+                # Full rows of the matches only
+                ids = sorted(matches)
+                for start in range(0, len(ids), _SIMILAR_ROWS_CHUNK):
+                    chunk = ids[start:start + _SIMILAR_ROWS_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT * FROM images WHERE evidence_id = ? AND id IN ({placeholders})",
+                        (evidence_id, *chunk),
                     )
-                else:
-                    # Fallback: Full scan (for images without prefix or invalid target)
-                    cursor = conn.execute(
-                        "SELECT * FROM images WHERE evidence_id = ? AND phash IS NOT NULL",
-                        (evidence_id,)
-                    )
-
-                # Phase 2: Exact Hamming distance on reduced set
-                for row in cursor:
-                    phash = row["phash"]
-                    if not phash:
-                        continue
-
-                    dist = hamming_distance(target_phash, phash)
-                    if dist <= threshold:
+                    for row in rows:
                         record = dict(row)
-                        record["hamming_distance"] = dist
+                        record["hamming_distance"] = matches[record["id"]]
                         results.append(record)
 
-        # Sort by distance
-        results.sort(key=lambda x: x["hamming_distance"])
+        if skipped:
+            logger.warning(
+                "Find Similar (evidence %s): %d stored perceptual hash(es) are not "
+                "16 hex digits and were not compared",
+                evidence_id,
+                skipped,
+            )
+
+        # Nearest first; equal distances in the order the images were stored
+        results.sort(key=lambda record: (record["hamming_distance"], record["id"]))
         return results
 
     def list_hash_matches(
