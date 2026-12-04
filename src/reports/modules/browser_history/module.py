@@ -180,7 +180,7 @@ class BrowserHistoryModule(BaseReportModule):
                     SELECT DISTINCT t.name
                     FROM tags t
                     JOIN tag_associations ta ON ta.tag_id = t.id
-                    WHERE ta.artifact_type = 'history'
+                    WHERE ta.artifact_type = 'browser_history'
                     ORDER BY t.name
                     """
                 )
@@ -309,14 +309,14 @@ class BrowserHistoryModule(BaseReportModule):
             joins.append(
                 """
                 INNER JOIN tag_associations ta
-                    ON ta.artifact_id = h.id AND ta.artifact_type = 'history'
+                    ON ta.artifact_id = h.id AND ta.artifact_type = 'browser_history'
                 """
             )
         elif tag_filter != self.ALL:
             joins.append(
                 """
                 INNER JOIN tag_associations ta
-                    ON ta.artifact_id = h.id AND ta.artifact_type = 'history'
+                    ON ta.artifact_id = h.id AND ta.artifact_type = 'browser_history'
                 INNER JOIN tags t ON t.id = ta.tag_id
                 """
             )
