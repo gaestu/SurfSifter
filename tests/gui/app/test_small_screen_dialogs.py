@@ -282,6 +282,13 @@ def _image_preview():
     return ImagePreviewDialog({"filename": "image.jpg"}, None, None)
 
 
+def _similar_images():
+    from app.features.images.similar_dialog import SimilarImagesDialog
+
+    rows = [(f"{LONG_TEXT}{number}.jpg", number % 11, "very similar") for number in range(500)]
+    return SimilarImagesDialog(rows, 10)
+
+
 def _screenshot(width: int, height: int):
     from app.common.dialogs.screenshot_dialog import ScreenshotCaptureDialog
 
@@ -453,6 +460,7 @@ DIALOGS: Dict[str, Callable[[], QDialog]] = {
     "ScreenshotCaptureDialog": lambda: _screenshot(1600, 900),
     "ScreenshotCaptureDialog portrait": lambda: _screenshot(600, 1900),
     "SectionEditorDialog": _section_editor,
+    "SimilarImagesDialog": _similar_images,
     "TagArtifactsDialog": _tagging,
     "TagMatchSummaryDialog": _tag_match_summary,
     "UploadScreenshotDialog": _upload_screenshot,

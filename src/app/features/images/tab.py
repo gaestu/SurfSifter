@@ -44,6 +44,7 @@ from app.common.dialogs import TagArtifactsDialog, HashListSelectorDialog, Image
 from app.data import STATS_IMAGES, STATS_PROCESS_LOG
 from app.data.case_data import CaseDataAccess
 from app.features.images.models import ImagesListModel, ImageClustersModel, ImagesTableModel
+from app.features.images.similar_dialog import SimilarImagesDialog
 from core.matching import ReferenceListManager
 from core.logging import get_logger
 from core.enums import BROWSER_IMAGE_SOURCES
@@ -1607,25 +1608,19 @@ class ImagesTab(QWidget):
             )
             return
 
-        # Build result message
-        lines = [
-            f"Found {len(similar_images)} similar image(s) (threshold: {threshold} bits):",
-            ""
-        ]
-
+        # One row per image, in the order of the search (nearest first). A
+        # dialog with a table, not a message box: a message box does not
+        # scroll, and with many results it was higher than the screen.
+        rows = []
         for img in similar_images:
             distance = img.get("hamming_distance", "?")
             filename = img.get("filename", "Unknown")
-            similarity = self._describe_similarity(distance)
-            lines.append(
-                f"• {filename} (distance: {distance} bits - {similarity})"
-            )
+            rows.append((filename, distance, self._describe_similarity(distance)))
 
-        QMessageBox.information(
-            self,
-            "Similar Images",
-            "\n".join(lines)
-        )
+        dialog = SimilarImagesDialog(rows, threshold, parent=self)
+        dialog.exec()
+        # It holds one table row per result: not kept until the tab is deleted
+        dialog.deleteLater()
 
     def _describe_similarity(self, distance: int) -> str:
         """Describe the similarity level based on Hamming distance."""
