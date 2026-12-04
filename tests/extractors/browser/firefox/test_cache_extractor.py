@@ -806,12 +806,12 @@ class TestCachePatterns:
         assert {"firefox", "firefox_esr", "tor"} <= set(FIREFOX_BROWSERS)
 
     def test_firefox_esr_is_a_label_without_patterns(self):
-        """ESR profiles are found by the firefox patterns; firefox_esr only labels them."""
+        """firefox_esr has no roots of its own; a search for it uses the roots of firefox (#136)."""
         from extractors.browser.firefox._patterns import FIREFOX_BROWSERS, get_patterns
 
         assert FIREFOX_BROWSERS["firefox_esr"]["profile_roots"] == []
         assert FIREFOX_BROWSERS["firefox_esr"]["cache_roots"] == []
-        assert get_patterns("firefox_esr", "cache") == []
+        assert get_patterns("firefox_esr", "cache") == get_patterns("firefox", "cache")
 
     def test_doomed_files_are_their_own_artifact(self):
         """doomed/ is not in the entry patterns; it has its own artifact type (cache_doomed)."""

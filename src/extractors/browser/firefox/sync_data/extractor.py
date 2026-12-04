@@ -748,11 +748,8 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             if browser_key not in FIREFOX_BROWSERS:
                 continue
 
-            # Skip firefox_esr (label-only entry with no patterns)
-            if not FIREFOX_BROWSERS[browser_key].get("profile_roots"):
-                continue
-
-            # Get patterns using the shared utility
+            # Get patterns using the shared utility (Firefox ESR, a label
+            # only, gets the patterns of Firefox, #136)
             patterns = get_artifact_patterns(browser_key, "sync_data")
             # Filter to only signedInUser.json
             patterns = [p for p in patterns if "signedInUser.json" in p]
@@ -766,6 +763,9 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                 if sql_pattern not in browser_pattern_map:
                     browser_pattern_map[sql_pattern] = []
                 browser_pattern_map[sql_pattern].append(browser_key)
+
+        # Firefox and Firefox ESR give the same patterns
+        path_patterns = list(dict.fromkeys(path_patterns))
 
         if not path_patterns:
             LOGGER.warning("No path patterns built for browsers: %s", browsers)

@@ -46,11 +46,11 @@ from ...._shared.file_list_discovery import (
     abort_on_file_list_error,
 )
 from .._patterns import (
-    FIREFOX_BROWSERS,
     get_browser_display_name,
     get_all_browsers,
     extract_profile_from_path,
     detect_browser_from_path,
+    get_profile_root_like_patterns,
     is_tor_browser_path,
 )
 from .._parsers import (
@@ -585,28 +585,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
         Returns:
             Dict mapping partition_index -> list of file info dicts
         """
-        # Build path patterns for file_list query
-        path_patterns = []
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-
-            # Firefox-specific path patterns for SQL LIKE queries
-            if browser == "firefox" or browser == "firefox_esr":
-                path_patterns.extend([
-                    "%Mozilla%Firefox%Profiles%",
-                    "%mozilla%firefox%",
-                ])
-            elif browser == "tor":
-                path_patterns.extend([
-                    "%Tor Browser%TorBrowser%Data%Browser%",
-                    "%tor-browser%TorBrowser%Data%Browser%",
-                    "%TorBrowser-Data%Browser%",  # macOS, data outside the application
-                ])
-
-        # Remove duplicates
-        path_patterns = list(set(path_patterns))
-
+        # Path patterns from the profile roots of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
             return {}
 
@@ -616,6 +596,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
             evidence_id,
             filename_patterns=["cookies.sqlite"],
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:

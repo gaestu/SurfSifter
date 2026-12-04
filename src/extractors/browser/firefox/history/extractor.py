@@ -48,9 +48,9 @@ from ...._shared.file_list_discovery import (
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
-    FIREFOX_BROWSERS,
     get_browser_display_name,
     get_all_browsers,
+    get_profile_root_like_patterns,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -587,33 +587,20 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Build path patterns for file_list query
-        # Firefox stores history in places.sqlite
-        # We look for paths containing Firefox/Tor-specific strings
-        path_patterns = []
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-            # Firefox paths
-            if browser in ("firefox", "firefox_esr"):
-                path_patterns.append("%Mozilla%Firefox%Profiles%")
-                path_patterns.append("%.mozilla%firefox%")
-            # Tor Browser paths
-            if browser == "tor":
-                path_patterns.append("%Tor Browser%TorBrowser%Data%Browser%")
-                path_patterns.append("%tor-browser%Browser%TorBrowser%Data%Browser%")
-                # macOS, data outside the application
-                path_patterns.append("%TorBrowser-Data%Browser%")
-
-        # Remove duplicates
-        path_patterns = list(set(path_patterns))
+        # Firefox stores history in places.sqlite, below the profile roots
+        # of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
 
         # Query file_list
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=["places.sqlite"],
-            path_patterns=path_patterns if path_patterns else None,
+            path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:

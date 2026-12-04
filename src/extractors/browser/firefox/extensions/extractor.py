@@ -55,7 +55,12 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from .._patterns import FIREFOX_BROWSERS, extract_profile_from_path, is_tor_browser_path
+from .._patterns import (
+    FIREFOX_BROWSERS,
+    extract_profile_from_path,
+    get_profile_root_like_patterns,
+    is_tor_browser_path,
+)
 from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
@@ -560,19 +565,11 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Build path patterns for Firefox profiles
-        path_patterns = [
-            # Windows
-            "%Mozilla%Firefox%Profiles%",
-            # macOS
-            "%Application Support%Firefox%Profiles%",
-            # Linux
-            "%.mozilla/firefox%",
-            # Tor Browser
-            "%Tor Browser%TorBrowser%Data%Browser%",
-            "%tor-browser%TorBrowser%Data%Browser%",
-            "%TorBrowser-Data%Browser%",  # macOS, data outside the application
-        ]
+        # Path patterns from the profile roots of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
 
         # Query file_list for extension JSON files
         json_result = discover_from_file_list(
@@ -580,6 +577,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             evidence_id,
             filename_patterns=["extensions.json", "addons.json"],
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         # Query file_list for XPI files
@@ -588,6 +586,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             evidence_id,
             path_patterns=path_patterns,
             extension_filter=[".xpi"],
+            path_patterns_are_like=True,
         )
 
         if json_result.is_empty and xpi_result.is_empty:

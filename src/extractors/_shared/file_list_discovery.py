@@ -820,17 +820,23 @@ def _build_discovery_query(
         "WHERE evidence_id = ?",
     ]
 
+    # SQLite normally tests the conditions of a row in the order they are written. The
+    # path patterns are the most expensive (one LIKE each), so they come last:
+    # they are only tested on the rows whose file name and extension match.
+    # A search by extension alone with many path patterns took seconds on a
+    # large file list with the path clause before the extension clause (#136).
+
     # Add filename clause
     if filename_patterns:
         query_parts.append(_build_filename_clause(filename_patterns, params))
 
-    # Add path clause
-    if path_patterns:
-        query_parts.append(_build_path_clause(path_patterns, params, path_patterns_are_like))
-
     # Add extension clause
     if extension_filter:
         query_parts.append(_build_extension_clause(extension_filter, params))
+
+    # Add path clause
+    if path_patterns:
+        query_parts.append(_build_path_clause(path_patterns, params, path_patterns_are_like))
 
     # Exclude deleted files
     if exclude_deleted:

@@ -56,15 +56,14 @@ class TestFirefoxPatterns:
                 assert len(browser_data["profile_roots"]) > 0
 
     def test_firefox_esr_is_label_only(self):
-        """Test firefox_esr has empty patterns (label-only entry)."""
+        """Test firefox_esr has no roots of its own (label-only entry)."""
         # firefox_esr exists for detect_browser_from_path() labeling only
-        # All Firefox artifacts are discovered via "firefox" patterns
         assert "firefox_esr" in FIREFOX_BROWSERS
         assert FIREFOX_BROWSERS["firefox_esr"]["profile_roots"] == []
         assert FIREFOX_BROWSERS["firefox_esr"]["cache_roots"] == []
-        # get_patterns should return empty list for label-only browser
-        patterns = get_patterns("firefox_esr", "history")
-        assert patterns == []
+        # A search for it uses the roots of firefox, so that Firefox ESR
+        # selected alone finds its profiles (#136)
+        assert get_patterns("firefox_esr", "history") == get_patterns("firefox", "history")
 
     def test_firefox_artifacts_structure(self):
         """Test FIREFOX_ARTIFACTS has expected keys."""
@@ -105,8 +104,8 @@ class TestFirefoxPatterns:
         """Test get_all_patterns returns patterns for all Firefox-family browsers with patterns."""
         all_patterns = get_all_patterns("history")
 
-        # firefox_esr is label-only (empty patterns), so only firefox and tor contribute
-        # All patterns should include firefox + tor (firefox_esr adds nothing, no duplicates)
+        # firefox_esr is label-only: it gives the patterns of firefox again,
+        # which are removed as duplicates
         firefox_patterns = get_patterns("firefox", "history")
         tor_patterns = get_patterns("tor", "history")
 

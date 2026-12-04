@@ -47,6 +47,7 @@ from .._patterns import (
     FIREFOX_ARTIFACTS,
     detect_browser_from_path,
     extract_profile_from_path,
+    get_profile_root_like_patterns,
 )
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
@@ -450,29 +451,19 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         require_file_list(evidence_conn, evidence_id)
 
-        # Build path patterns for Firefox browsers
-        path_patterns = []
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-            browser_info = FIREFOX_BROWSERS[browser]
-            for root in browser_info.get("profile_roots", []):
-                if root:  # Skip empty roots (like firefox_esr)
-                    # Convert to SQL LIKE pattern
-                    path_patterns.append(f"%{root.replace('*', '%')}%")
-
+        # Path patterns from the profile roots of the selected browsers;
+        # Firefox ESR alone gets the roots of Firefox (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
             return {}
-
-        # Remove duplicates
-        path_patterns = list(set(path_patterns))
 
         # Query file_list for favicons.sqlite files
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=["favicons.sqlite"],
-            path_patterns=path_patterns if path_patterns else None,
+            path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:

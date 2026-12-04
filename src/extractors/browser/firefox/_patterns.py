@@ -12,8 +12,9 @@ ESR Detection:
 Firefox ESR (Extended Support Release) shares identical profile paths with
 regular Firefox. The 'firefox_esr' entry exists ONLY for labeling purposes
 (detect_browser_from_path() returns 'firefox_esr' for ESR profiles).
-It has NO patterns - all Firefox artifacts are discovered via the 'firefox'
-entry's patterns, then labeled appropriately based on profile naming:
+It has no roots of its own: the search for it uses the roots of 'firefox'
+(see _profile_roots(); #136), and the files found are then labeled by their
+path:
 - Profile names ending with ".default-esr"
 - Installation paths containing "Firefox ESR" (enterprise deployments)
 
@@ -42,7 +43,9 @@ Usage:
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Any
+from typing import Any, Dict, Iterable, List
+
+from core.database.helpers.sql_utils import escape_like
 
 
 def _with_absolute_variants(paths: List[str]) -> List[str]:
@@ -76,6 +79,27 @@ FIREFOX_BROWSERS: Dict[str, Dict[str, Any]] = {
             "Users/*/Library/Application Support/Firefox/Profiles",
             # Linux
             "home/*/.mozilla/firefox",
+            # The same folders anywhere (#136): Windows XP (Documents and
+            # Settings/<user>/Application Data), Microsoft Store Firefox
+            # (AppData/Local/Packages/Mozilla.Firefox_<id>/LocalCache/Roaming),
+            # Windows.old; Linux root user (/root), system users, Snap, Flatpak
+            "*/Mozilla/Firefox/Profiles",
+            "*/.mozilla/firefox",
+            # Linux, XDG base directories (Firefox 147 and later, for a user
+            # without a ~/.mozilla folder): ~/.config/mozilla/firefox, also
+            # below Snap's folder; Flatpak has its own config folder
+            "*/.config/mozilla/firefox",
+            "*/.var/app/org.mozilla.firefox/config/mozilla/firefox",
+            # Firefox Portable (PortableApps.com): this folder is the profile.
+            # Also the other editions (FirefoxPortableESR, ...Developer,
+            # ...Nightly)
+            "*/FirefoxPortable*/Data/profile",
+            # Android (data/data/<package> or data/user/<n>/<package>;
+            # org.mozilla.firefox, org.mozilla.firefox_beta, org.mozilla.fenix):
+            # places.sqlite is in "files" itself, the other profile files in
+            # files/mozilla/<profile>
+            "*/org.mozilla.firefox*/files",
+            "*/org.mozilla.fenix*/files",
         ],
         # Cache is stored in Local, not Roaming on Windows
         "cache_roots": [
@@ -93,9 +117,9 @@ FIREFOX_BROWSERS: Dict[str, Dict[str, Any]] = {
         # LABEL-ONLY ENTRY: ESR uses identical paths to regular Firefox.
         # This entry exists so detect_browser_from_path() can return "firefox_esr"
         # for profiles with .default-esr naming or "Firefox ESR" in installation path.
-        # All Firefox family artifacts are discovered via the "firefox" patterns.
-        "profile_roots": [],  # Empty - no patterns, label only
-        "cache_roots": [],    # Empty - no patterns, label only
+        # A search for it uses the roots of "firefox" (_ROOTS_OF, #136).
+        "profile_roots": [],  # Empty - the roots of "firefox" are used
+        "cache_roots": [],    # Empty - the roots of "firefox" are used
     },
     "tor": {
         "display_name": "Tor Browser",
@@ -118,6 +142,18 @@ FIREFOX_BROWSERS: Dict[str, Dict[str, Any]] = {
             # Linux
             "home/*/tor-browser*/Browser/TorBrowser/Data/Browser",
             "home/*/.tor-browser/Browser/TorBrowser/Data/Browser",
+            # Tails: the profile is ~/.tor-browser/profile.default
+            "*/.tor-browser",
+            # The bundle layout anywhere (#136): a bundle folder with another
+            # name, a system install (/opt/tor-browser), torbrowser-launcher
+            "*/TorBrowser/Data/Browser",
+            # Tor Browser 3.x: Data/Browser directly in the bundle folder
+            "*/Tor Browser/Data/Browser",
+            "*/tor-browser*/Data/Browser",
+            "*/TorBrowser.app/Data/Browser",
+            "*/TorBrowser_*.app/Data/Browser",
+            # Android (org.torproject.torbrowser, ..._alpha), see Firefox
+            "*/org.torproject.torbrowser*/files",
         ],
         # Tor Browser keeps cache with profile (same roots)
         "cache_roots": None,  # Use profile_roots
@@ -274,6 +310,77 @@ FIREFOX_ARTIFACTS: Dict[str, List[str]] = {
 # Artifacts that use cache_roots instead of profile_roots
 CACHE_ARTIFACTS = {"cache", "cache_index", "cache_journal", "cache_doomed", "cache_trash"}
 
+# Label-only entries: the browser whose roots a search for them uses (#136).
+# Firefox ESR has the profile folders of Firefox; its files are told apart
+# afterwards, by detect_browser_from_path().
+_ROOTS_OF: Dict[str, str] = {"firefox_esr": "firefox"}
+
+
+def _profile_roots(browser: str, cache: bool = False) -> List[str]:
+    """
+    Roots searched for a browser: its own, or for a label-only entry
+    (``firefox_esr``) those of the browser it is a label of.
+
+    Args:
+        browser: Browser key from ``FIREFOX_BROWSERS``
+        cache: True for the cache roots (falling back to the profile roots
+            when a browser has none of its own)
+    """
+    browser_info = FIREFOX_BROWSERS[_ROOTS_OF.get(browser, browser)]
+    if cache:
+        return list(browser_info.get("cache_roots") or browser_info["profile_roots"])
+    return list(browser_info["profile_roots"])
+
+
+def root_to_like(root: str) -> str:
+    """
+    Turn a root glob into an SQL ``LIKE`` pattern for ``ESCAPE '\\'``.
+
+    A ``*`` becomes ``%``; everything else is matched as written: ``\\``,
+    ``%`` and ``_`` are escaped (``tor-browser_en-US``: an unescaped ``_``
+    matches any character). A leading ``/`` is dropped.
+
+    Raises:
+        ValueError: for a root with ``?`` or ``[``: no root uses them, and
+            they would be literal characters here but wildcards in a glob.
+    """
+    if "?" in root or "[" in root:
+        raise ValueError(f"Root {root!r} has '?' or '[': only '*' is supported")
+    return "%".join(escape_like(part) for part in root.lstrip("/").split("*"))
+
+
+def get_profile_root_like_patterns(browsers: Iterable[str]) -> List[str]:
+    """
+    SQL ``LIKE`` path patterns for the profile roots of the selected browsers.
+
+    The file list search of the Firefox extractors uses these patterns, so
+    that every extractor finds the profiles in every root (#136). One
+    pattern per root: ``%<root>/%`` (see ``root_to_like``). It matches a
+    file below the root, in a path with or without a leading ``/`` and below
+    any other folder (``Windows.old/Users/...``). SQLite ``LIKE`` ignores the
+    case of ASCII letters; the roots are ASCII.
+
+    Pass the patterns with ``path_patterns_are_like=True`` to
+    ``discover_from_file_list()``.
+
+    Args:
+        browsers: Selected browser keys. ``firefox_esr`` gives the roots of
+            ``firefox``; unknown keys are ignored.
+
+    Returns:
+        The patterns in root order, without duplicates. Empty if no browser
+        of the Firefox family is selected: the caller must then not query the
+        file list, because an empty list of path patterns means no path
+        filter at all.
+    """
+    patterns: List[str] = []
+    for browser in browsers:
+        if browser not in FIREFOX_BROWSERS:
+            continue
+        for root in _profile_roots(browser):
+            patterns.append(f"%{root_to_like(root)}/%")
+    return list(dict.fromkeys(patterns))
+
 
 def get_patterns(browser: str, artifact: str) -> List[str]:
     """
@@ -308,13 +415,9 @@ def get_patterns(browser: str, artifact: str) -> List[str]:
     if artifact not in FIREFOX_ARTIFACTS:
         raise ValueError(f"Unknown artifact: {artifact}. Valid: {list(FIREFOX_ARTIFACTS.keys())}")
 
-    browser_info = FIREFOX_BROWSERS[browser]
-
-    # Use cache_roots for cache artifacts, profile_roots for everything else
-    if artifact in CACHE_ARTIFACTS:
-        roots = browser_info.get("cache_roots") or browser_info["profile_roots"]
-    else:
-        roots = browser_info["profile_roots"]
+    # Use cache_roots for cache artifacts, profile_roots for everything else.
+    # A label-only browser (firefox_esr) gets the roots of firefox (#136).
+    roots = _profile_roots(browser, cache=artifact in CACHE_ARTIFACTS)
 
     patterns = []
     for root in roots:
@@ -328,14 +431,14 @@ def get_all_patterns(artifact: str) -> List[str]:
     """
     Generate full glob patterns for all Firefox browsers for an artifact.
 
-    Skips browsers with empty profile_roots (label-only entries like firefox_esr).
-    Uses dict.fromkeys() to preserve order while removing any duplicates.
+    A label-only entry (firefox_esr) adds the patterns of firefox again; they
+    are removed as duplicates. Uses dict.fromkeys() to preserve order.
 
     Args:
         artifact: Artifact key (history, cookies, bookmarks, etc.)
 
     Returns:
-        List of unique glob patterns for all Firefox browsers with patterns
+        List of unique glob patterns for all Firefox browsers
     """
     patterns = []
     for browser in FIREFOX_BROWSERS:
@@ -384,6 +487,7 @@ def extract_profile_from_path(path: str) -> str:
     patterns = [
         r"Profiles/([^/]+)/",
         r"\.mozilla/firefox/([^/]+)/",
+        r"config/mozilla/firefox/([^/]+)/",  # Linux, XDG base directories
         r"TorBrowser[/-]Data/Browser/([^/]+)/",  # bundle, and macOS TorBrowser-Data
         r"(profile\.[^/]+)",  # Tor Browser profile.* (default, default-release, etc.)
     ]
@@ -521,6 +625,7 @@ def detect_browser_from_path(path: str) -> str:
         r"profiles/[^/]*-esr[^/]*/",            # Windows/macOS: -esr anywhere in profile
         r"\.mozilla/firefox/[^/]*\.default-esr[^/]*/",  # Linux: .default-esr
         r"\.mozilla/firefox/[^/]*-esr[^/]*/",           # Linux: -esr anywhere
+        r"config/mozilla/firefox/[^/]*-esr[^/]*/",       # Linux, XDG base directories
     ]
     for pattern in esr_profile_patterns:
         if re.search(pattern, path_lower):

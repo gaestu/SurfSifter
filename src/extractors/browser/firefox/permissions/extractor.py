@@ -51,6 +51,7 @@ from .._patterns import (
     FIREFOX_BROWSERS,
     extract_profile_from_path,
     detect_browser_from_path,
+    get_profile_root_like_patterns,
 )
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
@@ -619,27 +620,11 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         # Build filename patterns for permissions files
         filename_patterns = ["permissions.sqlite", "content-prefs.sqlite"]
 
-        # Build path patterns for Firefox browsers
-        path_patterns = []
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-
-            # Add Firefox-specific path patterns
-            if browser in ("firefox", "firefox_esr"):
-                path_patterns.extend([
-                    "%Mozilla%Firefox%Profiles%",
-                    "%.mozilla%firefox%",
-                ])
-            elif browser == "tor":
-                path_patterns.extend([
-                    "%Tor Browser%",
-                    "%TorBrowser%",
-                    "%tor-browser%",
-                ])
-
-        # Remove duplicates while preserving order
-        path_patterns = list(dict.fromkeys(path_patterns))
+        # Path patterns from the profile roots of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
 
         # Query file_list table
         result: FileListDiscoveryResult = discover_from_file_list(
@@ -647,6 +632,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             evidence_id=evidence_id,
             filename_patterns=filename_patterns,
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         callbacks.on_log(f"Multi-partition discovery: {result.get_partition_summary()}")

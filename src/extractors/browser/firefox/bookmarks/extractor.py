@@ -65,6 +65,7 @@ from .._patterns import (
     get_patterns,
     get_browser_display_name,
     get_all_browsers,
+    get_profile_root_like_patterns,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -767,19 +768,11 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Build path patterns for Firefox profiles
-        path_patterns = [
-            # Windows
-            "%Mozilla%Firefox%Profiles%",
-            # macOS
-            "%Application Support%Firefox%Profiles%",
-            # Linux
-            "%.mozilla/firefox%",
-            # Tor Browser
-            "%Tor Browser%TorBrowser%Data%Browser%",
-            "%tor-browser%TorBrowser%Data%Browser%",
-            "%TorBrowser-Data%Browser%",  # macOS, data outside the application
-        ]
+        # Path patterns from the profile roots of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
 
         # Query file_list for bookmarks-related files
         # Live bookmarks: places.sqlite
@@ -788,6 +781,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             evidence_id,
             filename_patterns=["places.sqlite"],
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         # Backup bookmarks: *.jsonlz4 in bookmarkbackups

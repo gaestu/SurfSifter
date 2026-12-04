@@ -61,7 +61,11 @@ from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
 )
-from .._patterns import FIREFOX_BROWSERS, is_tor_browser_path
+from .._patterns import (
+    FIREFOX_BROWSERS,
+    detect_browser_from_path,
+    get_profile_root_like_patterns,
+)
 from ._parsers import (
     decompress_session_file,
     parse_session_data,
@@ -531,8 +535,12 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Build path patterns for file_list query
-        path_patterns = []
+        # Path patterns from the profile roots of the selected browsers;
+        # Firefox ESR alone gets the roots of Firefox (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
         filename_patterns = [
             "sessionstore.jsonlz4",
             "recovery.jsonlz4",
@@ -544,27 +552,13 @@ class FirefoxSessionsExtractor(BaseExtractor):
             "previous.js",
         ]
 
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-            if browser == "firefox":
-                path_patterns.extend([
-                    "%Mozilla%Firefox%Profiles%",
-                    "%.mozilla%firefox%",
-                ])
-            elif browser == "tor":
-                path_patterns.extend([
-                    "%Tor Browser%TorBrowser%Data%Browser%",
-                    "%tor-browser%Browser%TorBrowser%",
-                    "%TorBrowser-Data%Browser%",  # macOS, data outside the application
-                ])
-
         # Query file_list
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=filename_patterns,
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:
@@ -604,15 +598,9 @@ class FirefoxSessionsExtractor(BaseExtractor):
         return files_by_partition
 
     def _detect_browser_from_path(self, path: str) -> str:
-        """Detect browser type from file path."""
-        path_lower = path.lower()
-
-        if is_tor_browser_path(path):
-            return "tor"
-        elif "firefox" in path_lower or ".mozilla" in path_lower:
-            return "firefox"
-
-        return "firefox"  # Default
+        """Detect browser type from file path: ``detect_browser_from_path()``,
+        which also gives ``firefox_esr`` (#136)."""
+        return detect_browser_from_path(path)
 
     def _classify_session_file(self, path: str) -> str:
         """Classify session file type based on filename."""

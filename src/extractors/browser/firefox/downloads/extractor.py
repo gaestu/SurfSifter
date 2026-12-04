@@ -43,9 +43,9 @@ from ...._shared.file_list_discovery import (
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
-    FIREFOX_BROWSERS,
     get_browser_display_name,
     get_all_browsers,
+    get_profile_root_like_patterns,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -600,39 +600,22 @@ class FirefoxDownloadsExtractor(BaseExtractor):
 
         require_file_list(evidence_conn, evidence_id)
 
-        # Build path patterns for Firefox browsers
-        # Pattern examples from _patterns.py:
-        #   "Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/places.sqlite"
-        #   "home/*/.mozilla/firefox/*/places.sqlite"
-        #   "*/Tor Browser/Browser/TorBrowser/Data/Browser/*/places.sqlite"
-        path_patterns = set()
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-            # Extract path patterns from browser roots
-            profile_roots = FIREFOX_BROWSERS[browser].get("profile_roots", [])
-            for root in profile_roots:
-                # Convert glob-style pattern to SQL LIKE pattern
-                # "Users/*/AppData/Roaming/Mozilla/Firefox/Profiles" -> "%Firefox%"
-                if "Firefox" in root or "firefox" in root:
-                    path_patterns.add("%Firefox%")
-                if "Mozilla" in root or "mozilla" in root:
-                    path_patterns.add("%Mozilla%")
-                if "Tor Browser" in root or "tor-browser" in root or "TorBrowser" in root:
-                    path_patterns.add("%Tor Browser%")
-                    path_patterns.add("%TorBrowser%")
-                    path_patterns.add("%tor-browser%")
-
+        # Path patterns from the profile roots of the selected browsers
+        # (#136). A places.sqlite outside every profile root (a copy in a
+        # folder named "Firefox backup", a profile folder set in profiles.ini)
+        # is not searched, as in the other Firefox extractors.
+        path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            # Fallback: search for any Firefox-like paths
-            path_patterns = {"%Firefox%", "%Mozilla%", "%Tor Browser%", "%TorBrowser%"}
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
 
         # Query file_list for places.sqlite files
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=["places.sqlite"],
-            path_patterns=list(path_patterns),
+            path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:

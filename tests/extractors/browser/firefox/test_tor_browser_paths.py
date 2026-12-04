@@ -7,10 +7,6 @@ the application bundle (``TorBrowser-Data``).
 """
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import List, Tuple
-
 import pytest
 
 from extractors.browser.firefox._patterns import (
@@ -21,14 +17,7 @@ from extractors.browser.firefox._patterns import (
     is_tor_browser_path,
 )
 from extractors.browser.firefox.tor_state._patterns import TOR_DATA_ROOTS
-from tests.fixtures.file_list_discovery import (
-    EWF_PATHS,
-    PartitionFS,
-    add_to_file_list,
-    mock_callbacks,
-    patch_open_ewf_partition,
-    write_file,
-)
+from tests.fixtures.firefox_extractor_runs import EXTRACTOR_FILES, found_profiles, run_extractor
 
 FIREFOX_WINDOWS = "AppData/Roaming/Mozilla/Firefox/Profiles/x.default-release/places.sqlite"
 
@@ -134,6 +123,11 @@ def test_every_tor_data_root_is_a_tor_browser_path(root: str) -> None:
 def test_no_firefox_root_is_a_tor_browser_path(user: str) -> None:
     info = FIREFOX_BROWSERS["firefox"]
     for root in [*info["profile_roots"], *info["cache_roots"]]:
+        # A root that starts with "*" (any folder, #136) is filled with the
+        # folder of a user, as it is found on a disk: the user's name is not
+        # looked at there.
+        if root.lstrip("/").startswith("*/"):
+            root = root.replace("*", "Users/*", 1)
         path = f"{root.replace('*', user)}/x.default/places.sqlite"
         assert not is_tor_browser_path(path), path
         assert detect_browser_from_path(path) == "firefox", path
@@ -182,23 +176,6 @@ TOR_MAC_PORTABLE = "Users/alice/Desktop/Tools/TorBrowser-Data/Browser/pqr456.def
 # A Firefox profile of a user whose name contains "tor-browser"
 FIREFOX_PROFILE = "Users/mentor-browser/AppData/Roaming/Mozilla/Firefox/Profiles/abcd1234.default-release"
 
-# Extractor -> a file of a profile that it copies
-EXTRACTOR_FILES = {
-    "firefox_autofill": "formhistory.sqlite",
-    "firefox_bookmarks": "places.sqlite",
-    "firefox_browser_storage": "webappsstore.sqlite",
-    "firefox_config": "prefs.js",
-    "firefox_cookies": "cookies.sqlite",
-    "firefox_downloads": "places.sqlite",
-    "firefox_extensions": "extensions.json",
-    "firefox_favicons": "favicons.sqlite",
-    "firefox_history": "places.sqlite",
-    "firefox_permissions": "permissions.sqlite",
-    "firefox_sessions": "sessionstore.jsonlz4",
-    "firefox_sync_data": "signedInUser.json",
-    "firefox_transport_security": "SiteSecurityServiceState.txt",
-}
-
 TOR_FOUND = [("tor", "xyz987.default", TOR_MAC), ("tor", "pqr456.default", TOR_MAC_PORTABLE)]
 FIREFOX_FOUND = [("firefox", "abcd1234.default-release", FIREFOX_PROFILE)]
 
@@ -211,33 +188,6 @@ def test_every_firefox_profile_extractor_is_covered(extractor_registry_names) ->
     """
     firefox = {name for name in extractor_registry_names if name.startswith("firefox_")}
     assert firefox == set(EXTRACTOR_FILES)
-
-
-def _run(name, browsers, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch, paths) -> dict:
-    root = tmp_path / "partition1"
-    root.mkdir()
-    patch_open_ewf_partition(monkeypatch, {1: root})
-    for path in paths:
-        write_file(root, path, b"x" * 64)
-        add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", 1)
-    output_dir = tmp_path / "output"
-    config = {
-        "evidence_conn": evidence_db,
-        "evidence_id": case_context.evidence_id,
-        "evidence_label": case_context.evidence_label,
-        "browsers": browsers,
-    }
-    extractor_registry.get(name).run_extraction(PartitionFS(root, 1, EWF_PATHS), output_dir, config, mock_callbacks())
-    return json.loads((output_dir / "manifest.json").read_text())
-
-
-def _found(manifest: dict) -> List[Tuple[str, str, str]]:
-    """(browser, profile, profile folder) of every file in a manifest."""
-    entries = manifest.get("files") or manifest.get("storage_locations") or []
-    return sorted(
-        (entry["browser"], entry["profile"], str(Path(entry["logical_path"]).parent).lstrip("/"))
-        for entry in entries
-    )
 
 
 @pytest.mark.parametrize("name", sorted(EXTRACTOR_FILES))
@@ -262,10 +212,10 @@ def test_extractor_finds_and_labels_the_profiles(
     file_name = EXTRACTOR_FILES[name]
     paths = [f"{folder}/{file_name}" for folder in (TOR_MAC, TOR_MAC_PORTABLE, FIREFOX_PROFILE)]
 
-    manifest = _run(name, browsers, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch, paths)
+    manifest = run_extractor(name, browsers, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch, paths)
 
     assert manifest["status"] == "ok"
-    assert _found(manifest) == sorted(expected)
+    assert found_profiles(manifest) == sorted(expected)
 
 
 def test_tor_state_finds_the_macos_data_folder(
@@ -281,7 +231,7 @@ def test_tor_state_finds_the_macos_data_folder(
         "Users/alice/Library/Application Support/TorBrowser-Data/Browser/xyz987.default/state",
     ]
 
-    manifest = _run("tor_state", ["tor"], extractor_registry, case_context, evidence_db, tmp_path, monkeypatch, paths)
+    manifest = run_extractor("tor_state", ["tor"], extractor_registry, case_context, evidence_db, tmp_path, monkeypatch, paths)
 
     assert manifest["status"] == "ok"
     assert sorted(entry["logical_path"].lstrip("/") for entry in manifest["files"]) == sorted(paths[:4])
