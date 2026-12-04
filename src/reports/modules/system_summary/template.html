@@ -671,6 +671,17 @@
     background-color: #f0f7ff;
 }
 
+/* A row is not split across two pages (a row taller than a page still is) */
+.module-system-summary .system-table tr {
+    page-break-inside: avoid;
+}
+
+/* Not in the network profile table: with registry paths shown its rows can be
+   taller than a page, and a row moved to a new page loses the table header */
+.module-system-summary .system-table:has(.col-network-type) tr {
+    page-break-inside: auto;
+}
+
 /* Info table columns */
 .module-system-summary .info-table .col-label {
     width: 180px;
@@ -759,6 +770,8 @@
     width: 140px;
     font-size: 0.85em;
     white-space: nowrap;
+}
+
 /* Badges for various types */
 .module-system-summary .badge {
     display: inline-block;
@@ -823,12 +836,17 @@
 
 .module-system-summary .badge-public {
     background: #fff3e0;
-    color: #e65100;
+    color: #bf360c;
 }
 
 .module-system-summary .badge-domain {
     background: #e3f2fd;
     color: #1565c0;
+}
+
+/* A badge without text (no value recorded) is not drawn */
+.module-system-summary .badge:empty {
+    display: none;
 }
 
 .module-system-summary .account-type {
@@ -845,7 +863,7 @@
 }
 
 .module-system-summary .truncation-note {
-    color: #888;
+    color: #666;
     font-size: 0.9em;
     font-style: italic;
     margin-top: 0.5em;
@@ -870,35 +888,17 @@
 
 .module-system-summary .execution-table .col-run-count,
 .module-system-summary .execution-table .col-focus-count {
-    width: 80px;
     text-align: center;
     white-space: nowrap;
 }
 
 .module-system-summary .execution-table .col-focus-time {
-    width: 100px;
     text-align: center;
     white-space: nowrap;
 }
 
 .module-system-summary .execution-table .col-last-run {
-    width: 160px;
     font-size: 0.85em;
     white-space: nowrap;
-}
-
-/* Print styles */
-@media print {
-    .module-system-summary .summary-section {
-        page-break-inside: avoid;
-    }
-    
-    .module-system-summary .system-table {
-        font-size: 8pt;
-    }
-    
-    .module-system-summary .section-title {
-        font-size: 11pt;
-    }
 }
 </style>
