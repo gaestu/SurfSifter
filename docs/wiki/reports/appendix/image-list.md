@@ -21,6 +21,8 @@ Shows a grid of images as appendix content with tag and hash match filters.
 
 ## Output
 - Image grid with thumbnails and metadata.
+- Partition line (`Partition: 1, 2`) per image found by Filesystem Images, only when the images shown come from more than one partition. With one partition the output is unchanged. `Not recorded` stands for an image whose discoveries were all ingested before the partition was recorded.
+- Creation Date: for an image that Filesystem Images found on several partitions, the date of its discovery on the lowest partition that has a date; with a partition line the label names it, e.g. `Creation Date (Partition 1)` (#122).
 
 ## Notes
 - Thumbnails require Pillow; optional `pillow-heif` support is used when installed.

@@ -14,13 +14,16 @@ from PySide6.QtWidgets import QLabel, QWidget
 from core.logging import get_logger
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    FileListError,
+    abort_on_file_list_error,
+    record_skipped_partition,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import MultiPartitionWidget
-from .._discovery import discover_safari_files, discover_safari_files_fallback
+from .._discovery import discover_safari_files
 from .._patterns import extract_user_from_path, get_patterns
 from .ingestion import FaviconsIngestionHandler
 
@@ -56,7 +59,9 @@ class SafariFaviconsExtractor(BaseExtractor):
         except Exception as exc:
             return False, f"Failed to read manifest: {exc}"
         status = manifest.get("status", "ok")
-        if status != "ok":
+        # A partial run (#79: files of a partition that cannot be opened were
+        # skipped) still has the files that were copied
+        if status not in ("ok", "partial"):
             return False, f"Extraction status is {status!r} - re-run extraction"
         return True, ""
 
@@ -64,7 +69,8 @@ class SafariFaviconsExtractor(BaseExtractor):
         return self._find_latest_manifest(output_dir) is not None
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        return MultiPartitionWidget(parent)
+        """No configuration options."""
+        return None
 
     def get_status_widget(
         self,
@@ -138,16 +144,20 @@ class SafariFaviconsExtractor(BaseExtractor):
         }
 
         callbacks.on_step("Discovering Safari favicon artifacts")
-        # Multi-partition discovery with fallback to filesystem iteration
+        # Discovery through the file list, on all partitions
         evidence_conn = config.get("evidence_conn")
-        files_by_partition = discover_safari_files(
-            evidence_conn, evidence_id,
-            artifact_names=["favicons"],
-            callbacks=callbacks,
-        )
-        if not files_by_partition:
-            files_by_partition = discover_safari_files_fallback(
-                evidence_fs, artifact_names=["favicons"], callbacks=callbacks,
+        try:
+            files_by_partition = discover_safari_files(
+                evidence_conn, evidence_id,
+                artifact_names=["favicons"],
+                callbacks=callbacks,
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Safari favicon artifacts", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+                manifest_path=run_dir / "manifest.json",
             )
 
         # Filter to supported paths only (same logic as old _discover_favicon_paths)
@@ -170,32 +180,42 @@ class SafariFaviconsExtractor(BaseExtractor):
             manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Safari favicon cache artifacts found")
         else:
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, "partition_index", 0)
-
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
 
-                if ewf_paths is not None and partition_idx != current_partition:
-                    ctx = open_partition_for_extraction(ewf_paths, partition_idx)
-                else:
-                    ctx = open_partition_for_extraction(evidence_fs, None)
-
-                with ctx as fs_to_use:
-                    for file_data in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-                        file_info = self._extract_file(
-                            fs_to_use, file_data["logical_path"], run_dir, output_dir,
-                        )
-                        if file_info:
-                            file_info["partition_index"] = partition_idx
-                            if file_data.get("inode"):
-                                file_info["inode"] = file_data["inode"]
-                            manifest_data["files"].append(file_info)
-                            callbacks.on_log(f"Copied: {file_data['logical_path']}", "info")
+                # Every file is read from the partition the file list gives
+                # for it. A partition that cannot be read is skipped (#79, #111).
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        for file_data in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
+                            try:
+                                file_info = self._extract_file(
+                                    fs_to_use, file_data["logical_path"], run_dir, output_dir,
+                                )
+                            except Exception as e:
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_data["logical_path"],
+                                    partition_idx, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                                continue
+                            if file_info:
+                                file_info["partition_index"] = partition_idx
+                                if file_data.get("inode"):
+                                    file_info["inode"] = file_data["inode"]
+                                manifest_data["files"].append(file_info)
+                                callbacks.on_log(f"Copied: {file_data['logical_path']}", "info")
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [file_data["logical_path"] for file_data in partition_files],
+                        exc.reason, "favicon cache file",
+                    )
 
         manifest_path = run_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest_data, indent=2))
@@ -242,10 +262,7 @@ class SafariFaviconsExtractor(BaseExtractor):
         if artifact_type is None or group is None:
             return None
 
-        try:
-            content = evidence_fs.read_file(source_path)
-        except Exception:
-            return None
+        content = evidence_fs.read_file(source_path)
 
         user = extract_user_from_path(source_path) or "unknown"
         profile = self._extract_profile(source_path, user=user)

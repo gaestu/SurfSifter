@@ -79,12 +79,15 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
 
         if manifest.exists():
             try:
+                from ._collector import manifest_partitions
                 data = json.loads(manifest.read_text())
-                user_count = len(data.get("users", []))
-                mk_count = sum(
-                    len(u.get("master_keys", []))
-                    for u in data.get("users", [])
-                )
+                users = [
+                    user
+                    for part in manifest_partitions(data)
+                    for user in part.get("users", [])
+                ]
+                user_count = len(users)
+                mk_count = sum(len(u.get("master_keys", [])) for u in users)
                 run_id = data.get("run_id", "N/A")
                 timestamp = data.get("timestamp", "")
                 try:
@@ -135,7 +138,19 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks,
     ) -> bool:
-        from ._collector import collect_dpapi_evidence
+        """
+        Collect the DPAPI files of every partition.
+
+        The files are found through the file list and each one is read from
+        the partition the file list gives for it (#93). Without a file list
+        the run ends with an error and nothing is searched (#91).
+        """
+        from ._collector import collect_dpapi_evidence, new_manifest
+        from extractors._shared.file_list_discovery import (
+            FileListError,
+            abort_extraction,
+            abort_on_file_list_error,
+        )
 
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
@@ -147,58 +162,74 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
 
         callbacks.on_step("Starting DPAPI evidence collection")
         output_dir.mkdir(parents=True, exist_ok=True)
+        manifest_data = new_manifest(run_id, self.metadata.version)
 
         try:
-            collected = collect_dpapi_evidence(
+            counts = collect_dpapi_evidence(
                 evidence_fs=evidence_fs,
                 output_dir=output_dir,
-                run_id=run_id,
+                manifest=manifest_data,
+                config=config,
                 callbacks=callbacks,
             )
-
-            # Build manifest
-            manifest_data = collected.to_manifest(self.metadata.version)
             manifest_path = output_dir / "manifest.json"
             manifest_path.write_text(json.dumps(manifest_data, indent=2))
-
-            mk_count = sum(
-                len(u.get("master_keys", []))
-                for u in manifest_data.get("users", [])
+        except FileListError as exc:
+            # No file list, or a file list query failed: no filesystem search
+            # in its place (#91, #97)
+            return abort_on_file_list_error(
+                exc, "DPAPI files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
             )
-
-            # Record extracted files to audit table
-            from extractors._shared.extracted_files_audit import record_browser_files
-            record_browser_files(
-                evidence_conn=config.get("evidence_conn"),
-                evidence_id=evidence_id,
-                run_id=run_id,
-                extractor_name=self.metadata.name,
-                extractor_version=self.metadata.version,
-                manifest_data=manifest_data,
-                callbacks=callbacks,
-            )
-
-            if stats:
-                stats.report_discovered(
-                    evidence_id, self.metadata.name, master_keys=mk_count
-                )
-                stats.finish_run(evidence_id, self.metadata.name, "ok")
-
         except Exception as e:
-            if stats:
-                stats.finish_run(evidence_id, self.metadata.name, "error")
-            callbacks.on_error(f"DPAPI collection failed: {e}")
             LOGGER.exception("DPAPI collection failed")
-            return False
+            return abort_extraction(
+                manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                error="DPAPI collection failed",
+                message=f"DPAPI collection failed: {e}",
+                collector=stats,
+            )
+
+        mk_count = counts["master_keys"]
+        status = manifest_data["status"]
+
+        # Record extracted files to audit table
+        from extractors._shared.extracted_files_audit import record_browser_files
+        record_browser_files(
+            evidence_conn=config.get("evidence_conn"),
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            manifest_data=manifest_data,
+            callbacks=callbacks,
+        )
+
+        if stats:
+            stats.report_discovered(
+                evidence_id, self.metadata.name, master_keys=mk_count
+            )
+            if counts["failed"]:
+                stats.report_failed(
+                    evidence_id, self.metadata.name, files=counts["failed"]
+                )
+            stats.finish_run(
+                evidence_id, self.metadata.name,
+                "success" if status in ("ok", "skipped") else status,
+            )
 
         callbacks.on_step(
-            f"DPAPI collection complete: {len(collected.users)} users, "
-            f"{mk_count} master keys"
+            f"DPAPI collection complete: {counts['partitions']} partition(s), "
+            f"{counts['users']} users, {mk_count} master keys"
         )
         LOGGER.info(
-            "DPAPI collection complete (run_id=%s, users=%d, master_keys=%d)",
-            run_id, len(collected.users), mk_count,
+            "DPAPI collection complete (run_id=%s, partitions=%d, users=%d, master_keys=%d, status=%s)",
+            run_id, counts["partitions"], counts["users"], mk_count, status,
         )
+        # A cancelled run is recorded in the manifest; its output is not
+        # reused or ingested (#96)
         return True
 
     def run_ingestion(
@@ -242,6 +273,7 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
 
             decrypted = result.get("decrypted", 0)
             failed = result.get("failed", 0)
+            cancelled = bool(result.get("cancelled"))
 
             # Write ingestion summary
             summary_path = output_dir / "ingestion_dpapi.json"
@@ -255,7 +287,12 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
                     stats.report_failed(
                         evidence_id, self.metadata.name, credentials=failed
                     )
-                status = "ok" if failed == 0 else "partial"
+                if cancelled:
+                    # The earlier results were deleted at the start of the
+                    # run: what is there now is incomplete
+                    status = "cancelled"
+                else:
+                    status = "ok" if failed == 0 else "partial"
                 stats.finish_run(evidence_id, self.metadata.name, status)
 
         except Exception as e:
@@ -263,6 +300,15 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, "error")
             callbacks.on_error(f"DPAPI decryption pipeline failed: {e}")
             LOGGER.exception("DPAPI decryption pipeline failed")
+            return False
+
+        if cancelled:
+            callbacks.on_step(
+                f"DPAPI decryption cancelled: {decrypted} decrypted, {failed} failed so far"
+            )
+            LOGGER.info(
+                "DPAPI decryption cancelled (decrypted=%d, failed=%d)", decrypted, failed
+            )
             return False
 
         callbacks.on_step(

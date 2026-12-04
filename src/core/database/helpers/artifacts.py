@@ -171,9 +171,17 @@ def get_emails(conn: sqlite3.Connection, evidence_id: int, *, domain: Optional[s
     return get_rows(conn, TABLE_SCHEMAS["emails"], evidence_id, filters=filters or None, limit=limit)
 
 
-def delete_emails_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
+def delete_emails_by_run(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    run_id: str,
+    *,
+    discovered_by: Optional[Iterable[str]] = None,
+) -> int:
     """Delete email records from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["emails"], evidence_id, run_id)
+    return delete_by_run(
+        conn, TABLE_SCHEMAS["emails"], evidence_id, run_id, discovered_by=discovered_by
+    )
 
 
 # ============================================================================

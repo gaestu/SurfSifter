@@ -21,3 +21,4 @@ Inventory subtab - shows discovered browser artifact files and their status.
 
 ## Notes
 - Re-ingest actions are handled in the Extraction tab.
+- The list has one row per extracted file and run. **Ingest Results** for a run that was ingested before replaces that run's rows; rows of other runs stay. A case from before this was fixed can still list a file several times for one run until that extractor is ingested again. The same holds for the artifact rows of the run (URLs, history, cookies, bookmarks, …): see Extraction → When a run is ingested again.

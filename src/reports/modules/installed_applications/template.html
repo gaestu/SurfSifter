@@ -4,9 +4,12 @@
     <h3 class="module-title">{{ section_title }}</h3>
     {% endif %}
 
-    <table class="installed-applications-table">
+    <table class="installed-applications-table{% if show_partition %} has-partition{% endif %}">
         <thead>
             <tr>
+                {%- if show_partition %}
+                <th class="col-partition">{{ t.partition | default('Partition') }}</th>
+                {%- endif %}
                 <th class="col-name">{{ t.software_name | default('Software Name') }}</th>
                 {% if show_publisher %}
                 <th class="col-publisher">{{ t.publisher | default('Publisher') }}</th>
@@ -25,6 +28,9 @@
         <tbody>
             {% for app in applications %}
             <tr>
+                {%- if show_partition %}
+                <td class="col-partition">{{ app.partition_label }}</td>
+                {%- endif %}
                 <td class="col-name">
                     <span class="software-name">{{ app.name }}</span>
                     {% if app.install_location %}
@@ -183,4 +189,15 @@
         font-size: 0.8em;
     }
 }
+{%- if show_partition %}
+
+/* Partition column (rows of more than one partition) */
+.installed-applications-table .col-partition {
+    width: 12%;
+}
+
+.installed-applications-table.has-partition .col-name {
+    width: 28%;
+}
+{%- endif %}
 </style>

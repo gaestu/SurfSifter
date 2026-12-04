@@ -56,11 +56,26 @@ python -m app.main
 
 ## System Requirements
 
+### Screen
+- Smallest supported screen: **1366×768**, or **1280×720** logical pixels (for example 1080p at 150% scaling).
+- The main window and the dialogs can be made as low as 600 px (with a font size of up to 11 pt).
+- On small screens, the Case, Overview and Reports tabs and tall dialogs scroll. The Preview and PDF buttons in Reports and the button row of dialogs (OK, Cancel, Close…) always stay visible.
+
 ### Required system packages (Linux: Debian/Ubuntu)
 ```bash
 sudo apt-get install libewf-dev libtsk-dev build-essential python3-dev \
   libpango-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 shared-mime-info
 ```
+
+### SleuthKit (required for the file list)
+- The file list is generated with SleuthKit `fls`. There is no other source for it, and most browser extractors need the file list. `mmls` is no longer used: the partitions are detected with pytsk3.
+- Release builds bundle the binaries. The installer script installs the `sleuthkit` package and reports `sleuthkit:fls`, `sleuthkit:mmls` and `sleuthkit:icat` in its summary (it still checks `mmls`, which SurfSifter no longer calls).
+- A source checkout has no bundled binaries (`vendor/sleuthkit/<platform>/` is empty in the repository) and takes them from the system `PATH`:
+  ```bash
+  sudo apt-get install sleuthkit   # Debian/Ubuntu
+  sudo dnf install sleuthkit       # Fedora
+  ```
+- Check with `command -v fls icat`. Without `fls`, adding an E01 image shows a warning that no file list was generated, and the **File List** extractor fails with "SleuthKit (fls) is required".
 
 ### Linux distro notes
 - `bulk_extractor` is not available in default Ubuntu 24.04 and Fedora 42 repositories.

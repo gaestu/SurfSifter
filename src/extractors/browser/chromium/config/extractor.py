@@ -14,22 +14,33 @@ from PySide6.QtWidgets import QLabel, QWidget
 
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.file_list_discovery import (
-    check_file_list_available,
-    get_ewf_paths_from_evidence_fs,
+    FileListError,
+    abort_on_file_list_error,
     glob_to_sql_like,
-    open_partition_for_extraction,
+    open_listed_partition,
+    PartitionUnavailable,
+    require_file_list,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    discover_embedded_roots,
+    EmbeddedRootPathIndex,
 )
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from ._parser import parse_local_state_config, parse_preferences_config
-from core.database import insert_browser_inventory, update_inventory_ingestion_status
+from core.database import (
+    delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    insert_browser_inventory,
+    update_inventory_ingestion_status,
+)
 from core.database.helpers.browser_config import (
     delete_browser_config_by_run,
     insert_browser_configs,
@@ -82,7 +93,6 @@ class ChromiumConfigExtractor(BaseExtractor):
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -129,7 +139,6 @@ class ChromiumConfigExtractor(BaseExtractor):
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
-        scan_all_partitions = config.get("scan_all_partitions", True)
 
         stats = StatisticsCollector.instance()
         if stats:
@@ -146,7 +155,7 @@ class ChromiumConfigExtractor(BaseExtractor):
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "extraction_tool": self._get_extraction_tool_version(),
             "e01_context": self._get_e01_context(evidence_fs),
-            "multi_partition": scan_all_partitions,
+            "multi_partition": True,
             "files": [],
             "status": "ok",
             "notes": [],
@@ -155,29 +164,25 @@ class ChromiumConfigExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
+        # Find the config files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium config files")
-        if scan_all_partitions and evidence_conn is not None:
+        discovery_notes: List[str] = []
+        try:
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn,
                 evidence_id,
                 browsers_to_search,
                 callbacks,
+                discovery_notes=discovery_notes,
             )
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            if not files_by_partition:
-                callbacks.on_log(
-                    "No file_list config matches found; falling back to active partition discovery",
-                    "warning",
-                )
-                files_by_partition = {
-                    None: self._discover_config_files(evidence_fs, browsers_to_search, callbacks)
-                }
-                ewf_paths = None
-        else:
-            files_by_partition = {
-                None: self._discover_config_files(evidence_fs, browsers_to_search, callbacks)
-            }
-            ewf_paths = None
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "config files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         total_files = sum(len(files) for files in files_by_partition.values())
         if stats:
@@ -197,35 +202,38 @@ class ChromiumConfigExtractor(BaseExtractor):
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
-                with open_partition_for_extraction(
-                    ewf_paths if ewf_paths else evidence_fs,
-                    partition_index,
-                ) as partition_fs:
-                    if partition_fs is None:
-                        LOGGER.warning("Cannot open partition %s", partition_index)
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}")
-                        file_index += len(files)
-                        callbacks.on_progress(
-                            file_index,
-                            total_files,
-                            f"Skipped unavailable partition {partition_index}",
-                        )
-                        continue
+                # Every file is read from the partition the file list gives
+                # for it; a partition that cannot be read is skipped (#79, #90, #111)
+                try:
+                    with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                        for file_info in files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                    for file_info in files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-
-                        file_index += 1
-                        callbacks.on_progress(
-                            file_index,
-                            total_files,
-                            f"Copying {file_info['browser']} {file_info['file_type']}",
-                        )
-                        extracted_file = self._extract_file(partition_fs, file_info, output_dir, callbacks)
-                        manifest_data["files"].append(extracted_file)
+                            file_index += 1
+                            callbacks.on_progress(
+                                file_index,
+                                total_files,
+                                f"Copying {file_info['browser']} {file_info['file_type']}",
+                            )
+                            extracted_file = self._extract_file(partition_fs, file_info, output_dir, callbacks)
+                            manifest_data["files"].append(extracted_file)
+                            if extracted_file.get("copy_status") == "error":
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, extracted_file.get("error_message"),
+                                )
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in files],
+                        exc.reason, "config file",
+                    )
+                    file_index += len(files)
 
         if stats:
             status = "success" if manifest_data["status"] == "ok" else manifest_data["status"]
@@ -284,7 +292,10 @@ class ChromiumConfigExtractor(BaseExtractor):
             evidence_id=evidence_id,
         )
 
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         total_records = 0
         callbacks.on_progress(0, len(files), "Parsing Chromium config files")
@@ -400,63 +411,34 @@ class ChromiumConfigExtractor(BaseExtractor):
 
         return {"records": total_records, "config_records": total_records}
 
-    def _discover_config_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks,
-    ) -> List[Dict[str, Any]]:
-        """Discover config files using the active evidence filesystem."""
-        discovered: List[Dict[str, Any]] = []
-        seen_paths: set[str] = set()
-        for browser in browsers:
-            for file_type, artifact in (("preferences", "preferences"), ("local_state", "local_state")):
-                for pattern in get_artifact_patterns(browser, artifact):
-                    try:
-                        for path_str in evidence_fs.iter_paths(pattern):
-                            normalized = str(path_str).replace("\\", "/")
-                            if normalized in seen_paths:
-                                continue
-                            filename = normalized.rsplit("/", 1)[-1].lower()
-                            if file_type == "preferences" and filename != "preferences":
-                                continue
-                            if file_type == "local_state" and filename != "local state":
-                                continue
-                            seen_paths.add(normalized)
-                            profile = extract_profile_from_path(normalized) if file_type == "preferences" else None
-                            partition_index = getattr(evidence_fs, "partition_index", 0)
-                            discovered.append({
-                                "logical_path": normalized,
-                                "browser": browser,
-                                "profile": profile or ("Default" if file_type == "preferences" else None),
-                                "file_type": file_type,
-                                "artifact_type": "config",
-                                "partition_index": partition_index,
-                                "fs_type": getattr(evidence_fs, "fs_type", None),
-                                "forensic_path": self._build_forensic_path(partition_index, normalized),
-                                "display_name": CHROMIUM_BROWSERS[browser]["display_name"],
-                            })
-                            callbacks.on_log(f"Found {browser} {file_type}: {normalized}", "info")
-                    except Exception as exc:
-                        LOGGER.debug("Pattern %s failed: %s", pattern, exc)
-        return discovered
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[Optional[int], List[Dict[str, Any]]]:
-        """Discover config files across partitions using file_list."""
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log("file_list not available, using single-partition discovery", "warning")
-            return {}
+        """
+        Discover config files across partitions using file_list.
+
+        The file list is the only source: no filesystem is searched.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
         files_by_partition: Dict[Optional[int], List[Dict[str, Any]]] = {}
         seen: set[tuple[Optional[int], str]] = set()
+        # Once per run for both artifacts (#100)
+        embedded_roots = discover_embedded_roots(
+            evidence_conn, evidence_id, callbacks=callbacks
+        )
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
 
         for file_type, artifact, filenames in (
             ("preferences", "preferences", ["Preferences"]),
@@ -467,13 +449,17 @@ class ChromiumConfigExtractor(BaseExtractor):
                 for pattern in get_artifact_patterns(browser, artifact):
                     path_patterns.append(glob_to_sql_like(pattern))
 
-            result, embedded_roots = discover_artifacts_with_embedded_roots(
+            result, _ = discover_artifacts_with_embedded_roots(
                 evidence_conn,
                 evidence_id,
                 artifact=artifact,
                 filename_patterns=filenames,
                 path_patterns=sorted(set(path_patterns)),
+                embedded_roots=embedded_roots,
             )
+            if discovery_notes is not None:
+                # Embedded roots left out of the search (#109)
+                discovery_notes.extend(result.notes)
             callbacks.on_log(
                 f"{file_type} discovery: {result.total_matches} files across "
                 f"{len(result.partitions_with_matches)} partition(s)",
@@ -485,7 +471,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                     result.matches_by_partition[partition],
                     key=lambda match: (match.file_path, match.inode or 0),
                 )
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition)
+                embedded_paths = root_paths.for_partition(partition)
                 for match in matches:
                     key = (partition, match.file_path)
                     if key in seen:

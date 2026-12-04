@@ -121,8 +121,11 @@ class TestJumpListPathResolution:
         result = extractor._extract_file(mock_fs, file_info, output_dir, callbacks)
         
         # The extracted_path should be relative (filename only), not absolute
-        assert result["extracted_path"] == filename
+        assert result["extracted_path"] == extractor._output_name(file_info)
+        assert result["extracted_path"].endswith("_" + filename)
+        assert result["filename"] == filename
         assert not Path(result["extracted_path"]).is_absolute()
+        assert (output_dir / result["extracted_path"]).read_bytes() == file_content
         
     def test_ingestion_resolves_path_from_filename(self, tmp_path):
         """Ingestion should resolve path using filename within output_dir."""
@@ -163,10 +166,9 @@ class TestJumpListPatterns:
         assert len(JUMPLIST_PATTERNS) > 0
         
         for pattern_tuple in JUMPLIST_PATTERNS:
-            assert len(pattern_tuple) == 4, f"Pattern should have 4 elements: {pattern_tuple}"
-            glob_pattern, source_type, path_pattern, filename_pattern = pattern_tuple
+            assert len(pattern_tuple) == 3, f"Pattern should have 3 elements: {pattern_tuple}"
+            source_type, path_pattern, filename_pattern = pattern_tuple
             
-            assert glob_pattern, "Glob pattern should not be empty"
             assert source_type, "Source type should not be empty"
             assert path_pattern, "Path pattern should not be empty"
             assert filename_pattern, "Filename pattern should not be empty"
@@ -184,7 +186,7 @@ class TestJumpListPatterns:
             SOURCE_TYPE_QUICK_LAUNCH,
         )
         
-        source_types_in_patterns = set(p[1] for p in JUMPLIST_PATTERNS)
+        source_types_in_patterns = set(p[0] for p in JUMPLIST_PATTERNS)
         
         expected_types = {
             SOURCE_TYPE_JUMPLIST_AUTO,

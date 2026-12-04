@@ -24,6 +24,8 @@ Dependencies:
 from __future__ import annotations
 
 import json
+import math
+from datetime import datetime
 from pathlib import Path
 from typing import Iterator, Dict, Any, Optional, Tuple, List
 from dataclasses import dataclass
@@ -469,7 +471,9 @@ class LevelDBWrapper:
           - https_example.com_0.indexeddb.blob/     (blob storage)
 
         Yields:
-            Dict with keys: origin, name, version, object_store_count, entries
+            Dict with keys: origin, name, version, object_store_count,
+            object_stores (names), entries (object_store, key, key_type,
+            value; the key as text, see ``format_idb_key``)
         """
         if IndexedDb is None:
             LOGGER.warning("IndexedDB native parser not available")
@@ -512,25 +516,24 @@ class LevelDBWrapper:
 
                     entries = []
                     object_store_count = 0
+                    object_stores = []
 
                     # Iterate object stores via the wrapped database
                     for obj_store in wrapped_db:
                         object_store_count += 1
                         obj_store_name = obj_store.name
+                        object_stores.append(obj_store_name)
 
                         try:
                             for record in obj_store.iterate_records():
                                 try:
-                                    # Extract key - may be an IdbKey object
-                                    key = record.key
-                                    if hasattr(key, 'raw_key'):
-                                        key = key.raw_key
-                                    elif hasattr(key, '__str__'):
-                                        key = str(key)
+                                    # The decoded key, not its raw bytes (#139)
+                                    key, key_type = format_idb_key(record.key)
 
                                     entries.append({
                                         "object_store": obj_store_name,
                                         "key": key,
+                                        "key_type": key_type,
                                         "value": record.value,
                                     })
                                 except Exception as rec_err:
@@ -545,6 +548,7 @@ class LevelDBWrapper:
                         "name": db_name,
                         "version": getattr(db_info, 'version', None),
                         "object_store_count": object_store_count,
+                        "object_stores": object_stores,
                         "entries": entries,
                     }
 
@@ -569,6 +573,71 @@ class LevelDBWrapper:
             "error_count": self._error_count,
             "ccl_available": CCL_AVAILABLE,
         }
+
+
+def _idb_number_text(value: float) -> str:
+    """A key number as JavaScript shows it: ``1``, ``1.5``, ``Infinity``."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        if value.is_integer():
+            return str(int(value))
+    return repr(value)
+
+
+def _idb_key_part(value: Any) -> Tuple[Any, str]:
+    """A decoded key value as text (an array as a list for JSON) and its type."""
+    if value is None:
+        return "", "null"
+    if isinstance(value, str):
+        return value, "string"
+    if isinstance(value, bool):
+        return str(value), "unknown"
+    if isinstance(value, (int, float)):
+        return _idb_number_text(value), "number"
+    if isinstance(value, datetime):
+        return value.isoformat(timespec="milliseconds") + "Z", "date"
+    if isinstance(value, (bytes, bytearray)):
+        return "0x" + bytes(value).hex(), "binary"
+    if isinstance(value, (tuple, list)):
+        return [_idb_array_item(getattr(item, "value", item)) for item in value], "array"
+    return str(value), "unknown"
+
+
+def _idb_array_item(value: Any) -> Any:
+    """A part of an array key for JSON: a finite number stays a number."""
+    part, part_type = _idb_key_part(value)
+    if part_type == "null":
+        return None
+    if part_type == "number" and isinstance(value, (int, float)) and math.isfinite(value):
+        return int(value) if float(value).is_integer() else value
+    return part
+
+
+def format_idb_key(key: Any) -> Tuple[str, str]:
+    """
+    The text and the type of an IndexedDB record key (#139).
+
+    ``key`` is the decoded key of ccl_chromium_reader (``IdbKey``; its
+    ``value`` is used) or a plain value. Returns ``(text, type)``:
+
+    - ``string``: the text as stored
+    - ``number``: ``1``, ``1.5`` (a whole number without ``.0``)
+    - ``date``: ISO 8601 in UTC with milliseconds, ``2024-01-02T03:04:05.678Z``
+    - ``binary``: ``0x`` and the bytes in hex
+    - ``array``: a JSON list of its parts (numbers as JSON numbers, the
+      other types as their text)
+    - ``null``: an empty text
+
+    The text of a number and of a string can be the same (``1``), so the type
+    is returned with it.
+    """
+    text, key_type = _idb_key_part(getattr(key, "value", key))
+    if key_type == "array":
+        text = json.dumps(text, ensure_ascii=False)
+    return text, key_type
 
 
 def is_leveldb_available() -> bool:

@@ -39,12 +39,15 @@ from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import MultiPartitionWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    get_ewf_paths_from_evidence_fs,
-    open_partition_for_extraction,
+    require_file_list,
+    FileListError,
+    abort_on_file_list_error,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
 )
 from .._patterns import (
     extract_user_from_path,
@@ -58,6 +61,11 @@ from core.logging import get_logger
 from core.database import (
     insert_browser_history_rows,
     insert_urls,
+    delete_browser_inventory_by_run,
+    delete_browser_history_by_run,
+    delete_cookies_by_run,
+    delete_urls_by_run,
+    delete_local_storage_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     insert_cookie_row,
@@ -119,8 +127,8 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget."""
-        return MultiPartitionWidget(parent, default_scan_all=True)
+        """No configuration options."""
+        return None
 
     def get_status_widget(
         self,
@@ -210,41 +218,26 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         # Scan for container.dat files
         callbacks.on_step("Scanning for Legacy Edge container.dat files")
 
-        if evidence_conn is None:
-            error_msg = (
-                "file_list discovery requires evidence_conn; cannot run Legacy Edge "
-                "container extraction without file_list data"
+        try:
+            count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Legacy Edge container.dat files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
             )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
-
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            error_msg = (
-                "file_list is empty/unavailable for this evidence; cannot run Legacy Edge "
-                "container extraction without file_list data. Run file_list extraction first."
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
-        files_by_partition, skipped_zero_size = self._discover_files_multi_partition(
-            evidence_conn, evidence_id, callbacks
-        )
+        try:
+            files_by_partition, skipped_zero_size = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Legacy Edge container.dat files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         # Flatten for counting
         all_files = []
@@ -276,11 +269,11 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_files), "Extracting container files")
             LOGGER.info("Starting extraction of %d container.dat files", len(all_files))
 
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            LOGGER.debug("EWF paths for extraction: %s", ewf_paths)
             file_index = 0
             extraction_start = time.monotonic()
 
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
                 current_partition = getattr(evidence_fs, 'partition_index', 0)
@@ -291,24 +284,13 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                 )
                 partition_start = time.monotonic()
 
-                fs_ctx = (
-                    open_partition_for_extraction(evidence_fs, None)
-                    if (partition_index == current_partition or ewf_paths is None)
-                    else open_partition_for_extraction(ewf_paths, partition_index)
-                )
-
                 try:
-                    LOGGER.debug("Entering partition context manager")
-                    with fs_ctx as fs_to_use:
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
                         open_elapsed = time.monotonic() - partition_start
                         LOGGER.info(
                             "Partition %d opened in %.2fs, fs_to_use=%s",
-                            partition_index, open_elapsed, type(fs_to_use).__name__ if fs_to_use else None
+                            partition_index, open_elapsed, type(fs_to_use).__name__
                         )
-
-                        if fs_to_use is None:
-                            callbacks.on_log(f"Failed to open partition {partition_index}", "warning")
-                            continue
 
                         for file_info in partition_files:
                             if callbacks.is_cancelled():
@@ -323,9 +305,22 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
                             # _extract_file handles read errors gracefully
                             file_start = time.monotonic()
-                            result = self._extract_file(
-                                fs_to_use, file_info, output_dir, callbacks
-                            )
+                            try:
+                                result = self._extract_file(
+                                    fs_to_use, file_info, output_dir, callbacks
+                                )
+                            except Exception as e:
+                                LOGGER.error(
+                                    "Failed to extract %s: %s", file_info["logical_path"], e,
+                                    exc_info=True,
+                                )
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                                continue
                             file_elapsed = time.monotonic() - file_start
 
                             LOGGER.debug(
@@ -335,9 +330,21 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                                 result.get('copy_status', 'unknown')
                             )
                             manifest_data["files"].append(result)
+                            if result.get("copy_status") != "ok":
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, result.get("error"),
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
 
-                except Exception as e:
-                    LOGGER.error("Failed to open partition %d: %s", partition_index, e, exc_info=True)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        exc.reason, "container file",
+                    )
+                    file_index += len(partition_files)
 
             total_elapsed = time.monotonic() - extraction_start
             LOGGER.info(
@@ -349,16 +356,12 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         successful_files = [f for f in manifest_data["files"] if f.get("copy_status") == "ok"]
         failed_files = [f for f in manifest_data["files"] if f.get("copy_status") == "failed"]
 
+        # A file that cannot be copied makes the run partial (#90): see
+        # record_failed_copy above
         if failed_files:
             manifest_data["notes"].append(
                 f"{len(failed_files)} file(s) found but unreadable (sparse/deleted)"
             )
-
-        if manifest_data["status"] != "cancelled":
-            if failed_files and not successful_files:
-                manifest_data["status"] = "error"
-            elif failed_files and successful_files:
-                manifest_data["status"] = "partial"
 
         # Finish statistics
         if collector:
@@ -417,6 +420,11 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
+        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
+        delete_cookies_by_run(evidence_conn, evidence_id, run_id)
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
         evidence_label = config.get("evidence_label", "")
         files = manifest_data.get("files", [])
 
@@ -627,16 +635,14 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         callbacks.on_log(f"SQL query completed in {query_elapsed:.2f}s ({result.total_matches} matches)", "info")
 
         if result.is_empty:
-            # file_list is available but found no matches - trust it!
-            # DO NOT fall back to slow iter_paths() with ** patterns
-            # If file_list is populated, the SQL query is authoritative
+            # The file list is the only source for discovery: no match means
+            # that there are no Legacy Edge containers.
             LOGGER.info(
                 "file_list returned no matches for Legacy Edge containers. "
-                "This is expected if no Legacy Edge was used on this system. "
-                "Skipping slow filesystem fallback."
+                "This is expected if no Legacy Edge was used on this system."
             )
             callbacks.on_log(
-                "No Legacy Edge container.dat files found in file_list (no fallback needed)",
+                "No Legacy Edge container.dat files found in file_list",
                 "info"
             )
             return {}, 0

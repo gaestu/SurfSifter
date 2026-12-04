@@ -11,9 +11,14 @@ import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Tuple
 
 from core.logging import get_logger
+from extractors._shared.file_list_discovery import (
+    close_partition_handle,
+    get_ewf_paths_from_evidence_fs,
+    open_partition_handle,
+)
 from .base import (
     ExtractionStrategy,
     ExtractionContext,
@@ -25,12 +30,9 @@ from .base import (
     CHUNK_SIZE,
     WORK_QUEUE_SIZE,
 )
+from extractors._shared.listed_file_copy import remove_partial_output
 
 LOGGER = get_logger("extractors.cache_firefox.strategies.concurrent")
-
-
-# Thread-local storage for per-worker EvidenceFS handles
-_thread_local = threading.local()
 
 
 class ConcurrentExtractionStrategy(ExtractionStrategy):
@@ -91,17 +93,12 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
 
         total = len(files)
 
+        # The filesystem of the partition the files are on: the extractor
+        # runs this strategy once per partition (#92)
         evidence_fs = context.evidence_fs
-        # Get E01 path (prefer ewf_paths[0], fallback to source_path)
-        ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
-        e01_path = ewf_paths[0] if ewf_paths else getattr(evidence_fs, 'source_path', None)
 
         # Create work queue
         work_queue: queue.Queue = queue.Queue(maxsize=WORK_QUEUE_SIZE)
-
-        # Track extracted files for dedup
-        extracted_hashes: set = set()
-        hash_lock = threading.Lock()
 
         # Thread-safe filename collision tracking
         used_filenames: set = set()
@@ -130,14 +127,17 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
 
         def worker():
             """Worker function that processes files from queue."""
-            # Get or create per-worker EvidenceFS handle
-            worker_fs = self._get_worker_fs(evidence_fs, e01_path)
+            # A handle of the worker's own, closed when the worker ends
+            worker_fs, own_handle = self._open_worker_fs(evidence_fs)
+            try:
+                process_queue(worker_fs)
+            finally:
+                if own_handle:
+                    close_partition_handle(worker_fs, getattr(worker_fs, "partition_index", None))
 
+        def process_queue(worker_fs):
+            """Copy the files of the queue with ``worker_fs`` up to the sentinel."""
             while True:
-                # Check cancellation (unified method)
-                if context.is_cancelled():
-                    break
-
                 try:
                     item = work_queue.get(timeout=0.5)
                 except queue.Empty:
@@ -147,13 +147,18 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                     work_queue.task_done()
                     break
 
+                # After a cancel the queue is still emptied, without reading
+                # the files, up to the sentinel: a worker that stopped early
+                # left work_queue.join() and the feeder waiting forever (#117)
+                if context.is_cancelled():
+                    work_queue.task_done()
+                    continue
+
                 file = item
                 result = self._extract_single(
                     file=file,
                     worker_fs=worker_fs,
                     context=context,
-                    extracted_hashes=extracted_hashes,
-                    hash_lock=hash_lock,
                     used_filenames=used_filenames,
                     filename_lock=filename_lock,
                 )
@@ -211,75 +216,78 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
 
         return extracted_count[0], error_count[0]
 
-    def _get_worker_fs(self, evidence_fs: Any, e01_path: Optional[str]) -> Any:
+    def _open_worker_fs(self, evidence_fs: Any) -> Tuple[Any, bool]:
         """
-        Get or create per-worker EvidenceFS handle.
+        Open the worker's own handle of the partition of ``evidence_fs``.
+
+        PyEWF/PyTSK3 handles must not be shared between threads, so each
+        worker of an EWF image opens the partition again with
+        ``open_partition_handle``, which checks that the handle is of that
+        partition (#92: the partition is not always the open one). Without
+        EWF paths or a partition index, or if the open fails, the worker
+        uses ``evidence_fs`` itself, as before.
 
         Args:
-            evidence_fs: Main EvidenceFS instance
-            e01_path: Path to E01 image (if applicable)
+            evidence_fs: Filesystem of the partition the files are on
 
         Returns:
-            Worker-local EvidenceFS handle
+            (filesystem, True if it is the worker's own handle to close)
         """
-        # Check thread-local storage
-        if hasattr(_thread_local, 'evidence_fs'):
-            return _thread_local.evidence_fs
-
-        # For E01 images, create new handle per worker
-        if e01_path:
-            try:
-                from core.evidence_fs import PyEwfTskFS, find_ewf_segments
-                # Get all segment paths for the E01 image
-                segments = find_ewf_segments(Path(e01_path))
-                # Get partition_index from main evidence_fs if available
-                partition_index = getattr(evidence_fs, '_partition_index', None)
-                worker_fs = PyEwfTskFS(segments, partition_index=partition_index)
-                _thread_local.evidence_fs = worker_fs
-                return worker_fs
-            except Exception as e:
-                LOGGER.warning("Failed to create per-worker EvidenceFS: %s", e)
-                # Fall back to shared handle
-                _thread_local.evidence_fs = evidence_fs
-                return evidence_fs
-
-        # For mounted filesystems, use shared handle
-        _thread_local.evidence_fs = evidence_fs
-        return evidence_fs
+        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
+        partition_index = getattr(evidence_fs, "partition_index", None)
+        if (
+            ewf_paths is None
+            or isinstance(partition_index, bool)
+            or not isinstance(partition_index, int)
+        ):
+            return evidence_fs, False
+        try:
+            return open_partition_handle(ewf_paths, partition_index), True
+        except Exception as e:
+            LOGGER.warning("Failed to create per-worker EvidenceFS: %s", e)
+            # Fall back to shared handle
+            return evidence_fs, False
 
     def _extract_single(
         self,
         file: DiscoveredFile,
         worker_fs: Any,
         context: ExtractionContext,
-        extracted_hashes: set,
-        hash_lock: threading.Lock,
         used_filenames: set,
         filename_lock: threading.Lock,
     ) -> ExtractionResult:
         """
         Extract a single file.
 
+        Every file read is copied, also one whose content is the same as
+        that of a file already copied: it is a cache entry of its own
+        (e.g. the same URL in another profile), as with icat (#128).
+
         Args:
             file: File to extract
             worker_fs: Worker-local EvidenceFS
             context: Extraction context
-            extracted_hashes: Set of already extracted SHA256 hashes
-            hash_lock: Lock for hash set access
             used_filenames: Set of already used filenames (thread-safe)
             filename_lock: Lock for filename set access
 
         Returns:
             ExtractionResult
         """
+        output_path = None
         try:
             # Generate unique output path with thread-safe collision handling
             base_filename = Path(file.path).name
 
+            # A name already on disk is taken too, as in the sequential
+            # strategy: a failed copy removes its output, which must never
+            # be a file of the run folder, e.g. the manifest part file (#125)
             with filename_lock:
                 output_filename = base_filename
                 counter = 0
-                while output_filename in used_filenames:
+                while (
+                    output_filename in used_filenames
+                    or (context.output_dir / output_filename).exists()
+                ):
                     counter += 1
                     output_filename = f"{base_filename}_{counter}"
                 used_filenames.add(output_filename)
@@ -335,6 +343,10 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                     )
 
             except Exception as e:
+                # A missing file or a read that fails part-way leaves an
+                # empty or partly written output: the name stays reserved
+                # in used_filenames, the file is removed (#125)
+                remove_partial_output(output_path)
                 return ExtractionResult(
                     success=False,
                     source_path=file.path,
@@ -342,19 +354,7 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                     partition_index=file.partition_index,
                 )
 
-            # Check for duplicate content (only when hashing is enabled)
-            with hash_lock:
-                if sha256 is not None and sha256 in extracted_hashes:
-                    # Remove duplicate
-                    output_path.unlink()
-                    return ExtractionResult(
-                        success=False,
-                        source_path=file.path,
-                        error="Duplicate content (SHA256)",
-                        partition_index=file.partition_index,
-                    )
-                if sha256 is not None:
-                    extracted_hashes.add(sha256)
+            profile = extract_profile_from_path(file.path)
 
             return ExtractionResult(
                 success=True,
@@ -366,12 +366,15 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                 partition_index=file.partition_index,
                 inode=file.inode,
                 logical_path=file.path,
-                profile=extract_profile_from_path(file.path),
+                profile=profile,
                 artifact_type=file.artifact_type,
             )
 
         except Exception as e:
             LOGGER.error("Error extracting %s: %s", file.path, e)
+            # The entry has no extracted_path: no file may be left for it
+            if output_path is not None:
+                remove_partial_output(output_path)
             return ExtractionResult(
                 success=False,
                 source_path=file.path,

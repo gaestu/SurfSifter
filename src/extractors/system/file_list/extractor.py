@@ -1,14 +1,11 @@
 """
 File List extractor module.
 
-v2.0: Dual-path - Generate from E01 (fls) or Import external CSV (FTK/EnCase).
-Generates or imports file lists into the evidence database.
-v2.2: Unified as primary extractor (wrapper removed).
+Generates the file list of an E01 image with SleuthKit (fls) and writes it
+to the evidence database. SleuthKit is required; there is no other source.
 """
 
 import json
-import logging
-import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,27 +14,44 @@ from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
-from .worker import FileListExtractor
-from .ui import FileListConfigWidget, FileListStatusWidget
+from .sleuthkit_utils import (
+    SLEUTHKIT_REQUIRED_DETAILS,
+    SLEUTHKIT_REQUIRED_TITLE,
+    first_error_line,
+    get_sleuthkit_bin,
+)
+from ..._shared.log_text import log_safe
+from .run_status import incomplete_text, partitions_with_missing_entries
+from .ui import FileListStatusWidget
 
-LOGGER = logging.getLogger(__name__)
+DIRECTORY_EVIDENCE_TITLE = "No file list is available for directory evidence"
+DIRECTORY_EVIDENCE_DETAILS = (
+    "The file list is generated with SleuthKit fls from an E01 image. "
+    "fls reads a disk image, not a folder."
+)
+
+
+def _is_ewf_evidence(evidence_fs) -> bool:
+    """True when the evidence is an EWF image that fls can read."""
+    from core.evidence_fs import PyEwfTskFS
+    return isinstance(evidence_fs, PyEwfTskFS)
 
 
 class SystemFileListExtractor(BaseExtractor):
     """
-    File List Importer - Generate from E01 or Import FTK/EnCase CSV.
+    File List - generate the file list of an E01 image with SleuthKit fls.
 
-    Dual-path workflow:
-
-    PATH A: Generate from E01 (Primary)
-        - Requires EWF evidence + SleuthKit fls
-        - Uses SleuthKitFileListGenerator (writes directly to DB)
-        - Preserves partition_index/inode for filesystem_images compatibility
-
-    PATH B: Import External CSV (Fallback)
-        - For investigations with only FTK/EnCase exports
-        - Copies CSV to output_dir, then ingests to database
-        - Supports partition_index/inode columns when present
+    - Requires EWF evidence and SleuthKit fls
+    - Uses SleuthKitFileListGenerator (writes directly to the database)
+    - Runs fls on every partition of the image and keeps partition_index/inode
+      per row, which the other extractors use to read a file
+    - A partition without entries is named in the run log and in
+      manifest.json, with the reason
+    - An fls error ends the run as partial, except on a partition that
+      pytsk3 could not open and that has no entries (run_status)
+    - The automatic generation when an image is added runs this extractor,
+      so both leave the same records (process_log, run log, manifest.json)
+    - Directory evidence has no file list: fls reads a disk image, not a folder
     """
 
     @property
@@ -45,11 +59,11 @@ class SystemFileListExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="file_list",
             display_name="File List",
-            description="Generate file list from E01 or import FTK/EnCase CSV",
+            description="Generate the file list of an E01 image with SleuthKit (fls)",
             category="system",
-            requires_tools=[],  # fls is optional (checked at runtime)
-            can_extract=True,   # fls generation OR CSV copy
-            can_ingest=True     # CSV import to DB (after copy)
+            requires_tools=[],  # fls is resolved by sleuthkit_utils (bundled or PATH)
+            can_extract=True,   # fls generation, written directly to the database
+            can_ingest=False    # nothing to ingest after the extraction
         )
 
     def _get_statistics_collector(self):
@@ -68,40 +82,23 @@ class SystemFileListExtractor(BaseExtractor):
 
     def can_run_extraction(self, evidence_fs) -> tuple[bool, str]:
         """
-        Extraction phase can run in two modes:
-        1. fls generation - requires PyEwfTskFS evidence + fls available
-        2. CSV import - always available (user provides CSV file)
+        The file list is generated from an E01 image with fls.
+
+        Directory evidence is refused here, so a batch run lists File List
+        as skipped with the reason. Evidence that is not mounted yet and a
+        missing fls are reported by run_extraction as errors.
         """
+        if evidence_fs is not None and not _is_ewf_evidence(evidence_fs):
+            return False, f"{DIRECTORY_EVIDENCE_TITLE}. {DIRECTORY_EVIDENCE_DETAILS}"
         return True, ""
 
     def can_run_ingestion(self, output_dir: Path) -> tuple[bool, str]:
-        """
-        Ingestion is available when file_list.csv exists in output_dir.
-        (Only for CSV import path - fls writes directly to DB)
-
-        For fls generation mode, data was written directly to DB during extraction,
-        so ingestion should be skipped gracefully (not reported as failure).
-        """
-        # Check if fls generation was used (wrote directly to DB)
-        manifest_path = output_dir / "manifest.json"
-        if manifest_path.exists():
-            try:
-                manifest = json.loads(manifest_path.read_text())
-                if manifest.get("source") == "fls_generation":
-                    # Data already in database - skip ingestion gracefully
-                    return False, "Data already in database (fls generation)"
-            except (json.JSONDecodeError, OSError):
-                pass
-
-        # CSV import path: check for file_list.csv
-        csv_file = output_dir / "file_list.csv"
-        if csv_file.exists():
-            return True, ""
-        return False, "No file_list.csv found - run extraction first or use fls generation"
+        """There is no ingestion phase: fls generation writes to the database."""
+        return False, "File List writes to the database during extraction"
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return config widget for CSV file selection."""
-        return FileListConfigWidget(parent)
+        """File List has no configuration options."""
+        return None
 
     def get_status_widget(
         self,
@@ -110,7 +107,7 @@ class SystemFileListExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int
     ) -> QWidget:
-        """Return status widget showing import results."""
+        """Return status widget showing the file list in the database."""
         return FileListStatusWidget(
             parent,
             output_dir,
@@ -120,7 +117,7 @@ class SystemFileListExtractor(BaseExtractor):
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """
-        Return output directory for file list CSV.
+        Return output directory for the file list manifest.
 
         Convention: {case_root}/evidences/{evidence_label}/file_list/
         """
@@ -130,10 +127,10 @@ class SystemFileListExtractor(BaseExtractor):
         """
         Check if output already exists.
 
-        For file list importer, we always return False because:
-        1. We don't produce output files (we import into DB)
-        2. We don't want the UI to prompt for overwrite (which deletes the directory)
-        3. The import process handles duplicates gracefully
+        Always False because:
+        1. The file list is written to the database, not to output files
+        2. The UI must not prompt for overwrite (which deletes the directory)
+        3. The generator ignores rows that are already in the database
         """
         return False
 
@@ -145,25 +142,31 @@ class SystemFileListExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks
     ) -> bool:
         """
-        Extraction phase - two modes:
+        Generate the file list with SleuthKit fls.
 
-        1. fls generation (generate_from_e01=True):
-           - Uses SleuthKitFileListGenerator to enumerate files
-           - Writes directly to file_list table (no intermediate CSV)
-           - Requires PyEwfTskFS evidence and fls available
+        Uses SleuthKitFileListGenerator to enumerate the files of every
+        partition and writes them directly to the file_list table.
+        Requires PyEwfTskFS evidence and fls (bundled or PATH).
 
-        2. CSV import (imported_csv_path set):
-           - Copies external CSV to output_dir/file_list.csv
-           - User runs ingestion separately to import to DB
+        manifest.json is written for every generation that got as far as
+        the generator: status "ok", "partial", "error" or "cancelled". After
+        a cancellation or an error it names every partition, also the ones
+        that were not listed completely.
+
+        A run in which fls failed on a partition that can hold entries ends
+        as "partial" (statistics and manifest.json) and returns True: the
+        file list exists, but entries of that partition can be missing. An
+        fls error on a partition that pytsk3 could not open and that has no
+        entries (e.g. Microsoft reserved) does not count; it stays a warning.
 
         Args:
-            evidence_fs: Evidence filesystem (PyEwfTskFS for fls mode)
-            output_dir: Output directory for CSV files
-            config: Configuration dict with mode flags
+            evidence_fs: Evidence filesystem (PyEwfTskFS)
+            output_dir: Output directory for manifest.json
+            config: Configuration dict (evidence context from the application)
             callbacks: Progress/log callbacks
 
         Returns:
-            True if successful, False otherwise
+            True if the file list was generated (also partial), False otherwise
         """
         from .sleuthkit_generator import SleuthKitFileListGenerator
 
@@ -173,236 +176,209 @@ class SystemFileListExtractor(BaseExtractor):
         evidence_id = config.get("evidence_id")
         evidence_label = config.get("evidence_label", "")
 
-        # Auto-detect mode if not explicitly set
-        # Priority: 1) explicit generate_from_e01, 2) imported_csv_path, 3) auto-detect E01+fls
-        generate_from_e01 = config.get("generate_from_e01", False)
-        imported_csv_path = config.get("imported_csv_path")
+        if evidence_fs is None:
+            callbacks.on_error(
+                "No evidence mounted",
+                "Evidence filesystem not available. Load evidence before running."
+            )
+            return False
 
-        callbacks.on_log(
-            f"Config: generate_from_e01={generate_from_e01}, "
-            f"csv_path={imported_csv_path}, evidence_fs={type(evidence_fs).__name__}",
-            "debug"
+        callbacks.on_step("Checking fls availability")
+
+        # Start statistics tracking
+        if collector and evidence_id:
+            collector.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
+
+        if not _is_ewf_evidence(evidence_fs):
+            callbacks.on_error(DIRECTORY_EVIDENCE_TITLE, DIRECTORY_EVIDENCE_DETAILS)
+            if collector and evidence_id:
+                collector.complete_run(self.metadata.name, evidence_id, "failed")
+            return False
+
+        if not get_sleuthkit_bin("fls"):
+            callbacks.on_error(SLEUTHKIT_REQUIRED_TITLE, SLEUTHKIT_REQUIRED_DETAILS)
+            if collector and evidence_id:
+                collector.complete_run(self.metadata.name, evidence_id, "failed")
+            return False
+
+        # Get evidence connection from config or create one
+        evidence_conn = config.get("evidence_conn")
+        own_conn = False  # Track if we created the connection
+
+        if not evidence_conn:
+            # Try to get db_manager from config to create connection
+            db_manager = config.get("db_manager")
+            if db_manager and evidence_id and evidence_label:
+                try:
+                    evidence_conn = db_manager.get_evidence_conn(evidence_id, evidence_label)
+                    own_conn = True
+                    callbacks.on_log("Created database connection for fls generation", "debug")
+                except Exception as e:
+                    callbacks.on_error(
+                        "Database connection failed",
+                        f"Could not connect to evidence database: {e}"
+                    )
+                    if collector and evidence_id:
+                        collector.complete_run(self.metadata.name, evidence_id, "failed")
+                    return False
+
+        if not evidence_conn or not evidence_id:
+            callbacks.on_error(
+                "Missing context",
+                "Evidence connection not provided by application.\n"
+                "Ensure db_manager is available in config."
+            )
+            if collector and evidence_id:
+                collector.complete_run(self.metadata.name, evidence_id, "failed")
+            return False
+
+        # Create generator
+        callbacks.on_log(f"Creating SleuthKit generator with {len(evidence_fs.ewf_paths)} EWF paths", "info")
+        generator = SleuthKitFileListGenerator(
+            evidence_conn=evidence_conn,
+            evidence_id=evidence_id,
+            ewf_paths=evidence_fs.ewf_paths,
         )
 
-        if not generate_from_e01 and not imported_csv_path:
-            # Auto-detect: if we have E01 evidence and fls is available, use fls generation
-            from core.evidence_fs import PyEwfTskFS
-            if isinstance(evidence_fs, PyEwfTskFS):
-                # Check if fls is available (bundled or PATH)
-                from .sleuthkit_utils import get_sleuthkit_bin
-                fls_path = get_sleuthkit_bin("fls")
-                if fls_path:
-                    generate_from_e01 = True
-                    callbacks.on_log("Auto-detected E01 evidence with fls available", "info")
-                else:
-                    callbacks.on_log(
-                        "E01 evidence detected but fls not found (bundled or PATH). "
-                        "Install SleuthKit or bundle binaries for automatic file list generation.",
-                        "warning"
-                    )
-            else:
-                callbacks.on_log(
-                    f"Evidence type {type(evidence_fs).__name__} - fls generation requires E01 image. "
-                    "Use 'Import CSV' for directory evidence.",
-                    "info"
-                )
+        callbacks.on_log("Starting file list generation...", "info")
+        callbacks.on_step("Generating file list from E01")
 
-        # Mode A: Generate from E01 using fls
-        if generate_from_e01:
-            callbacks.on_step("Checking fls availability")
+        def progress_cb(files: int, part_idx: int, msg: str):
+            if callbacks.is_cancelled():
+                raise InterruptedError("Generation cancelled by user")
+            callbacks.on_step(f"Partition {part_idx}: {files:,} files")
 
-            # Start statistics tracking
-            if collector and evidence_id:
-                collector.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
-
-            # Check for PyEwfTskFS
-            from core.evidence_fs import PyEwfTskFS
-            if not isinstance(evidence_fs, PyEwfTskFS):
-                callbacks.on_error(
-                    "E01 evidence required",
-                    "fls generation requires an EWF image.\n"
-                    "Use 'Import CSV' for mounted filesystems or folder evidence."
-                )
-                if collector and evidence_id:
-                    collector.complete_run(self.metadata.name, evidence_id, "failed")
-                return False
-
-            # Get evidence connection from config or create one
-            evidence_conn = config.get("evidence_conn")
-            own_conn = False  # Track if we created the connection
-
-            if not evidence_conn:
-                # Try to get db_manager from config to create connection
-                db_manager = config.get("db_manager")
-                if db_manager and evidence_id and evidence_label:
-                    try:
-                        evidence_conn = db_manager.get_evidence_conn(evidence_id, evidence_label)
-                        own_conn = True
-                        callbacks.on_log("Created database connection for fls generation", "debug")
-                    except Exception as e:
-                        callbacks.on_error(
-                            "Database connection failed",
-                            f"Could not connect to evidence database: {e}"
-                        )
-                        if collector and evidence_id:
-                            collector.complete_run(self.metadata.name, evidence_id, "failed")
-                        return False
-
-            if not evidence_conn or not evidence_id:
-                callbacks.on_error(
-                    "Missing context",
-                    "Evidence connection not provided by application.\n"
-                    "Ensure db_manager is available in config."
-                )
-                if collector and evidence_id:
-                    collector.complete_run(self.metadata.name, evidence_id, "failed")
-                return False
-
-            # Create generator
-            callbacks.on_log(f"Creating SleuthKit generator with {len(evidence_fs.ewf_paths)} EWF paths", "info")
-            generator = SleuthKitFileListGenerator(
-                evidence_conn=evidence_conn,
-                evidence_id=evidence_id,
-                ewf_paths=evidence_fs.ewf_paths,
+        try:
+            result = generator.generate(
+                progress_callback=progress_cb,
+                log_callback=callbacks.on_log,
             )
-            callbacks.on_log(f"Generator created, fls_available={generator.fls_available}", "info")
-
-            if not generator.fls_available:
-                callbacks.on_error(
-                    "SleuthKit not installed",
-                    "Install SleuthKit or bundle binaries to use fls generation:\n"
-                    "  Linux: apt install sleuthkit\n"
-                    "  macOS: brew install sleuthkit\n"
-                    "  Windows: download from sleuthkit.org"
-                )
-                if collector and evidence_id:
-                    collector.complete_run(self.metadata.name, evidence_id, "failed")
-                return False
-
-            callbacks.on_log("Starting file list generation...", "info")
-            callbacks.on_step("Generating file list from E01")
-
-            def progress_cb(files: int, part_idx: int, msg: str):
-                if callbacks.is_cancelled():
-                    raise InterruptedError("Generation cancelled by user")
-                callbacks.on_step(f"Partition {part_idx}: {files:,} files")
-
-            try:
-                result = generator.generate(progress_callback=progress_cb)
-            except InterruptedError:
-                callbacks.on_log("Generation cancelled by user", "warning")
-                if collector and evidence_id:
-                    collector.complete_run(self.metadata.name, evidence_id, "cancelled")
-                if own_conn and evidence_conn:
-                    evidence_conn.close()
-                return False
-
-            if not result.success:
-                callbacks.on_error("Generation failed", result.error_message or "Unknown error")
-                if collector and evidence_id:
-                    collector.complete_run(self.metadata.name, evidence_id, "failed")
-                if own_conn and evidence_conn:
-                    evidence_conn.close()
-                return False
-
-            # Log any fls errors (even on success, there may be warnings)
-            if result.fls_errors:
-                for err in result.fls_errors:
-                    callbacks.on_log(
-                        f"fls warning: partition {err['partition']} ({err['pass_type']}) "
-                        f"exit code {err['exit_code']}",
-                        "warning"
-                    )
-
-            callbacks.on_log(
-                f"Generated {result.total_files:,} entries from "
-                f"{result.partitions_processed} partition(s) in {result.duration_seconds:.1f}s",
-                "info"
-            )
-
-            # Write manifest for status widget
-            output_dir.mkdir(parents=True, exist_ok=True)
-            manifest = {
-                "source": "fls_generation",
-                "run_id": run_id,
-                "total_files": result.total_files,
-                "partitions_processed": result.partitions_processed,
-                "duration_seconds": result.duration_seconds,
-                "partition_stats": result.partition_stats,
-                "fls_errors": result.fls_errors,
-            }
-            (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
-
-            # Report completion with file count (fls writes directly to DB, so this is both discovered and ingested)
+        except InterruptedError as exc:
+            callbacks.on_log("Generation cancelled by user", "warning")
+            # The rows written so far stay in the file list: record how far
+            # the generation got, so the manifest belongs to this run
+            partial = getattr(exc, "result", None)
+            if partial is not None:
+                self._log_warnings(partial, callbacks)
+                self._write_manifest(output_dir, run_id, partial, "cancelled")
             if collector and evidence_id:
-                collector.complete_run(
-                    self.metadata.name, evidence_id, "success",
-                    discovered={"files": result.total_files},
-                    ingested={"records": result.total_files}
-                )
-
-            # Close connection if we created it
+                collector.complete_run(self.metadata.name, evidence_id, "cancelled")
             if own_conn and evidence_conn:
                 evidence_conn.close()
-
-            return True
-
-        # Mode B: Import external CSV
-        elif imported_csv_path:
-            src_path = Path(imported_csv_path)
-
-            # Start statistics tracking for CSV mode
-            if collector and evidence_id:
-                collector.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
-
-            if not src_path.exists():
-                callbacks.on_error(
-                    "CSV file not found",
-                    f"Selected file does not exist:\n{src_path}"
-                )
-                if collector and evidence_id:
-                    collector.complete_run(self.metadata.name, evidence_id, "failed")
-                return False
-
-            callbacks.on_step("Copying CSV to output directory")
-
-            output_dir.mkdir(parents=True, exist_ok=True)
-            dst_path = output_dir / "file_list.csv"
-
-            shutil.copy2(src_path, dst_path)
-            callbacks.on_log(f"Copied {src_path.name} to output directory", "info")
-            callbacks.on_log("Run 'Ingest Results' to import CSV into database", "info")
-
-            # Report file copy as discovered (ingestion will report actual records)
-            if collector and evidence_id:
-                # Don't finish - extraction just copies file, ingestion does the work
-                # This is a two-phase extractor
-                collector.report_discovered(evidence_id, self.metadata.name, files=1)
-                collector.finish_run(evidence_id, self.metadata.name, "success")
-
-            return True
-
-        else:
-            # Provide context-aware error message
-            from core.evidence_fs import PyEwfTskFS, MountedFS
-            if isinstance(evidence_fs, MountedFS):
-                callbacks.on_error(
-                    "File List requires configuration",
-                    "For directory evidence, use 'Import CSV' with an FTK/EnCase export.\n"
-                    "Configure the extractor first, or skip File List for batch runs."
-                )
-            elif evidence_fs is None:
-                callbacks.on_error(
-                    "No evidence mounted",
-                    "Evidence filesystem not available. Load evidence before running."
-                )
-            else:
-                callbacks.on_error(
-                    "No action selected",
-                    "For E01 images: Install SleuthKit or bundle binaries for automatic generation.\n"
-                    "Or configure manually: Select 'Use fls Generation' or choose a CSV file."
-                )
             return False
+
+        # fls errors and partitions without entries, whatever the outcome
+        self._log_warnings(result, callbacks)
+
+        if not result.success:
+            self._write_manifest(output_dir, run_id, result, "error")
+            callbacks.on_error("Generation failed", result.error_message or "Unknown error")
+            if collector and evidence_id:
+                collector.complete_run(self.metadata.name, evidence_id, "failed")
+            if own_conn and evidence_conn:
+                evidence_conn.close()
+            return False
+
+        listed = sum(1 for part in result.partitions if part.get("listed"))
+        callbacks.on_log(
+            f"Added {result.total_files:,} entries in {result.duration_seconds:.1f}s; "
+            f"{listed} of {result.partitions_processed} partition(s) are in the file list",
+            "info"
+        )
+
+        incomplete = partitions_with_missing_entries(result.fls_errors, result.partitions)
+        self._write_manifest(
+            output_dir, run_id, result, "partial" if incomplete else "ok", incomplete
+        )
+        if incomplete:
+            callbacks.on_log(
+                "The file list is incomplete, entries can be missing: fls failed on "
+                + incomplete_text(incomplete, result.partitions, result.fls_errors),
+                "warning"
+            )
+
+        # Report completion with file count (fls writes directly to DB, so this is both discovered and ingested)
+        if collector and evidence_id:
+            collector.complete_run(
+                self.metadata.name, evidence_id, "partial" if incomplete else "success",
+                discovered={"files": result.total_files},
+                ingested={"records": result.total_files}
+            )
+
+        # Close connection if we created it
+        if own_conn and evidence_conn:
+            evidence_conn.close()
+
+        return True
+
+    def _log_warnings(self, result, callbacks: ExtractorCallbacks) -> None:
+        """
+        Write the fls errors and the partitions without entries to the run log.
+
+        Partition descriptions and fls error text come from the evidence;
+        they are escaped with log_safe() (manifest.json has them unchanged).
+        """
+        for err in result.fls_errors:
+            # First line of the error text of fls, if it wrote one
+            error_line = first_error_line(err.get("stderr"))
+            detail = f": {error_line}" if error_line else ""
+            callbacks.on_log(
+                f"fls warning: partition {err['partition']} ({err['pass_type']}) "
+                f"exit code {err['exit_code']}{detail}",
+                "warning"
+            )
+
+        for part in result.partitions:
+            completed = part.get("completed", True)
+            if part.get("listed") and completed:
+                continue
+            description = log_safe(part.get("description") or "no description", limit=80)
+            if completed:
+                what = "has no entries in the file list"
+            else:
+                what = f"is not listed completely ({part.get('entries', 0):,} entries)"
+            callbacks.on_log(
+                f"Partition {part['index']} ({description}) {what}: "
+                f"{part.get('reason') or 'unknown reason'}",
+                "warning"
+            )
+
+    def _write_manifest(
+        self,
+        output_dir: Path,
+        run_id: str,
+        result,
+        status: str,
+        incomplete_partitions: Optional[list] = None,
+    ) -> None:
+        """
+        Write manifest.json: what the generation did, per partition.
+
+        Records the fls that ran (path and version), how the partitions were
+        detected, and for every partition its entries, or the reason it has
+        none or was not listed completely. incomplete_partitions names the
+        partitions that make a run partial (fls failed, entries can be
+        missing). record_count (the rows this run added) is what a batch run
+        puts into the process_log row.
+        """
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "source": "fls_generation",
+            "run_id": run_id,
+            "status": status,
+            "error": result.error_message,
+            "record_count": result.total_files,
+            "total_files": result.total_files,
+            "partitions_processed": result.partitions_processed,
+            "duration_seconds": result.duration_seconds,
+            "partition_stats": result.partition_stats,
+            "fls_errors": result.fls_errors,
+            "incomplete_partitions": list(incomplete_partitions or []),
+            "tools": result.tools,
+            "partition_detection": result.partition_detection,
+            "partitions": result.partitions,
+        }
+        (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     def run_ingestion(
         self,
@@ -413,128 +389,11 @@ class SystemFileListExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks
     ) -> Dict[str, int]:
         """
-        Ingestion phase - import CSV file into file_list table.
-
-        This is only used for the CSV import path. fls generation
-        writes directly to DB during extraction.
-
-        Args:
-            output_dir: Output directory containing file_list.csv
-            evidence_conn: SQLite connection to evidence database
-            evidence_id: Evidence ID
-            config: Configuration dict. Supports:
-                - force_reimport: bool - If True, clear existing data before import
-            callbacks: Progress/log callbacks
-
-        Returns:
-            Statistics dictionary with inserted/skipped counts
+        No ingestion phase: fls generation writes to the database during
+        extraction. Present because BaseExtractor requires the method.
         """
-        csv_file = output_dir / "file_list.csv"
-
-        # Statistics tracking
-        collector = self._get_statistics_collector()
-        evidence_label = config.get("evidence_label", "")
-        run_id = self._generate_run_id()
-        force_reimport = config.get("force_reimport", False)
-
-        # Continue from extraction stats if they exist
-        if collector:
-            collector.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
-
-        # Check if file_list already has data for this evidence (from fls or previous import)
-        try:
-            cursor = evidence_conn.execute(
-                "SELECT COUNT(*) FROM file_list WHERE evidence_id = ?",
-                (evidence_id,)
-            )
-            existing_count = cursor.fetchone()[0]
-            if existing_count > 0:
-                if force_reimport:
-                    callbacks.on_log(
-                        f"Clearing {existing_count:,} existing entries (force_reimport=True)",
-                        "info"
-                    )
-                    evidence_conn.execute(
-                        "DELETE FROM file_list WHERE evidence_id = ?",
-                        (evidence_id,)
-                    )
-                    evidence_conn.commit()
-                else:
-                    callbacks.on_log(
-                        f"File list already contains {existing_count:,} entries - skipping import. "
-                        "Set force_reimport=True to clear and reimport.",
-                        "info"
-                    )
-                    if collector:
-                        collector.complete_run(self.metadata.name, evidence_id, "skipped")
-                    return {"file_list_entries": 0, "skipped": existing_count, "already_exists": True}
-        except Exception as e:
-            LOGGER.debug(f"Could not check existing file_list entries: {e}")
-
-        if not csv_file.exists():
-            callbacks.on_error(
-                "No file list CSV found",
-                "Run extraction first to copy CSV file, or use fls generation."
-            )
-            if collector:
-                collector.complete_run(self.metadata.name, evidence_id, "failed")
-            return {}
-
-        callbacks.on_step("Reading CSV file")
-        callbacks.on_log(f"Importing from file_list.csv", "info")
-
-        # Get import source type from config (or auto-detect)
-        import_source = config.get("import_source", "auto")
-
-        # Create extractor worker
-        extractor = FileListExtractor(
-            evidence_conn=evidence_conn,
-            evidence_id=evidence_id,
-            csv_path=csv_file,
-            import_source=import_source
+        callbacks.on_log(
+            "File List has no ingestion phase; run the extraction to generate the file list",
+            "info"
         )
-
-        # Define progress callback
-        def progress_callback(current: int, total: int):
-            if callbacks.is_cancelled():
-                raise InterruptedError("Import cancelled by user")
-            callbacks.on_progress(current, total, f"Importing {current:,}/{total:,} entries")
-
-        callbacks.on_step("Importing file list entries")
-
-        try:
-            # Run import
-            stats = extractor.run(progress_callback=progress_callback)
-
-            # Report results
-            callbacks.on_log(
-                f"Imported {stats['inserted_rows']:,}/{stats['total_rows']:,} entries "
-                f"in {stats['duration_seconds']:.2f}s "
-                f"({stats['skipped_rows']} skipped)",
-                "info"
-            )
-
-            # Report completion
-            if collector:
-                collector.complete_run(
-                    self.metadata.name, evidence_id, "success",
-                    ingested={"records": stats["inserted_rows"]},
-                )
-
-            return {
-                "file_list_entries": stats["inserted_rows"],
-                "skipped": stats["skipped_rows"],
-            }
-
-        except InterruptedError:
-            callbacks.on_log("Import cancelled by user", "warning")
-            evidence_conn.rollback()
-            if collector:
-                collector.complete_run(self.metadata.name, evidence_id, "cancelled")
-            return {}
-        except Exception as e:
-            callbacks.on_error(f"Import failed: {e}", str(e))
-            evidence_conn.rollback()
-            if collector:
-                collector.complete_run(self.metadata.name, evidence_id, "failed")
-            return {}
+        return {}

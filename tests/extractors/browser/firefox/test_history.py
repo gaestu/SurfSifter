@@ -25,6 +25,12 @@ from extractors.browser.firefox._parsers import (
     FirefoxVisit,
     FirefoxHistoryStats,
 )
+from tests.fixtures.file_list_discovery import (
+    EWF_PATHS,
+    PartitionFS,
+    add_to_file_list,
+    write_file,
+)
 
 
 # =============================================================================
@@ -50,15 +56,14 @@ class TestFirefoxPatterns:
                 assert len(browser_data["profile_roots"]) > 0
 
     def test_firefox_esr_is_label_only(self):
-        """Test firefox_esr has empty patterns (label-only entry)."""
+        """Test firefox_esr has no roots of its own (label-only entry)."""
         # firefox_esr exists for detect_browser_from_path() labeling only
-        # All Firefox artifacts are discovered via "firefox" patterns
         assert "firefox_esr" in FIREFOX_BROWSERS
         assert FIREFOX_BROWSERS["firefox_esr"]["profile_roots"] == []
         assert FIREFOX_BROWSERS["firefox_esr"]["cache_roots"] == []
-        # get_patterns should return empty list for label-only browser
-        patterns = get_patterns("firefox_esr", "history")
-        assert patterns == []
+        # A search for it uses the roots of firefox, so that Firefox ESR
+        # selected alone finds its profiles (#136)
+        assert get_patterns("firefox_esr", "history") == get_patterns("firefox", "history")
 
     def test_firefox_artifacts_structure(self):
         """Test FIREFOX_ARTIFACTS has expected keys."""
@@ -99,8 +104,8 @@ class TestFirefoxPatterns:
         """Test get_all_patterns returns patterns for all Firefox-family browsers with patterns."""
         all_patterns = get_all_patterns("history")
 
-        # firefox_esr is label-only (empty patterns), so only firefox and tor contribute
-        # All patterns should include firefox + tor (firefox_esr adds nothing, no duplicates)
+        # firefox_esr is label-only: it gives the patterns of firefox again,
+        # which are removed as duplicates
         firefox_patterns = get_patterns("firefox", "history")
         tor_patterns = get_patterns("tor", "history")
 
@@ -543,13 +548,13 @@ class TestFirefoxHistoryExtractor:
 
         assert output_dir == tmp_path / "evidences" / "evidence_001" / "firefox_history"
 
-    def test_run_extraction_creates_manifest(self, tmp_path):
-        """Test extraction creates manifest.json."""
+    def test_run_extraction_creates_manifest(self, tmp_path, evidence_db, case_context):
+        """Test extraction creates manifest.json (file list without a history file)."""
         extractor = FirefoxHistoryExtractor()
         output_dir = tmp_path / "output"
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
 
         mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
         mock_fs.source_path = "/test/image.e01"
         mock_fs.fs_type = "NTFS"
 
@@ -560,7 +565,7 @@ class TestFirefoxHistoryExtractor:
             result = extractor.run_extraction(
                 mock_fs,
                 output_dir,
-                {"evidence_id": 1},
+                {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db},
                 callbacks
             )
 
@@ -570,30 +575,32 @@ class TestFirefoxHistoryExtractor:
         manifest = json.loads((output_dir / "manifest.json").read_text())
         assert manifest["extractor"] == "firefox_history"
         assert "run_id" in manifest
+        assert manifest["files"] == []
+        mock_fs.iter_paths.assert_not_called()
 
-    def test_run_extraction_discovers_files(self, tmp_path):
-        """Test extraction discovers Firefox history files."""
+    def test_run_extraction_discovers_files(self, tmp_path, evidence_db, case_context):
+        """Test extraction discovers Firefox history files through the file list."""
         extractor = FirefoxHistoryExtractor()
         output_dir = tmp_path / "output"
+        history_path = "Users/John/AppData/Roaming/Mozilla/Firefox/Profiles/abc.default/places.sqlite"
 
-        mock_fs = MagicMock()
-        mock_fs.iter_paths.side_effect = lambda pattern: (
-            ["Users/John/AppData/Roaming/Mozilla/Firefox/Profiles/abc.default/places.sqlite"]
-            if "places.sqlite" in pattern else []
-        )
-        mock_fs.read_file.return_value = b"mock database content"
-        mock_fs.source_path = "/test/image.e01"
-        mock_fs.fs_type = "NTFS"
-        mock_fs.partition_index = 0
+        root = tmp_path / "partition1"
+        write_file(root, history_path, b"mock database content")
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{history_path}", 1)
+        fs = PartitionFS(root, 1, EWF_PATHS)
 
         callbacks = MagicMock()
         callbacks.is_cancelled.return_value = False
 
         with patch.object(extractor, '_get_statistics_collector', return_value=None):
             result = extractor.run_extraction(
-                mock_fs,
+                fs,
                 output_dir,
-                {"evidence_id": 1, "browsers": ["firefox"]},
+                {
+                    "evidence_id": case_context.evidence_id,
+                    "evidence_conn": evidence_db,
+                    "browsers": ["firefox"],
+                },
                 callbacks
             )
 
@@ -602,3 +609,7 @@ class TestFirefoxHistoryExtractor:
         manifest = json.loads((output_dir / "manifest.json").read_text())
         assert len(manifest["files"]) == 1
         assert manifest["files"][0]["browser"] == "firefox"
+        assert manifest["files"][0]["logical_path"] == f"/{history_path}"
+        assert manifest["files"][0]["partition_index"] == 1
+        # Found through the file list, not by a search of the filesystem
+        assert fs.scanned_patterns == []

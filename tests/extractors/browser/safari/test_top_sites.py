@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import plistlib
 from pathlib import Path
@@ -10,6 +9,7 @@ from pathlib import Path
 from extractors.browser.safari._parsers import get_top_site_stats, parse_top_sites
 from extractors.browser.safari.top_sites import SafariTopSitesExtractor
 from extractors.extractor_registry import ExtractorRegistry
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 class _Callbacks:
@@ -35,11 +35,12 @@ class _FakeEvidenceFS:
         self.fs_type = "APFS"
         self.source_path = "/tmp/evidence.E01"
         self.partition_index = 0
+        self.searched: list[str] = []
 
     def iter_paths(self, pattern: str):
-        for path in self.file_map:
-            if fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(f"/{path}", pattern):
-                yield path
+        # The extractor must not search the filesystem (#91)
+        self.searched.append(pattern)
+        return iter(())
 
     def read_file(self, path: str) -> bytes:
         if path in self.file_map:
@@ -48,6 +49,12 @@ class _FakeEvidenceFS:
         if alt in self.file_map:
             return self.file_map[alt]
         raise FileNotFoundError(path)
+
+
+def _add_files_to_file_list(conn, evidence_id, fs) -> None:
+    """Record the files of the fake filesystem in the file list, as fls does."""
+    for path in fs.file_map:
+        add_to_file_list(conn, evidence_id, "/" + path, 0)
 
 
 def _plist_bytes(payload: object) -> bytes:
@@ -156,7 +163,7 @@ def test_top_site_stats(tmp_path: Path) -> None:
     assert stats["built_in_count"] == 1
 
 
-def test_extraction_copies_top_sites_files(tmp_path: Path) -> None:
+def test_extraction_copies_top_sites_files(tmp_path: Path, case_context, evidence_db) -> None:
     plist_data = _plist_bytes(
         {
             "TopSites": [
@@ -173,11 +180,14 @@ def test_extraction_copies_top_sites_files(tmp_path: Path) -> None:
             "Users/alice/Library/Containers/com.apple.Safari/Data/Library/Safari/TopSites.plist": plist_data,
         }
     )
+    _add_files_to_file_list(evidence_db, case_context.evidence_id, fs)
 
     extractor = SafariTopSitesExtractor()
     output_dir = tmp_path / "out"
-    ok = extractor.run_extraction(fs, output_dir, {"evidence_id": 1}, _Callbacks())
+    config = {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db}
+    ok = extractor.run_extraction(fs, output_dir, config, _Callbacks())
     assert ok is True
+    assert fs.searched == []
 
     manifests = sorted(output_dir.glob("*/manifest.json"))
     assert manifests, "No extraction manifest generated"

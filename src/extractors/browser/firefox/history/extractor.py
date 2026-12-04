@@ -39,15 +39,18 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    get_ewf_paths_from_evidence_fs,
+    require_file_list,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_skipped_partition,
+    FileListError,
+    abort_on_file_list_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
-    FIREFOX_BROWSERS,
-    get_patterns,
     get_browser_display_name,
     get_all_browsers,
+    get_profile_root_like_patterns,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -60,11 +63,15 @@ from core.logging import get_logger
 from core.database import (
     insert_browser_history_row,
     insert_browser_history_rows,
+    delete_browser_history_by_run,
+    delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_search_terms import insert_search_terms
+from core.database.helpers.browser_search_terms import delete_search_terms_by_run, insert_search_terms
 
 
 LOGGER = get_logger("extractors.browser.firefox.history")
@@ -77,7 +84,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
     Supports: Firefox, Firefox ESR, Tor Browser
 
     Dual-phase workflow:
-    - Extraction: Scans filesystem, copies places.sqlite files to workspace
+    - Extraction: Finds places.sqlite files through the file list, copies them to workspace
     - Ingestion: Parses SQLite databases, inserts with forensic fields
 
     Features:
@@ -122,14 +129,13 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """
-        Return configuration widget (browser selection + multi-partition).
+        Return configuration widget (browser selection).
 
-        Uses BrowserConfigWidget with Firefox browsers and multi-partition option.
+        Uses BrowserConfigWidget with Firefox browsers.
         """
         return BrowserConfigWidget(
             parent,
             supported_browsers=get_all_browsers(),
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -171,13 +177,13 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
         Workflow:
             1. Generate run_id
-            2. Scan evidence for Firefox places.sqlite files (multi-partition if enabled)
+            2. Scan evidence for Firefox places.sqlite files (all partitions via file_list)
             3. Copy matching files to output_dir/
             4. Calculate hashes, collect E01 context
             5. Write manifest.json
 
         Multi-partition support:
-            When scan_all_partitions=True (default), uses file_list discovery to
+            Uses file_list discovery to
             find places.sqlite files across ALL partitions, not just the main partition.
             This captures browser artifacts from dual-boot systems, portable apps,
             and old OS installations.
@@ -195,7 +201,6 @@ class FirefoxHistoryExtractor(BaseExtractor):
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
-        scan_all_partitions = config.get("scan_all_partitions", True)
 
         # Start statistics tracking
         collector = self._get_statistics_collector()
@@ -212,7 +217,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "extraction_tool": self._get_tool_version(),
             "e01_context": self._get_e01_context(evidence_fs),
-            "multi_partition_extraction": scan_all_partitions,
+            "multi_partition_extraction": True,
             "partitions_scanned": [],
             "partitions_with_artifacts": [],
             "files": [],
@@ -223,27 +228,19 @@ class FirefoxHistoryExtractor(BaseExtractor):
         # Determine which browsers to search
         browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
 
-        # Scan for history files - use multi-partition if enabled and evidence_conn available
+        # Find the history files through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox history databases")
 
-        files_by_partition: Dict[int, List[Dict]] = {}
-
-        if scan_all_partitions and evidence_conn is not None:
-            # Multi-partition discovery via file_list
+        try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers, callbacks
+                evidence_conn, evidence_id, browsers, callbacks
             )
-        else:
-            # Single partition fallback
-            if scan_all_partitions and evidence_conn is None:
-                callbacks.on_log(
-                    "Multi-partition scan requested but no evidence_conn provided, using single partition",
-                    "warning"
-                )
-            history_files = self._discover_files(evidence_fs, browsers, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if history_files:
-                files_by_partition[partition_index] = history_files
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         # Flatten for counting
         all_history_files = []
@@ -271,75 +268,52 @@ class FirefoxHistoryExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_history_files), "Extracting history databases")
 
-            # Get EWF paths for opening other partitions
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
             file_index = 0
 
-            # Process each partition
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
-
-                # Determine which filesystem to use
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-
-                if partition_index == current_partition or ewf_paths is None:
-                    # Use existing filesystem handle
-                    fs_to_use = evidence_fs
-                    need_close = False
-                else:
-                    # Open partition-specific filesystem
-                    try:
-                        from core.evidence_fs import open_ewf_partition
-                        fs_to_use = open_ewf_partition(ewf_paths, partition_index=partition_index)
-                        need_close = True
-                        callbacks.on_log(f"Opened partition {partition_index} for extraction", "info")
-                    except Exception as e:
-                        callbacks.on_log(
-                            f"Failed to open partition {partition_index}: {e}",
-                            "error"
-                        )
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
-                        continue
+                if not partition_files:
+                    continue
 
                 try:
-                    for file_info in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
+                        for file_info in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                        try:
-                            callbacks.on_progress(
-                                file_index + 1, len(all_history_files),
-                                f"Copying {file_info['browser']} history (partition {partition_index})"
-                            )
+                            try:
+                                callbacks.on_progress(
+                                    file_index + 1, len(all_history_files),
+                                    f"Copying {file_info['browser']} history (partition {partition_index})"
+                                )
 
-                            extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
-                            extracted["partition_index"] = partition_index
-                            manifest_data["files"].append(extracted)
-                            file_index += 1
+                                extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
+                                extracted["partition_index"] = partition_index
+                                manifest_data["files"].append(extracted)
+                                file_index += 1
 
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            manifest_data["status"] = "partial"
-                            if collector:
-                                collector.report_failed(evidence_id, self.metadata.name, files=1)
-                            file_index += 1
+                            except Exception as e:
+                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                                file_index += 1
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in partition_files],
+                        exc.reason, "history database",
+                    )
+                    file_index += len(partition_files)
 
-                    if callbacks.is_cancelled():
-                        break
-
-                finally:
-                    # Close partition handle if we opened it
-                    if need_close and fs_to_use is not None:
-                        try:
-                            close_method = getattr(fs_to_use, 'close', None)
-                            if close_method and callable(close_method):
-                                close_method()
-                        except Exception as e:
-                            LOGGER.debug("Error closing partition %d handle: %s", partition_index, e)
+                if callbacks.is_cancelled():
+                    break
 
         # Finish statistics
         if collector:
@@ -406,6 +380,12 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its rows (#132).
+        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
+        delete_search_terms_by_run(evidence_conn, evidence_id, run_id)
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
@@ -582,68 +562,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
         return ";".join(versions)
 
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Scan evidence for Firefox history files (single partition fallback).
-
-        Args:
-            evidence_fs: Mounted filesystem
-            browsers: List of browser keys to search
-            callbacks: Progress/log interface
-
-        Returns:
-            List of dicts with browser, profile, logical_path, etc.
-        """
-        history_files = []
-        seen_paths: set[str] = set()  # Deduplicate across patterns
-
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                callbacks.on_log(f"Unknown browser: {browser}", "warning")
-                continue
-
-            patterns = get_patterns(browser, "history")
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        # Skip WAL/journal files (they're companion files)
-                        if path_str.endswith(("-wal", "-shm", "-journal")):
-                            continue
-
-                        # Skip if we've already seen this path (multiple patterns may match)
-                        if path_str in seen_paths:
-                            continue
-                        seen_paths.add(path_str)
-
-                        profile = extract_profile_from_path(path_str)
-                        detected_browser = detect_browser_from_path(path_str)
-                        partition_index = getattr(evidence_fs, 'partition_index', 0)
-
-                        history_files.append({
-                            "logical_path": path_str,
-                            "browser": detected_browser,
-                            "profile": profile,
-                            "artifact_type": "history",
-                            "display_name": get_browser_display_name(detected_browser),
-                            "partition_index": partition_index,
-                        })
-
-                        callbacks.on_log(f"Found {detected_browser} history: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return history_files
-
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
@@ -655,68 +575,45 @@ class FirefoxHistoryExtractor(BaseExtractor):
         This method queries the pre-populated file_list table to find places.sqlite
         files across all partitions, not just the auto-selected main partition.
 
-        Falls back to single-partition iter_paths() if file_list is empty.
+        The file list is the only source: no filesystem is searched.
 
         Args:
-            evidence_fs: Evidence filesystem
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            # Fallback: use traditional iter_paths on main partition
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Build path patterns for file_list query
-        # Firefox stores history in places.sqlite
-        # We look for paths containing Firefox/Tor-specific strings
-        path_patterns = []
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-            # Firefox paths
-            if browser in ("firefox", "firefox_esr"):
-                path_patterns.append("%Mozilla%Firefox%Profiles%")
-                path_patterns.append("%.mozilla%firefox%")
-            # Tor Browser paths
-            if browser == "tor":
-                path_patterns.append("%Tor Browser%TorBrowser%Data%Browser%")
-                path_patterns.append("%tor-browser%Browser%TorBrowser%Data%Browser%")
-
-        # Remove duplicates
-        path_patterns = list(set(path_patterns))
+        # Firefox stores history in places.sqlite, below the profile roots
+        # of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
 
         # Query file_list
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=["places.sqlite"],
-            path_patterns=path_patterns if path_patterns else None,
+            path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:
-            callbacks.on_log(
-                "No places.sqlite files found in file_list, falling back to filesystem scan",
-                "warning"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+            callbacks.on_log("No places.sqlite files found in file_list", "info")
+            return {}
 
         if result.is_multi_partition:
             callbacks.on_log(

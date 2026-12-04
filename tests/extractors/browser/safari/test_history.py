@@ -34,6 +34,7 @@ from extractors.browser.safari._parsers import (
     SafariVisit,
 )
 from extractors.browser.safari.history import SafariHistoryExtractor
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 # =============================================================================
@@ -348,22 +349,29 @@ class TestSafariHistoryExtractor:
         assert "safari_history" in str(output)
         assert "evidence1" in str(output)
 
-    def test_run_extraction_creates_manifest(self, tmp_path):
-        """run_extraction creates manifest file."""
+    def test_run_extraction_creates_manifest(self, tmp_path, case_context, evidence_db):
+        """run_extraction creates manifest file when the file list has no match."""
         extractor = SafariHistoryExtractor()
         output_dir = tmp_path / "output"
 
-        # Mock filesystem with no files
+        # The evidence has a file list; no row of it matches
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Data/readme.txt", 1)
+
         mock_fs = MagicMock()
-        mock_fs.iter_paths = MagicMock(return_value=[])
 
         callbacks = MagicMock()
-        config = {"evidence_id": 1, "evidence_label": "test"}
+        config = {
+            "evidence_id": case_context.evidence_id,
+            "evidence_label": "test",
+            "evidence_conn": evidence_db,
+        }
 
         result = extractor.run_extraction(mock_fs, output_dir, config, callbacks)
 
         assert result is True
         assert (output_dir / "manifest.json").exists()
+        # The filesystem is not searched in place of the file list
+        mock_fs.iter_paths.assert_not_called()
 
 
 # =============================================================================
@@ -410,3 +418,82 @@ class TestSafariHistoryDualWrite:
 
         # Should have history context for Safari
         assert 'context": f"history:safari' in source or "context\": f\"history:safari" in source
+
+
+# =============================================================================
+# Re-ingestion Tests (#132)
+# =============================================================================
+
+
+class TestSafariHistoryReingestion:
+    """Ingesting the same run again replaces its rows instead of adding them."""
+
+    def test_reingest_without_run_id_keeps_one_copy_and_other_rows(self, tmp_path, case_context, evidence_db):
+        """Without a run id in the manifest the run is "unknown", which other
+        Safari extractors use too: only Safari History's rows are replaced."""
+        import json
+
+        from core.database import insert_browser_history_rows, insert_urls
+
+        db_path = tmp_path / "History.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE history_items (id INTEGER PRIMARY KEY, url TEXT, domain_expansion TEXT)")
+        conn.execute(
+            "CREATE TABLE history_visits (id INTEGER PRIMARY KEY, history_item INTEGER, visit_time REAL,"
+            " title TEXT, redirect_source INTEGER, redirect_destination INTEGER)"
+        )
+        conn.execute("INSERT INTO history_items (id, url) VALUES (1, 'https://a.example/')")
+        conn.execute("INSERT INTO history_items (id, url) VALUES (2, 'https://b.example/')")
+        for item, visit_time in ((1, 730000000), (1, 730000100), (2, 730000200)):
+            conn.execute(
+                "INSERT INTO history_visits (history_item, visit_time, title) VALUES (?, ?, 'T')",
+                (item, visit_time),
+            )
+        conn.commit()
+        conn.close()
+        (tmp_path / "manifest.json").write_text(json.dumps({
+            "status": "ok",
+            "files": [{
+                "local_path": str(db_path),
+                "source_path": "Users/alice/Library/Safari/History.db",
+                "artifact_type": "history_db",
+            }],
+        }))
+
+        evidence_id = case_context.evidence_id
+        # Rows of another Safari extractor under the same fallback run id, of
+        # an extractor whose name starts like this one's, and of another run.
+        insert_urls(evidence_db, evidence_id, [
+            {"url": "https://bookmark.example/", "discovered_by": "safari_bookmarks", "run_id": "unknown"},
+            {"url": "https://similar.example/", "discovered_by": "safari_history_other", "run_id": "unknown"},
+            {"url": "https://older.example/", "discovered_by": "safari_history", "run_id": "older_run"},
+        ])
+        insert_browser_history_rows(evidence_db, evidence_id, [
+            {"browser": "safari", "url": "https://older.example/", "visit_time_utc": "2020-01-01T00:00:00+00:00",
+             "discovered_by": "safari_history", "run_id": "older_run"},
+        ])
+
+        def snapshot():
+            urls = evidence_db.execute(
+                "SELECT url, discovered_by, run_id FROM urls WHERE evidence_id = ? ORDER BY url, run_id",
+                (evidence_id,),
+            ).fetchall()
+            history = evidence_db.execute(
+                "SELECT url, ts_utc, discovered_by, run_id FROM browser_history"
+                " WHERE evidence_id = ? ORDER BY url, ts_utc, run_id",
+                (evidence_id,),
+            ).fetchall()
+            return [tuple(r) for r in urls], [tuple(r) for r in history]
+
+        extractor = SafariHistoryExtractor()
+        config = {"evidence_id": evidence_id, "evidence_label": "test"}
+        seeded = snapshot()
+        extractor.run_ingestion(tmp_path, evidence_db, evidence_id, config, MagicMock())
+        first = snapshot()
+        assert set(seeded[0]) <= set(first[0])
+        assert set(seeded[1]) <= set(first[1])
+        assert sum(1 for r in first[1] if r[3] == "unknown") == 3
+        assert sum(1 for r in first[0] if r[1] == "safari_history" and r[2] == "unknown") == 3
+
+        extractor.run_ingestion(tmp_path, evidence_db, evidence_id, config, MagicMock())
+        assert snapshot() == first

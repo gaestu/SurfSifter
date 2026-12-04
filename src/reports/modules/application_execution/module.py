@@ -2,6 +2,10 @@
 
 Displays Windows UserAssist execution artifacts with tag filtering and
 optional columns.
+
+An image can hold more than one installation. Rows of different partitions are
+never merged: when the listed rows come from more than one partition, they are
+listed partition by partition and a "Partition" column says which one.
 """
 
 from __future__ import annotations
@@ -14,6 +18,13 @@ from typing import Any, Dict, List
 from jinja2 import Environment, FileSystemLoader
 
 from ...dates import format_datetime
+from ...partitions import (
+    count_partitions,
+    has_partition_column,
+    partition_column_sql,
+    partition_cell,
+    partition_sort_key,
+)
 from ...paths import get_module_template_dir
 from ..base import (
     BaseReportModule,
@@ -160,7 +171,9 @@ class ApplicationExecutionModule(BaseReportModule):
         show_focus_count = bool(config.get("show_focus_count", False))
         show_source = bool(config.get("show_source", False))
 
-        query, params = self._build_query(evidence_id, tag_filter)
+        query, params = self._build_query(
+            evidence_id, tag_filter, has_partition_column(db_conn)
+        )
 
         entries: list[dict[str, Any]] = []
         try:
@@ -183,6 +196,10 @@ class ApplicationExecutionModule(BaseReportModule):
                         "focus_time": focus_time,
                         "focus_count": self._to_int_or_none(extra.get("focus_count")),
                         "source": self._format_source(hive),
+                        "partition": row["partition_index"],
+                        "partition_label": partition_cell(
+                            row["partition_index"], translations
+                        ),
                     }
                 )
         except Exception as exc:
@@ -191,6 +208,13 @@ class ApplicationExecutionModule(BaseReportModule):
                 f"Error loading application execution data: {exc}"
                 "</div>"
             )
+
+        # The partition is shown only when the listed rows come from more than
+        # one. They are then listed partition by partition ("not recorded"
+        # last); the sort is stable, so the order inside a partition is kept.
+        show_partition = count_partitions(entry["partition"] for entry in entries) > 1
+        if show_partition:
+            entries.sort(key=lambda entry: partition_sort_key(entry["partition"]))
 
         template_dir = get_module_template_dir(__file__)
         env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
@@ -205,18 +229,29 @@ class ApplicationExecutionModule(BaseReportModule):
             show_focus_time=show_focus_time,
             show_focus_count=show_focus_count,
             show_source=show_source,
+            show_partition=show_partition,
             t=translations,
             locale=locale,
         )
 
-    def _build_query(self, evidence_id: int, tag_filter: str) -> tuple[str, list[Any]]:
-        """Build SQL query based on selected tag filter."""
+    def _build_query(
+        self,
+        evidence_id: int,
+        tag_filter: str,
+        has_partition: bool = True,
+    ) -> tuple[str, list[Any]]:
+        """Build SQL query based on selected tag filter.
+
+        ``has_partition`` is False for a database whose os_indicators table
+        has no partition_index column: the partition is then not recorded.
+        """
         params: list[Any] = [evidence_id]
         joins: list[str] = []
         conditions: list[str] = [
             "oi.evidence_id = ?",
             "oi.type = 'execution:user_assist'",
         ]
+        partition_column = partition_column_sql(has_partition, "oi")
 
         if tag_filter == self.ANY_TAG:
             joins.append(
@@ -246,7 +281,8 @@ class ApplicationExecutionModule(BaseReportModule):
                 oi.id,
                 oi.value,
                 oi.hive,
-                oi.extra_json
+                oi.extra_json,
+                {partition_column}
             FROM os_indicators oi
             {join_clause}
             WHERE {where_clause}

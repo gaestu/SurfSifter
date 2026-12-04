@@ -1,0 +1,267 @@
+"""Output of a run that ended with error or cancelled is not used (issue #96).
+
+``extractors._shared.output_reuse`` holds the rule: the output of a run whose
+manifest says ``error`` or ``cancelled`` is not reused by Run All and not
+ingested; every other ending keeps its behaviour. The callers (worker and
+Extraction tab) are tested in ``tests/app/services/test_extract_ingest_unusable_output.py``
+and ``tests/gui/app/test_extraction_tab_unusable_output.py``.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from extractors._shared.output_reuse import (
+    NOT_REUSED_STATUSES,
+    has_reusable_output,
+    last_run_manifest,
+    last_run_notes,
+    not_reused_message,
+    last_run_status,
+    unusable_output_message,
+    unusable_run_status,
+)
+from tests.conftest import _build_extractor_registry
+
+
+def write_manifest(folder: Path, status=None, **extra) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = dict(extra)
+    if status is not None:
+        manifest["status"] = status
+    path = folder / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    return path
+
+
+class _Extractor:
+    def __init__(self, existing: bool) -> None:
+        self.existing = existing
+
+    def has_existing_output(self, output_dir):  # noqa: ARG002
+        return self.existing
+
+
+# ---------------------------------------------------------------------------
+# Status of the last run
+# ---------------------------------------------------------------------------
+
+def test_not_reused_statuses():
+    assert NOT_REUSED_STATUSES == {"error", "cancelled"}
+
+
+@pytest.mark.parametrize("status", ["error", "cancelled"])
+def test_error_and_cancelled_are_unusable(tmp_path, status):
+    write_manifest(tmp_path, status)
+
+    assert last_run_status(tmp_path) == status
+    assert unusable_run_status(tmp_path) == status
+
+
+@pytest.mark.parametrize("status", ["ok", "partial", "skipped", "no_artifacts", None])
+def test_other_endings_are_usable(tmp_path, status):
+    write_manifest(tmp_path, status)
+
+    assert last_run_status(tmp_path) == status
+    assert unusable_run_status(tmp_path) is None
+
+
+def test_no_manifest(tmp_path):
+    assert last_run_manifest(tmp_path) is None
+    assert last_run_status(tmp_path) is None
+    assert unusable_run_status(tmp_path) is None
+    assert unusable_run_status(tmp_path / "missing") is None
+
+
+@pytest.mark.parametrize("content", ["{not json", "[1, 2]", '{"status": 3}', ""])
+def test_unreadable_manifest_behaves_as_before(tmp_path, content):
+    """A manifest that cannot be read is not taken for an error run."""
+    (tmp_path / "manifest.json").write_text(content)
+
+    assert last_run_status(tmp_path) is None
+    assert unusable_run_status(tmp_path) is None
+
+
+def test_partial_manifest_of_a_resumable_run_is_not_a_run_manifest(tmp_path):
+    """Chromium Cache resumes from manifest.partial.json; it is not looked at."""
+    run_dir = tmp_path / "20261201T100000_abcd1234"
+    run_dir.mkdir()
+    (run_dir / "manifest.partial.json").write_text(json.dumps({"status": "in_progress"}))
+
+    assert last_run_manifest(tmp_path) is None
+    assert unusable_run_status(tmp_path) is None
+
+
+def test_run_folders_use_the_last_run_by_name(tmp_path):
+    """Safari and the cache extractors keep one folder per run, named by run id."""
+    write_manifest(tmp_path / "20261130T090000_aaaa0000", "ok")
+    last = write_manifest(tmp_path / "20261201T090000_bbbb0000", "error")
+
+    assert last_run_manifest(tmp_path) == last
+    assert unusable_run_status(tmp_path) == "error"
+
+    write_manifest(tmp_path / "20261201T100000_cccc0000", "partial")
+    assert unusable_run_status(tmp_path) is None
+
+
+def test_firefox_cache_run_folder_name(tmp_path):
+    write_manifest(tmp_path / "20261201_090000", "cancelled")
+
+    assert unusable_run_status(tmp_path) == "cancelled"
+
+
+def test_subfolder_that_is_not_a_run_folder_is_ignored(tmp_path):
+    """A copied file named manifest.json is not the manifest of a run."""
+    write_manifest(tmp_path / "copied_extension", "error")
+
+    assert last_run_manifest(tmp_path) is None
+    assert unusable_run_status(tmp_path) is None
+
+
+def test_deeply_nested_manifest_is_unreadable(tmp_path):
+    (tmp_path / "manifest.json").write_text("[" * 100000 + "]" * 100000)
+
+    assert last_run_status(tmp_path) is None
+
+
+def test_manifest_in_the_output_folder_comes_first(tmp_path):
+    top = write_manifest(tmp_path, "ok")
+    # For example a copied artifact folder with a file of the same name
+    write_manifest(tmp_path / "copied", "cancelled")
+
+    assert last_run_manifest(tmp_path) == top
+    assert unusable_run_status(tmp_path) is None
+
+
+# ---------------------------------------------------------------------------
+# Reusable output
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "existing, status, reusable",
+    [
+        (True, "ok", True),
+        (True, "partial", True),
+        (True, "skipped", True),
+        (True, None, True),
+        (True, "error", False),
+        (True, "cancelled", False),
+        (False, "ok", False),
+        (False, "error", False),
+    ],
+)
+def test_has_reusable_output(tmp_path, existing, status, reusable):
+    write_manifest(tmp_path, status)
+
+    assert has_reusable_output(_Extractor(existing), tmp_path) is reusable
+
+
+def test_has_reusable_output_passes_exceptions_on(tmp_path):
+    class Broken:
+        def has_existing_output(self, output_dir):  # noqa: ARG002
+            raise OSError("permission denied")
+
+    with pytest.raises(OSError):
+        has_reusable_output(Broken(), tmp_path)
+
+
+def test_last_run_notes(tmp_path):
+    write_manifest(tmp_path, "error", notes=["File list discovery failed:\n database is locked", 3, "  "])
+
+    assert last_run_notes(tmp_path) == ["File list discovery failed: database is locked"]
+
+
+@pytest.mark.parametrize("notes", [None, "not a list", []])
+def test_last_run_notes_without_notes(tmp_path, notes):
+    write_manifest(tmp_path, "error", **({} if notes is None else {"notes": notes}))
+
+    assert last_run_notes(tmp_path) == []
+
+
+def test_unusable_output_message_names_the_reason():
+    message = unusable_output_message("Chromium Session Restore", "error", ["database is locked", "second"])
+
+    assert message == (
+        "The last extraction of Chromium Session Restore ended with status 'error'. "
+        "Run the extraction again.\n\nReason: database is locked; second"
+    )
+
+
+def test_unusable_output_message_shortens_long_notes():
+    message = unusable_output_message("X", "error", ["a" * 2000])
+
+    reason = message.split("Reason: ", 1)[1]
+    assert len(reason) == 500
+    assert reason.endswith("...")
+
+
+def test_not_reused_message_names_the_run(tmp_path):
+    write_manifest(tmp_path, "cancelled", run_id="20261201_090000_ab12cd34", files=[{}, {}, {}])
+
+    assert not_reused_message(tmp_path) == (
+        "Output of the last run was not reused "
+        "(status: cancelled, run_id: 20261201_090000_ab12cd34, 3 files)"
+    )
+
+
+def test_not_reused_message_without_run_id_or_files(tmp_path):
+    write_manifest(tmp_path, "error")
+
+    assert not_reused_message(tmp_path) == "Output of the last run was not reused (status: error)"
+
+
+@pytest.mark.parametrize("status", ["ok", "partial", None, ["error"], {"status": "error"}])
+def test_not_reused_message_for_reusable_output(tmp_path, status):
+    write_manifest(tmp_path, status, run_id="r1", files=[])
+
+    assert not_reused_message(tmp_path) is None
+    assert not_reused_message(tmp_path / "missing") is None
+
+
+def test_unusable_output_message():
+    assert unusable_output_message("IE DOM Storage", "error") == (
+        "The last extraction of IE DOM Storage ended with status 'error'. "
+        "Run the extraction again."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Every registered extractor
+# ---------------------------------------------------------------------------
+
+# Extractors whose existing output is not found from a manifest: File List
+# never reuses its output, bulk_extractor and SwiftBeaver look for their own
+# files. The rule still applies when they write an error manifest.
+NO_MANIFEST_OUTPUT = {"file_list", "bulk_extractor", "swiftbeaver"}
+
+
+def _with_manifest(output_dir: Path, status: str) -> None:
+    """Both layouts: a manifest in the folder and one in a run folder."""
+    write_manifest(output_dir, status)
+    write_manifest(output_dir / "20261201T090000_abcd1234", status)
+
+
+EXTRACTORS = sorted(e.metadata.name for e in _build_extractor_registry().get_all())
+
+
+@pytest.mark.parametrize("name", EXTRACTORS)
+def test_every_extractor_follows_the_rule(name, extractor_registry, tmp_path):
+    extractor = extractor_registry.get(name)
+
+    ok_dir = tmp_path / "ok"
+    _with_manifest(ok_dir, "ok")
+    existing = extractor.has_existing_output(ok_dir)
+    assert has_reusable_output(extractor, ok_dir) is existing
+    if name not in NO_MANIFEST_OUTPUT:
+        assert existing is True, f"{name} does not find the output of an ok run"
+
+    for status in ("error", "cancelled"):
+        output_dir = tmp_path / status
+        _with_manifest(output_dir, status)
+        assert has_reusable_output(extractor, output_dir) is False, f"{name} reuses a {status} run"
+
+
+def test_known_exceptions_exist(extractor_registry_names):
+    assert NO_MANIFEST_OUTPUT <= set(extractor_registry_names)

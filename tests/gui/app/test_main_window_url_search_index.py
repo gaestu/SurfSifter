@@ -80,6 +80,7 @@ def _window(urls_tabs: List[Any]) -> SimpleNamespace:
         statusBar=lambda: SimpleNamespace(showMessage=lambda *a, **k: None),
     )
     window._urls_tabs = lambda: MainWindow._urls_tabs(window)
+    window._shutdown_sub_tab = lambda tab: MainWindow._shutdown_sub_tab(window, tab)
     window._shutdown_evidence_tab = lambda tab: MainWindow._shutdown_evidence_tab(window, tab)
     window._shutdown_all_evidence_tabs = lambda: MainWindow._shutdown_all_evidence_tabs(window)
     return window

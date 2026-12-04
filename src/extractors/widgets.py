@@ -4,12 +4,13 @@ Browser Selection Widget
 Configuration widgets for browser artifact extractors.
 Provides checkboxes for selecting which browsers to extract from.
 
-Added MultiPartitionWidget for multi-partition discovery configuration.
+There is no option to limit extraction to one partition.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Any, List, Optional
+from dataclasses import dataclass
+from typing import Dict, Any, List, Optional, Sequence, Tuple
 
 from PySide6.QtWidgets import (
     QWidget,
@@ -23,6 +24,104 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal
 
 from .browser_patterns import BROWSER_PATTERNS, get_browser_display_name
+
+
+@dataclass(frozen=True)
+class BrowserChoice:
+    """One checkbox of the browser selection.
+
+    Attributes:
+        key: Browser key of the checkbox
+        label: Text of the checkbox
+        selects: Browser keys the checkbox selects: ``key``, then the
+            label-only browsers that belong to it (``firefox_esr`` for
+            ``firefox``)
+        tooltip: Tooltip of the checkbox ("" for none)
+    """
+
+    key: str
+    label: str
+    selects: Tuple[str, ...]
+    tooltip: str = ""
+
+
+def _family_browsers() -> Tuple[Dict[str, Tuple[str, str]], Dict[str, str]]:
+    """
+    Name and engine of every browser of the Chromium and Firefox families,
+    and the label-only browsers with the browser they belong to.
+
+    Imported here and not at module level: the family packages import their
+    extractors, which import this module.
+    """
+    from .browser.chromium._patterns import CHROMIUM_BROWSERS
+    from .browser.firefox._patterns import FIREFOX_BROWSERS, LABEL_ONLY_BROWSERS
+
+    names: Dict[str, Tuple[str, str]] = {}
+    for key, info in CHROMIUM_BROWSERS.items():
+        names[key] = (info["display_name"], "chromium")
+    for key, info in FIREFOX_BROWSERS.items():
+        names[key] = (info["display_name"], "gecko")
+    return names, dict(LABEL_ONLY_BROWSERS)
+
+
+def browser_choices(supported_browsers: Optional[Sequence[str]] = None) -> List[BrowserChoice]:
+    """
+    The checkboxes of a browser selection, in the order of the supported
+    browsers (#142).
+
+    Every supported browser can be selected: one that is not in
+    ``BROWSER_PATTERNS`` (``chrome_beta``, ``opera_gx``, ...) gets the name of
+    its family patterns. A label-only browser (``firefox_esr``) gets no
+    checkbox of its own when the browser it belongs to is supported: the
+    checkbox of that browser selects it too.
+
+    Args:
+        supported_browsers: Browser keys to offer (None or empty = all keys
+            of BROWSER_PATTERNS)
+
+    Returns:
+        One BrowserChoice per checkbox
+    """
+    keys = list(dict.fromkeys(supported_browsers or BROWSER_PATTERNS.keys()))
+    family_names, label_only = _family_browsers()
+
+    def name_and_engine(key: str) -> Tuple[str, str]:
+        if key in BROWSER_PATTERNS:
+            return get_browser_display_name(key), BROWSER_PATTERNS[key]["engine"]
+        if key in family_names:
+            return family_names[key]
+        return get_browser_display_name(key), ""
+
+    # Label-only browser -> the supported browser whose checkbox selects it
+    owner_of = {
+        key: label_only[key]
+        for key in keys
+        if label_only.get(key, key) != key and label_only[key] in keys
+    }
+    included: Dict[str, List[str]] = {}
+    for key, owner in owner_of.items():
+        included.setdefault(owner, []).append(key)
+
+    choices: List[BrowserChoice] = []
+    for key in keys:
+        if key in owner_of:
+            continue  # selected by the checkbox of its owner
+        name, engine = name_and_engine(key)
+        extra = included.get(key, [])
+        extra_names = ", ".join(name_and_engine(k)[0] for k in extra)
+        label = f"{name}, incl. {extra_names}" if extra else name
+        if engine:
+            label = f"{label} ({engine})"
+        tooltip = ""
+        if extra:
+            tooltip = (
+                f"Also selects {extra_names}. {extra_names} has no folders of its "
+                f"own: its files are found in the folders of {name} and "
+                f"recognised by their path (for example a profile name with "
+                f"'-esr')."
+            )
+        choices.append(BrowserChoice(key, label, (key, *extra), tooltip))
+    return choices
 
 
 class BrowserSelectionWidget(QWidget):
@@ -61,12 +160,17 @@ class BrowserSelectionWidget(QWidget):
             parent: Parent widget
             default_browsers: List of browser keys to select by default (None = all supported)
             show_all_buttons: Whether to show Select All / Deselect All buttons
-            supported_browsers: List of browser keys to show (None = all from BROWSER_PATTERNS)
+            supported_browsers: List of browser keys to offer (None = all from
+                BROWSER_PATTERNS); see browser_choices() for the checkboxes
         """
         super().__init__(parent)
 
         self._checkboxes: Dict[str, QCheckBox] = {}
-        self._supported_browsers = supported_browsers or list(BROWSER_PATTERNS.keys())
+        # Browser keys each checkbox selects (its own key first)
+        self._selects: Dict[str, Tuple[str, ...]] = {}
+        self._supported_browsers = list(
+            dict.fromkeys(supported_browsers or BROWSER_PATTERNS.keys())
+        )
         self._default_browsers = default_browsers or self._supported_browsers
 
         self._setup_ui(show_all_buttons)
@@ -88,20 +192,20 @@ class BrowserSelectionWidget(QWidget):
         # Right column
         right_col = QVBoxLayout()
 
-        # Only show supported browsers
-        browser_keys = [b for b in BROWSER_PATTERNS.keys() if b in self._supported_browsers]
-        mid = (len(browser_keys) + 1) // 2
+        # A checkbox for every supported browser (#142)
+        choices = browser_choices(self._supported_browsers)
+        mid = (len(choices) + 1) // 2
 
-        for i, browser_key in enumerate(browser_keys):
-            display_name = get_browser_display_name(browser_key)
-            engine = BROWSER_PATTERNS[browser_key]["engine"]
-
-            checkbox = QCheckBox(f"{display_name} ({engine})")
-            checkbox.setObjectName(f"browser_{browser_key}")
-            checkbox.setChecked(browser_key in self._default_browsers)
+        for i, choice in enumerate(choices):
+            checkbox = QCheckBox(choice.label)
+            checkbox.setObjectName(f"browser_{choice.key}")
+            if choice.tooltip:
+                checkbox.setToolTip(choice.tooltip)
+            checkbox.setChecked(any(b in self._default_browsers for b in choice.selects))
             checkbox.stateChanged.connect(self._on_selection_changed)
 
-            self._checkboxes[browser_key] = checkbox
+            self._checkboxes[choice.key] = checkbox
+            self._selects[choice.key] = choice.selects
 
             if i < mid:
                 left_col.addWidget(checkbox)
@@ -157,18 +261,24 @@ class BrowserSelectionWidget(QWidget):
         Get current configuration.
 
         Returns:
-            Dict with "browsers" key containing list of selected browser keys
+            Dict with "browsers" key containing list of selected browser keys,
+            in the order of the supported browsers. A checkbox adds the
+            label-only browsers it selects (Firefox adds ``firefox_esr``), so
+            with every checkbox checked the list holds all supported browsers.
         """
-        selected = [
+        selected = {
             browser_key
-            for browser_key, checkbox in self._checkboxes.items()
+            for checkbox_key, checkbox in self._checkboxes.items()
             if checkbox.isChecked()
-        ]
-        return {"browsers": selected}
+            for browser_key in self._selects[checkbox_key]
+        }
+        return {"browsers": [b for b in self._supported_browsers if b in selected]}
 
     def set_config(self, config: Dict[str, Any]) -> None:
         """
         Set configuration from dict.
+
+        A checkbox is checked when any browser it selects is in the config.
 
         Args:
             config: Dict with "browsers" key (or "selected_browsers" for backward compat)
@@ -176,8 +286,8 @@ class BrowserSelectionWidget(QWidget):
         # Accept both "browsers" and "selected_browsers" keys
         browsers = config.get("browsers") or config.get("selected_browsers", [])
 
-        for browser_key, checkbox in self._checkboxes.items():
-            checkbox.setChecked(browser_key in browsers)
+        for checkbox_key, checkbox in self._checkboxes.items():
+            checkbox.setChecked(any(b in browsers for b in self._selects[checkbox_key]))
 
     def get_selected_browsers(self) -> List[str]:
         """
@@ -198,118 +308,14 @@ class BrowserSelectionWidget(QWidget):
         self.set_config({"browsers": browsers})
 
 
-class MultiPartitionWidget(QWidget):
-    """
-    Widget for configuring multi-partition discovery.
-
-    Provides a checkbox to enable/disable scanning all partitions
-    (vs. only the auto-selected main partition).
-
-    Usage:
-        widget = MultiPartitionWidget(parent)
-        config = widget.get_config()
-        # config = {"scan_all_partitions": True}
-
-    Combine with BrowserSelectionWidget:
-        browser_widget = BrowserSelectionWidget(parent)
-        partition_widget = MultiPartitionWidget(parent)
-        # ...
-        config = {**browser_widget.get_config(), **partition_widget.get_config()}
-    """
-
-    # Signal emitted when configuration changes
-    config_changed = Signal()
-
-    def __init__(
-        self,
-        parent: Optional[QWidget] = None,
-        default_enabled: bool = True,
-        show_info: bool = True,
-    ):
-        """
-        Initialize the multi-partition configuration widget.
-
-        Args:
-            parent: Parent widget
-            default_enabled: Whether multi-partition scanning is enabled by default
-            show_info: Whether to show explanatory text
-        """
-        super().__init__(parent)
-
-        self._default_enabled = default_enabled
-        self._setup_ui(show_info)
-
-    def _setup_ui(self, show_info: bool) -> None:
-        """Set up the widget UI."""
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        # Multi-partition checkbox
-        self._checkbox = QCheckBox("Scan all partitions (recommended)")
-        self._checkbox.setObjectName("scan_all_partitions")
-        self._checkbox.setChecked(self._default_enabled)
-        self._checkbox.setToolTip(
-            "When enabled, searches for browser artifacts across all partitions.\n"
-            "This finds artifacts in dual-boot systems, portable apps, and old OS installations.\n"
-            "Requires file_list to be generated first (via File List extractor)."
-        )
-        self._checkbox.stateChanged.connect(self._on_config_changed)
-        layout.addWidget(self._checkbox)
-
-        # Info label
-        if show_info:
-            info_label = QLabel(
-                "<small>💡 <b>Multi-partition discovery</b>: Scans all partitions for browser artifacts, "
-                "not just the main Windows partition. Useful for dual-boot systems, portable apps, "
-                "and forensic recovery of old installations.</small>"
-            )
-            info_label.setWordWrap(True)
-            info_label.setStyleSheet("color: #666; margin-top: 3px; margin-left: 20px;")
-            layout.addWidget(info_label)
-
-    def _on_config_changed(self) -> None:
-        """Handle configuration change."""
-        self.config_changed.emit()
-
-    def get_config(self) -> Dict[str, Any]:
-        """
-        Get current configuration.
-
-        Returns:
-            Dict with "scan_all_partitions" key
-        """
-        return {"scan_all_partitions": self._checkbox.isChecked()}
-
-    def set_config(self, config: Dict[str, Any]) -> None:
-        """
-        Set configuration from dict.
-
-        Args:
-            config: Dict with "scan_all_partitions" key
-        """
-        if "scan_all_partitions" in config:
-            self._checkbox.setChecked(bool(config["scan_all_partitions"]))
-
-    def is_enabled(self) -> bool:
-        """Return True if multi-partition scanning is enabled."""
-        return self._checkbox.isChecked()
-
-    def set_enabled(self, enabled: bool) -> None:
-        """Set whether multi-partition scanning is enabled."""
-        self._checkbox.setChecked(enabled)
-
-
 class BrowserConfigWidget(QWidget):
     """
-    Combined widget for browser extraction configuration.
-
-    Combines BrowserSelectionWidget and MultiPartitionWidget into
-    a single widget for browser artifact extractors.
+    Browser extraction configuration: which browsers to extract from.
 
     Usage:
         widget = BrowserConfigWidget(parent)
         config = widget.get_config()
-        # config = {"browsers": ["chrome", "firefox"], "scan_all_partitions": True}
+        # config = {"browsers": ["chrome", "firefox"]}
     """
 
     config_changed = Signal()
@@ -319,30 +325,23 @@ class BrowserConfigWidget(QWidget):
         parent: Optional[QWidget] = None,
         default_browsers: Optional[List[str]] = None,
         supported_browsers: Optional[List[str]] = None,
-        default_scan_all_partitions: bool = True,
     ):
         """
-        Initialize the combined browser config widget.
+        Initialize the browser config widget.
 
         Args:
             parent: Parent widget
             default_browsers: List of browser keys to select by default
             supported_browsers: List of browser keys to show
-            default_scan_all_partitions: Whether to scan all partitions by default
         """
         super().__init__(parent)
 
-        self._setup_ui(
-            default_browsers,
-            supported_browsers,
-            default_scan_all_partitions,
-        )
+        self._setup_ui(default_browsers, supported_browsers)
 
     def _setup_ui(
         self,
         default_browsers: Optional[List[str]],
         supported_browsers: Optional[List[str]],
-        default_scan_all_partitions: bool,
     ) -> None:
         """Set up the widget UI."""
         layout = QVBoxLayout(self)
@@ -357,46 +356,31 @@ class BrowserConfigWidget(QWidget):
         self._browser_widget.selection_changed.connect(self._on_config_changed)
         layout.addWidget(self._browser_widget)
 
-        # Multi-partition option
-        self._partition_widget = MultiPartitionWidget(
-            parent=self,
-            default_enabled=default_scan_all_partitions,
-        )
-        self._partition_widget.config_changed.connect(self._on_config_changed)
-        layout.addWidget(self._partition_widget)
-
     def _on_config_changed(self) -> None:
         """Handle configuration change."""
         self.config_changed.emit()
 
     def get_config(self) -> Dict[str, Any]:
         """
-        Get combined configuration.
+        Get configuration.
 
         Returns:
-            Dict with "browsers" and "scan_all_partitions" keys
+            Dict with "browsers" key
         """
-        config = self._browser_widget.get_config()
-        config.update(self._partition_widget.get_config())
-        return config
+        return self._browser_widget.get_config()
 
     def set_config(self, config: Dict[str, Any]) -> None:
         """
         Set configuration from dict.
 
         Args:
-            config: Dict with "browsers" and/or "scan_all_partitions" keys
+            config: Dict with "browsers" key
         """
         self._browser_widget.set_config(config)
-        self._partition_widget.set_config(config)
 
     def get_selected_browsers(self) -> List[str]:
         """Get list of selected browser keys."""
         return self._browser_widget.get_selected_browsers()
-
-    def is_multi_partition_enabled(self) -> bool:
-        """Return True if multi-partition scanning is enabled."""
-        return self._partition_widget.is_enabled()
 
 
 class ESEStatusWidget(QWidget):

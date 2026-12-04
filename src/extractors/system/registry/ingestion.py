@@ -104,8 +104,13 @@ def run_registry_ingestion(
     # Process each hive against all targets
     for hive_info in extracted_hives:
         local_path = hive_info.get("local_path")
-        if not local_path:
+        if not local_path or hive_info.get("copy_status", "ok") != "ok":
+            # A hive that could not be copied (it is listed in the manifest
+            # with its error)
             continue
+        # Partition the hive was read from; None in a manifest written before
+        # the partition was recorded (#93)
+        hive_partition = hive_info.get("partition_index")
 
         hive_full_path = output_dir / local_path
         if not hive_full_path.exists():
@@ -119,6 +124,7 @@ def run_registry_ingestion(
         hive_summary = {
             "filename": hive_info.get("filename"),
             "original_path": hive_info.get("original_path"),
+            "partition_index": hive_partition,
             "matched_rules": [],
             "findings": 0
         }
@@ -168,9 +174,10 @@ def run_registry_ingestion(
                         for finding in findings:
                             # The parser must open the exported case-workspace
                             # copy, but persisted provenance must identify the
-                            # hive path inside the source evidence.
+                            # hive path and the partition inside the source
+                            # evidence.
                             finding.hive = source_hive_path
-                        all_findings.extend(findings)
+                            all_findings.append((finding, hive_partition))
                         summary["rules_matched"] += 1
                         hive_summary["matched_rules"].append(target.get("name"))
                         hive_summary["findings"] += len(findings)
@@ -211,7 +218,7 @@ def run_registry_ingestion(
 
     # Prepare batch insert
     records = []
-    for finding in all_findings:
+    for finding, hive_partition in all_findings:
         try:
             # Use semantic type from finding name (e.g. system:os_version)
             # Fallback to "registry" if not semantic
@@ -227,6 +234,7 @@ def run_registry_ingestion(
                 "provenance": finding.provenance,
                 "extra_json": finding.extra_json,
                 "run_id": run_id,
+                "partition_index": hive_partition,
             }
             records.append(record)
         except Exception as e:

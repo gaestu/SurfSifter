@@ -33,10 +33,13 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import MultiPartitionWidget
 from ...._shared.file_list_discovery import (
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    FileListError,
+    abort_on_file_list_error,
+    record_skipped_partition,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
 )
 from .._patterns import extract_user_from_path
 from ._discovery import discover_storage_files, extract_storage_file
@@ -45,6 +48,7 @@ from ._parsers import parse_safari_localstorage, parse_safari_indexeddb
 from core.logging import get_logger
 from core.database import (
     insert_urls,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     insert_local_storages,
@@ -57,6 +61,9 @@ from core.database import (
     delete_storage_tokens_by_run,
     insert_storage_identifiers,
     delete_storage_identifiers_by_run,
+    delete_urls_by_run,
+    delete_emails_by_run,
+    delete_extraction_warnings_by_run,
 )
 
 if TYPE_CHECKING:
@@ -110,8 +117,8 @@ class SafariStorageExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget for multi-partition support."""
-        return MultiPartitionWidget(parent)
+        """No configuration options."""
+        return None
 
     def get_status_widget(
         self,
@@ -210,13 +217,19 @@ class SafariStorageExtractor(BaseExtractor):
         # Discover storage files across partitions
         callbacks.on_step("Discovering Safari storage files (multi-partition)")
 
-        files_by_partition = discover_storage_files(
-            evidence_conn=evidence_conn,
-            evidence_id=evidence_id,
-            evidence_fs=evidence_fs,
-            config=config,
-            callbacks=callbacks,
-        )
+        try:
+            files_by_partition = discover_storage_files(
+                evidence_conn=evidence_conn,
+                evidence_id=evidence_id,
+                config=config,
+                callbacks=callbacks,
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Safari storage files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         # Flatten for extraction
         all_locations: List[Dict[str, Any]] = []
@@ -243,45 +256,54 @@ class SafariStorageExtractor(BaseExtractor):
                 f"Extracting {len(all_locations)} Safari storage files"
             )
 
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, "partition_index", 0)
-            multi = len(files_by_partition) > 1
-
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
 
-                if ewf_paths is not None and partition_idx != current_partition:
-                    ctx = open_partition_for_extraction(ewf_paths, partition_idx)
-                else:
-                    ctx = open_partition_for_extraction(evidence_fs, None)
-
-                with ctx as fs_to_use:
-                    for loc in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append(
-                                "Extraction cancelled by user"
-                            )
-                            break
-
-                        try:
-                            extracted = extract_storage_file(
-                                fs_to_use, loc, output_dir, callbacks
-                            )
-                            manifest_data["storage_locations"].append(extracted)
-
-                        except Exception as e:
-                            error_msg = (
-                                f"Failed to extract {loc.get('storage_type', '?')} "
-                                f"from {loc.get('logical_path', '?')}: {e}"
-                            )
-                            LOGGER.warning(error_msg)
-                            manifest_data["notes"].append(error_msg)
-                            manifest_data["status"] = "partial"
-                            if collector:
-                                collector.report_failed(
-                                    evidence_id, self.metadata.name, files=1
+                # Every file is read from the partition the file list gives
+                # for it. A partition that cannot be read is skipped (#79, #111).
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        for loc in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append(
+                                    "Extraction cancelled by user"
                                 )
+                                break
+
+                            try:
+                                extracted = extract_storage_file(
+                                    fs_to_use, loc, output_dir, callbacks
+                                )
+                                manifest_data["storage_locations"].append(extracted)
+                                if extracted.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, loc["logical_path"],
+                                        partition_idx, extracted.get("error_message"),
+                                    )
+                                    if collector:
+                                        collector.report_failed(
+                                            evidence_id, self.metadata.name, files=1
+                                        )
+
+                            except Exception as e:
+                                error_msg = (
+                                    f"Failed to extract {loc.get('storage_type', '?')} "
+                                    f"from {loc.get('logical_path', '?')}: {e}"
+                                )
+                                LOGGER.warning(error_msg)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if collector:
+                                    collector.report_failed(
+                                        evidence_id, self.metadata.name, files=1
+                                    )
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [loc["logical_path"] for loc in partition_files],
+                        exc.reason, "storage file",
+                    )
 
             if collector:
                 status = (
@@ -384,12 +406,18 @@ class SafariStorageExtractor(BaseExtractor):
                 return {"local_storage": 0, "indexeddb": 0}
 
             # Clear previous data for this run (idempotent re-ingestion)
+            delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
             delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
             delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
             delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
             delete_storage_tokens_by_run(evidence_conn, evidence_id, run_id)
             delete_storage_identifiers_by_run(
                 evidence_conn, evidence_id, run_id
+            )
+            delete_urls_by_run(evidence_conn, evidence_id, run_id)
+            delete_emails_by_run(evidence_conn, evidence_id, run_id)
+            delete_extraction_warnings_by_run(
+                evidence_conn, evidence_id, self.metadata.name, run_id
             )
 
             excerpt_size = config.get("excerpt_size", 4096)

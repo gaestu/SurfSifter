@@ -47,7 +47,9 @@ class IndicatorQueryMixin(BaseDataAccess):
 
         Returns:
             List of indicator dicts with keys: id, type, name, value, path,
-            hive, confidence, detected_at_utc, provenance
+            hive, confidence, detected_at_utc, provenance, partition_index.
+            partition_index is the partition the hive or plist was read from;
+            None for rows written before it was recorded (issue #93).
         """
         params: List[Any] = [evidence_id]
         where = ["evidence_id = ?"]
@@ -55,7 +57,8 @@ class IndicatorQueryMixin(BaseDataAccess):
             where.append("type = ?")
             params.append(indicator_type)
         sql = f"""
-            SELECT id, type, name, value, path, hive, confidence, detected_at_utc, provenance
+            SELECT id, type, name, value, path, hive, confidence, detected_at_utc, provenance,
+                   partition_index
             FROM os_indicators
             WHERE {' AND '.join(where)}
             ORDER BY detected_at_utc DESC

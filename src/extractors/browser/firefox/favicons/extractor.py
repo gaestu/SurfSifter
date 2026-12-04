@@ -45,15 +45,20 @@ from ....callbacks import ExtractorCallbacks
 from .._patterns import (
     FIREFOX_BROWSERS,
     FIREFOX_ARTIFACTS,
-    get_artifact_patterns,
     detect_browser_from_path,
     extract_profile_from_path,
+    get_profile_root_like_patterns,
 )
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
+    require_file_list,
+    FileListError,
+    abort_on_file_list_error,
 )
 from ._schemas import (
     KNOWN_FAVICONS_TABLES,
@@ -197,20 +202,17 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for favicon databases")
 
-        # Discover favicon databases using file_list for multi-partition support
-        files_by_partition = self._discover_via_file_list(
-            evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
-        )
-
-        if not files_by_partition:
-            # Fallback to filesystem scan if file_list is empty
-            callbacks.on_log("No files in file_list, falling back to filesystem scan", "warning")
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            legacy_files = self._discover_and_copy_databases_legacy(
-                evidence_fs, output_dir, browsers_to_search, callbacks
+        # Discover favicon databases through the file list (all partitions)
+        try:
+            files_by_partition = self._discover_via_file_list(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-            if legacy_files:
-                files_by_partition = {partition_index: legacy_files}
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "favicon databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         # Extract files from each partition
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -223,18 +225,16 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             manifest_data["notes"].append("No Firefox favicon databases found")
             LOGGER.info("No Firefox favicon databases found")
         else:
-            # Get EWF paths for multi-partition extraction
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
             for partition_index, file_list in files_by_partition.items():
                 if callbacks.is_cancelled():
                     manifest_data["status"] = "cancelled"
                     break
 
-                # Open partition for extraction
                 try:
-                    with open_partition_for_extraction(ewf_paths, partition_index) as part_fs:
+                    with open_listed_partition(evidence_fs, partition_index) as part_fs:
                         for file_info in file_list:
                             if callbacks.is_cancelled():
                                 break
@@ -246,17 +246,27 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                                 extracted = self._copy_database(
                                     part_fs, file_info, output_dir, callbacks
                                 )
-                                if extracted:
-                                    manifest_data["files"].append(extracted)
-                                    callbacks.on_log(
-                                        f"Copied {file_info['browser']} favicons: {file_info['logical_path']}", "info"
-                                    )
+                                if not extracted:
+                                    raise RuntimeError("the copy could not be written")
+                                manifest_data["files"].append(extracted)
+                                callbacks.on_log(
+                                    f"Copied {file_info['browser']} favicons: {file_info['logical_path']}", "info"
+                                )
                             except Exception as e:
                                 LOGGER.debug("Failed to copy %s: %s", file_info['logical_path'], e)
-
-                except Exception as e:
-                    LOGGER.error("Failed to open partition %d: %s", partition_index, e)
-                    manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in file_list],
+                        exc.reason, "favicon database",
+                    )
+                    file_index += len(file_list)
 
         # Write manifest
         callbacks.on_step("Writing manifest")
@@ -299,8 +309,10 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         Parse extracted databases and ingest into evidence database.
         """
         from core.database import (
-            insert_favicon, insert_favicon_mappings,
-            delete_favicons_by_run, insert_urls
+            delete_extraction_warnings_by_run,
+            delete_favicon_mappings_by_run,
+            delete_favicons_by_run,
+            delete_urls_by_run,
         )
 
         callbacks.on_step("Reading manifest")
@@ -338,8 +350,13 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                 collector.finish_run(evidence_id, self.metadata.name, status="success")
             return {"favicons": 0, "favicon_mappings": 0, "urls": 0, "images": 0}
 
-        # Clear previous data for this run
+        # Clear previous data for this run: its mappings first, then its
+        # favicons (whose cascade removes only mappings of this run, #131)
+        delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
         delete_favicons_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         favicon_count = 0
         mapping_count = 0
@@ -431,34 +448,30 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         Discover favicon databases using file_list for multi-partition support.
 
-        Returns dict mapping partition_index -> list of file info dicts.
+        The file list is the only source: no filesystem is searched.
+
+        Returns dict mapping partition_index -> list of file info dicts;
+        empty if the file list has no match.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
         """
-        if evidence_conn is None:
-            return {}
+        require_file_list(evidence_conn, evidence_id)
 
-        # Build path patterns for Firefox browsers
-        path_patterns = []
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-            browser_info = FIREFOX_BROWSERS[browser]
-            for root in browser_info.get("profile_roots", []):
-                if root:  # Skip empty roots (like firefox_esr)
-                    # Convert to SQL LIKE pattern
-                    path_patterns.append(f"%{root.replace('*', '%')}%")
-
+        # Path patterns from the profile roots of the selected browsers;
+        # Firefox ESR alone gets the roots of Firefox (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
             return {}
-
-        # Remove duplicates
-        path_patterns = list(set(path_patterns))
 
         # Query file_list for favicons.sqlite files
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=["favicons.sqlite"],
-            path_patterns=path_patterns if path_patterns else None,
+            path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:
@@ -502,74 +515,6 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
         return files_by_partition
 
-    def _discover_and_copy_databases_legacy(
-        self,
-        evidence_fs,
-        output_dir: Path,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Legacy discovery method using filesystem iteration.
-
-        Used as fallback when file_list is empty.
-        """
-        copied_files = []
-
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-
-            try:
-                patterns = get_artifact_patterns(browser, "favicons")
-            except ValueError:
-                continue
-
-            if not patterns:
-                continue
-
-            for pattern in patterns:
-                # Skip journal/wal files for separate handling
-                if "-wal" in pattern or "-shm" in pattern:
-                    continue
-
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        # Skip journal/wal files for separate tracking
-                        if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
-                            continue
-
-                        try:
-                            content = evidence_fs.read_file(path_str)
-                            profile = extract_profile_from_path(path_str)
-                            partition_index = getattr(evidence_fs, 'partition_index', 0)
-
-                            file_info = {
-                                "logical_path": path_str,
-                                "browser": browser,
-                                "profile": profile,
-                                "artifact_type": "favicons",
-                                "partition_index": partition_index,
-                                "content": content,  # Pre-read for legacy path
-                            }
-
-                            # Copy directly since we have content
-                            extracted = self._copy_database_from_content(
-                                file_info, content, output_dir, callbacks
-                            )
-                            if extracted:
-                                copied_files.append(extracted)
-                                callbacks.on_log(
-                                    f"Copied {browser} favicons: {path_str}", "info"
-                                )
-                        except Exception as e:
-                            LOGGER.debug("Failed to copy %s: %s", path_str, e)
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return copied_files
-
     # =========================================================================
     # File Copy Methods
     # =========================================================================
@@ -581,14 +526,15 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks
     ) -> Optional[Dict]:
-        """Copy a single database file and its journal files."""
-        try:
-            source_path = file_info["logical_path"]
-            content = evidence_fs.read_file(source_path)
-            return self._copy_database_from_content(file_info, content, output_dir, callbacks)
-        except Exception as e:
-            LOGGER.error("Failed to copy %s: %s", file_info.get("logical_path"), e)
-            return None
+        """
+        Copy a single database file and its journal files.
+
+        Raises the error of a file that cannot be read: the caller records
+        the failed copy (#90).
+        """
+        source_path = file_info["logical_path"]
+        content = evidence_fs.read_file(source_path)
+        return self._copy_database_from_content(file_info, content, output_dir, callbacks)
 
     def _copy_database_from_content(
         self,
@@ -660,7 +606,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         Returns:
             Tuple of (favicon_count, mapping_count, url_count, image_count)
         """
-        from core.database import insert_favicon, insert_favicon_mappings, insert_urls
+        from core.database import insert_favicon_mappings, insert_favicon_with_status, insert_urls
 
         favicon_count = 0
         mapping_count = 0
@@ -689,7 +635,10 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             icon_id_map: Dict[int, int] = {}  # original_id -> favicon_id
 
             for icon in icons:
-                favicon_id = insert_favicon(
+                # An icon already stored from this database writes no row;
+                # its pages are mapped to the existing row, but it is not
+                # counted again (#116).
+                favicon_id, inserted = insert_favicon_with_status(
                     evidence_conn, evidence_id,
                     browser=browser,
                     icon_url=icon["icon_url"],
@@ -709,7 +658,8 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                 )
 
                 if favicon_id:
-                    favicon_count += 1
+                    if inserted:
+                        favicon_count += 1
                     icon_id_map[icon["id"]] = favicon_id
 
                     # Collect icon URL for batch insert

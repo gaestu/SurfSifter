@@ -31,10 +31,16 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
+    FileListError,
+    abort_on_file_list_error,
     discover_from_file_list,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
-    get_ewf_paths_from_evidence_fs,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from ...._shared.timestamps import webkit_to_datetime
 from ...._shared.extraction_warnings import ExtractionWarningCollector
@@ -42,7 +48,7 @@ from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from ._schemas import (
     CHROMIUM_PERMISSION_TYPES,
@@ -55,9 +61,12 @@ from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_permissions,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_permissions_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
 )
 
 LOGGER = get_logger("extractors.browser.chromium.permissions")
@@ -104,11 +113,10 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection + multi-partition)."""
+        """Return configuration widget (browser selection)."""
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -156,8 +164,6 @@ class ChromiumPermissionsExtractor(BaseExtractor):
 
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Determine multi-partition mode
-        scan_all_partitions = config.get("scan_all_partitions", True)
         evidence_conn = config.get("evidence_conn")
 
         manifest_data = {
@@ -169,7 +175,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "extraction_tool": self._get_extraction_tool_version(),
             "e01_context": self._get_e01_context(evidence_fs),
-            "multi_partition": scan_all_partitions,
+            "multi_partition": True,
             "files": [],
             "status": "ok",
             "notes": [],
@@ -181,17 +187,21 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         # Filter to only Chromium browsers
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Scan for Preferences files (multi-partition aware)
-        if scan_all_partitions and evidence_conn is not None:
-            # Use file_list discovery for multi-partition support
+        # Find the Preferences files through the file list, the only source (#91)
+        discovery_notes: List[str] = []
+        try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks,
+                discovery_notes=discovery_notes,
             )
-        else:
-            # Single partition fallback
-            files_by_partition = {
-                None: self._discover_preference_files(evidence_fs, browsers_to_search, callbacks)
-            }
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Preferences files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -207,65 +217,55 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, total_files, "Copying Preferences files")
 
-            # Get EWF paths for opening other partitions
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, 'partition_index', 0)
-
+            # Every file is read from the partition the file list gives for
+            # it; a partition that cannot be read is skipped (#79, #90, #111)
             file_index = 0
             for partition_index, files in files_by_partition.items():
-                # Determine which filesystem to use
-                if partition_index is None or partition_index == current_partition or ewf_paths is None:
-                    # Use existing filesystem handle
-                    fs_to_use = evidence_fs
-                    need_close = False
-                else:
-                    # Open partition-specific filesystem
-                    try:
-                        from core.evidence_fs import open_ewf_partition
-                        fs_to_use = open_ewf_partition(ewf_paths, partition_index=partition_index)
-                        need_close = True
-                        callbacks.on_log(f"Opened partition {partition_index} for extraction", "info")
-                    except Exception as e:
-                        LOGGER.warning("Cannot open partition %s: %s", partition_index, e)
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
-                        continue
-
                 try:
-                    for file_info in files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
+                        for file_info in files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                        file_index += 1
-                        callbacks.on_progress(
-                            file_index, total_files,
-                            f"Copying {file_info['browser']} Preferences"
-                        )
-
-                        try:
-                            extracted_file = self._extract_file(
-                                fs_to_use,
-                                file_info,
-                                output_dir,
-                                callbacks,
+                            file_index += 1
+                            callbacks.on_progress(
+                                file_index, total_files,
+                                f"Copying {file_info['browser']} Preferences"
                             )
-                            manifest_data["files"].append(extracted_file)
 
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            if stats:
-                                stats.report_failed(evidence_id, self.metadata.name, files=1)
-                finally:
-                    if need_close and fs_to_use is not None:
-                        try:
-                            close_method = getattr(fs_to_use, 'close', None)
-                            if close_method and callable(close_method):
-                                close_method()
-                        except Exception as e:
-                            LOGGER.debug("Error closing partition %s handle: %s", partition_index, e)
+                            try:
+                                extracted_file = self._extract_file(
+                                    fs_to_use,
+                                    file_info,
+                                    output_dir,
+                                    callbacks,
+                                )
+                                manifest_data["files"].append(extracted_file)
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+
+                            except Exception as e:
+                                LOGGER.error("Failed to extract %s: %s", file_info["logical_path"], e, exc_info=True)
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in files],
+                        exc.reason, "Preferences file",
+                    )
+                    file_index += len(files)
 
                 if callbacks.is_cancelled():
                     break
@@ -493,68 +493,27 @@ class ChromiumPermissionsExtractor(BaseExtractor):
 
         return f"pytsk3:{pytsk_version}"
 
-    def _discover_preference_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for Chromium Preferences files."""
-        preference_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                continue
-
-            patterns = get_artifact_patterns(browser_key, "permissions")
-
-            if not patterns:
-                continue
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        # Only process Preferences files (not permissions.sqlite)
-                        filename = path_str.split('/')[-1].lower()
-                        if filename != "preferences":
-                            continue
-
-                        profile = extract_profile_from_path(path_str) or "Default"
-
-                        preference_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": "preferences",
-                            "artifact_type": "permissions",
-                            "display_name": CHROMIUM_BROWSERS[browser_key]["display_name"],
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} Preferences: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return preference_files
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[Optional[int], List[Dict]]:
         """
         Discover Preferences files across all partitions using file_list table.
 
+        The file list is the only source: no filesystem is searched.
+
         Returns:
             Dict mapping partition_index -> list of file_info dicts.
-            partition_index=None means use default evidence_fs.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
         """
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log("file_list not available, using single-partition discovery", "warning")
-            return {}
+        count = require_file_list(evidence_conn, evidence_id)
 
         path_patterns = set()
         for browser in browsers:
@@ -572,9 +531,13 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="preferences",
+            callbacks=callbacks,
             filename_patterns=["Preferences"],
             path_patterns=sorted(path_patterns),
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         callbacks.on_log(
             f"Multi-partition discovery: {result.total_matches} files across "
@@ -584,9 +547,11 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         # Group by partition with full file info
         files_by_partition: Dict[Optional[int], List[Dict]] = {}
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition, matches in result.matches_by_partition.items():
             files_by_partition.setdefault(partition, [])
-            embedded_paths = get_embedded_root_paths(embedded_roots, partition)
+            embedded_paths = root_paths.for_partition(partition)
 
             for match in matches:
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
@@ -682,9 +647,13 @@ class ChromiumPermissionsExtractor(BaseExtractor):
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
         """Clear permission data from a previous run."""
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = delete_permissions_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d permission records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _parse_preferences_file(
         self,

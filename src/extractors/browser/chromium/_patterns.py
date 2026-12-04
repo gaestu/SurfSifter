@@ -12,6 +12,13 @@ Each browser has different install paths. Most use the same internal structure
 with Default/Profile * subdirectories, except Opera which stores artifacts
 directly under the profile root.
 
+The module also holds ``EmbeddedRootPaths``, the embedded root paths that
+``_parsers.detect_browser_from_path`` matches a file against (#130). It is
+here because this module imports nothing: ``_embedded_discovery`` cannot
+import ``_parsers`` without an import cycle (``_parsers`` imports the
+history, cookies and bookmarks packages, whose extractors import
+``_embedded_discovery``).
+
 Usage:
     from extractors.browser.chromium._patterns import (
         CHROMIUM_BROWSERS,
@@ -28,7 +35,7 @@ Usage:
 
 from __future__ import annotations
 
-from typing import Dict, List, Any
+from typing import Any, Dict, Iterable, List
 
 
 def _with_absolute_variants(paths: List[str]) -> List[str]:
@@ -421,25 +428,102 @@ def get_patterns_for_root(root_path: str, artifact: str, flat_profile: bool = Fa
     Returns:
         List of glob patterns anchored under root_path.
     """
-    if artifact not in CHROMIUM_ARTIFACTS:
-        raise ValueError(f"Unknown artifact: {artifact}. Valid: {list(CHROMIUM_ARTIFACTS.keys())}")
+    relative_patterns = get_root_relative_patterns(artifact, flat_profile=flat_profile)
 
-    normalized_root = str(root_path).replace("\\", "/").rstrip("/")
+    normalized_root = normalize_root_path(root_path)
     if not normalized_root:
         return []
 
+    return [f"{normalized_root}/{pattern}" for pattern in relative_patterns]
+
+
+def normalize_root_path(root_path: str) -> str:
+    """Root path as the patterns of ``get_patterns_for_root`` start with it."""
+    return str(root_path).replace("\\", "/").rstrip("/")
+
+
+def embedded_root_match_key(root) -> str:
+    """
+    Root path as ``detect_browser_from_path`` compares it: lower case, ``/``
+    only, no leading or trailing ``/``. Not the same as
+    ``normalize_root_path``, which builds file list patterns. Chromium Cache
+    compares the files it walks below a root with the root the same way.
+    """
+    return str(root).lower().replace("\\", "/").strip("/")
+
+
+class EmbeddedRootPaths:
+    """
+    Embedded Chromium root paths, normalised once for
+    ``detect_browser_from_path`` (#130).
+
+    A path belongs to a root when it is the root or below it, that is when
+    the root is the path itself or the text before one of its ``/``. The
+    roots are kept in a set, so the test is one lookup per folder level of
+    the path, whatever the number of roots. A lookup is done only for the
+    lengths that a root has.
+
+    Build it once per discovery (``EmbeddedRootPathIndex`` gives one per
+    partition), not once per file.
+    """
+
+    __slots__ = ("_roots", "_lengths")
+
+    def __init__(self, root_paths: Iterable[str] = ()):
+        roots = {embedded_root_match_key(root) for root in root_paths}
+        roots.discard("")
+        self._roots = frozenset(roots)
+        self._lengths = frozenset(len(root) for root in roots)
+
+    def __bool__(self) -> bool:
+        return bool(self._roots)
+
+    def __len__(self) -> int:
+        return len(self._roots)
+
+    def contains_path(self, normalized_path: str) -> bool:
+        """
+        True if the path is a root or below one.
+
+        ``normalized_path`` is normalised as in ``detect_browser_from_path``:
+        lower case, ``/`` only, no ``//``, no leading or trailing ``/``.
+        """
+        roots = self._roots
+        lengths = self._lengths
+        if len(normalized_path) in lengths and normalized_path in roots:
+            return True
+        slash = normalized_path.find("/")
+        while slash != -1:
+            if slash in lengths and normalized_path[:slash] in roots:
+                return True
+            slash = normalized_path.find("/", slash + 1)
+        return False
+
+
+def get_root_relative_patterns(artifact: str, flat_profile: bool = False) -> List[str]:
+    """
+    Artifact glob patterns relative to a profile root, without the root.
+
+    ``get_patterns_for_root(root, ...)`` is ``root + "/" + pattern`` for each
+    of these, in the same order. They are the same for every root, so one
+    file list query with them can search many roots at once (#100).
+
+    Args:
+        artifact: Artifact key (history, cookies, bookmarks, etc.)
+        flat_profile: If True, artifacts are directly under the root; if
+            False, patterns include PROFILE_PATTERNS.
+    """
+    if artifact not in CHROMIUM_ARTIFACTS:
+        raise ValueError(f"Unknown artifact: {artifact}. Valid: {list(CHROMIUM_ARTIFACTS.keys())}")
+
     artifact_paths = CHROMIUM_ARTIFACTS[artifact]
-    patterns: List[str] = []
-
     if artifact in ROOT_SCOPED_ARTIFACTS or flat_profile:
-        for artifact_path in artifact_paths:
-            patterns.append(f"{normalized_root}/{artifact_path}")
-    else:
-        for profile_pattern in PROFILE_PATTERNS:
-            for artifact_path in artifact_paths:
-                patterns.append(f"{normalized_root}/{profile_pattern}/{artifact_path}")
-
-    return patterns
+        return list(artifact_paths)
+    return [
+        f"{profile_pattern}/{artifact_path}"
+        for profile_pattern in PROFILE_PATTERNS
+        for artifact_path in artifact_paths
+    ]
 
 
 def get_patterns(browser: str, artifact: str) -> List[str]:

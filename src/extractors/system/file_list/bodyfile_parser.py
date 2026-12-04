@@ -44,6 +44,9 @@ class BodyfileEntry:
         inode: Inode/MFT entry string (e.g., '12345-128-1')
         deleted: True if file was marked as deleted (*prefix)
         partition_index: Partition index this entry belongs to (set by parser)
+        realloc: True if fls marked the name "(deleted-realloc)": the name is
+            deleted and its metadata record is allocated again, so the record
+            may now describe another file (#121)
     """
     file_path: str
     file_name: str
@@ -56,6 +59,7 @@ class BodyfileEntry:
     inode: str
     deleted: bool
     partition_index: int  # Set by caller
+    realloc: bool = False
 
 
 # Regex to match NTFS metadata attribute suffixes that should be filtered
@@ -206,10 +210,13 @@ class BodyfileParser:
         deleted = raw_path.startswith("*")
         file_path = raw_path[1:] if deleted else raw_path
 
-        # Check for (deleted) or (deleted-realloc) suffix and strip it
+        # Check for (deleted) or (deleted-realloc) suffix and strip it.
+        # "-realloc" is kept: the record of the name is in use again (#121).
+        realloc = False
         deleted_suffix_match = DELETED_SUFFIX_PATTERN.search(file_path)
         if deleted_suffix_match:
             deleted = True
+            realloc = "realloc" in deleted_suffix_match.group(0).lower()
             file_path = file_path[:deleted_suffix_match.start()]
 
         # Extract filename and extension
@@ -233,6 +240,7 @@ class BodyfileParser:
             inode=inode,
             deleted=deleted,
             partition_index=self.partition_index,
+            realloc=realloc,
         )
 
     def _extract_name_and_extension(self, file_path: str) -> tuple[str, Optional[str]]:

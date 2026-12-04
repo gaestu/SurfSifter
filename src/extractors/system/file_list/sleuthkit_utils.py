@@ -6,11 +6,50 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-__all__ = ["get_sleuthkit_bin"]
+from core.subprocess_env import clean_subprocess_env
+from extractors._shared.log_text import log_safe
+
+__all__ = [
+    "get_sleuthkit_bin",
+    "get_sleuthkit_version",
+    "first_error_line",
+    "NO_STDERR",
+    "SLEUTHKIT_REQUIRED_TITLE",
+    "SLEUTHKIT_REQUIRED_DETAILS",
+]
+
+# Shown wherever a file list cannot be generated because fls is missing
+# (File List extractor, automatic generation when evidence is added).
+SLEUTHKIT_REQUIRED_TITLE = "SleuthKit (fls) is required"
+SLEUTHKIT_REQUIRED_DETAILS = (
+    "The file list is generated with SleuthKit fls, and fls was not found "
+    "(bundled binaries or PATH).\n"
+    "Install SleuthKit:\n"
+    "  Linux: apt install sleuthkit\n"
+    "  macOS: brew install sleuthkit\n"
+    "  Windows: download from sleuthkit.org"
+)
+
+
+# Recorded as the error text of an fls pass that failed without one
+NO_STDERR = "(no stderr)"
+
+
+def first_error_line(text: object, limit: int = 200) -> str:
+    """
+    First non-empty line of a tool's error output, for a log line or an
+    error message ("" if there is none): shortened and escaped with log_safe().
+    """
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if line and line != NO_STDERR:
+            return log_safe(line, limit)
+    return ""
 
 
 def _platform_subdir(name: str) -> Tuple[Optional[str], str]:
@@ -82,7 +121,7 @@ def get_sleuthkit_bin(name: str, base_dir: Optional[Path] = None) -> Optional[st
     Find SleuthKit binary: bundled first, then system PATH.
 
     Args:
-        name: Binary name without extension (e.g., "fls", "mmls", "icat")
+        name: Binary name without extension (e.g., "fls", "icat")
         base_dir: Optional project root override for tests.
 
     Returns:
@@ -98,3 +137,36 @@ def get_sleuthkit_bin(name: str, base_dir: Optional[Path] = None) -> Optional[st
                 return str(candidate)
 
     return shutil.which(name)
+
+
+def get_sleuthkit_version(binary_path: str) -> Optional[str]:
+    """
+    Return the version line of a SleuthKit binary (``fls -V``).
+
+    SleuthKit tools print "The Sleuth Kit ver X.Y.Z" for ``-V`` and do not
+    accept ``--version``.
+
+    Args:
+        binary_path: Full path to the binary, as returned by get_sleuthkit_bin().
+
+    Returns:
+        First line of the output, or None if the binary could not be run or
+        printed nothing.
+    """
+    try:
+        process = subprocess.run(
+            [binary_path, "-V"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=10,
+            env=clean_subprocess_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    output = (process.stdout or "").strip()
+    if not output:
+        return None
+    return output.splitlines()[0].strip()

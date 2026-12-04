@@ -44,12 +44,26 @@ class ExtractionResult:
     profile: Optional[str] = None
     logical_path: Optional[str] = None  # Original path in evidence
     artifact_type: str = "cache_firefox"  # Artifact type for manifest
+    # The icat call that read the file: command, offset, exit code, stderr
+    # of a failed call (#120). None when icat was not run for the file.
+    icat: Optional[Dict[str, Any]] = None
+    # A file recovered from a deleted file list row, whether fls marked its
+    # record as allocated again, the check of the copy against its name
+    # (deleted_files.check_content), and body_verified False for a recovered
+    # copy: the check covers the key only (#121)
+    deleted: bool = False
+    realloc: bool = False
+    content_check: Optional[str] = None
+    body_verified: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to manifest entry dict (matches original extractor format)."""
         result = {
             "source_path": self.source_path,
             "success": self.success,
+            # Read by record_browser_files: a failed copy is stored in
+            # extracted_files with status "error", not "ok" (#120)
+            "copy_status": "ok" if self.success else "error",
         }
         if self.extracted_path:
             result["extracted_path"] = self.extracted_path
@@ -75,6 +89,16 @@ class ExtractionResult:
             result["logical_path"] = self.logical_path
         # Artifact type (cache_firefox, cache_index, cache_journal, cache_doomed, cache_trash)
         result["artifact_type"] = self.artifact_type
+        if self.icat is not None:
+            result["icat"] = dict(self.icat)
+        if self.deleted:
+            result["deleted"] = True
+        if self.realloc:
+            result["realloc"] = True
+        if self.content_check is not None:
+            result["content_check"] = self.content_check
+        if self.body_verified is not None:
+            result["body_verified"] = self.body_verified
         return result
 
 
@@ -85,6 +109,14 @@ class IcatResult:
     output_path: Optional[Path] = None
     file_size: int = 0
     error: Optional[str] = None
+    # What was run and how it ended (#120). ``command`` is the argument list
+    # (None if it was never built); ``exit_code`` is None when icat did not
+    # exit by itself (timeout) or could not be started.
+    command: Optional[List[str]] = None
+    exit_code: Optional[int] = None
+    stderr: Optional[str] = None
+    stderr_truncated: bool = False
+    timed_out: bool = False
 
 
 @dataclass
@@ -95,6 +127,18 @@ class DiscoveredFile:
     inode: Optional[int] = None
     file_id: Optional[int] = None  # ID in file_list table
     artifact_type: str = "cache_firefox"  # cache_firefox, cache_index, cache_journal, cache_doomed, cache_trash
+    # The file list row is deleted; realloc: fls marked its record as
+    # allocated again; size_bytes: the size the file list gives (#121)
+    deleted: bool = False
+    realloc: bool = False
+    size_bytes: Optional[int] = None
+
+    def __post_init__(self):
+        # An inode below 1 is no inode: TSK gives 0 when an entry has no
+        # metadata address, and on NTFS inode 0 is $MFT, never a cache file.
+        # icat would copy that file under the cache file's path (#119).
+        if self.inode is not None and self.inode < 1:
+            self.inode = None
 
     def __hash__(self):
         return hash((self.path, self.partition_index, self.inode))

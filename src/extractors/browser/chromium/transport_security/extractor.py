@@ -42,20 +42,27 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     FileListDiscoveryResult,
-    check_file_list_available,
+    FileListError,
+    abort_on_file_list_error,
     discover_from_file_list,
-    get_ewf_paths_from_evidence_fs,
     glob_to_sql_like,
-    open_partition_for_extraction,
+    open_listed_partition,
+    PartitionUnavailable,
+    require_file_list,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from core.database import (
     delete_hsts_by_run,
+    delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     insert_hsts_entries,
     update_inventory_ingestion_status,
@@ -133,11 +140,10 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection + multi-partition)."""
+        """Return configuration widget (browser selection)."""
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -205,31 +211,25 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         )
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Discover files using file_list (fast) or iter_paths (mounted paths only)
-        ts_files: List[Dict] = []
-
-        if evidence_conn:
-            # Forensic workflow: require file_list for efficient discovery
-            file_list_available, file_count = check_file_list_available(evidence_conn, evidence_id)
-            if file_list_available:
-                callbacks.on_log(f"Using file_list discovery ({file_count} files indexed)", "info")
-                ts_files = self._discover_files_multi_partition(
-                    evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
-                )
-            else:
-                # Don't fall back to slow iter_paths on E01 images
-                callbacks.on_error(
-                    "File list not populated",
-                    "Run the 'File List' extractor first for efficient discovery. "
-                    "Direct filesystem scanning on E01 images is too slow.",
-                )
-                if stats:
-                    stats.finish_run(evidence_id, self.metadata.name, status="error")
-                return False
-        else:
-            # No database connection (mounted path or testing) - iter_paths is acceptable
-            callbacks.on_log("No evidence database, using direct filesystem scan", "info")
-            ts_files = self._discover_files_single_partition(evidence_fs, browsers_to_search, callbacks)
+        # Find the files through the file list, the only source (#91). Without
+        # a file list, or after a database error, the run ends with an error
+        # and a manifest that says so.
+        discovery_notes: List[str] = []
+        try:
+            file_count = require_file_list(evidence_conn, evidence_id)
+            callbacks.on_log(f"Using file_list discovery ({file_count} files indexed)", "info")
+            ts_files = self._discover_files_multi_partition(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks,
+                discovery_notes=discovery_notes,
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "TransportSecurity files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Report discovered files (always, even if 0)
         if stats:
@@ -242,8 +242,11 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(ts_files), "Copying TransportSecurity files")
 
-            # Get EWF paths for multi-partition extraction
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
+            # Every file is read from the partition the file list gives for
+            # it; the files of a partition that cannot be read are skipped,
+            # with one record per partition (#79, #90, #111)
+            skipped_by_partition: Dict[Optional[int], List[str]] = {}
+            skip_reasons: Dict[Optional[int], str] = {}
 
             for i, file_info in enumerate(ts_files):
                 if callbacks.is_cancelled():
@@ -251,28 +254,47 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
+                partition_idx = file_info.get("partition_index")
+                if partition_idx in skip_reasons:
+                    skipped_by_partition[partition_idx].append(file_info["logical_path"])
+                    continue
+
+                callbacks.on_progress(
+                    i + 1, len(ts_files), f"Copying {file_info['browser']} HSTS data"
+                )
+
                 try:
-                    callbacks.on_progress(
-                        i + 1, len(ts_files), f"Copying {file_info['browser']} HSTS data"
+                    with open_listed_partition(evidence_fs, partition_idx) as fs:
+                        try:
+                            extracted_file = self._extract_file(fs, file_info, output_dir, callbacks)
+                        except Exception as e:
+                            LOGGER.error("Failed to extract %s: %s", file_info["logical_path"], e, exc_info=True)
+                            record_failed_copy(
+                                manifest_data, callbacks, file_info["logical_path"],
+                                partition_idx, e,
+                            )
+                            if stats:
+                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+                            continue
+                except PartitionUnavailable as exc:
+                    skip_reasons[partition_idx] = exc.reason
+                    skipped_by_partition[partition_idx] = [file_info["logical_path"]]
+                    continue
+
+                manifest_data["files"].append(extracted_file)
+                if extracted_file.get("copy_status") == "error":
+                    record_failed_copy(
+                        manifest_data, callbacks, file_info["logical_path"],
+                        partition_idx, extracted_file.get("error_message"),
                     )
-
-                    partition_idx = file_info.get("partition_index")
-
-                    # Open appropriate partition for extraction
-                    with open_partition_for_extraction(
-                        ewf_paths if partition_idx is not None else evidence_fs,
-                        partition_idx,
-                    ) as fs:
-                        extracted_file = self._extract_file(fs, file_info, output_dir, callbacks)
-
-                    manifest_data["files"].append(extracted_file)
-
-                except Exception as e:
-                    error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                    LOGGER.error(error_msg, exc_info=True)
-                    manifest_data["notes"].append(error_msg)
                     if stats:
                         stats.report_failed(evidence_id, self.metadata.name, files=1)
+
+            for skipped_partition, skipped_paths in skipped_by_partition.items():
+                record_skipped_partition(
+                    manifest_data, callbacks, skipped_partition, skipped_paths,
+                    skip_reasons[skipped_partition], "TransportSecurity file",
+                )
 
         # Finish statistics (once, at the end)
         if stats:
@@ -354,9 +376,12 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         total_hsts = 0
 
         # Clear previous data for this run (using helper)
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = delete_hsts_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d HSTS entries from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         callbacks.on_progress(0, len(files), "Parsing TransportSecurity files")
 
@@ -495,50 +520,6 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
     # File Discovery Methods
     # ─────────────────────────────────────────────────────────────────
 
-    def _discover_files_single_partition(
-        self, evidence_fs, browsers: List[str], callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Discover TransportSecurity files using iter_paths (single partition).
-
-        Fallback method when file_list is not available.
-        """
-        ts_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                continue
-
-            patterns = get_artifact_patterns(browser_key, "transport_security")
-            display_name = CHROMIUM_BROWSERS[browser_key]["display_name"]
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str) or "Default"
-                        user = self._extract_user_from_path(path_str)
-
-                        ts_files.append(
-                            {
-                                "logical_path": path_str,
-                                "browser": browser_key,
-                                "profile": profile,
-                                "user": user,
-                                "file_type": "chromium",
-                                "artifact_type": "transport_security",
-                                "display_name": display_name,
-                                "partition_index": None,  # Single partition mode
-                                "fs_type": getattr(evidence_fs, "fs_type", None),
-                            }
-                        )
-
-                        callbacks.on_log(f"Found {browser_key} TransportSecurity: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return ts_files
-
     def _discover_files_multi_partition(
         self,
         evidence_fs,
@@ -546,11 +527,14 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> List[Dict]:
         """
         Discover TransportSecurity files across ALL partitions using file_list.
 
         This provides comprehensive coverage for multi-partition disk images.
+        The caller has checked that the evidence has a file list
+        (``require_file_list``); no filesystem is searched.
         """
         # Build filename pattern for TransportSecurity
         filename_patterns = ["TransportSecurity"]
@@ -569,9 +553,13 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="transport_security",
+            callbacks=callbacks,
             filename_patterns=filename_patterns,
             path_patterns=sorted(path_patterns),
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         callbacks.on_log(
             f"Multi-partition discovery: {result.total_matches} files across "
@@ -580,10 +568,12 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
 
         # Convert matches to file info dicts
         ts_files = []
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_idx, matches in result.matches_by_partition.items():
+            embedded_paths = root_paths.for_partition(partition_idx)
             for match in matches:
                 # Detect browser from path
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition_idx)
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
                 if browser is None:
                     browser = "chromium"
@@ -809,6 +799,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                 "expiry": _parse_timestamp(item.get("expiry")),
                 "mode": item.get("mode", "force-https"),
                 "include_subdomains": 1 if item.get("sts_include_subdomains", False) else 0,
+                "entry_type": "HSTS",  # only the sts entries are read
                 "decoded_host": None,
                 "decode_method": None,
                 "run_id": run_id,
@@ -854,6 +845,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                     "expiry": _parse_timestamp(value.get("expiry")),
                     "mode": value.get("mode", "force-https"),
                     "include_subdomains": 1 if value.get("sts_include_subdomains", False) else 0,
+                    "entry_type": "HSTS",  # only the sts entries are read
                     "decoded_host": None,
                     "decode_method": None,
                     "run_id": run_id,

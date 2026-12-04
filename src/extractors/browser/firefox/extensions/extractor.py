@@ -55,7 +55,12 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from .._patterns import FIREFOX_BROWSERS, get_artifact_patterns, extract_profile_from_path
+from .._patterns import (
+    FIREFOX_BROWSERS,
+    extract_profile_from_path,
+    get_profile_root_like_patterns,
+    is_tor_browser_path,
+)
 from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
@@ -65,14 +70,17 @@ from ...._shared.risk_classifier import calculate_risk_level
 from ...._shared.known_extensions import load_known_extensions, match_known_extension
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    require_file_list,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
+    FileListError,
+    abort_on_file_list_error,
 )
 
 # Import local modules
 from ._schemas import (
-    EXTENSION_FILES,
     MAX_SAFE_PROFILE_LENGTH,
     is_unsigned_or_broken,
 )
@@ -139,11 +147,10 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget with multi-partition support."""
+        """Return configuration widget (browser selection)."""
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -221,31 +228,21 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         }
 
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        scan_all_partitions = config.get("scan_all_partitions", True)
         evidence_conn = config.get("evidence_conn")
 
         callbacks.on_step("Scanning for Firefox extension files")
 
-        # Discover files using multi-partition file_list or fallback to single partition
-        if scan_all_partitions and evidence_conn:
+        # Find the files through the file list (all partitions)
+        try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        else:
-            # Single partition fallback
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            discovered_files = self._discover_extension_files(
-                evidence_fs, browsers_to_search, callbacks, scan_all_partitions=False
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "extension files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
             )
-            discovered_xpis = self._discover_xpi_files(
-                evidence_fs, browsers_to_search, callbacks, scan_all_partitions=False
-            )
-            files_by_partition = {
-                partition_index: {
-                    "json_files": discovered_files,
-                    "xpi_files": discovered_xpis,
-                }
-            } if discovered_files or discovered_xpis else {}
 
         # Count total files across all partitions
         total_json_files = sum(
@@ -274,8 +271,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 f"Found {total_files} file(s) on {len(manifest_data['partitions_with_artifacts'])} partition(s)"
             )
 
-            # Extract files from each partition
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             progress = 0
             callbacks.on_progress(0, total_files, "Extracting extension files")
 
@@ -291,33 +288,20 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                     f"Processing partition {partition_index}: {len(json_files)} JSON, {len(xpi_files)} XPI"
                 )
 
-                # Determine how to access this partition
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-                if partition_index == current_partition:
-                    fs_to_use = evidence_fs
-                    need_close = False
-                elif ewf_paths:
-                    fs_to_use = None
-                    need_close = True
-                else:
-                    callbacks.on_log(
-                        f"Cannot access partition {partition_index} - skipping",
-                        "warning"
-                    )
-                    continue
-
                 try:
-                    if need_close:
-                        with open_partition_for_extraction(ewf_paths, partition_index) as fs:
-                            progress = self._extract_partition_files(
-                                fs, json_files, xpi_files, output_dir, callbacks,
-                                manifest_data, progress, total_files
-                            )
-                    else:
+                    with open_listed_partition(evidence_fs, partition_index) as fs:
                         progress = self._extract_partition_files(
-                            fs_to_use, json_files, xpi_files, output_dir, callbacks,
-                            manifest_data, progress, total_files
+                            fs, json_files, xpi_files, output_dir, callbacks,
+                            manifest_data, progress, total_files,
+                            stats=stats, evidence_id=evidence_id,
                         )
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in json_files + xpi_files],
+                        exc.reason, "extension file",
+                    )
+                    progress += len(json_files) + len(xpi_files)
                 except Exception as e:
                     error_msg = f"Failed to process partition {partition_index}: {e}"
                     LOGGER.error(error_msg, exc_info=True)
@@ -372,7 +356,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         - Inserts extension metadata into database
         - Deduplicates by (browser, profile, extension_id)
         """
-        from core.database import insert_extensions, delete_extensions_by_run
+        from core.database import insert_extensions, delete_extensions_by_run, delete_extraction_warnings_by_run
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -418,6 +402,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
         # Clear previous data for this run
         delete_extensions_by_run(evidence_conn, evidence_id, run_id)
+        # Its warnings too (#132)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         # Load known extensions reference list
         known_extensions = load_known_extensions()
@@ -553,7 +539,6 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
@@ -562,45 +547,31 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         """
         Discover Firefox extension files across all partitions via file_list.
 
+        The file list is the only source: no filesystem is searched.
+
         Args:
-            evidence_fs: Evidence filesystem (for fallback)
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> {"json_files": [...], "xpi_files": [...]}
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Dict mapping partition_index -> {"json_files": [...], "xpi_files": [...]};
+            empty if the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            json_files = self._discover_extension_files(evidence_fs, browsers, callbacks, scan_all_partitions=False)
-            xpi_files = self._discover_xpi_files(evidence_fs, browsers, callbacks, scan_all_partitions=False)
-            if json_files or xpi_files:
-                return {partition_index: {"json_files": json_files, "xpi_files": xpi_files}}
-            return {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Build path patterns for Firefox profiles
-        path_patterns = [
-            # Windows
-            "%Mozilla%Firefox%Profiles%",
-            # macOS
-            "%Application Support%Firefox%Profiles%",
-            # Linux
-            "%.mozilla/firefox%",
-            # Tor Browser
-            "%Tor Browser%TorBrowser%Data%Browser%",
-            "%tor-browser%TorBrowser%Data%Browser%",
-        ]
+        # Path patterns from the profile roots of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
 
         # Query file_list for extension JSON files
         json_result = discover_from_file_list(
@@ -608,6 +579,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             evidence_id,
             filename_patterns=["extensions.json", "addons.json"],
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         # Query file_list for XPI files
@@ -616,18 +588,11 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             evidence_id,
             path_patterns=path_patterns,
             extension_filter=[".xpi"],
+            path_patterns_are_like=True,
         )
 
         if json_result.is_empty and xpi_result.is_empty:
-            callbacks.on_log(
-                "No Firefox extension files found in file_list, falling back to filesystem scan",
-                "warning"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            json_files = self._discover_extension_files(evidence_fs, browsers, callbacks, scan_all_partitions=False)
-            xpi_files = self._discover_xpi_files(evidence_fs, browsers, callbacks, scan_all_partitions=False)
-            if json_files or xpi_files:
-                return {partition_index: {"json_files": json_files, "xpi_files": xpi_files}}
+            callbacks.on_log("No Firefox extension files found in file_list", "info")
             return {}
 
         # Collect all partitions
@@ -712,7 +677,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         """Detect Firefox browser variant from path."""
         path_lower = path.lower()
 
-        if "tor browser" in path_lower or "tor-browser" in path_lower:
+        if is_tor_browser_path(path):
             return "tor"
         elif ".default-esr" in path_lower or "firefox esr" in path_lower:
             return "firefox_esr"
@@ -730,10 +695,16 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         manifest_data: Dict,
         progress: int,
-        total_files: int
+        total_files: int,
+        *,
+        stats=None,
+        evidence_id: Optional[int] = None,
     ) -> int:
         """
         Extract files from a single partition.
+
+        A file that cannot be copied keeps its manifest entry
+        (``copy_status: error``) and makes the run ``partial`` (#90).
 
         Args:
             evidence_fs: Filesystem for this partition
@@ -760,6 +731,13 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             try:
                 extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
                 manifest_data["files"].append(extracted)
+                if extracted.get("copy_status") == "error":
+                    record_failed_copy(
+                        manifest_data, callbacks, file_info["logical_path"],
+                        file_info.get("partition_index"), extracted.get("error_message"),
+                    )
+                    if stats:
+                        stats.report_failed(evidence_id, self.metadata.name, files=1)
             except Exception as e:
                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
@@ -778,6 +756,13 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             try:
                 extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
                 manifest_data["xpi_files"].append(extracted)
+                if extracted.get("copy_status") == "error":
+                    record_failed_copy(
+                        manifest_data, callbacks, file_info["logical_path"],
+                        file_info.get("partition_index"), extracted.get("error_message"),
+                    )
+                    if stats:
+                        stats.report_failed(evidence_id, self.metadata.name, files=1)
             except Exception as e:
                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
@@ -785,156 +770,6 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 manifest_data["status"] = "partial"
 
         return progress
-
-    def _discover_extension_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks,
-        scan_all_partitions: bool = True
-    ) -> List[Dict]:
-        """
-        Discover extensions.json and addons.json files from evidence.
-
-        Returns list of file info dicts with metadata for extraction.
-        """
-        discovered = []
-        seen_paths: Set[str] = set()
-
-        for browser_key in browsers:
-            if browser_key not in FIREFOX_BROWSERS:
-                continue
-            discovered.extend(
-                self._discover_browser_extension_files(
-                    evidence_fs, browser_key, callbacks, seen_paths, scan_all_partitions
-                )
-            )
-
-        return discovered
-
-    def _discover_browser_extension_files(
-        self,
-        evidence_fs,
-        browser: str,
-        callbacks: ExtractorCallbacks,
-        seen_paths: Set[str],
-        scan_all_partitions: bool
-    ) -> List[Dict]:
-        """Discover extension files for a specific Firefox browser."""
-        files = []
-
-        try:
-            patterns = get_artifact_patterns(browser, "extensions")
-        except ValueError:
-            LOGGER.warning("Browser %s not in FIREFOX_BROWSERS, skipping", browser)
-            return []
-
-        for pattern in patterns:
-            try:
-                for path_str in evidence_fs.iter_paths(pattern):
-                    # Only interested in extensions.json and addons.json
-                    filename = path_str.split('/')[-1]
-                    if filename not in EXTENSION_FILES:
-                        continue
-
-                    # Deduplication during discovery
-                    if path_str in seen_paths:
-                        continue
-                    seen_paths.add(path_str)
-
-                    profile = extract_profile_from_path(path_str)
-                    partition_index = self._get_partition_index(evidence_fs, path_str)
-
-                    file_info = {
-                        "browser": browser,
-                        "profile": profile,
-                        "logical_path": path_str,
-                        "filename": filename,
-                        "artifact_type": "extensions",
-                        "partition_index": partition_index,
-                        "fs_type": getattr(evidence_fs, 'fs_type', None),
-                    }
-
-                    files.append(file_info)
-                    callbacks.on_log(f"Found {browser} {filename} at {path_str}", "info")
-
-            except Exception as e:
-                LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return files
-
-    def _discover_xpi_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks,
-        scan_all_partitions: bool = True
-    ) -> List[Dict]:
-        """
-        Discover XPI extension archive files from evidence.
-
-        Returns list of XPI file info dicts for extraction.
-        """
-        discovered = []
-        seen_paths: Set[str] = set()
-
-        for browser_key in browsers:
-            if browser_key not in FIREFOX_BROWSERS:
-                continue
-
-            browser_info = FIREFOX_BROWSERS[browser_key]
-            profile_roots = browser_info.get("profile_roots", [])
-
-            for root in profile_roots:
-                # Search for XPI files in extensions folder
-                xpi_pattern = f"{root}/*/extensions/*.xpi"
-                staged_pattern = f"{root}/*/extensions/staged/*.xpi"
-
-                for pattern in [xpi_pattern, staged_pattern]:
-                    try:
-                        for path_str in evidence_fs.iter_paths(pattern):
-                            if path_str in seen_paths:
-                                continue
-                            seen_paths.add(path_str)
-
-                            filename = path_str.split('/')[-1]
-                            profile = extract_profile_from_path(path_str)
-                            partition_index = self._get_partition_index(evidence_fs, path_str)
-
-                            # Extract extension ID from XPI filename
-                            # Format: {extension-id}.xpi or name.xpi
-                            ext_id = filename.rsplit('.', 1)[0]
-
-                            file_info = {
-                                "browser": browser_key,
-                                "profile": profile,
-                                "logical_path": path_str,
-                                "filename": filename,
-                                "artifact_type": "xpi",
-                                "extension_id": ext_id,
-                                "partition_index": partition_index,
-                                "fs_type": getattr(evidence_fs, 'fs_type', None),
-                                "staged": "/staged/" in path_str,
-                            }
-
-                            discovered.append(file_info)
-                            callbacks.on_log(f"Found {browser_key} XPI: {filename}", "info")
-
-                    except Exception as e:
-                        LOGGER.debug("XPI pattern %s failed: %s", pattern, e)
-
-        return discovered
-
-    def _get_partition_index(self, evidence_fs, path: str) -> Optional[int]:
-        """Get partition index from evidence filesystem for a path."""
-        try:
-            if hasattr(evidence_fs, 'get_partition_index'):
-                return evidence_fs.get_partition_index(path)
-            elif hasattr(evidence_fs, 'partition_index'):
-                return evidence_fs.partition_index
-        except Exception:
-            pass
-        return None
 
     def _extract_file(
         self,

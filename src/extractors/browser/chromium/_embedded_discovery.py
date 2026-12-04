@@ -8,8 +8,14 @@ helpers to run artifact discovery with embedded-root scoped patterns.
 from __future__ import annotations
 
 import fnmatch
-from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+import hashlib
+import re
+import string
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from core.database.helpers.sql_utils import escape_like
+from core.logging import get_logger
 
 from ..._shared.file_list_discovery import (
     FileListDiscoveryResult,
@@ -17,7 +23,33 @@ from ..._shared.file_list_discovery import (
     discover_from_file_list,
     glob_to_sql_like,
 )
-from ._patterns import CHROMIUM_BROWSERS, get_patterns_for_root
+from ._patterns import (
+    CHROMIUM_BROWSERS,
+    EmbeddedRootPaths,
+    get_root_relative_patterns,
+    normalize_root_path,
+)
+
+if TYPE_CHECKING:
+    from ...callbacks import ExtractorCallbacks
+
+LOGGER = get_logger("extractors.browser.chromium.embedded_discovery")
+
+# SQLite rejects a LIKE pattern longer than 50,000 bytes (its default
+# SQLITE_MAX_LIKE_PATTERN_LENGTH). The root path comes from the evidence,
+# for example from an imported file list. A root whose patterns would be
+# longer was left out instead of failing the whole discovery (#109). Since
+# #100 the root path is no longer part of a query, but such a root is still
+# left out, so that the files found stay the same.
+MAX_EMBEDDED_PATTERN_BYTES = 40_000
+
+# Above this number of embedded roots, a warning goes to the evidence log
+# (#100). The roots are found from two files per folder, so their number is
+# controlled by the evidence.
+EMBEDDED_ROOT_WARNING_LIMIT = 200
+
+# SQLite LIKE ignores case only for ASCII letters (#100)
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
 _SIGNAL_PATH_PATTERNS = [
@@ -193,7 +225,36 @@ def _dedupe_patterns(patterns: Iterable[str]) -> List[str]:
     return ordered
 
 
-def discover_embedded_roots(evidence_conn, evidence_id: int) -> List[EmbeddedRoot]:
+def skipped_root_note(root: EmbeddedRoot) -> str:
+    """
+    Note for an embedded root that is left out of a file list search because
+    its path is too long for a query (``MAX_EMBEDDED_PATTERN_BYTES``).
+
+    Files below the root may exist; ``record_discovery_notes`` puts the note
+    into the run log and the manifest and makes the run ``partial`` (#109).
+    """
+    # The SHA-256 of the whole path tells apart two roots whose paths start
+    # alike and have the same length: each gets its own note
+    path_hash = hashlib.sha256(root.root_path.encode("utf-8", "surrogatepass")).hexdigest()
+    return (
+        f"Embedded Chromium root on partition {root.partition_index} not searched "
+        f"through the file list: its path is too long for a query "
+        f"({len(root.root_path)} characters, starts with {root.root_path[:80]!r}, "
+        f"SHA-256 of the path {path_hash[:16]})"
+    )
+
+
+def is_pattern_too_long(pattern: str) -> bool:
+    """Return True if a LIKE pattern is too long to be queried (see MAX_EMBEDDED_PATTERN_BYTES)."""
+    return len(pattern.encode("utf-8")) > MAX_EMBEDDED_PATTERN_BYTES
+
+
+def discover_embedded_roots(
+    evidence_conn,
+    evidence_id: int,
+    *,
+    callbacks: Optional["ExtractorCallbacks"] = None,
+) -> List[EmbeddedRoot]:
     """
     Discover embedded Chromium roots from file_list using multi-signal matching.
 
@@ -201,6 +262,17 @@ def discover_embedded_roots(evidence_conn, evidence_id: int) -> List[EmbeddedRoo
     - Group candidates by (partition_index, derived root path)
     - Require at least two distinct signal types for acceptance
     - Exclude candidates that already match known Chromium browser roots
+
+    The number of roots found goes to the processing log and, with
+    ``callbacks``, to the evidence log when at least one root is found:
+    ``Found N embedded Chromium root(s) in the file list``, or above
+    ``EMBEDDED_ROOT_WARNING_LIMIT`` roots a warning in its place (#100). An
+    extractor calls this once per run and passes the roots on, so the count
+    is logged once.
+
+    Raises:
+        FileListQueryError: If the file_list query fails. An empty list means
+            that no embedded root was found.
     """
     result = discover_from_file_list(
         evidence_conn,
@@ -242,7 +314,24 @@ def discover_embedded_roots(evidence_conn, evidence_id: int) -> List[EmbeddedRoo
         )
 
     embedded_roots.sort(key=lambda item: (item.partition_index is None, item.partition_index, item.root_path))
+    _log_root_count(len(embedded_roots), callbacks)
     return embedded_roots
+
+
+def _log_root_count(count: int, callbacks: Optional["ExtractorCallbacks"]) -> None:
+    """Log the number of embedded roots found; warn above the limit (#100)."""
+    LOGGER.info("%d embedded Chromium root(s) found in the file list", count)
+    if count > EMBEDDED_ROOT_WARNING_LIMIT:
+        message = (
+            f"{count:,} embedded Chromium roots found in the file list "
+            f"(more than {EMBEDDED_ROOT_WARNING_LIMIT}): every Chromium extractor "
+            f"searches each of them, which can make the extraction slow"
+        )
+        LOGGER.warning(message)
+        if callbacks is not None:
+            callbacks.on_log(message, "warning")
+    elif count and callbacks is not None:
+        callbacks.on_log(f"Found {count} embedded Chromium root(s) in the file list", "info")
 
 
 def get_embedded_root_paths(
@@ -256,6 +345,40 @@ def get_embedded_root_paths(
             continue
         roots.append(root.root_path)
     return roots
+
+
+class EmbeddedRootPathIndex:
+    """
+    Root paths of the embedded roots by partition, for
+    ``detect_browser_from_path`` (#130).
+
+    Build it once per discovery. ``for_partition(p)`` holds the roots that
+    ``get_embedded_root_paths(roots, p)`` gives: every root for ``None``,
+    otherwise the roots with that partition number. Each partition's paths
+    are normalised once here, not once per file.
+    """
+
+    __slots__ = ("_all", "_by_partition", "_empty")
+
+    def __init__(self, embedded_roots: Optional[Iterable[EmbeddedRoot]]):
+        all_paths: List[str] = []
+        paths_by_partition: Dict[int, List[str]] = {}
+        for root in embedded_roots or ():
+            all_paths.append(root.root_path)
+            if root.partition_index is not None:
+                paths_by_partition.setdefault(root.partition_index, []).append(root.root_path)
+        self._all = EmbeddedRootPaths(all_paths)
+        self._by_partition = {
+            partition_index: EmbeddedRootPaths(paths)
+            for partition_index, paths in paths_by_partition.items()
+        }
+        self._empty = EmbeddedRootPaths()
+
+    def for_partition(self, partition_index: Optional[int]) -> EmbeddedRootPaths:
+        """Root paths for the files of a partition (all roots for None)."""
+        if partition_index is None:
+            return self._all
+        return self._by_partition.get(partition_index, self._empty)
 
 
 def _merge_discovery_results(
@@ -283,6 +406,206 @@ def _merge_discovery_results(
         total_matches=total_matches,
         partitions_with_matches=sorted(merged.keys()),
         query_info="merged_embedded_discovery",
+        notes=base.notes + extra.notes,
+    )
+
+
+def _root_suffix_patterns(artifact: str) -> List[str]:
+    """
+    LIKE patterns of an artifact below an embedded root, without the root.
+
+    The pattern of a root is ``<root>/<suffix>`` for each of these, as the
+    per-root queries before #100 built it (default and flat profile layout;
+    a trailing ``/%`` for directory artifacts).
+    """
+    patterns: List[str] = []
+    for flat_profile in (False, True):
+        for pattern in get_root_relative_patterns(artifact, flat_profile=flat_profile):
+            sql_pattern = glob_to_sql_like(pattern)
+            # For directory-based artifacts (storage, cache), ensure pattern
+            # ends with wildcard to match files inside directories
+            if artifact in _DIRECTORY_ARTIFACTS and not sql_pattern.endswith('%'):
+                sql_pattern = sql_pattern.rstrip('/') + '/%'
+            patterns.append(sql_pattern)
+    return _dedupe_patterns(patterns)
+
+
+def _like_regex_source(pattern: str) -> str:
+    """
+    Regex source that matches a whole string exactly when SQLite
+    ``string LIKE pattern ESCAPE '\\'`` does.
+
+    Compile it with ``re.DOTALL | re.IGNORECASE | re.ASCII``: ``%`` and ``_``
+    also match a line break, and SQLite ignores case for ASCII letters only.
+    """
+    parts: List[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            if index + 1 == len(pattern):
+                # SQLite: an escape character at the end matches nothing
+                return "(?!)"
+            parts.append(re.escape(pattern[index + 1]))
+            index += 2
+            continue
+        if char == "%":
+            parts.append(".*")
+        elif char == "_":
+            parts.append(".")
+        else:
+            parts.append(re.escape(char))
+        index += 1
+    return "".join(parts)
+
+
+def _compile_suffix_regex(suffix_patterns: Sequence[str]) -> "re.Pattern[str]":
+    """One regex for the part of a path after its root and the ``/``."""
+    source = "|".join(f"(?:{_like_regex_source(pattern)})" for pattern in suffix_patterns)
+    return re.compile(source, re.DOTALL | re.IGNORECASE | re.ASCII)
+
+
+def _ascii_lower(text: str) -> str:
+    """Lower case for ASCII letters only, as SQLite LIKE compares (same length)."""
+    return text.translate(_ASCII_LOWER)
+
+
+class _RootIndex:
+    """
+    Embedded roots by partition and path, for finding the roots of a file
+    without a loop over all roots (#100).
+
+    A root is compared as text with the start of a path, ignoring the case of
+    ASCII letters. A folder of a path is looked up only if a root of the
+    partition has the length of its path, so a deep path costs little when
+    no root is that long. A root that does not start with ``/`` can end
+    anywhere before the ``/`` of the suffix: the per-root query put a ``%``
+    in front of such a pattern. Such roots come only from file lists
+    without a leading ``/`` (older imports, not ``fls``).
+
+    With ``any_partition``, the roots match files of every partition (roots
+    without a partition, searched without a partition filter).
+    """
+
+    def __init__(self, roots: Sequence[Tuple[EmbeddedRoot, str]], any_partition: bool = False):
+        self._any_partition = any_partition
+        # partition -> lower-cased root path -> positions of the roots
+        self._absolute: Dict[Optional[int], Dict[str, List[int]]] = {}
+        # partition -> length -> lower-cased root path -> positions
+        self._relative: Dict[Optional[int], Dict[int, Dict[str, List[int]]]] = {}
+        for position, (root, root_path) in enumerate(roots):
+            partition = None if any_partition else root.partition_index
+            key = _ascii_lower(root_path)
+            if root_path.startswith("/"):
+                self._absolute.setdefault(partition, {}).setdefault(key, []).append(position)
+            else:
+                (
+                    self._relative.setdefault(partition, {})
+                    .setdefault(len(key), {})
+                    .setdefault(key, [])
+                    .append(position)
+                )
+        self._absolute_lengths: Dict[Optional[int], Set[int]] = {
+            partition: {len(key) for key in by_path}
+            for partition, by_path in self._absolute.items()
+        }
+        self._relative_lengths: Dict[Optional[int], List[int]] = {
+            partition: sorted(by_length)
+            for partition, by_length in self._relative.items()
+        }
+
+    def find(self, match: FileListMatch, suffix_regex: "re.Pattern[str]") -> List[int]:
+        """Positions of the roots whose patterns match the file, in root order."""
+        partition = None if self._any_partition else match.partition_index
+        absolute = self._absolute.get(partition, {})
+        absolute_lengths = self._absolute_lengths.get(partition, set())
+        relative = self._relative.get(partition, {})
+        relative_lengths = self._relative_lengths.get(partition, [])
+        if not absolute and not relative:
+            return []
+
+        path = match.file_path
+        lower = _ascii_lower(path)
+        found: Set[int] = set()
+        slash = path.find("/")
+        while slash != -1:
+            # The roots that end right before this "/"
+            positions: List[int] = []
+            if slash in absolute_lengths:
+                positions.extend(absolute.get(lower[:slash], ()))
+            for length in relative_lengths:
+                if length > slash:
+                    break
+                positions.extend(relative[length].get(lower[slash - length:slash], ()))
+            if positions and suffix_regex.fullmatch(path, slash + 1):
+                found.update(positions)
+            slash = path.find("/", slash + 1)
+        return sorted(found)
+
+
+def _discover_in_roots(
+    evidence_conn,
+    evidence_id: int,
+    roots: Sequence[Tuple[EmbeddedRoot, str]],
+    suffix_patterns: Sequence[str],
+    filename_patterns: Optional[List[str]],
+) -> FileListDiscoveryResult:
+    """
+    Find the artifact files below the embedded roots with one file list
+    search, whatever the number of roots (#100); a second one only for roots
+    without a partition, which ``discover_embedded_roots`` never gives.
+
+    The query has the suffix patterns without a root (``%/<suffix>``), so it
+    returns every file that a per-root query would return, and others. Each
+    row is then kept for the roots whose pattern ``<root>/<suffix>`` it
+    matches on its partition. The matches are ordered by root, as the
+    per-root queries returned them.
+
+    Raises:
+        FileListQueryError: If the file_list query fails.
+    """
+    suffix_regex = _compile_suffix_regex(suffix_patterns)
+    matches_by_root: List[List[FileListMatch]] = [[] for _ in roots]
+
+    # Roots with a partition are searched with a partition filter. A root
+    # without one was searched without a filter, which also returns rows
+    # without a partition (as 0): such roots get a query of their own, so
+    # that those rows do not reach the roots of partition 0.
+    positions_with_partition = [i for i, (root, _) in enumerate(roots) if root.partition_index is not None]
+    positions_without_partition = [i for i, (root, _) in enumerate(roots) if root.partition_index is None]
+    for positions, any_partition in (
+        (positions_with_partition, False),
+        (positions_without_partition, True),
+    ):
+        if not positions:
+            continue
+        candidates = discover_from_file_list(
+            evidence_conn,
+            evidence_id,
+            filename_patterns=filename_patterns,
+            # Built with glob_to_sql_like: used as given, never converted again
+            path_patterns=[f"%/{pattern}" for pattern in suffix_patterns],
+            partition_filter=(
+                None if any_partition else {roots[i][0].partition_index for i in positions}
+            ),
+            exclude_deleted=True,
+            path_patterns_are_like=True,
+        )
+        index = _RootIndex([roots[i] for i in positions], any_partition=any_partition)
+        for match in candidates.get_all_matches():
+            for found in index.find(match, suffix_regex):
+                matches_by_root[positions[found]].append(match)
+
+    matches_by_partition: Dict[int, List[FileListMatch]] = {}
+    for matches in matches_by_root:
+        for match in matches:
+            matches_by_partition.setdefault(match.partition_index, []).append(match)
+
+    return FileListDiscoveryResult(
+        matches_by_partition=matches_by_partition,
+        total_matches=sum(len(matches) for matches in matches_by_partition.values()),
+        partitions_with_matches=sorted(matches_by_partition),
+        query_info="embedded_root_discovery",
     )
 
 
@@ -293,12 +616,34 @@ def discover_artifacts_with_embedded_roots(
     artifact: str,
     filename_patterns: Optional[List[str]] = None,
     path_patterns: Optional[List[str]] = None,
+    skipped_roots: Optional[List[EmbeddedRoot]] = None,
+    embedded_roots: Optional[Sequence[EmbeddedRoot]] = None,
+    callbacks: Optional["ExtractorCallbacks"] = None,
 ) -> Tuple[FileListDiscoveryResult, List[EmbeddedRoot]]:
     """
     Discover artifact files via file_list, including embedded Chromium roots.
 
+    All embedded roots are searched with one file list search
+    (``_discover_in_roots``), so the number of queries does not grow with the
+    number of roots (#100). A root matches only files on its own partition.
+
+    A root whose patterns are too long for a query is left out of the search.
+    It is named in the result's ``notes`` (``skipped_root_note``), which the
+    caller records with ``record_discovery_notes`` (#109). If
+    ``skipped_roots`` is given, each root left out is also added to it.
+
+    Args:
+        embedded_roots: Roots from ``discover_embedded_roots``. An extractor
+            that searches several artifacts discovers the roots once per run
+            and passes them here; if None, they are discovered here.
+        callbacks: Extractor callbacks; the evidence log gets the number of
+            roots when they are discovered here (see ``discover_embedded_roots``).
+
     Returns:
-        Tuple of (merged FileListDiscoveryResult, discovered embedded roots)
+        Tuple of (merged FileListDiscoveryResult, discovered embedded roots).
+
+    Raises:
+        FileListQueryError: If one of the file_list queries fails.
     """
     # For directory-based artifacts, ensure path patterns end with wildcard
     # so they match files inside the directory
@@ -318,33 +663,38 @@ def discover_artifacts_with_embedded_roots(
         exclude_deleted=True,
     )
 
-    embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
+    if embedded_roots is None:
+        embedded_roots = discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
+    embedded_roots = list(embedded_roots)
+
+    suffix_patterns = _root_suffix_patterns(artifact)
     merged_result = base_result
+    searched: List[Tuple[EmbeddedRoot, str]] = []
 
     for root in embedded_roots:
-        partition_filter = {root.partition_index} if root.partition_index is not None else None
-
-        embedded_patterns: List[str] = []
-        for flat_profile in (False, True):
-            for pattern in get_patterns_for_root(root.root_path, artifact, flat_profile=flat_profile):
-                sql_pattern = glob_to_sql_like(pattern)
-                # For directory-based artifacts (storage, cache), ensure pattern
-                # ends with wildcard to match files inside directories
-                if artifact in _DIRECTORY_ARTIFACTS and not sql_pattern.endswith('%'):
-                    sql_pattern = sql_pattern.rstrip('/') + '/%'
-                embedded_patterns.append(sql_pattern)
-
-        embedded_patterns = _dedupe_patterns(embedded_patterns)
-        if not embedded_patterns:
+        root_path = normalize_root_path(root.root_path)
+        if not root_path:
             continue
 
-        embedded_result = discover_from_file_list(
+        # The pattern the per-root query had; the root is no longer part of
+        # a query, but a root too long for one is still left out (#109)
+        if any(is_pattern_too_long(f"{escape_like(root_path)}/{suffix}") for suffix in suffix_patterns):
+            note = skipped_root_note(root)
+            LOGGER.warning(note)
+            merged_result = replace(merged_result, notes=merged_result.notes + [note])
+            if skipped_roots is not None:
+                skipped_roots.append(root)
+            continue
+
+        searched.append((root, root_path))
+
+    if searched:
+        embedded_result = _discover_in_roots(
             evidence_conn,
             evidence_id,
-            filename_patterns=filename_patterns,
-            path_patterns=embedded_patterns,
-            partition_filter=partition_filter,
-            exclude_deleted=True,
+            searched,
+            suffix_patterns,
+            filename_patterns,
         )
         merged_result = _merge_discovery_results(merged_result, embedded_result)
 

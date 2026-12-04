@@ -61,3 +61,11 @@ poetry run pytest -m compat
 
 - GUI tests are isolated under `tests/gui/` and use a dedicated conftest.
 - Default runs exclude GUI + slow + compat to keep the baseline fast and stable.
+- A test that opens a blocking dialog it did not patch fails instead of hanging
+  (`tests/fixtures/qt_modal_guard.py`). This applies to every test once PySide6
+  is loaded, and covers the static `QMessageBox`, `QFileDialog`, `QInputDialog`,
+  `QColorDialog` and `QFontDialog` functions and `QDialog.exec()`. The test also
+  fails at teardown when the code under test caught the guard's exception. A test that
+  expects a dialog patches it itself, for example
+  `monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes))`.
+  `QMenu.exec()` is not covered.

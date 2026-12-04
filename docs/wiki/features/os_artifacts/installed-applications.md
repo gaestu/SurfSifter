@@ -20,3 +20,4 @@ Installed Applications subtab - detected software inventory.
 
 ## Notes
 - Availability depends on extracted OS artifacts.
+- The **Partition** column is the partition the hive or plist was read from; the detail dialog shows it too. The same application installed on two partitions is listed twice, once per partition. The column is empty for findings ingested before the partition was recorded.

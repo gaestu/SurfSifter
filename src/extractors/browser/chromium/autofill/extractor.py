@@ -47,16 +47,21 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
-    check_file_list_available,
+    FileListError,
+    abort_on_file_list_error,
+    require_file_list,
     glob_to_sql_like,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
@@ -65,12 +70,14 @@ from core.database import (
     insert_autofill_profiles,
     insert_credentials,
     insert_credit_cards,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_autofill_by_run,
     delete_autofill_profiles_by_run,
     delete_credentials_by_run,
     delete_credit_cards_by_run,
+    delete_extraction_warnings_by_run,
 )
 from core.database.helpers.autofill_ibans import (
     insert_autofill_ibans,
@@ -117,7 +124,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
     Extract autofill data from Chromium-based browsers.
 
     Dual-helper strategy:
-    - Extraction: Scans filesystem, copies Web Data and Login Data files
+    - Extraction: Finds the files through the file list, copies Web Data and Login Data files
     - Ingestion: Parses copied SQLite databases, inserts with forensic fields
 
     Supported browsers: Chrome, Edge, Opera, Brave
@@ -156,7 +163,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection + partition config)."""
+        """Return configuration widget (browser selection)."""
         return BrowserConfigWidget(parent, supported_browsers=self.SUPPORTED_BROWSERS)
 
     def get_status_widget(
@@ -223,19 +230,23 @@ class ChromiumAutofillExtractor(BaseExtractor):
         callbacks.on_step("Scanning for Chromium autofill databases")
 
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        scan_all_partitions = config.get("scan_all_partitions", True)
         evidence_conn = config.get("evidence_conn")
-        ewf_paths = None
 
-        if scan_all_partitions and evidence_conn is not None:
+        # Find the files through the file list, the only source (#91)
+        discovery_notes: List[str] = []
+        try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks,
+                discovery_notes=discovery_notes,
             )
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-        else:
-            files_by_partition = {
-                None: self._discover_autofill_files(evidence_fs, browsers_to_search, callbacks)
-            }
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "autofill databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         autofill_files: List[Dict] = []
         for partition_files in files_by_partition.values():
@@ -252,41 +263,54 @@ class ChromiumAutofillExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(autofill_files), "Copying autofill databases")
             file_index = 0
+            # Every file is read from the partition the file list gives for
+            # it; a partition that cannot be read is skipped (#79, #90, #111)
             for partition_index, partition_files in files_by_partition.items():
-                with open_partition_for_extraction(
-                    ewf_paths if ewf_paths else evidence_fs, partition_index
-                ) as partition_fs:
-                    if partition_fs is None:
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}")
-                        continue
+                try:
+                    with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                        for file_info in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                    for file_info in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-
-                        try:
-                            file_index += 1
-                            callbacks.on_progress(
-                                file_index,
-                                len(autofill_files),
-                                f"Copying {file_info['browser']} {file_info['file_type']}",
-                            )
-                            extracted_file = self._extract_file(
-                                partition_fs,
-                                file_info,
-                                output_dir,
-                                callbacks,
-                                partition_index=partition_index,
-                            )
-                            manifest_data["files"].append(extracted_file)
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            if stats:
-                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+                            try:
+                                file_index += 1
+                                callbacks.on_progress(
+                                    file_index,
+                                    len(autofill_files),
+                                    f"Copying {file_info['browser']} {file_info['file_type']}",
+                                )
+                                extracted_file = self._extract_file(
+                                    partition_fs,
+                                    file_info,
+                                    output_dir,
+                                    callbacks,
+                                    partition_index=partition_index,
+                                )
+                                manifest_data["files"].append(extracted_file)
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+                            except Exception as e:
+                                LOGGER.error("Failed to extract %s: %s", file_info["logical_path"], e, exc_info=True)
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        exc.reason, "autofill file",
+                    )
+                    file_index += len(partition_files)
 
         # Finish statistics (once, at the end)
         if stats:
@@ -498,59 +522,24 @@ class ChromiumAutofillExtractor(BaseExtractor):
             pytsk_version = "unknown"
         return f"pytsk3:{pytsk_version}"
 
-    def _discover_autofill_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for Chromium autofill files (Web Data, Login Data)."""
-        autofill_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                callbacks.on_log(f"Unknown Chromium browser: {browser_key}", "warning")
-                continue
-
-            browser_config = CHROMIUM_BROWSERS[browser_key]
-
-            # Get autofill patterns (Web Data and Login Data)
-            patterns = get_artifact_patterns(browser_key, "autofill")
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        file_type = self._classify_autofill_file(path_str)
-                        profile = extract_profile_from_path(path_str) or "Default"
-
-                        autofill_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": file_type,
-                            "artifact_type": "autofill",
-                            "display_name": browser_config["display_name"],
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} {file_type}: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return autofill_files
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[Optional[int], List[Dict]]:
-        """Discover Web Data/Login Data files across all partitions."""
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log("file_list not available, using single-partition discovery", "warning")
-            return {}
+        """
+        Discover Web Data/Login Data files across all partitions via file_list.
+
+        The file list is the only source: no filesystem is searched.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         path_patterns = set()
         for browser in browsers:
@@ -567,14 +556,20 @@ class ChromiumAutofillExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="autofill",
+            callbacks=callbacks,
             filename_patterns=["Web Data", "Login Data"],
             path_patterns=sorted(path_patterns),
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         files_by_partition: Dict[Optional[int], List[Dict]] = {}
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_index, matches in result.matches_by_partition.items():
             files_by_partition.setdefault(partition_index, [])
-            embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
+            embedded_paths = root_paths.for_partition(partition_index)
 
             for match in matches:
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
@@ -674,6 +669,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
         """Clear autofill data from a previous run."""
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = 0
         deleted += delete_autofill_by_run(evidence_conn, evidence_id, run_id)
         deleted += delete_autofill_profiles_by_run(evidence_conn, evidence_id, run_id)
@@ -685,6 +681,8 @@ class ChromiumAutofillExtractor(BaseExtractor):
         deleted += delete_autofill_block_list_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d autofill records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _parse_autofill_file(
         self,

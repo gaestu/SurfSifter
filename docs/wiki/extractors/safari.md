@@ -4,7 +4,7 @@ Source: `src/extractors/browser/safari/`
 
 ## Overview
 - Scope: Apple Safari on macOS only; support is marked EXPERIMENTAL.
-- Extraction: Discovers Safari artifacts via family patterns and copies them into per-extractor output dirs with manifest.json.
+- Extraction: Discovers Safari artifacts through the file list, on all partitions, with the family patterns, and copies them into per-extractor output dirs with manifest.json. The filesystem is not searched: without a file list a run stops with "File list required" (see Workflow and Behavior → Partitions).
 - Ingestion: Parses SQLite/plist/binary cookies, converts Cocoa timestamps to UTC ISO where available, and inserts evidence DB rows (with URL cross-posting for history/bookmarks/downloads).
 
 ## Extractors
@@ -47,16 +47,16 @@ Source: `src/extractors/browser/safari/`
 ### SafariCacheExtractor
 - Purpose: Extract Safari Cache.db and cached response bodies from multiple cache storage locations (EXPERIMENTAL).
 - Extraction (source): Cache.db (plus WAL/journal/shm companions), fsCachedData/ blobs, WebKitCache/Version */Blobs/*, WebKitCache/Version */Records/*/*/*, WebKit/NetworkCache/, and WebKit/CacheStorage/ discovered under Safari cache roots.
-- Extraction (behavior): Groups cache files by root directory; classifies files by type (cache_db, fscached_data, webkit_cache, cache_storage); generates group IDs via SHA1 hash of cache root for correlation.
+- Extraction (behavior): Groups cache files by partition and root directory (the same cache folder on two partitions gives two groups and two output folders; each group is read from its own partition); classifies files by type (cache_db, fscached_data, webkit_cache, cache_storage); generates group IDs via SHA1 hash of cache root for correlation.
 - Ingestion (transform + store): Registers extracted files in browser_inventory with artifact type classification and group IDs.
 - Outputs: manifest.json plus copied Cache.db files, fsCachedData blobs, and WebKit cache entries.
-- Notes: Multi-partition support via file_list discovery with fallback to filesystem iteration; companion files (WAL, SHM, journal) automatically collected.
+- Notes: Multi-partition support via file_list discovery; companion files (WAL, SHM, journal) automatically collected.
 
 ### SafariFaviconsExtractor
 - Purpose: Extract Safari favicon database and icon cache files from three separate storage locations (EXPERIMENTAL).
 - Extraction (source): Favicon Cache/Favicons.db (plus companions), Favicon Cache/* files, Touch Icons Cache/* files, and Template Icons/* files.
 - Extraction (behavior): Organizes files into three groups (favicons, touch_icons, template_icons); handles path collisions by adding SHA1 suffix to filename; extracts profile metadata from path.
-- Ingestion (transform + store): Registers extracted files in browser_inventory with artifact type classification per icon group.
+- Ingestion (transform + store): Registers extracted files in browser_inventory with artifact type classification per icon group; parses Favicons.db and the icon cache files into favicons and favicon_mappings (an icon is stored once per source database and run, #131; ingesting a run again replaces only that run's favicons and mappings).
 - Outputs: manifest.json plus copied Favicons.db and icon cache files organized by group.
 - Notes: Profile-aware extraction groups files by Safari profile (default or explicit profile_id); multi-partition support.
 
@@ -88,4 +88,4 @@ Source: `src/extractors/browser/safari/`
 - File/path patterns: Users/*/Library/Safari and Library/Safari (profile roots); Users/*/Library/Cookies and Library/Cookies (Cookies.binarycookies); Users/*/Library/Caches/com.apple.Safari and Library/Caches/com.apple.Safari (cache); Users/*/Library/WebKit (modern WebsiteData storage); Users/*/Library/Safari/Databases/___IndexedDB (IndexedDB); Users/*/Library/Caches/Metadata/Safari (persistent metadata that survives history clearing).
 - Root types: profile, cookies, cache, metadata, websitedata — each artifact maps to a specific root type.
 - Safari Technology Preview paths are also supported as alternative roots.
-- Notes: Multi-partition discovery via file_list table (SleuthKit) with fallback to single-partition filesystem iteration; 27 artifact types defined across all root types.
+- Notes: Multi-partition discovery via file_list table (SleuthKit), which is the only source; 27 artifact types defined across all root types.

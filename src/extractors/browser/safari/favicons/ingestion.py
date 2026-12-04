@@ -8,14 +8,16 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from core.database import (
+    FaviconInsert,
     delete_discoveries_by_run,
     delete_extraction_warnings_by_run,
     delete_favicon_mappings_by_run,
     delete_favicons_by_run,
     delete_urls_by_run,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
-    insert_favicon,
     insert_favicon_mappings,
+    insert_favicon_with_status,
     insert_image_with_discovery,
     insert_urls,
     update_inventory_ingestion_status,
@@ -69,7 +71,8 @@ class FaviconsIngestionHandler:
         if not run_id:
             stats["errors"].append("Manifest missing run_id")
             return stats
-        if manifest.get("status", "ok") != "ok":
+        # The copied files of a partial run are ingested (#79)
+        if manifest.get("status", "ok") not in ("ok", "partial"):
             stats["errors"].append(f"Extraction status is {manifest.get('status')!r}, cannot ingest")
             return stats
 
@@ -137,7 +140,7 @@ class FaviconsIngestionHandler:
                         cache_index=cache_index,
                         run_dir=run_dir,
                     )
-                    favicon_id = self._insert_db_icon(
+                    favicon_id, inserted = self._insert_db_icon(
                         evidence_conn=evidence_conn,
                         evidence_id=evidence_id,
                         run_id=run_id,
@@ -151,7 +154,11 @@ class FaviconsIngestionHandler:
                     if not favicon_id:
                         continue
 
-                    stats["favicons_inserted"] += 1
+                    # An icon already stored from this database writes no
+                    # row; its pages are mapped to the existing row, but it
+                    # is not counted again (#116).
+                    if inserted:
+                        stats["favicons_inserted"] += 1
                     records_parsed += 1
 
                     icon_url_record = _make_url_record(
@@ -262,6 +269,7 @@ class FaviconsIngestionHandler:
         return stats
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
         delete_favicons_by_run(evidence_conn, evidence_id, run_id)
         delete_urls_by_run(evidence_conn, evidence_id, run_id)
@@ -303,13 +311,13 @@ class FaviconsIngestionHandler:
         db_file_entry: Dict[str, Any],
         parsed_file: Optional[ParsedIconFile],
         cache_file_entry: Optional[Dict[str, Any]],
-    ) -> int:
+    ) -> FaviconInsert:
         width = parsed_file.width if parsed_file and parsed_file.width else icon.width
         height = parsed_file.height if parsed_file and parsed_file.height else icon.height
         notes = None
         if cache_file_entry and cache_file_entry.get("source_path"):
             notes = f"Icon cache file: {cache_file_entry.get('source_path')}"
-        return insert_favicon(
+        return insert_favicon_with_status(
             evidence_conn,
             evidence_id=evidence_id,
             browser="safari",
@@ -361,7 +369,7 @@ class FaviconsIngestionHandler:
             profile = _profile_from_entry(file_entry)
             icon_url = _source_path_to_file_url(source_path)
             try:
-                insert_favicon(
+                _, written = insert_favicon_with_status(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser="safari",
@@ -380,7 +388,9 @@ class FaviconsIngestionHandler:
                     forensic_path=source_path,
                     notes=f"{icon_label} cache file",
                 )
-                inserted += 1
+                # Only rows written are counted (#116)
+                if written:
+                    inserted += 1
             except Exception as exc:
                 warning_collector.add_warning(
                     warning_type="file_corrupt",

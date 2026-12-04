@@ -39,11 +39,16 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
+    FileListError,
+    abort_on_file_list_error,
     discover_from_file_list,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
@@ -59,13 +64,14 @@ from .._parsers import (
 )
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 # Local parser with schema warning support
 from ._parser import parse_bookmarks_json, get_bookmark_stats
 
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from core.database import delete_bookmarks_by_run, delete_extraction_warnings_by_run, delete_urls_by_run
 
 LOGGER = get_logger("extractors.browser.chromium.bookmarks")
 
@@ -78,7 +84,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
     Firefox and Safari are handled by separate family extractors.
 
     Dual-phase workflow:
-    - Extraction: Scans filesystem, copies Bookmarks JSON files to workspace
+    - Extraction: Finds the files through the file list, copies Bookmarks JSON files to workspace
     - Ingestion: Parses JSON files, inserts with forensic fields
 
     Features:
@@ -121,14 +127,13 @@ class ChromiumBookmarksExtractor(BaseExtractor):
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """
-        Return configuration widget (browser selection + multi-partition).
+        Return configuration widget (browser selection).
 
-        Uses BrowserConfigWidget with Chromium browsers and multi-partition option.
+        Uses BrowserConfigWidget with Chromium browsers.
         """
         return BrowserConfigWidget(
             parent,
             supported_browsers=get_all_browsers(),
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -210,19 +215,24 @@ class ChromiumBookmarksExtractor(BaseExtractor):
 
         # Determine which browsers to search
         browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
-        scan_all_partitions = config.get("scan_all_partitions", True)
         evidence_conn = config.get("evidence_conn")
-        ewf_paths = None
 
-        # Scan for bookmark files
+        # Find the bookmark files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium bookmark files")
-        if scan_all_partitions and evidence_conn is not None:
+        discovery_notes: List[str] = []
+        try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers, callbacks
+                evidence_conn, evidence_id, browsers, callbacks,
+                discovery_notes=discovery_notes,
             )
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-        else:
-            files_by_partition = {None: self._discover_files(evidence_fs, browsers, callbacks)}
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "bookmark files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats_collector,
+            )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         bookmark_files: List[tuple] = []
         for partition_files in files_by_partition.values():
@@ -236,38 +246,43 @@ class ChromiumBookmarksExtractor(BaseExtractor):
 
         # Extract each file
         file_index = 0
+        # Every file is read from the partition the file list gives for it;
+        # a partition that cannot be read is skipped (#79, #90, #111)
         for partition_index, partition_files in files_by_partition.items():
-            with open_partition_for_extraction(
-                ewf_paths if ewf_paths else evidence_fs, partition_index
-            ) as partition_fs:
-                if partition_fs is None:
-                    manifest_data["notes"].append(f"Failed to open partition {partition_index}")
-                    continue
+            try:
+                with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                    for source_path, browser in partition_files:
+                        if callbacks.is_cancelled():
+                            manifest_data["status"] = "cancelled"
+                            manifest_data["notes"].append("Extraction cancelled by user")
+                            break
 
-                for source_path, browser in partition_files:
-                    if callbacks.is_cancelled():
-                        manifest_data["status"] = "cancelled"
-                        manifest_data["notes"].append("Extraction cancelled by user")
-                        break
+                        file_index += 1
+                        callbacks.on_progress(file_index, len(bookmark_files), f"Extracting {source_path}")
 
-                    file_index += 1
-                    callbacks.on_progress(file_index, len(bookmark_files), f"Extracting {source_path}")
-
-                    try:
-                        file_info = self._extract_file(
-                            partition_fs,
-                            source_path,
-                            output_dir,
-                            browser,
-                            run_id,
-                            partition_index=partition_index,
-                        )
-                        manifest_data["files"].append(file_info)
-                    except Exception as e:
-                        LOGGER.warning("Failed to extract %s: %s", source_path, e)
-                        manifest_data["notes"].append(f"Failed: {source_path}: {e}")
-                        if stats_collector:
-                            stats_collector.report_failed(evidence_id, self.metadata.name, files=1)
+                        try:
+                            file_info = self._extract_file(
+                                partition_fs,
+                                source_path,
+                                output_dir,
+                                browser,
+                                run_id,
+                                partition_index=partition_index,
+                            )
+                            manifest_data["files"].append(file_info)
+                        except Exception as e:
+                            record_failed_copy(
+                                manifest_data, callbacks, source_path, partition_index, e,
+                            )
+                            if stats_collector:
+                                stats_collector.report_failed(evidence_id, self.metadata.name, files=1)
+            except PartitionUnavailable as exc:
+                record_skipped_partition(
+                    manifest_data, callbacks, partition_index,
+                    [source_path for source_path, _browser in partition_files],
+                    exc.reason, "bookmark file",
+                )
+                file_index += len(partition_files)
 
         # Finish statistics
         if stats_collector:
@@ -291,7 +306,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         )
 
         callbacks.on_step("Extraction complete")
-        return manifest_data["status"] == "ok"
+        return manifest_data["status"] in ("ok", "partial")
 
     def run_ingestion(
         self,
@@ -319,6 +334,12 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
         evidence_label = config.get("evidence_label", "")
+
+        # Ingesting the run again replaces its rows (#132). The run id falls
+        # back to "unknown": delete only this extractor's rows.
+        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
@@ -431,48 +452,24 @@ class ChromiumBookmarksExtractor(BaseExtractor):
 
         return context
 
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[tuple]:
-        """
-        Discover bookmark files in evidence filesystem.
-
-        Returns:
-            List of (source_path, browser) tuples
-        """
-        found_files = []
-
-        for browser in browsers:
-            if browser not in CHROMIUM_BROWSERS:
-                continue
-
-            patterns = get_artifact_patterns(browser, "bookmarks")
-
-            for pattern in patterns:
-                try:
-                    matches = list(evidence_fs.iter_paths(pattern))
-                    for match in matches:
-                        found_files.append((match, browser))
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return found_files
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[Optional[int], List[tuple]]:
-        """Discover bookmark files across all partitions via file_list."""
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log("file_list not available, using single-partition discovery", "warning")
-            return {}
+        """
+        Discover bookmark files across all partitions via file_list.
+
+        The file list is the only source: no filesystem is searched.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         path_patterns = set()
         for browser in browsers:
@@ -489,14 +486,20 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="bookmarks",
+            callbacks=callbacks,
             filename_patterns=["Bookmarks"],
             path_patterns=sorted(path_patterns),
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         files_by_partition: Dict[Optional[int], List[tuple]] = {}
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_index, matches in result.matches_by_partition.items():
             files_by_partition.setdefault(partition_index, [])
-            embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
+            embedded_paths = root_paths.for_partition(partition_index)
 
             for match in matches:
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)

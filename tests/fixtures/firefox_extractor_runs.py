@@ -1,0 +1,81 @@
+"""Run the Firefox profile extractors on a file list of profile files.
+
+Shared by the tests of the Tor Browser paths (#98) and of the profile roots
+(#136): each extractor is run on one partition (a directory) whose file list
+holds the given files, and the files it found are read from its manifest.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+from tests.fixtures.file_list_discovery import (
+    EWF_PATHS,
+    PartitionFS,
+    add_to_file_list,
+    mock_callbacks,
+    patch_open_ewf_partition,
+    write_file,
+)
+
+# Extractor -> a file of a profile that it copies. Firefox Cache searches for
+# ``cache2`` folders and gives no browser label; Tor State has its own roots.
+EXTRACTOR_FILES = {
+    "firefox_autofill": "formhistory.sqlite",
+    "firefox_bookmarks": "places.sqlite",
+    "firefox_browser_storage": "webappsstore.sqlite",
+    "firefox_config": "prefs.js",
+    "firefox_cookies": "cookies.sqlite",
+    "firefox_downloads": "places.sqlite",
+    "firefox_extensions": "extensions.json",
+    "firefox_favicons": "favicons.sqlite",
+    "firefox_history": "places.sqlite",
+    "firefox_permissions": "permissions.sqlite",
+    "firefox_sessions": "sessionstore.jsonlz4",
+    "firefox_sync_data": "signedInUser.json",
+    "firefox_transport_security": "SiteSecurityServiceState.txt",
+}
+
+
+def run_extractor(
+    name: str,
+    browsers: Sequence[str],
+    extractor_registry,
+    case_context,
+    evidence_db,
+    tmp_path: Path,
+    monkeypatch,
+    paths: Sequence[str],
+    extra_config: Optional[dict] = None,
+) -> dict:
+    """Run one extractor on partition 1 holding ``paths`` (relative, listed
+    with a leading ``/``) and return its manifest. ``extra_config`` (such as
+    the result of the Configure dialog) is added to the run's config."""
+    root = tmp_path / "partition1"
+    root.mkdir()
+    patch_open_ewf_partition(monkeypatch, {1: root})
+    for path in paths:
+        write_file(root, path, b"x" * 64)
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", 1)
+    output_dir = tmp_path / "output"
+    config = {
+        **(extra_config or {}),
+        "evidence_conn": evidence_db,
+        "evidence_id": case_context.evidence_id,
+        "evidence_label": case_context.evidence_label,
+        "browsers": list(browsers),
+    }
+    extractor_registry.get(name).run_extraction(
+        PartitionFS(root, 1, EWF_PATHS), output_dir, config, mock_callbacks()
+    )
+    return json.loads((output_dir / "manifest.json").read_text())
+
+
+def found_profiles(manifest: dict) -> List[Tuple[str, str, str]]:
+    """(browser, profile, profile folder) of every file in a manifest."""
+    entries = manifest.get("files") or manifest.get("storage_locations") or []
+    return sorted(
+        (entry["browser"], entry["profile"], str(Path(entry["logical_path"]).parent).lstrip("/"))
+        for entry in entries
+    )

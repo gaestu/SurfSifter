@@ -38,16 +38,20 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    get_ewf_paths_from_evidence_fs,
+    require_file_list,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_skipped_partition,
+    FileListError,
+    abort_on_file_list_error,
 )
 from .._patterns import (
-    FIREFOX_BROWSERS,
-    get_patterns,
     get_browser_display_name,
     get_all_browsers,
     extract_profile_from_path,
     detect_browser_from_path,
+    get_profile_root_like_patterns,
+    is_tor_browser_path,
 )
 from .._parsers import (
     parse_cookies,
@@ -69,6 +73,8 @@ from extractors._shared.extraction_warnings import (
 from core.logging import get_logger
 from core.database import (
     insert_cookie_row,
+    delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -85,7 +91,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
     Supports: Firefox, Firefox ESR, Tor Browser
 
     Dual-phase workflow:
-    - Extraction: Scans filesystem, copies cookies.sqlite files to workspace
+    - Extraction: Finds cookies.sqlite files through the file list, copies them to workspace
     - Ingestion: Parses SQLite databases, inserts with forensic fields
 
     Features:
@@ -212,7 +218,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "extraction_tool": self._get_tool_version(),
             "e01_context": self._get_e01_context(evidence_fs),
-            "multi_partition": config.get("scan_all_partitions", True),
+            "multi_partition": True,
             "partitions_scanned": [],
             "partitions_with_artifacts": [],
             "files": [],
@@ -223,36 +229,21 @@ class FirefoxCookiesExtractor(BaseExtractor):
         # Determine which browsers to search
         browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
 
-        # Determine multi-partition mode
-        scan_all_partitions = config.get("scan_all_partitions", True)
-
-        # Scan for cookies files (multi-partition aware)
+        # Find the cookies files through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox cookies databases")
 
-        files_by_partition: Dict[int, List[Dict]] = {}
-        used_file_list = False
-
-        if scan_all_partitions and evidence_conn:
-            # Check if file_list is available for fast discovery
-            available, count = check_file_list_available(evidence_conn, evidence_id)
-
-            if available:
-                callbacks.on_log(f"Using file_list index for discovery ({count:,} files indexed)", "info")
-                files_by_partition = self._discover_files_multi_partition(
-                    evidence_conn, evidence_id, browsers, callbacks
-                )
-                used_file_list = True
-            else:
-                callbacks.on_log("file_list not available - using filesystem scan", "warning")
-
-        # Fall back to single-partition filesystem scan if:
-        # - file_list was not available, OR
-        # - file_list was available but returned no matches (scan current partition as fallback)
-        if not files_by_partition:
-            callbacks.on_log("Falling back to filesystem scan for current partition", "info")
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            files_by_partition = {partition_index: files} if files else {}
+        try:
+            count = require_file_list(evidence_conn, evidence_id)
+            callbacks.on_log(f"Using file_list index for discovery ({count:,} files indexed)", "info")
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "cookie databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -277,75 +268,53 @@ class FirefoxCookiesExtractor(BaseExtractor):
             callbacks.on_log(f"Found {total_files} cookie database(s) across {len(files_by_partition)} partition(s)")
             callbacks.on_progress(0, total_files, "Extracting cookies databases")
 
-            # Get EWF paths for opening other partitions
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, 'partition_index', 0)
-
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
-
-                # Determine which filesystem to use
-                if partition_index == current_partition or ewf_paths is None:
-                    # Use existing filesystem handle
-                    fs_to_use = evidence_fs
-                    need_close = False
-                else:
-                    # Open partition-specific filesystem
-                    try:
-                        from core.evidence_fs import open_ewf_partition
-                        fs_to_use = open_ewf_partition(ewf_paths, partition_index=partition_index)
-                        need_close = True
-                        callbacks.on_log(f"Opened partition {partition_index} for extraction", "info")
-                    except Exception as e:
-                        callbacks.on_log(
-                            f"Failed to open partition {partition_index}: {e}",
-                            "error"
-                        )
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
-                        continue
+                if not partition_files:
+                    continue
 
                 try:
-                    for file_info in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            if collector:
-                                collector.finish_run(evidence_id, self.metadata.name, status="cancelled")
-                            break
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
+                        for file_info in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                if collector:
+                                    collector.finish_run(evidence_id, self.metadata.name, status="cancelled")
+                                break
 
-                        file_index += 1
-                        try:
-                            callbacks.on_progress(
-                                file_index, total_files,
-                                f"Copying {file_info['browser']} cookies (partition {partition_index})"
-                            )
+                            file_index += 1
+                            try:
+                                callbacks.on_progress(
+                                    file_index, total_files,
+                                    f"Copying {file_info['browser']} cookies (partition {partition_index})"
+                                )
 
-                            extracted = self._extract_file(
-                                fs_to_use, file_info, output_dir, callbacks,
-                                partition_index=partition_index,
-                            )
-                            manifest_data["files"].append(extracted)
+                                extracted = self._extract_file(
+                                    fs_to_use, file_info, output_dir, callbacks,
+                                    partition_index=partition_index,
+                                )
+                                manifest_data["files"].append(extracted)
 
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            manifest_data["status"] = "partial"
-                            if collector:
-                                collector.report_failed(evidence_id, self.metadata.name, files=1)
+                            except Exception as e:
+                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in partition_files],
+                        exc.reason, "cookie database",
+                    )
+                    file_index += len(partition_files)
 
-                    if callbacks.is_cancelled():
-                        break
-
-                finally:
-                    # Close partition handle if we opened it
-                    if need_close and fs_to_use is not None:
-                        try:
-                            close_method = getattr(fs_to_use, 'close', None)
-                            if close_method and callable(close_method):
-                                close_method()
-                        except Exception as e:
-                            LOGGER.debug("Error closing partition %d handle: %s", partition_index, e)
+                if callbacks.is_cancelled():
+                    break
 
         # Write manifest
         callbacks.on_step("Writing manifest")
@@ -596,63 +565,15 @@ class FirefoxCookiesExtractor(BaseExtractor):
 
         Ensures idempotent re-ingestion without duplicate records.
         """
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         try:
             deleted = delete_cookies_by_run(evidence_conn, evidence_id, run_id)
             if deleted > 0:
                 LOGGER.info("Cleared %d cookies from previous run %s", deleted, run_id)
         except Exception as e:
             LOGGER.debug("No previous run data to delete: %s", e)
-
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Scan evidence for Firefox cookies files (single partition fallback).
-
-        Args:
-            evidence_fs: Mounted filesystem
-            browsers: List of browser keys to search
-            callbacks: Progress/log interface
-
-        Returns:
-            List of dicts with browser, profile, logical_path, etc.
-        """
-        cookies_files = []
-
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                callbacks.on_log(f"Unknown browser: {browser}", "warning")
-                continue
-
-            patterns = get_patterns(browser, "cookies")
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        # Skip WAL/journal files (they're companion files)
-                        if path_str.endswith(("-wal", "-shm", "-journal")):
-                            continue
-
-                        profile = extract_profile_from_path(path_str)
-                        detected_browser = detect_browser_from_path(path_str)
-
-                        cookies_files.append({
-                            "logical_path": path_str,
-                            "browser": detected_browser,
-                            "profile": profile,
-                            "artifact_type": "cookies",
-                            "display_name": get_browser_display_name(detected_browser),
-                        })
-
-                        callbacks.on_log(f"Found {detected_browser} cookies: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return cookies_files
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _discover_files_multi_partition(
         self,
@@ -667,27 +588,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
         Returns:
             Dict mapping partition_index -> list of file info dicts
         """
-        # Build path patterns for file_list query
-        path_patterns = []
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-
-            # Firefox-specific path patterns for SQL LIKE queries
-            if browser == "firefox" or browser == "firefox_esr":
-                path_patterns.extend([
-                    "%Mozilla%Firefox%Profiles%",
-                    "%mozilla%firefox%",
-                ])
-            elif browser == "tor":
-                path_patterns.extend([
-                    "%Tor Browser%TorBrowser%Data%Browser%",
-                    "%tor-browser%TorBrowser%Data%Browser%",
-                ])
-
-        # Remove duplicates
-        path_patterns = list(set(path_patterns))
-
+        # Path patterns from the profile roots of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
             return {}
 
@@ -697,13 +599,11 @@ class FirefoxCookiesExtractor(BaseExtractor):
             evidence_id,
             filename_patterns=["cookies.sqlite"],
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:
-            callbacks.on_log(
-                "No cookies files found in file_list, falling back to filesystem scan",
-                "warning"
-            )
+            callbacks.on_log("No cookies files found in file_list", "info")
             return {}
 
         if result.is_multi_partition:
@@ -766,7 +666,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
         path_lower = path.lower()
 
         # Check for browser-specific path components
-        if "tor browser" in path_lower or "torbrowser" in path_lower or "tor-browser" in path_lower:
+        if is_tor_browser_path(path):
             return "tor"
         elif ".default-esr" in path_lower or "firefox esr" in path_lower:
             return "firefox_esr"

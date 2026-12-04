@@ -49,6 +49,7 @@ def insert_hsts_entry(
         "expiry_utc": kwargs.get("expiry_utc"),
         "include_subdomains": kwargs.get("include_subdomains"),
         "mode": kwargs.get("mode"),
+        "entry_type": kwargs.get("entry_type"),
         "run_id": kwargs.get("run_id"),
         "source_path": kwargs.get("source_path"),
         "discovered_by": kwargs.get("discovered_by"),
@@ -66,10 +67,38 @@ def insert_hsts_entries(conn: sqlite3.Connection, evidence_id: int, entries: Ite
     """
     Insert multiple HSTS entries in batch.
 
+    A row with the same (evidence_id, hashed_host, source_path, partition,
+    entry type) as an existing row replaces it.
+
+    A record with an entry type also replaces a row with the same host, path
+    and partition whose entry type is NULL. Such rows were written before
+    evidence migration 0008 (#94); before it, a new run replaced the rows of
+    an earlier run for the same host and path, and it still does for them.
+
     Returns:
-        Number of entries inserted
+        Number of entries inserted. A record that replaces a row inserted
+        earlier in the same batch is counted as well, so callers deduplicate
+        on the key first.
     """
-    return insert_rows(conn, TABLE_SCHEMAS["hsts_entries"], evidence_id, entries)
+    records = list(entries)
+    legacy_keys = [
+        (evidence_id, record.get("hashed_host"), record.get("source_path"), record.get("partition_index"))
+        for record in records
+        if record.get("entry_type") is not None
+    ]
+    # One transaction: if the insert fails, the deleted rows come back
+    with conn:
+        if legacy_keys:
+            conn.executemany(
+                """
+                DELETE FROM hsts_entries
+                WHERE evidence_id = ? AND hashed_host = ? AND source_path = ?
+                  AND COALESCE(partition_index, -1) = COALESCE(?, -1)
+                  AND entry_type IS NULL
+                """,
+                legacy_keys,
+            )
+        return insert_rows(conn, TABLE_SCHEMAS["hsts_entries"], evidence_id, records)
 
 
 def get_hsts_entries(

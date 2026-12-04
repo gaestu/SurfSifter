@@ -75,9 +75,18 @@ def insert_sync_data(
     insert_row(conn, TABLE_SCHEMAS["sync_data"], evidence_id, record)
 
 
-def insert_sync_datas(conn: sqlite3.Connection, evidence_id: int, entries: Iterable[Dict[str, Any]]) -> int:
-    """Insert multiple sync data entries in batch."""
-    return insert_rows(conn, TABLE_SCHEMAS["sync_data"], evidence_id, entries)
+def insert_sync_datas(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    entries: Iterable[Dict[str, Any]],
+    *,
+    commit: bool = True,
+) -> int:
+    """Insert multiple sync data entries in batch.
+
+    Returns the number of rows written. ``commit=False``: see ``insert_rows``.
+    """
+    return insert_rows(conn, TABLE_SCHEMAS["sync_data"], evidence_id, entries, commit=commit)
 
 
 def get_sync_data(
@@ -97,9 +106,15 @@ def get_sync_data(
     return get_rows(conn, TABLE_SCHEMAS["sync_data"], evidence_id, filters=filters or None, limit=limit)
 
 
-def delete_sync_data_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete sync data from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["sync_data"], evidence_id, run_id)
+def delete_sync_data_by_run(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    run_id: str,
+    *,
+    commit: bool = True,
+) -> int:
+    """Delete sync data from a specific run. ``commit=False``: see ``delete_by_run``."""
+    return delete_by_run(conn, TABLE_SCHEMAS["sync_data"], evidence_id, run_id, commit=commit)
 
 
 # ============================================================================
@@ -148,9 +163,18 @@ def insert_synced_device(
     insert_row(conn, TABLE_SCHEMAS["synced_devices"], evidence_id, record)
 
 
-def insert_synced_devices(conn: sqlite3.Connection, evidence_id: int, devices: Iterable[Dict[str, Any]]) -> int:
-    """Insert multiple synced devices in batch."""
-    return insert_rows(conn, TABLE_SCHEMAS["synced_devices"], evidence_id, devices)
+def insert_synced_devices(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    devices: Iterable[Dict[str, Any]],
+    *,
+    commit: bool = True,
+) -> int:
+    """Insert multiple synced devices in batch.
+
+    Returns the number of rows written. ``commit=False``: see ``insert_rows``.
+    """
+    return insert_rows(conn, TABLE_SCHEMAS["synced_devices"], evidence_id, devices, commit=commit)
 
 
 def get_synced_devices(
@@ -170,9 +194,15 @@ def get_synced_devices(
     return get_rows(conn, TABLE_SCHEMAS["synced_devices"], evidence_id, filters=filters or None, limit=limit)
 
 
-def delete_synced_devices_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete synced devices from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["synced_devices"], evidence_id, run_id)
+def delete_synced_devices_by_run(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    run_id: str,
+    *,
+    commit: bool = True,
+) -> int:
+    """Delete synced devices from a specific run. ``commit=False``: see ``delete_by_run``."""
+    return delete_by_run(conn, TABLE_SCHEMAS["synced_devices"], evidence_id, run_id, commit=commit)
 
 
 # ============================================================================

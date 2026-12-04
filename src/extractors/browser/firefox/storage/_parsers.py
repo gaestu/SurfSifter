@@ -51,6 +51,7 @@ except ImportError:
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
+from core.database.helpers.sql_utils import bindable_record
 from core.logging import get_logger
 
 LOGGER = get_logger("extractors.browser.firefox.storage._parsers")
@@ -523,6 +524,11 @@ def parse_modern_localstorage(
 # IndexedDB Parser
 # =============================================================================
 
+def bindable_entries(entries: List[Dict]) -> List[Dict]:
+    """Entries with every value storable in SQLite (see bindable_record)."""
+    return [bindable_record(entry) for entry in entries]
+
+
 def parse_indexeddb_sqlite(
     sqlite_path: Path,
     loc: Dict,
@@ -550,7 +556,9 @@ def parse_indexeddb_sqlite(
         warning_collector: Optional warning collector
 
     Returns:
-        List of (db_record, entries_list) tuples
+        List of (db_record, entries_list) tuples. The keys of db_record are
+        columns of indexeddb_databases; ``origin`` is the origin of the
+        file's folder, else the origin in its ``database`` table.
     """
     results = []
     browser = loc.get("browser", "firefox")
@@ -597,13 +605,19 @@ def parse_indexeddb_sqlite(
         # Try to get real database metadata from 'database' table
         db_name = sqlite_path.stem
         db_version = None
+        db_origin = None
         if "database" in tables:
             try:
-                cursor.execute("SELECT name, version FROM database LIMIT 1")
+                cursor.execute("SELECT * FROM database LIMIT 1")
                 db_row = cursor.fetchone()
                 if db_row:
-                    db_name = db_row["name"] or db_name
-                    db_version = db_row["version"]
+                    columns = db_row.keys()
+                    if "name" in columns:
+                        db_name = db_row["name"] or db_name
+                    if "version" in columns:
+                        db_version = db_row["version"]
+                    if "origin" in columns:
+                        db_origin = db_row["origin"]
             except Exception:
                 pass
 
@@ -617,16 +631,30 @@ def parse_indexeddb_sqlite(
             except Exception:
                 pass
 
+        # Origin from the folder of the file (storage/default/<origin>/idb/),
+        # else as the file's own database table gives it (#139)
+        if not origin and db_origin:
+            origin = str(db_origin)
+
+        if object_store_map:
+            store_names = [str(name) for name in object_store_map.values() if name]
+        else:
+            store_names = [t for t in tables if t.startswith("object_data_")]
+
         db_record = {
             "run_id": run_id,
             "browser": browser,
             "profile": profile,
-            "origin": origin,
+            "origin": origin or "",
             "database_name": db_name,
-            "version": db_version,
-            "object_store_count": len(object_store_map) if object_store_map else len([t for t in tables if t.startswith("object_data")]),
+            "database_version": db_version,
+            "object_stores": json.dumps(store_names, ensure_ascii=False) if store_names else None,
+            "total_entries": 0,
             "source_path": source_file,
             "partition_index": partition_index,
+            "fs_type": loc.get("fs_type"),
+            "logical_path": loc.get("logical_path"),
+            "forensic_path": loc.get("forensic_path"),
         }
 
         entries = []
@@ -685,6 +713,7 @@ def parse_indexeddb_sqlite(
                         "value_size": len(value_str.encode('utf-8', errors='replace')),
                         "source": "index_data",
                         "object_data_key": str(object_data_key) if object_data_key else None,
+                        "notes": "source=index_data",
                     }
                     entries.append(entry_record)
             except Exception as e:
@@ -713,12 +742,14 @@ def parse_indexeddb_sqlite(
                                 "value_type": classify_value_type(value_str),
                                 "value_size": len(value_str.encode('utf-8', errors='replace')),
                                 "source": "legacy_table",
+                                "notes": "source=legacy_table",
                             }
                             entries.append(entry_record)
                     except Exception as e:
                         LOGGER.debug("Failed to parse table %s: %s", table, e)
 
-        results.append((db_record, entries))
+        db_record["total_entries"] = len(entries)
+        results.append((db_record, bindable_entries(entries)))
         conn.close()
 
     except Exception as e:

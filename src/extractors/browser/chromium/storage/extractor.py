@@ -46,8 +46,13 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    FileListError,
+    abort_on_file_list_error,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS
 from .widget import ChromiumStorageWidget
@@ -196,15 +201,26 @@ class ChromiumStorageExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Multi-partition discovery
-        storage_by_partition = discover_storage_multi_partition(
-            evidence_conn,
-            evidence_id,
-            evidence_fs,
-            browsers_to_search,
-            config,
-            callbacks
-        )
+        # Find the storage folders through the file list, the only source (#91)
+        discovery_notes: List[str] = []
+        try:
+            storage_by_partition = discover_storage_multi_partition(
+                evidence_conn,
+                evidence_id,
+                browsers_to_search,
+                config,
+                callbacks,
+                discovery_notes=discovery_notes,
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "storage directories", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        # Embedded roots the search left out make the run partial; each
+        # storage type gives the same note, which is recorded once (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Flatten for counting and manifest
         all_locations = []
@@ -225,72 +241,69 @@ class ChromiumStorageExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_locations), "Copying storage data")
 
-            # Get EWF paths for multi-partition extraction
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-
             location_idx = 0
-            for partition_idx, locations in storage_by_partition.items():
-                # Open partition filesystem for this set of locations
+            cancelled = False
+            # Every location is read from the partition the file list gives
+            # for it, also when all locations are on one other partition. A
+            # partition that cannot be read is skipped (#79, #90).
+            for partition_idx in sorted(storage_by_partition):
+                locations = storage_by_partition[partition_idx]
+                if not locations:
+                    continue
+                if callbacks.is_cancelled():
+                    cancelled = True
+                    break
+
                 try:
-                    if ewf_paths and len(storage_by_partition) > 1:
-                        # Multi-partition: open specific partition
-                        with open_partition_for_extraction(ewf_paths, partition_idx) as partition_fs:
-                            for loc in locations:
-                                if callbacks.is_cancelled():
-                                    manifest_data["status"] = "cancelled"
-                                    manifest_data["notes"].append("Extraction cancelled by user")
-                                    break
-
-                                location_idx += 1
-                                callbacks.on_progress(
-                                    location_idx, len(all_locations),
-                                    f"Copying {loc['browser']} {loc['storage_type']} (partition {partition_idx})"
-                                )
-
-                                try:
-                                    extracted = extract_storage_directory(
-                                        partition_fs, loc, output_dir, run_id, callbacks
-                                    )
-                                    manifest_data["storage_locations"].append(extracted)
-                                except Exception as e:
-                                    error_msg = f"Failed to extract {loc['storage_type']} from {loc['browser']}: {e}"
-                                    LOGGER.error(error_msg, exc_info=True)
-                                    manifest_data["notes"].append(error_msg)
-                                    if stats:
-                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
-                    else:
-                        # Single partition or fallback: use provided evidence_fs
+                    with open_listed_partition(evidence_fs, partition_idx) as partition_fs:
                         for loc in locations:
                             if callbacks.is_cancelled():
-                                manifest_data["status"] = "cancelled"
-                                manifest_data["notes"].append("Extraction cancelled by user")
+                                cancelled = True
                                 break
 
                             location_idx += 1
                             callbacks.on_progress(
                                 location_idx, len(all_locations),
-                                f"Copying {loc['browser']} {loc['storage_type']}"
+                                f"Copying {loc['browser']} {loc['storage_type']} (partition {partition_idx})"
                             )
 
                             try:
                                 extracted = extract_storage_directory(
-                                    evidence_fs, loc, output_dir, run_id, callbacks
+                                    partition_fs, loc, output_dir, run_id, callbacks
                                 )
                                 manifest_data["storage_locations"].append(extracted)
+                                if extracted.get("copy_status") == "cancelled":
+                                    # Cancelled inside the folder: only part of it was copied
+                                    cancelled = True
+                                    break
+                                copy_error = self._copy_error(extracted)
+                                if copy_error:
+                                    record_failed_copy(
+                                        manifest_data, callbacks, loc["logical_path"],
+                                        partition_idx, copy_error,
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
                             except Exception as e:
                                 error_msg = f"Failed to extract {loc['storage_type']} from {loc['browser']}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
                                 manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
                                 if stats:
                                     stats.report_failed(evidence_id, self.metadata.name, files=1)
-
-                except Exception as e:
-                    error_msg = f"Failed to open partition {partition_idx}: {e}"
-                    LOGGER.error(error_msg, exc_info=True)
-                    manifest_data["notes"].append(error_msg)
-
-                if callbacks.is_cancelled():
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [loc["logical_path"] for loc in locations],
+                        exc.reason, "storage location",
+                    )
+                    location_idx += len(locations)
+                if cancelled:
                     break
+
+            if cancelled:
+                manifest_data["status"] = "cancelled"
+                manifest_data["notes"].append("Extraction cancelled by user")
 
         # Finish statistics
         if stats:
@@ -323,6 +336,31 @@ class ChromiumStorageExtractor(BaseExtractor):
 
         return manifest_data["status"] != "error"
 
+    @staticmethod
+    def _copy_error(extracted: Dict[str, Any]) -> Optional[str]:
+        """
+        Why a storage folder was not, or not completely, copied; None if it was.
+
+        The folder comes from files the file list gives in it, so a folder
+        from which no file was copied could not be read (#90).
+        """
+        copy_status = extracted.get("copy_status")
+        if copy_status == "error":
+            return extracted.get("error_message") or "the copy failed"
+        if copy_status != "ok":
+            # Cancelled: the run ends with status cancelled
+            return None
+        file_count = extracted.get("file_count") or 0
+        failed_count = extracted.get("failed_count") or 0
+        if file_count == 0:
+            return "no file was copied from the folder"
+        if failed_count:
+            return (
+                f"{failed_count} of {file_count + failed_count} files in the folder "
+                "could not be copied"
+            )
+        return None
+
     def run_ingestion(
         self,
         output_dir: Path,
@@ -338,9 +376,13 @@ class ChromiumStorageExtractor(BaseExtractor):
             insert_local_storages, delete_local_storage_by_run,
             insert_session_storages, delete_session_storage_by_run,
             insert_indexeddb_database, insert_indexeddb_entries,
-            delete_indexeddb_entries_by_run, insert_image_with_discovery,
+            delete_indexeddb_entries_by_run, delete_indexeddb_databases_by_run,
+            insert_image_with_discovery, delete_discoveries_by_run,
             insert_urls, delete_urls_by_run, delete_extraction_warnings_by_run,
         )
+        from core.database.helpers.transactions import write_transaction
+        from extractors._shared.log_text import log_safe
+        from ._parsers import INDEXEDDB_IMAGE_SOURCE, indexeddb_origin_to_url
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -418,6 +460,12 @@ class ChromiumStorageExtractor(BaseExtractor):
         delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
         delete_session_storage_by_run(evidence_conn, evidence_id, run_id)
         delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
+        delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
+        # Images carved from IndexedDB values: their discoveries of this run
+        # (the image rows are shared by every source and stay, #132)
+        delete_discoveries_by_run(
+            evidence_conn, evidence_id, run_id, discovered_by=[INDEXEDDB_IMAGE_SOURCE]
+        )
         delete_urls_by_run(evidence_conn, evidence_id, run_id)
         delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
@@ -433,7 +481,11 @@ class ChromiumStorageExtractor(BaseExtractor):
         local_count = 0
         session_count = 0
         indexeddb_count = 0
+        indexeddb_database_count = 0
         image_count = 0
+        # IndexedDB databases and images that could not be written (#139)
+        failed_databases = 0
+        failed_images = 0
 
         # Collect ALL URLs (no deduplication - forensic completeness)
         url_records: List[Dict[str, Any]] = []
@@ -453,7 +505,11 @@ class ChromiumStorageExtractor(BaseExtractor):
             )
 
             try:
-                extracted_path = output_dir / loc.get("extracted_path", "")
+                # A location that was not copied has no folder of its own;
+                # the output folder itself must not be parsed in its place
+                if loc.get("copy_status") == "error" or not loc.get("extracted_path"):
+                    continue
+                extracted_path = output_dir / loc["extracted_path"]
 
                 if not extracted_path.exists():
                     continue
@@ -497,39 +553,89 @@ class ChromiumStorageExtractor(BaseExtractor):
                         warning_collector=warning_collector,
                     )
                     for db_record, entries, extracted_images in db_records:
+                        # A database row and its entries are one unit: both
+                        # or neither (#139)
                         try:
-                            db_id = insert_indexeddb_database(evidence_conn, evidence_id, db_record)
-                            if entries:
+                            with write_transaction(evidence_conn):
+                                db_id = insert_indexeddb_database(
+                                    evidence_conn,
+                                    evidence_id,
+                                    browser=db_record.get("browser") or browser,
+                                    origin=db_record.get("origin") or "",
+                                    database_name=db_record.get("database_name") or "",
+                                    profile=db_record.get("profile"),
+                                    version=db_record.get("database_version"),
+                                    object_stores=db_record.get("object_stores"),
+                                    total_entries=db_record.get("total_entries", len(entries)),
+                                    run_id=run_id,
+                                    source_path=db_record.get("source_path") or "",
+                                    partition_index=db_record.get("partition_index"),
+                                    fs_type=db_record.get("fs_type"),
+                                    logical_path=db_record.get("logical_path"),
+                                    forensic_path=db_record.get("forensic_path"),
+                                    notes=db_record.get("notes"),
+                                )
                                 for entry in entries:
                                     entry["database_id"] = db_id
-                                insert_indexeddb_entries(evidence_conn, evidence_id, entries)
-                                indexeddb_count += len(entries)
-
-                            # Collect origin as URL (no deduplication)
-                            origin = db_record.get("origin", "")
-                            if origin:
-                                url = self._indexeddb_origin_to_url(origin)
-                                if url:
-                                    url_records.append(self._build_url_record(
-                                        url, browser, "indexeddb", loc, run_id,
-                                        context=f"IndexedDB: {db_record.get('database_name', '')}"
-                                    ))
-
-                            # Insert images (with deduplication via UNIQUE constraint)
-                            for img_tuple in extracted_images:
-                                try:
-                                    image_data, discovery_data = img_tuple
-                                    insert_image_with_discovery(
-                                        evidence_conn, evidence_id, image_data, discovery_data
-                                    )
-                                    image_count += 1
-                                except Exception as img_err:
-                                    if "UNIQUE constraint" not in str(img_err):
-                                        LOGGER.warning("Failed to insert image: %s", img_err)
+                                written = insert_indexeddb_entries(
+                                    evidence_conn, evidence_id, entries, commit=False
+                                )
                         except Exception as e:
                             LOGGER.error("Failed to insert IndexedDB: %s", e)
+                            if evidence_conn.in_transaction:
+                                # The rollback failed: any later commit on this connection would
+                                # store the half-written database. Stop here, write nothing more
+                                # (no warnings, no statistics), as the Sync Data extractors (#134).
+                                callbacks.on_error(
+                                    "IndexedDB ingestion stopped",
+                                    "A database could not be written and its transaction could not be rolled back",
+                                )
+                                raise
+                            failed_databases += 1
+                            callbacks.on_log(
+                                "IndexedDB database not written: "
+                                f"{log_safe(db_record.get('origin_identifier') or db_record.get('origin'))} "
+                                f"/ {log_safe(db_record.get('database_name'))} "
+                                f"({log_safe(db_record.get('source_path'))}, partition "
+                                f"{db_record.get('partition_index')}): {log_safe(e)}",
+                                "warning",
+                            )
+                            continue
+                        indexeddb_database_count += 1
+                        indexeddb_count += written
+
+                        # Collect origin as URL (no deduplication)
+                        url = indexeddb_origin_to_url(db_record.get("origin_identifier"))
+                        if url:
+                            url_records.append(self._build_url_record(
+                                url, browser, "indexeddb", loc, run_id,
+                                context=f"IndexedDB: {db_record.get('database_name', '')}"
+                            ))
+
+                        # Images carved from the values; the image row is
+                        # shared by every source (one per SHA-256), the
+                        # discovery row says where this one was stored
+                        for image_data, discovery_data in extracted_images:
+                            discovery_data["extractor_version"] = self.metadata.version
+                            try:
+                                before = evidence_conn.total_changes
+                                insert_image_with_discovery(
+                                    evidence_conn, evidence_id, image_data, discovery_data
+                                )
+                                if evidence_conn.total_changes > before:
+                                    image_count += 1
+                            except Exception as img_err:
+                                failed_images += 1
+                                LOGGER.warning("Failed to insert image: %s", img_err)
+                                callbacks.on_log(
+                                    "IndexedDB image not written: "
+                                    f"{log_safe(discovery_data.get('cache_key'))}: {log_safe(img_err)}",
+                                    "warning",
+                                )
 
             except Exception as e:
+                if evidence_conn.in_transaction:
+                    raise  # a database transaction left open, see above
                 LOGGER.error("Failed to parse storage %s: %s", loc.get("extracted_path"), e)
                 callbacks.on_log(f"Failed to parse {storage_type}: {e}", "error")
 
@@ -554,6 +660,7 @@ class ChromiumStorageExtractor(BaseExtractor):
 
         # Report ingested counts and finish
         total_records = local_count + session_count + indexeddb_count
+        status = "partial" if failed_databases or failed_images else "success"
         if stats:
             stats.report_ingested(
                 evidence_id, self.metadata.name,
@@ -561,12 +668,31 @@ class ChromiumStorageExtractor(BaseExtractor):
                 local_storage=local_count,
                 session_storage=session_count,
                 indexeddb=indexeddb_count,
+                indexeddb_databases=indexeddb_database_count,
+                images=image_count,
                 urls=url_count,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_databases or failed_images:
+                stats.report_failed(
+                    evidence_id, self.metadata.name,
+                    indexeddb_databases=failed_databases,
+                    images=failed_images,
+                )
+            stats.finish_run(evidence_id, self.metadata.name, status=status)
 
+        if indexeddb_database_count or indexeddb_count:
+            callbacks.on_log(
+                f"Ingested {indexeddb_database_count} IndexedDB databases with {indexeddb_count} entries",
+                "info",
+            )
         if image_count > 0:
             callbacks.on_log(f"Extracted {image_count} images from IndexedDB blobs", "info")
+        if failed_databases or failed_images:
+            callbacks.on_log(
+                f"{failed_databases} IndexedDB databases and {failed_images} images could not be "
+                "written (see the warnings above)",
+                "warning",
+            )
 
         return {
             "local_storage": local_count,
@@ -635,42 +761,3 @@ class ChromiumStorageExtractor(BaseExtractor):
             "context": context or f"{browser} {storage_type}",
             "notes": f"Origin from {browser.title()} {storage_type.replace('_', ' ').title()} (partition {loc.get('partition_index', 0)})",
         }
-
-    def _indexeddb_origin_to_url(self, origin_str: str) -> Optional[str]:
-        """Convert IndexedDB origin format to a URL.
-
-        IndexedDB origins have format like:
-        - https_example.com_0@1  -> https://example.com
-        - http_localhost_8080@2  -> http://localhost:8080
-        """
-        if not origin_str:
-            return None
-
-        # Remove the @N suffix (IndexedDB database version marker)
-        if "@" in origin_str:
-            origin_str = origin_str.rsplit("@", 1)[0]
-
-        # Split by underscore: scheme_domain_port
-        parts = origin_str.split("_")
-        if len(parts) < 2:
-            return None
-
-        scheme = parts[0]
-        # Rejoin middle parts (domain might have underscores)
-        rest = "_".join(parts[1:])
-
-        # Check if last underscore-separated part is a port
-        last_underscore_idx = rest.rfind("_")
-        if last_underscore_idx > 0:
-            potential_port = rest[last_underscore_idx + 1:]
-            if potential_port.isdigit() and potential_port != "0":
-                domain = rest[:last_underscore_idx]
-                port = potential_port
-                return f"{scheme}://{domain}:{port}"
-            elif potential_port == "0":
-                # Port 0 means default port (omit from URL)
-                domain = rest[:last_underscore_idx]
-                return f"{scheme}://{domain}"
-
-        # No port found, whole rest is domain
-        return f"{scheme}://{rest}"

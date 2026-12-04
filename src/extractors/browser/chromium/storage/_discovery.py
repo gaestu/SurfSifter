@@ -14,13 +14,14 @@ import logging
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
 
-from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_patterns
+from .._patterns import CHROMIUM_BROWSERS, get_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    discover_embedded_roots,
+    EmbeddedRootPathIndex,
 )
-from extractors._shared.file_list_discovery import glob_to_sql_like
+from extractors._shared.file_list_discovery import glob_to_sql_like, require_file_list
 
 if TYPE_CHECKING:
     from extractors.callbacks import ExtractorCallbacks
@@ -31,28 +32,37 @@ LOGGER = logging.getLogger(__name__)
 def discover_storage_multi_partition(
     evidence_conn,
     evidence_id: int,
-    evidence_fs,
     browsers: List[str],
     config: Dict[str, Any],
     callbacks: "ExtractorCallbacks",
+    discovery_notes: Optional[List[str]] = None,
 ) -> Dict[int, List[Dict]]:
     """
     Discover storage directories across ALL partitions.
 
-    Uses file_list SQL queries for fast multi-partition discovery,
-    with fallback to filesystem walk if file_list is empty.
+    Uses file_list SQL queries. The file list is the only source: no
+    filesystem is searched.
 
     Args:
-        evidence_conn: Evidence database connection
+        evidence_conn: Evidence database connection, or None
         evidence_id: Evidence ID
-        evidence_fs: Evidence filesystem (for fallback)
         browsers: List of browser keys to search
         config: Extraction config
         callbacks: Extractor callbacks
+        discovery_notes: If given, the notes of the search (embedded roots
+            it left out, #109) are added to it, for record_discovery_notes
 
     Returns:
-        Dict mapping partition_index -> list of storage location dicts
+        Dict mapping partition_index -> list of storage location dicts;
+        empty if the file list has no match
+
+    Raises:
+        FileListMissingError: If the evidence has no file list
+        FileListQueryError: If a file_list query failed
     """
+    count = require_file_list(evidence_conn, evidence_id)
+    callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
+
     files_by_partition: Dict[int, List[Dict]] = {}
 
     # Storage types to search for
@@ -63,6 +73,15 @@ def discover_storage_multi_partition(
         storage_configs.append("session_storage")
     if config.get("indexeddb", True):
         storage_configs.append("indexeddb")
+
+    # Discovered once for all storage types (#100)
+    embedded_roots = (
+        discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
+        if storage_configs
+        else []
+    )
+    # Root paths per partition, normalised once (#130)
+    root_paths = EmbeddedRootPathIndex(embedded_roots)
 
     for storage_type in storage_configs:
         # Build patterns using _patterns.py
@@ -79,13 +98,16 @@ def discover_storage_multi_partition(
         if storage_type == "local_storage":
             filename_pats.append("*.localstorage")
 
-        result, embedded_roots = discover_artifacts_with_embedded_roots(
+        result, _ = discover_artifacts_with_embedded_roots(
             evidence_conn,
             evidence_id,
             artifact=storage_type,
             filename_patterns=filename_pats,
             path_patterns=combined_patterns if combined_patterns else None,
+            embedded_roots=embedded_roots,
         )
+        if discovery_notes is not None:
+            discovery_notes.extend(result.notes)
 
         if result.is_empty:
             callbacks.on_log(f"No {storage_type} found in file_list", "debug")
@@ -94,6 +116,7 @@ def discover_storage_multi_partition(
         # Group by storage directory (parent of the matched files)
         for partition_idx, matches in result.matches_by_partition.items():
             seen_dirs: Set[str] = set()
+            embedded_paths = root_paths.for_partition(partition_idx)
 
             for match in matches:
                 # Get parent directory (the LevelDB directory)
@@ -104,7 +127,6 @@ def discover_storage_multi_partition(
                 seen_dirs.add(dir_path)
 
                 # Detect browser from path
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition_idx)
                 browser = detect_browser_from_path(dir_path, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue  # Skip browsers not in selection
@@ -135,19 +157,8 @@ def discover_storage_multi_partition(
                     "info"
                 )
 
-    # If no results from file_list, fall back to filesystem walk
     if not files_by_partition:
-        callbacks.on_log(
-            "No storage found in file_list, falling back to filesystem scan",
-            "warning"
-        )
-        partition_index = getattr(evidence_fs, 'partition_index', 0)
-        locations = _discover_storage_filesystem(evidence_fs, browsers, config, callbacks)
-        if locations:
-            # Add partition_index to all locations
-            for loc in locations:
-                loc["partition_index"] = partition_index
-            files_by_partition[partition_index] = locations
+        callbacks.on_log("No storage found in file_list", "info")
 
     # Log summary
     total_locations = sum(len(locs) for locs in files_by_partition.values())
@@ -192,97 +203,6 @@ def _build_storage_path_patterns(browsers: List[str], storage_type: str) -> List
     return sorted(patterns)
 
 
-def _discover_storage_filesystem(
-    evidence_fs,
-    browsers: List[str],
-    config: Dict[str, Any],
-    callbacks: "ExtractorCallbacks"
-) -> List[Dict]:
-    """
-    Fallback: discover storage via filesystem walk (single partition).
-
-    Used when file_list is empty.
-    """
-    locations = []
-
-    for browser_key in browsers:
-        if browser_key not in CHROMIUM_BROWSERS:
-            continue
-
-        display_name = CHROMIUM_BROWSERS[browser_key]["display_name"]
-
-        # Local Storage
-        if config.get("local_storage", True):
-            patterns = get_artifact_patterns(browser_key, "local_storage")
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        try:
-                            stat_info = evidence_fs.stat(path_str)
-                            if stat_info.is_dir:
-                                profile = extract_profile_from_path(path_str) or "Default"
-                                locations.append({
-                                    "logical_path": path_str,
-                                    "browser": browser_key,
-                                    "profile": profile,
-                                    "storage_type": "local_storage",
-                                    "display_name": display_name,
-                                })
-                                callbacks.on_log(f"Found {browser_key} Local Storage: {path_str}", "info")
-                        except FileNotFoundError:
-                            pass
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        # Session Storage
-        if config.get("session_storage", True):
-            patterns = get_artifact_patterns(browser_key, "session_storage")
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        try:
-                            stat_info = evidence_fs.stat(path_str)
-                            if stat_info.is_dir:
-                                profile = extract_profile_from_path(path_str) or "Default"
-                                locations.append({
-                                    "logical_path": path_str,
-                                    "browser": browser_key,
-                                    "profile": profile,
-                                    "storage_type": "session_storage",
-                                    "display_name": display_name,
-                                })
-                                callbacks.on_log(f"Found {browser_key} Session Storage: {path_str}", "info")
-                        except FileNotFoundError:
-                            pass
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        # IndexedDB
-        if config.get("indexeddb", True):
-            patterns = get_artifact_patterns(browser_key, "indexeddb")
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        try:
-                            stat_info = evidence_fs.stat(path_str)
-                            if stat_info.is_dir:
-                                profile = extract_profile_from_path(path_str) or "Default"
-                                locations.append({
-                                    "logical_path": path_str,
-                                    "browser": browser_key,
-                                    "profile": profile,
-                                    "storage_type": "indexeddb",
-                                    "display_name": display_name,
-                                })
-                                callbacks.on_log(f"Found {browser_key} IndexedDB: {path_str}", "info")
-                        except FileNotFoundError:
-                            pass
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-    return locations
-
-
 def extract_storage_directory(
     evidence_fs,
     loc: Dict,
@@ -325,6 +245,7 @@ def extract_storage_directory(
         normalized_source = source_path.strip("/")
         dest_path.mkdir(parents=True, exist_ok=True)
         file_count = 0
+        failed_count = 0
         total_size = 0
 
         # Collect all file paths
@@ -343,6 +264,7 @@ def extract_storage_directory(
                 "extracted_path": str(dest_name),
                 "partition_index": partition_index,
                 "file_count": 0,
+                "failed_count": 0,
                 "total_size": 0,
             }
 
@@ -360,6 +282,7 @@ def extract_storage_directory(
                     "extracted_path": str(dest_name),
                     "partition_index": partition_index,
                     "file_count": file_count,
+                    "failed_count": failed_count,
                     "total_size": total_size,
                 }
 
@@ -395,6 +318,7 @@ def extract_storage_directory(
                 file_count += 1
                 total_size += file_size
             except Exception as e:
+                failed_count += 1
                 LOGGER.debug("Failed to copy %s: %s", file_path, e)
 
         callbacks.on_log(f"Copied {file_count} files ({total_size:,} bytes)", "info")
@@ -408,6 +332,7 @@ def extract_storage_directory(
             "extracted_path": str(dest_name),
             "partition_index": partition_index,
             "file_count": file_count,
+            "failed_count": failed_count,
             "total_size": total_size,
         }
 

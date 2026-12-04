@@ -32,12 +32,15 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import MultiPartitionWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    get_ewf_paths_from_evidence_fs,
-    open_partition_for_extraction,
+    require_file_list,
+    FileListError,
+    abort_on_file_list_error,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
 )
 from .._patterns import (
     detect_browser_from_path,
@@ -110,10 +113,8 @@ class IEWebCacheExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (multi-partition option).
-        """
-        return MultiPartitionWidget(parent, default_scan_all=True)
+        """No configuration options."""
+        return None
 
     def get_status_widget(
         self,
@@ -159,7 +160,7 @@ class IEWebCacheExtractor(BaseExtractor):
 
         Workflow:
             1. Generate run_id
-            2. Scan evidence for WebCacheV01.dat files (multi-partition if enabled)
+            2. Scan evidence for WebCacheV01.dat files (all partitions via file_list)
             3. Copy WebCache files and associated logs to output_dir/
             4. Calculate hashes, collect E01 context
             5. Write manifest.json
@@ -204,41 +205,26 @@ class IEWebCacheExtractor(BaseExtractor):
         # Scan for WebCache files
         callbacks.on_step("Scanning for WebCache databases")
 
-        if evidence_conn is None:
-            error_msg = (
-                "file_list discovery requires evidence_conn; cannot run WebCache "
-                "extraction without file_list data"
+        try:
+            count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "WebCache files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
             )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
-
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            error_msg = (
-                "file_list is empty/unavailable for this evidence; cannot run WebCache "
-                "extraction without file_list data. Run file_list extraction first."
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
-        files_by_partition = self._discover_files_multi_partition(
-            evidence_conn, evidence_id, callbacks
-        )
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "WebCache files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         # Flatten for counting
         all_files = []
@@ -263,34 +249,25 @@ class IEWebCacheExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_files), "Extracting WebCache databases")
 
-            # Get EWF paths for opening other partitions
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
             file_index = 0
 
             # Process each partition
             for partition_index in sorted(files_by_partition.keys()):
+                if manifest_data["status"] == "cancelled":
+                    break
                 partition_files = files_by_partition[partition_index]
 
-                # Determine which filesystem to use
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-
-                fs_ctx = (
-                    open_partition_for_extraction(evidence_fs, None)
-                    if (partition_index == current_partition or ewf_paths is None)
-                    else open_partition_for_extraction(ewf_paths, partition_index)
-                )
-
+                # Every file is read from the partition the file list gives
+                # for it. A partition that cannot be read is skipped (#79, #90, #111).
                 try:
-                    with fs_ctx as fs_to_use:
-                        if fs_to_use is None:
-                            callbacks.on_log(
-                                f"Failed to open partition {partition_index}, skipping",
-                                "warning"
-                            )
-                            continue
-
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
                         for file_info in partition_files:
                             if callbacks.is_cancelled():
+                                # The copy is incomplete: not reused, not ingested (#96)
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append(
+                                    f"Extraction cancelled after {file_index} of {len(all_files)} file(s)"
+                                )
                                 break
 
                             file_index += 1
@@ -322,9 +299,19 @@ class IEWebCacheExtractor(BaseExtractor):
                                 error_msg = f"Failed to extract {file_info.get('logical_path')}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
                                 callbacks.on_error(error_msg, "")
-                                manifest_data["notes"].append(error_msg)
-                except Exception as e:
-                    LOGGER.error("Failed to open partition %d: %s", partition_index, e)
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info.get("logical_path"),
+                                    partition_index, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        exc.reason, "WebCache database",
+                    )
+                    file_index += len(partition_files)
 
         # Finish statistics
         if collector:
@@ -500,6 +487,21 @@ class IEWebCacheExtractor(BaseExtractor):
 
         return files_by_partition
 
+    @staticmethod
+    def _output_prefix(file_info: Dict) -> str:
+        """
+        Output file name prefix of one WebCache database and its log files.
+
+        Partition, user and a hash of the database path: the files of two
+        WebCache folders never share a name, also for the same user name on
+        two partitions or in two folders of one partition (#113).
+        """
+        user = file_info.get("user", "unknown")
+        safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
+        partition_index = file_info.get("partition_index", 0)
+        path_hash = hashlib.sha256(file_info["logical_path"].encode()).hexdigest()[:8]
+        return f"p{partition_index}_{safe_user}_{path_hash}_"
+
     def _extract_file(
         self,
         evidence_fs,
@@ -509,15 +511,7 @@ class IEWebCacheExtractor(BaseExtractor):
     ) -> Dict:
         """Copy WebCache file from evidence to workspace with metadata."""
         source_path = file_info["logical_path"]
-        user = file_info.get("user", "unknown")
-
-        # Create output filename with path hash for uniqueness
-        # Path hash prevents collisions when same user exists in different locations
-        safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
-        partition_index = file_info.get("partition_index", 0)
-        path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
-        filename = f"p{partition_index}_{safe_user}_{path_hash}_WebCacheV01.dat"
-        dest_path = output_dir / filename
+        dest_path = output_dir / f"{self._output_prefix(file_info)}WebCacheV01.dat"
 
         callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -567,7 +561,8 @@ class IEWebCacheExtractor(BaseExtractor):
         source_path = file_info["logical_path"]
         source_dir = str(Path(source_path).parent)
         user = file_info.get("user", "unknown")
-        safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
+        # Named like the database they belong to (#113)
+        prefix = self._output_prefix(file_info)
 
         log_files = []
 
@@ -585,7 +580,7 @@ class IEWebCacheExtractor(BaseExtractor):
                 log_path = f"{source_dir}/{pattern}"
                 log_content = evidence_fs.read_file(log_path)
 
-                dest_filename = f"{safe_user}_{pattern}"
+                dest_filename = f"{prefix}{pattern}"
                 dest_path = output_dir / dest_filename
                 dest_path.write_bytes(log_content)
 
@@ -618,7 +613,7 @@ class IEWebCacheExtractor(BaseExtractor):
                 if filename.startswith("V01") and filename.endswith(".log"):
                     try:
                         log_content = evidence_fs.read_file(entry)
-                        dest_filename = f"{safe_user}_{filename}"
+                        dest_filename = f"{prefix}{filename}"
                         dest_path = output_dir / dest_filename
                         dest_path.write_bytes(log_content)
 
@@ -647,7 +642,7 @@ class IEWebCacheExtractor(BaseExtractor):
                 if filename.startswith("V01res") and filename.endswith(".jrs"):
                     try:
                         log_content = evidence_fs.read_file(entry)
-                        dest_filename = f"{safe_user}_{filename}"
+                        dest_filename = f"{prefix}{filename}"
                         dest_path = output_dir / dest_filename
                         dest_path.write_bytes(log_content)
 

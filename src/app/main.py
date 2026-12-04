@@ -6,11 +6,12 @@ import sqlite3
 import sys
 import time
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QThreadPool, QCoreApplication, QEvent, QUrl, Signal, QObject, QTimer
+from PySide6.QtCore import Qt, QThreadPool, QCoreApplication, QEvent, QMargins, QRect, QUrl, Signal, QObject, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -46,6 +47,7 @@ from core.logging import configure_logging, get_logger
 from .data import STATS_PROCESS_LOG, OverviewStats, discard_case_stats_cache
 from .data.case_data import CaseDataAccess, EvidenceCounts
 from .features.urls import UrlsTab
+from .services.batch_summary import case_wide_summary
 from .services.overview_stats import OverviewStatsLoader
 from .services.url_search_index_worker import wait_for_url_search_index_builds
 from .features.images import ImagesTab
@@ -69,9 +71,28 @@ from .services.workers import (
 )
 from .config.settings import AppSettings, settings_path
 from .features.downloads.legacy import DownloadManagerDialog, DownloadQueueItem
-from .common.widgets import DiskLayoutWidget, CaseInfoWidget, DiskTabWidget
+from .common.screen_fit import ASSUMED_FRAME_MARGINS, find_screen, fit_rect, keep_on_screen
+from .common.widgets import DiskLayoutWidget, CaseInfoWidget, DiskTabWidget, add_scroll_body
 
 LOGGER = get_logger("app.main")
+
+_MAX_COORDINATE = 2**20  # far larger than any desktop
+
+FILE_LIST_GENERATION_FAILED_TITLE = "File list generation failed"
+FILE_LIST_INCOMPLETE_TITLE = "File list incomplete"
+
+
+def _show_plain_warning(parent, title: str, text: str) -> None:
+    """
+    Show a warning whose text is plain text.
+
+    For texts that hold tool output or other data from an evidence: a
+    message box renders text that looks like HTML as rich text otherwise.
+    """
+    box = QMessageBox(QMessageBox.Warning, title, text, QMessageBox.Ok, parent)
+    box.setTextFormat(Qt.PlainText)
+    box.exec()
+
 
 
 class MainWindow(QMainWindow):
@@ -120,7 +141,9 @@ class MainWindow(QMainWindow):
 
         # Removed global log widget - using per-evidence logs instead
         # Keeping minimal log_widget for backward compatibility with other code
-        self.log_widget = QTextEdit()
+        # Child of the window, so it is deleted with it and not left to
+        # Python's garbage collector (issue #124)
+        self.log_widget = QTextEdit(self)
         self.log_widget.setVisible(False)  # Not displayed anywhere
         self.log_widget.setReadOnly(True)
         self._evidence_tabs = {}  # Map evidence_id -> tab_index
@@ -153,9 +176,26 @@ class MainWindow(QMainWindow):
         }
         self.audit_logger = AuditLogger(logging_config)
 
+        # Image post-processing tasks that are running (see
+        # _start_image_post_processing)
+        self._post_process_tasks: Dict[int, DownloadPostProcessTask] = {}
+
         # Background case loading (Phase 2)
         self._case_load_task: Optional[CaseLoadTask] = None
+        # Every started case load until it has finished. A cancelled load is
+        # no longer in _case_load_task, but without a reference its signals
+        # object is deleted with it and its result (with an open database
+        # manager) never arrives to be closed.
+        self._case_load_tasks: Dict[int, CaseLoadTask] = {}
         self._case_load_progress: Optional[QProgressDialog] = None
+        # Number of the case load in progress. Every signal of a load carries
+        # the number it was started with; Cancel and a new load change it, so
+        # what a cancelled or replaced load still reports is ignored.
+        self._case_load_generation = 0
+        # > 0 while _on_case_load_progress is inside QProgressDialog.setValue()
+        self._case_load_set_value_depth = 0
+        # Result or error handler calls that arrived inside setValue()
+        self._case_load_deferred: List[Callable[[], None]] = []
 
         self._setup_ui()
         self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
@@ -174,6 +214,13 @@ class MainWindow(QMainWindow):
         self._shutdown_overview_loader()
         if self.case_data is not None:
             discard_case_stats_cache(self.case_data.db_path)
+
+        # A case load that is still running: cancel it and ignore what it
+        # still reports (its signals stay connected after the window is gone)
+        if self._case_load_task is not None:
+            self._case_load_task.cancel()
+            self._case_load_task = None
+        self._case_load_generation += 1
 
         # Wait for thread pool to finish (with timeout)
         LOGGER.info("Waiting for background tasks to complete...")
@@ -219,15 +266,18 @@ class MainWindow(QMainWindow):
         x = window_settings.x if window_settings.x is not None else default_x
         y = window_settings.y if window_settings.y is not None else default_y
 
-        screen = QApplication.primaryScreen()
+        # Qt accepts only 32-bit values; settings.json may contain others.
+        geometry = QRect(*(int(max(-_MAX_COORDINATE, min(_MAX_COORDINATE, v))) for v in (x, y, width, height)))
+        # The screen where the window was saved, if it still exists.
+        screen = find_screen(geometry, QApplication.screens()) or QApplication.primaryScreen()
         if screen:
-            available = screen.availableGeometry()
-            width = min(width, available.width())
-            height = min(height, available.height())
-            x = min(max(x, available.left()), available.right() - width + 1)
-            y = min(max(y, available.top()), available.bottom() - height + 1)
+            # The frame of a normal window is known, and taken into account,
+            # only once the window is shown (keep_on_screen).
+            margins = ASSUMED_FRAME_MARGINS if window_settings.maximized else QMargins()
+            geometry = fit_rect(geometry, screen.availableGeometry(), margins)
 
-        self.setGeometry(x, y, width, height)
+        self.setGeometry(geometry)
+        keep_on_screen(self)
         if window_settings.maximized:
             self.setWindowState(self.windowState() | Qt.WindowMaximized)
 
@@ -344,7 +394,9 @@ class MainWindow(QMainWindow):
         Disk selection moved from Extraction tab (UI refinements phase).
         """
         widget = QWidget()
-        layout = QVBoxLayout()
+        outer = QVBoxLayout(widget)
+        outer.setContentsMargins(0, 0, 0, 0)
+        layout = add_scroll_body(outer)
 
         # Info label explaining workflow
         info_label = QLabel(
@@ -418,7 +470,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(overview_text)
 
         layout.addStretch()
-        widget.setLayout(layout)
 
         # Store references as properties for later access
         widget.setProperty("disk_tab_widget", disk_tab_widget)
@@ -436,17 +487,83 @@ class MainWindow(QMainWindow):
 
         UI refinements - disk selection in Overview, "Extractors" tab renamed.
         Added defer_load for lazy loading (Phase 3).
+
+        If building fails, the background work that the sub-tabs built so
+        far started is stopped and the widget is discarded before the error
+        is raised again: it is never added to the window, so closing the
+        window would not stop that work (issue #106). The sub-tab whose
+        setup failed is not yet a page of it; ``_fill_evidence_tab`` shuts
+        it down and deletes it itself (issue #124).
         """
         # Guard: case must be open before building evidence tabs
         assert self.case_path is not None, "case_path must be set before building evidence tabs"
         assert self.case_db_path is not None, "case_db_path must be set before building evidence tabs"
         assert self.db_manager is not None, "db_manager must be set before building evidence tabs"
-        case_path: Path = self.case_path
-        case_db_path: Path = self.case_db_path
-        db_manager: DatabaseManager = self.db_manager
 
         evidence_tabs = QTabWidget()
+        try:
+            self._fill_evidence_tab(
+                evidence_tabs,
+                evidence_id,
+                evidence_label,
+                defer_load,
+                case_path=self.case_path,
+                case_db_path=self.case_db_path,
+                db_manager=self.db_manager,
+            )
+        except Exception:
+            try:
+                log_widget = self._evidence_log_widgets.get(evidence_id)
+                if log_widget is not None and evidence_tabs.isAncestorOf(log_widget):
+                    del self._evidence_log_widgets[evidence_id]
+                self._discard_evidence_tab(evidence_tabs)
+            except Exception:
+                self.logger.exception(
+                    "Could not discard the partly built tab of evidence id=%s", evidence_id
+                )
+            raise
+        return evidence_tabs
 
+    def _discard_evidence_tab(self, evidence_tabs: QWidget) -> None:
+        """Stop the background work of an evidence tab that is not shown and delete it."""
+        self._shutdown_evidence_tab(evidence_tabs)
+        evidence_tabs.deleteLater()
+
+    @contextmanager
+    def _discard_sub_tab_on_failure(self, sub_tab: QWidget) -> Iterator[None]:
+        """Shut down and delete ``sub_tab`` if its setup in the block raises.
+
+        A sub-tab is created without a parent and added to the evidence tab
+        only after its setup, so discarding the partly built evidence tab
+        reaches neither it nor the work its setup started. Left without a
+        parent, it would be destroyed by Python's garbage collector at a
+        random moment and in any thread, which can crash the application
+        (issue #124). The error is raised again unchanged.
+        """
+        try:
+            yield
+        except Exception:
+            try:
+                self._shutdown_sub_tab(sub_tab)
+                sub_tab.deleteLater()
+            except Exception:
+                self.logger.exception(
+                    "Could not discard the %s whose setup failed", type(sub_tab).__name__
+                )
+            raise
+
+    def _fill_evidence_tab(
+        self,
+        evidence_tabs: QTabWidget,
+        evidence_id: int,
+        evidence_label: str,
+        defer_load: bool,
+        *,
+        case_path: Path,
+        case_db_path: Path,
+        db_manager: DatabaseManager,
+    ) -> None:
+        """Add the sub-tabs of one evidence to ``evidence_tabs`` (see ``_build_evidence_tab``)."""
         # 1. Overview (includes disk/partition selection)
         overview_widget = self._build_overview_tab()
         evidence_tabs.addTab(overview_widget, "Overview")
@@ -458,14 +575,17 @@ class MainWindow(QMainWindow):
             self.case_data,
             self.tool_registry,  # Pass tool registry for tool availability checking
         )
-        extraction_tab.extraction_started.connect(self._on_extraction_started)
-        extraction_tab.extraction_finished.connect(
-            lambda name, success, message, tabs=evidence_tabs: self._on_extraction_finished(
-                tabs, name, success, message
+        # Each setup runs in _discard_sub_tab_on_failure: a sub-tab is added
+        # only after it, and one whose setup fails is deleted there (#124)
+        with self._discard_sub_tab_on_failure(extraction_tab):
+            extraction_tab.extraction_started.connect(self._on_extraction_started)
+            extraction_tab.extraction_finished.connect(
+                lambda name, success, message, tabs=evidence_tabs: self._on_extraction_finished(
+                    tabs, name, success, message
+                )
             )
-        )
-        extraction_tab.log_message.connect(self._on_extraction_log_message)  # (evidence_id, message)
-        extraction_tab.data_changed.connect(lambda: self._on_data_changed(evidence_tabs))
+            extraction_tab.log_message.connect(self._on_extraction_log_message)  # (evidence_id, message)
+            extraction_tab.data_changed.connect(lambda: self._on_data_changed(evidence_tabs))
         evidence_tabs.addTab(extraction_tab, "Extractors")
 
         # 3. File List (NEW in, moved after Extractors)
@@ -475,8 +595,9 @@ class MainWindow(QMainWindow):
             case_path, evidence_id, case_db_path,
             defer_load=defer_load
         )
-        if self.case_data:
-            file_list_tab.set_case_data(self.case_data)
+        with self._discard_sub_tab_on_failure(file_list_tab):
+            if self.case_data:
+                file_list_tab.set_case_data(self.case_data)
         evidence_tabs.addTab(file_list_tab, "File List")
 
         # 4. Browser/Cache Inventory (NEW)
@@ -495,86 +616,95 @@ class MainWindow(QMainWindow):
         # 5. URLs - supports lazy loading
         from app.features.urls import UrlsTab
         urls_tab = UrlsTab()
-        urls_tab.set_page_size(self.settings.general.url_page_size)
-        urls_tab.page_size_changed.connect(self._on_url_page_size_changed)
-        # downloadRequested signal removed - downloads now handled in Download tab
-        if self.case_data:
-            urls_tab.set_case_data(self.case_data, defer_load=defer_load)
-        urls_tab.set_evidence(evidence_id, defer_load=defer_load, evidence_label=evidence_label)  # pass label
+        with self._discard_sub_tab_on_failure(urls_tab):
+            urls_tab.set_page_size(self.settings.general.url_page_size)
+            urls_tab.page_size_changed.connect(self._on_url_page_size_changed)
+            # downloadRequested signal removed - downloads now handled in Download tab
+            if self.case_data:
+                urls_tab.set_case_data(self.case_data, defer_load=defer_load)
+            urls_tab.set_evidence(evidence_id, defer_load=defer_load, evidence_label=evidence_label)  # pass label
         evidence_tabs.addTab(urls_tab, "URLs")
 
         # 6. Images - supports lazy loading
         from app.features.images import ImagesTab
         images_tab = ImagesTab()
-        images_tab.set_thumbnail_size(self.settings.general.thumbnail_size)
-        images_tab.hashLookupFinished.connect(
-            lambda tabs=evidence_tabs: self._on_hash_lookup_finished(tabs)
-        )
-        if self.case_data:
-            images_tab.set_case_data(self.case_data, case_folder=self.case_path, defer_load=defer_load)
-        images_tab.set_evidence(evidence_id, defer_load=defer_load)
+        with self._discard_sub_tab_on_failure(images_tab):
+            images_tab.set_thumbnail_size(self.settings.general.thumbnail_size)
+            images_tab.hashLookupFinished.connect(
+                lambda tabs=evidence_tabs: self._on_hash_lookup_finished(tabs)
+            )
+            if self.case_data:
+                images_tab.set_case_data(self.case_data, case_folder=self.case_path, defer_load=defer_load)
+            images_tab.set_evidence(evidence_id, defer_load=defer_load)
         evidence_tabs.addTab(images_tab, "Images")
 
         # 7. OS Artifacts - supports lazy loading
         from app.features.os_artifacts import OSArtifactsTab
         os_tab = OSArtifactsTab()
-        if self.case_data:
-            os_tab.set_case_data(self.case_data, defer_load=defer_load)
-        os_tab.set_evidence(evidence_id, defer_load=defer_load)
-        os_tab.set_db_manager(db_manager, evidence_label)
-        # Embed DPAPI Decrypt as a subtab inside OS Artifacts
-        from app.features.dpapi import DPAPITab
-        dpapi_tab = DPAPITab(parent=os_tab)
-        dpapi_tab.set_db_manager(db_manager)
-        if self.case_data:
-            dpapi_tab.set_case_data(self.case_data, defer_load=True)
-        dpapi_tab.set_evidence(evidence_id, evidence_label, defer_load=True)
-        os_tab.add_subtab(dpapi_tab, "🔐 DPAPI")
+        with self._discard_sub_tab_on_failure(os_tab):
+            if self.case_data:
+                os_tab.set_case_data(self.case_data, defer_load=defer_load)
+            os_tab.set_evidence(evidence_id, defer_load=defer_load)
+            os_tab.set_db_manager(db_manager, evidence_label)
+            # Embed DPAPI Decrypt as a subtab inside OS Artifacts (a child of
+            # os_tab from the start, so it is deleted with it)
+            from app.features.dpapi import DPAPITab
+            dpapi_tab = DPAPITab(parent=os_tab)
+            dpapi_tab.set_db_manager(db_manager)
+            if self.case_data:
+                dpapi_tab.set_case_data(self.case_data, defer_load=True)
+            dpapi_tab.set_evidence(evidence_id, evidence_label, defer_load=True)
+            os_tab.add_subtab(dpapi_tab, "🔐 DPAPI")
         evidence_tabs.addTab(os_tab, "OS Artifacts")
 
         # 8. Timeline - supports lazy loading
         from app.features.timeline import TimelineTab
         timeline_tab = TimelineTab()
-        if self.case_data:
-            timeline_tab.set_case_data(self.case_data, defer_load=defer_load)
-        timeline_tab.set_evidence(evidence_id, defer_load=defer_load)
+        with self._discard_sub_tab_on_failure(timeline_tab):
+            if self.case_data:
+                timeline_tab.set_case_data(self.case_data, defer_load=defer_load)
+            timeline_tab.set_evidence(evidence_id, defer_load=defer_load)
         evidence_tabs.addTab(timeline_tab, "Timeline")
 
         # 9. Download (Refactored with 3 subtabs)
         from app.features.downloads import DownloadTab
         download_tab = DownloadTab(evidence_id, self.case_data, case_path)
-        download_tab.download_started.connect(self._on_download_started_from_tab)
-        download_tab.download_paused.connect(self._on_download_paused)
-        download_tab.download_cancelled.connect(self._on_download_cancelled)
+        with self._discard_sub_tab_on_failure(download_tab):
+            download_tab.download_started.connect(self._on_download_started_from_tab)
+            download_tab.download_paused.connect(self._on_download_paused)
+            download_tab.download_cancelled.connect(self._on_download_cancelled)
         evidence_tabs.addTab(download_tab, "Download")
 
         # 10. Reports
         from app.features.reports import ReportsTab
         reports_tab = ReportsTab()
-        reports_tab.manage_text_blocks_requested.connect(
-            lambda: self._open_preferences_dialog(initial_tab="Text Blocks")
-        )
-        # Set global default branding settings from preferences
-        reports_tab.set_default_settings(self.settings.reports, self.settings_file.parent)
-        # Set database manager for section persistence, then case data and evidence
-        reports_tab.set_database_manager(db_manager)
-        if self.case_data:
-            reports_tab.set_case_data(self.case_data)
-        reports_tab.set_evidence(evidence_id, evidence_label)
+        with self._discard_sub_tab_on_failure(reports_tab):
+            reports_tab.manage_text_blocks_requested.connect(
+                lambda: self._open_preferences_dialog(initial_tab="Text Blocks")
+            )
+            # Set global default branding settings from preferences
+            reports_tab.set_default_settings(self.settings.reports, self.settings_file.parent)
+            # Set database manager for section persistence, then case data and evidence
+            reports_tab.set_database_manager(db_manager)
+            if self.case_data:
+                reports_tab.set_case_data(self.case_data)
+            reports_tab.set_evidence(evidence_id, evidence_label)
         evidence_tabs.addTab(reports_tab, "Reports")
 
         # 11. Screenshots
         from app.features.screenshots import ScreenshotsTab
         screenshots_tab = ScreenshotsTab(self.case_data, case_path, db_manager)
-        screenshots_tab.set_evidence(evidence_id, evidence_label)
+        with self._discard_sub_tab_on_failure(screenshots_tab):
+            screenshots_tab.set_evidence(evidence_id, evidence_label)
         evidence_tabs.addTab(screenshots_tab, "Screenshots")
 
         # 12. Tags
         tags_tab = TagsTab()
-        # IMPORTANT: Set case_data BEFORE evidence_id to ensure reload() has data access
-        if self.case_data:
-            tags_tab.set_case_data(self.case_data)
-        tags_tab.set_evidence(evidence_id, evidence_label)
+        with self._discard_sub_tab_on_failure(tags_tab):
+            # IMPORTANT: Set case_data BEFORE evidence_id to ensure reload() has data access
+            if self.case_data:
+                tags_tab.set_case_data(self.case_data)
+            tags_tab.set_evidence(evidence_id, evidence_label)
         evidence_tabs.addTab(tags_tab, "Tags")
 
         # 13. Audit - includes Statistics, Warnings, and Logs subtabs
@@ -617,8 +747,6 @@ class MainWindow(QMainWindow):
         evidence_tabs.currentChanged.connect(
             lambda idx, tabs=evidence_tabs: self._on_evidence_subtab_changed(tabs, idx)
         )
-
-        return evidence_tabs
 
     def _update_case_label(self, case_path: Optional[Path]) -> None:
         if not case_path:
@@ -902,6 +1030,12 @@ class MainWindow(QMainWindow):
         # Create and configure the background task
         config = CaseLoadTaskConfig(case_path=case_path, db_path=db_path)
         self._case_load_task = CaseLoadTask(config)
+        # The key, not the task, goes into the lambda: no reference cycle
+        task_key = id(self._case_load_task)
+        self._case_load_tasks[task_key] = self._case_load_task
+        self._case_load_task.signals.finished.connect(
+            lambda key=task_key: self._case_load_tasks.pop(key, None)
+        )
 
         # Create progress dialog
         self._case_load_progress = QProgressDialog(
@@ -917,20 +1051,48 @@ class MainWindow(QMainWindow):
         self._case_load_progress.setMinimumDuration(200)  # Show after 200ms
         self._case_load_progress.canceled.connect(self._on_case_load_cancelled)
 
-        # Connect signals
-        self._case_load_task.signals.progress.connect(self._on_case_load_progress)
-        self._case_load_task.signals.result.connect(self._on_case_load_result)
-        self._case_load_task.signals.error.connect(self._on_case_load_error)
+        # Connect signals, each with the number of this load
+        self._case_load_generation += 1
+        generation = self._case_load_generation
+        signals = self._case_load_task.signals
+        signals.progress.connect(
+            lambda percent, message, gen=generation: self._on_case_load_progress(percent, message, gen)
+        )
+        signals.result.connect(
+            lambda result, gen=generation: self._on_case_load_result(result, gen)
+        )
+        signals.error.connect(
+            lambda error, traceback_str, gen=generation: self._on_case_load_error(error, traceback_str, gen)
+        )
 
         # Start the background task
         self.logger.info("Starting background case load for %s", case_path)
         start_task(self._case_load_task)
 
-    def _on_case_load_progress(self, percent: int, message: str) -> None:
+    def _on_case_load_progress(self, percent: int, message: str, generation: int) -> None:
         """Handle progress updates from case loading task."""
-        if self._case_load_progress:
-            self._case_load_progress.setValue(percent)
-            self._case_load_progress.setLabelText(message)
+        progress = self._case_load_progress
+        if progress is None or self._case_load_is_stale(generation):
+            return
+        # setValue() of a modal dialog that is shown processes events: the
+        # load result, an error or a Cancel can be delivered inside it, and
+        # _case_load_progress is then None. So the label is set first, on a
+        # local reference, and nothing follows setValue() that uses the
+        # dialog. While the depth is not 0 the result and error handlers only
+        # leave their call in _case_load_deferred; it is posted to the event
+        # loop when the outermost setValue() has returned, so the case UI and
+        # the message boxes are not created from in here. A counter, because
+        # a second progress signal can arrive inside the first.
+        progress.setLabelText(message)
+        self._case_load_set_value_depth += 1
+        try:
+            progress.setValue(percent)
+        finally:
+            self._case_load_set_value_depth -= 1
+            if not self._case_load_set_value_depth and self._case_load_deferred:
+                deferred, self._case_load_deferred = self._case_load_deferred, []
+                for call in deferred:
+                    QTimer.singleShot(0, self, call)
 
     def _on_case_load_cancelled(self) -> None:
         """Handle cancellation of case loading."""
@@ -938,10 +1100,34 @@ class MainWindow(QMainWindow):
             self._case_load_task.cancel()
         self._case_load_progress = None
         self._case_load_task = None
+        # What this load still reports is ignored from here on
+        self._case_load_generation += 1
         self.logger.info("Case loading cancelled by user")
 
-    def _on_case_load_error(self, error: str, traceback_str: str) -> None:
+    def _case_load_is_stale(self, generation: int) -> bool:
+        """Whether a signal belongs to a load that was cancelled or replaced by a newer one."""
+        return generation != self._case_load_generation
+
+    def _defer_case_load_outcome(self, handler: Callable[..., None], *args: Any) -> bool:
+        """Keep ``handler(*args)`` for later when called inside ``QProgressDialog.setValue()``.
+
+        Returns True when the call was kept and the handler must return.
+        ``_on_case_load_progress`` posts it once ``setValue()`` has returned.
+        The later call checks the number of the load again, so a Cancel
+        before it is noticed.
+        """
+        if not self._case_load_set_value_depth:
+            return False
+        self._case_load_deferred.append(lambda: handler(*args))
+        return True
+
+    def _on_case_load_error(self, error: str, traceback_str: str, generation: int) -> None:
         """Handle error from case loading task."""
+        if self._case_load_is_stale(generation):
+            self.logger.info("Error of a cancelled case load dropped: %s", error)
+            return
+        if self._defer_case_load_outcome(self._on_case_load_error, error, traceback_str, generation):
+            return
         # Disconnect and close progress dialog
         if self._case_load_progress:
             try:
@@ -958,8 +1144,17 @@ class MainWindow(QMainWindow):
         )
         self.logger.error("Case load error: %s\n%s", error, traceback_str)
 
-    def _on_case_load_result(self, result: CaseLoadResult) -> None:
+    def _on_case_load_result(self, result: CaseLoadResult, generation: int) -> None:
         """Handle successful completion of case loading."""
+        if self._case_load_is_stale(generation):
+            # Cancel was pressed, or another load started, before this
+            # result was handled
+            if result.db_manager is not None:
+                result.db_manager.close_all()
+            self.logger.info("Result of a cancelled case load dropped")
+            return
+        if self._defer_case_load_outcome(self._on_case_load_result, result, generation):
+            return
         # Close and clean up progress dialog
         # Disconnect canceled signal first to prevent spurious "cancelled by user" log
         if self._case_load_progress:
@@ -1234,162 +1429,132 @@ class MainWindow(QMainWindow):
 
         return evidence_id
 
-    def _auto_generate_file_list(
-        self,
-        evidence_id: int,
-        evidence_label: str,
-        ewf_segments: List[Path],
-        partition_info: Optional[list] = None,
-    ) -> bool:
+    def _auto_generate_file_list(self, extraction_tab) -> bool:
         """
-        Auto-generate file list from E01 using SleuthKit fls.
+        Generate the file list of an E01 image that was just added.
 
-        This is called after evidence addition if:
-        - SleuthKit (fls) is available
-        - auto_generate_file_list config is enabled
+        Called after evidence addition if the auto_generate_file_list config
+        is enabled. Runs the File List extractor through the evidence's
+        Extraction tab, so the generation leaves the same records as a run
+        from that tab: process_log row, evidence log, statistics run and
+        manifest.json (issue #104).
+
+        SleuthKit (fls) is required: when it is missing, the user is told and
+        no file list is generated. A failed generation is reported in a
+        dialog; a cancelled one is not. A partial one (fls failed on a
+        partition, entries can be missing; issue #105) is generated, and a
+        dialog names the partitions.
 
         Args:
-            evidence_id: Database ID of the evidence
-            evidence_label: Evidence label for database connection
-            ewf_segments: List of EWF segment paths
-            partition_info: Optional pre-detected partition info from
-                list_ewf_partitions(). Passed to the generator to avoid
-                re-detecting partitions via mmls (which can fail in some
-                threading contexts).
+            extraction_tab: Extraction tab of the evidence (context already
+                set with set_current_case)
 
         Returns:
             True if generation succeeded, False otherwise
         """
-        from PySide6.QtCore import QThread
-        from extractors.system.file_list.sleuthkit_utils import get_sleuthkit_bin
+        from extractors.system.file_list.run_status import (
+            manifest_incomplete_text,
+            read_manifest,
+        )
+        from extractors.system.file_list.sleuthkit_utils import (
+            SLEUTHKIT_REQUIRED_DETAILS,
+            SLEUTHKIT_REQUIRED_TITLE,
+            get_sleuthkit_bin,
+        )
 
-        # Check if fls is available
+        # fls is required: without it the evidence has no file list
         fls_path = get_sleuthkit_bin("fls")
         if not fls_path:
-            self.logger.info(
-                "SleuthKit (fls) not found (bundled or PATH) - skipping auto file list generation. "
-                "Install SleuthKit or bundle binaries for automatic file list generation."
+            self.logger.warning(
+                "SleuthKit (fls) not found (bundled or PATH) - no file list generated "
+                "for the evidence that was just added. SleuthKit is required for the file list."
+            )
+            # Keep it in the case: the evidence log says why there is no file list
+            if hasattr(extraction_tab, "log_unattended_run"):
+                extraction_tab.log_unattended_run(
+                    "file_list",
+                    "Automatic file list generation not started: SleuthKit (fls) was not found",
+                    "warning",
+                )
+            QMessageBox.warning(
+                self,
+                SLEUTHKIT_REQUIRED_TITLE,
+                "No file list was generated for the evidence that was just added.\n\n"
+                f"{SLEUTHKIT_REQUIRED_DETAILS}\n\n"
+                "Without a file list, extractors do not find files on other "
+                "partitions, and some find nothing or stop with an error. "
+                "After installing SleuthKit, run File List in the Extraction tab.",
             )
             return False
 
-        # Validate database manager is available
-        if not self.db_manager:
-            self.logger.warning("No database manager - skipping auto file list generation")
+        if extraction_tab is None or not hasattr(extraction_tab, "run_extractor_unattended"):
+            self.logger.warning("No Extraction tab - skipping auto file list generation")
             return False
 
-        # Import generator
-        from extractors.system.file_list.sleuthkit_generator import SleuthKitFileListGenerator
+        try:
+            outcome = extraction_tab.run_extractor_unattended(
+                "file_list",
+                progress_title="Auto File List Generation",
+                progress_text=(
+                    "Generating file list from E01...\n"
+                    "This enables fast file discovery for all extractors."
+                ),
+            )
+            success, cancelled, error = outcome.success, outcome.cancelled, outcome.error
+            partial = outcome.partial
+            output_dir = outcome.output_dir
+        except Exception as exc:
+            # Report it like a failed generation instead of leaving the
+            # evidence without a file list and without a message.
+            self.logger.exception("File list generation could not be started")
+            success, cancelled, error = False, False, f"{type(exc).__name__}: {exc}"
+            partial, output_dir = False, None
+            try:
+                extraction_tab.log_unattended_run(
+                    "file_list", f"Automatic run not started: {error}", "warning"
+                )
+            except Exception:
+                self.logger.exception("Could not write to the evidence log")
 
-        # Show progress dialog
-        progress = QProgressDialog(
-            "Generating file list from E01...\nThis enables fast file discovery for all extractors.",
-            "Cancel",
-            0, 0,
-            self
-        )
-        progress.setWindowTitle("Auto File List Generation")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)  # Show immediately
-        progress.show()
-        QApplication.processEvents()
+        if success and partial:
+            details = manifest_incomplete_text(
+                read_manifest(output_dir) if output_dir is not None else None
+            )
+            self.logger.warning("Auto-generated file list is incomplete: %s", details or "see the evidence log")
+            _show_plain_warning(
+                self,
+                FILE_LIST_INCOMPLETE_TITLE,
+                "The file list of the evidence that was just added is incomplete: "
+                "fls failed on "
+                + (details or "a partition")
+                + ".\n\n"
+                "Entries of that partition can be missing from the file list, and "
+                "extractors that use the file list do not find them. "
+                "The log of the evidence has the details of this run; "
+                "Audit → Statistics shows the run as partial.",
+            )
+            return True
 
-        # Run generation in thread
-        # IMPORTANT: The DB connection MUST be created inside the worker thread
-        # to avoid cross-thread SQLite access. DatabaseManager caches connections
-        # per (thread_id, db_path), so creating in the main thread and using in
-        # the worker thread causes the same connection to be shared — which leads
-        # to intermittent "database is locked" or corruption errors when
-        # QApplication.processEvents() triggers other DB access on the main thread.
-        class FileListGenerationThread(QThread):
-            def __init__(self, db_manager, evidence_id, evidence_label, ewf_segments, partition_info=None, parent=None):
-                super().__init__(parent)
-                self.db_manager = db_manager
-                self.evidence_id = evidence_id
-                self.evidence_label = evidence_label
-                self.ewf_segments = ewf_segments
-                self.partition_info = partition_info
-                self.result = None
-                self.error = None
-                self._cancelled = False
+        if success:
+            self.logger.info("Auto-generated the file list of the added evidence")
+            return True
 
-            def request_cancel(self):
-                self._cancelled = True
-
-            def run(self):
-                evidence_conn = None
-                try:
-                    # Create thread-local DB connection inside the worker thread
-                    evidence_conn = self.db_manager.get_evidence_conn(
-                        self.evidence_id, self.evidence_label
-                    )
-
-                    generator = SleuthKitFileListGenerator(
-                        evidence_conn=evidence_conn,
-                        evidence_id=self.evidence_id,
-                        ewf_paths=self.ewf_segments,
-                        partition_info=self.partition_info,
-                    )
-
-                    if not generator.fls_available:
-                        self.error = RuntimeError("fls not available")
-                        return
-
-                    def progress_cb(files: int, part_idx: int, msg: str):
-                        if self._cancelled:
-                            raise InterruptedError("Cancelled by user")
-
-                    self.result = generator.generate(progress_callback=progress_cb)
-                except InterruptedError:
-                    self.result = None  # Cancelled
-                except Exception as e:
-                    self.error = e
-                finally:
-                    # Close thread-local connection in the same thread that created it
-                    if evidence_conn is not None:
-                        try:
-                            evidence_conn.close()
-                        except Exception:
-                            pass
-
-        gen_thread = FileListGenerationThread(
-            self.db_manager, evidence_id, evidence_label, ewf_segments,
-            partition_info=partition_info, parent=self
-        )
-        gen_thread.start()
-
-        # Wait for thread while keeping UI responsive
-        while gen_thread.isRunning():
-            QApplication.processEvents()
-            if progress.wasCanceled():
-                gen_thread.request_cancel()
-                # Give it a moment to finish cleanly
-                gen_thread.wait(500)
-                break
-            gen_thread.wait(100)
-
-        progress.close()
-
-        # Check results
-        if gen_thread.error:
-            self.logger.warning(f"File list generation failed: {gen_thread.error}")
-            return False
-
-        if gen_thread.result is None:
+        if cancelled:
             self.logger.info("File list generation cancelled by user")
             return False
 
-        result = gen_thread.result
-        if result.success:
-            self.logger.info(
-                "Auto-generated file list: %d entries from %d partition(s) in %.1fs",
-                result.total_files,
-                result.partitions_processed,
-                result.duration_seconds
-            )
-            return True
-        else:
-            self.logger.warning(f"File list generation failed: {result.error_message}")
-            return False
+        self.logger.warning("File list generation failed: %s", error)
+        _show_plain_warning(
+            self,
+            FILE_LIST_GENERATION_FAILED_TITLE,
+            "The file list of the evidence that was just added is missing or incomplete.\n\n"
+            f"{error}\n\n"
+            "Without a file list, extractors do not find files on other "
+            "partitions, and some find nothing or stop with an error. "
+            "Run File List in the Extraction tab to generate it again; "
+            "the log of the evidence has the details of this run.",
+        )
+        return False
 
     def _open_preferences_dialog(self, initial_tab: Optional[str] = None) -> None:
         dialog = PreferencesDialog(
@@ -1417,9 +1582,8 @@ class MainWindow(QMainWindow):
         for i in range(1, self.main_tabs.count()):  # Skip Case tab at index 0
             evidence_tab_widget = self.main_tabs.widget(i)
             if evidence_tab_widget and isinstance(evidence_tab_widget, QTabWidget):
-                # Find the Images tab (index 4 in the evidence sub-tabs after  File List addition)
-                images_tab = evidence_tab_widget.widget(4)  # Images is at index 4
-                if images_tab:
+                images_tab = evidence_tab_widget.property("images_tab")
+                if images_tab is not None:
                     images_tab.set_thumbnail_size(self.settings.general.thumbnail_size)
 
         self.logger.info("Preferences updated")
@@ -1487,7 +1651,10 @@ class MainWindow(QMainWindow):
                                               '.e06', '.e07', '.e08', '.e09'}
 
             if is_ewf:
-                # Discover segments and partitions in background thread
+                # Discover segments and partitions in background thread.
+                # Only the partition detection is inside this try: its except
+                # branch reports a failed detection, and the evidence is then
+                # recorded once, with or without partitions (issue #106).
                 try:
                     ewf_segments = find_ewf_segments(path)
 
@@ -1541,123 +1708,53 @@ class MainWindow(QMainWindow):
                     import json
                     partition_info_json = json.dumps(partitions)
 
-                    # Add evidence with all partition data
-                    evidence_id = self._record_evidence(
-                        path,
-                        partition_index=None,  # No specific partition - user will select
-                        partition_info=partition_info_json
-                    )
-
-                    # Use canonical evidence label from the database for filesystem paths/logging
-                    evidence_data = self.case_data.get_evidence(evidence_id) if self.case_data else None
-                    evidence_label = evidence_data.get("label") if evidence_data else path.stem
-
-                    # Create evidence tab (display name keeps original path for clarity)
-                    evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
-                    tab_index = self.main_tabs.addTab(evidence_tab_widget, path.name)
-                    self._evidence_tabs[evidence_id] = tab_index
-
-                    # Initialize extraction tab context (modular extractors)
-                    extraction_tab = evidence_tab_widget.property("extraction_tab")
-                    if extraction_tab and hasattr(extraction_tab, 'set_current_case'):
-                        # Create case object
-                        from types import SimpleNamespace
-                        case = SimpleNamespace(
-                            workspace_dir=str(self.case_path),
-                            database_path=str(self.case_db_path) if self.case_db_path else None
-                        )
-
-                        # Set context for extraction tab
-                        extraction_tab.set_current_case(
-                            case=case,
-                            evidence=evidence_data,
-                            evidence_fs=None,  # Will be set when evidence is mounted
-                            db_manager=self.db_manager,
-                            audit_logger=self.audit_logger
-                        )
-
-                    # Load partition data into Disk tab
-                    if evidence_data and evidence_data.get('partition_info'):
-                        self._load_partition_data_into_tab(evidence_tab_widget, evidence_data)
-
-                    # Auto-generate file list if enabled
-                    if self.app_config.extraction.auto_generate_file_list:
-                        self._auto_generate_file_list(
-                            evidence_id=evidence_id,
-                            evidence_label=evidence_label,
-                            ewf_segments=ewf_segments,
-                            partition_info=partitions,
-                        )
-
-                    self.logger.info(
-                        "Added E01 evidence with %d partition(s). Use Disk tab to select which to scan.",
-                        len(partitions) if partitions else 0
-                    )
-
                 except Exception as exc:
                     self.logger.exception("Failed to detect partitions")
-                    QMessageBox.warning(
+                    partitions = None
+                    partition_info_json = None
+                    _show_plain_warning(
                         self,
                         "Partition Detection Failed",
                         f"Could not detect partitions: {exc}\n\n"
                         "The evidence will be added without partition selection."
                     )
-                    # Fallback: add without partition info
-                    evidence_id = self._record_evidence(path)
-                    evidence_data = self.case_data.get_evidence(evidence_id) if self.case_data else None
-                    evidence_label = evidence_data.get("label") if evidence_data else path.stem
-                    evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
-                    tab_index = self.main_tabs.addTab(evidence_tab_widget, path.name)
-                    self._evidence_tabs[evidence_id] = tab_index
 
-                    # Initialize extraction tab context
-                    extraction_tab = evidence_tab_widget.property("extraction_tab")
-                    if extraction_tab and hasattr(extraction_tab, 'set_current_case'):
-                        from types import SimpleNamespace
-                        case = SimpleNamespace(
-                            workspace_dir=str(self.case_path),
-                            database_path=str(self.case_db_path) if self.case_db_path else None
-                        )
-                        extraction_tab.set_current_case(
-                            case=case,
-                            evidence=evidence_data,
-                            evidence_fs=None,
-                            db_manager=self.db_manager,
-                            audit_logger=self.audit_logger
-                        )
+                # Add evidence with all partition data (None after a failed
+                # detection). No specific partition: partition_index=None.
+                evidence_id = self._record_new_evidence(path, partition_info_json)
+                if evidence_id is None:
+                    continue
 
-                    # Auto-generate file list even on partition detection failure
-                    # No partition_info available since detection failed
-                    if self.app_config.extraction.auto_generate_file_list:
-                        self._auto_generate_file_list(
-                            evidence_id=evidence_id,
-                            evidence_label=evidence_label,
-                            ewf_segments=ewf_segments,
-                        )
+                auto_file_list = self.app_config.extraction.auto_generate_file_list
+                extraction_tab = self._open_new_evidence_tab(
+                    evidence_id,
+                    path,
+                    failure_note=(
+                        "Its file list was not generated: run File List from its "
+                        "Extractors tab after opening the case again."
+                        if auto_file_list else ""
+                    ),
+                )
+                if extraction_tab is None:
+                    continue
+
+                if partitions is not None:
+                    self.logger.info(
+                        "Added E01 evidence with %d partition(s). Use Disk tab to select which to scan.",
+                        len(partitions)
+                    )
+
+                # Auto-generate the file list if enabled, also when the
+                # partition detection above failed (the File List extractor
+                # detects the partitions itself).
+                if auto_file_list:
+                    self._auto_generate_file_list(extraction_tab)
             else:
                 # Non-E01 file - add directly
-                evidence_id = self._record_evidence(path)
-                evidence_data = self.case_data.get_evidence(evidence_id) if self.case_data else None
-                evidence_label = evidence_data.get("label") if evidence_data else path.stem
-                evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
-                tab_index = self.main_tabs.addTab(evidence_tab_widget, path.name)
-                self._evidence_tabs[evidence_id] = tab_index
-
-                # Initialize extraction tab context
-                extraction_tab = evidence_tab_widget.property("extraction_tab")
-                if extraction_tab and hasattr(extraction_tab, 'set_current_case'):
-                    from types import SimpleNamespace
-                    case = SimpleNamespace(
-                        workspace_dir=str(self.case_path),
-                        database_path=str(self.case_db_path) if self.case_db_path else None
-                    )
-                    extraction_tab.set_current_case(
-                        case=case,
-                        evidence=evidence_data,
-                        evidence_fs=None,
-                        db_manager=self.db_manager,
-                        audit_logger=self.audit_logger
-                    )
+                evidence_id = self._record_new_evidence(path, None)
+                if evidence_id is None:
+                    continue
+                self._open_new_evidence_tab(evidence_id, path)
 
         self.logger.info("Added %d evidence file(s).", len(files))
 
@@ -1670,6 +1767,112 @@ class MainWindow(QMainWindow):
             self.main_tabs.setCurrentIndex(self.main_tabs.count() - 1)
             # Load its Overview even if the index did not change (issue #63).
             self._refresh_counts()
+
+    def _record_new_evidence(self, source_path: Path, partition_info: Optional[str]) -> Optional[int]:
+        """
+        Record a selected image as a new evidence of the case.
+
+        Returns:
+            The evidence id, or None if recording failed (the user is told).
+        """
+        try:
+            return self._record_evidence(
+                source_path,
+                partition_index=None,
+                partition_info=partition_info,
+            )
+        except Exception as exc:
+            self.logger.exception("Failed to add evidence %s", source_path)
+            _show_plain_warning(
+                self,
+                "Adding Evidence Failed",
+                f"Could not add {source_path.name} to the case:\n{exc}",
+            )
+            return None
+
+    def _open_new_evidence_tab(
+        self,
+        evidence_id: int,
+        source_path: Path,
+        *,
+        failure_note: str = "",
+    ) -> Optional[QWidget]:
+        """
+        Build and show the tab of an evidence that was just recorded.
+
+        A failure does not record the evidence again and does not remove it
+        from the case (issue #106): the tab built so far is discarded with
+        its background work, and the message names the step that failed.
+        The tab appears when the case is opened again.
+
+        Args:
+            evidence_id: Id of the recorded evidence
+            source_path: Selected image (its file name is the tab title)
+            failure_note: Extra sentence for the failure message
+
+        Returns:
+            The evidence's Extraction tab, with its context set; None if a
+            step failed.
+        """
+        step = "reading the evidence record"
+        evidence_tab_widget: Optional[QWidget] = None
+        try:
+            # Use canonical evidence label from the database for filesystem paths/logging
+            evidence_data = self.case_data.get_evidence(evidence_id) if self.case_data else None
+            evidence_label = evidence_data.get("label") if evidence_data else source_path.stem
+
+            # Create evidence tab (display name keeps original path for clarity)
+            step = "building the evidence tab"
+            evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
+            step = "showing the evidence tab"
+            tab_index = self.main_tabs.addTab(evidence_tab_widget, source_path.name)
+            self._evidence_tabs[evidence_id] = tab_index
+
+            # Initialize extraction tab context (modular extractors)
+            step = "setting up the Extractors tab"
+            extraction_tab = evidence_tab_widget.property("extraction_tab")
+            if extraction_tab and hasattr(extraction_tab, 'set_current_case'):
+                from types import SimpleNamespace
+                case = SimpleNamespace(
+                    workspace_dir=str(self.case_path),
+                    database_path=str(self.case_db_path) if self.case_db_path else None
+                )
+                extraction_tab.set_current_case(
+                    case=case,
+                    evidence=evidence_data,
+                    evidence_fs=None,  # Will be set when evidence is mounted
+                    db_manager=self.db_manager,
+                    audit_logger=self.audit_logger
+                )
+
+            # Load partition data into Disk tab
+            step = "showing the partitions in the Overview tab"
+            if evidence_data and evidence_data.get('partition_info'):
+                self._load_partition_data_into_tab(evidence_tab_widget, evidence_data)
+            return extraction_tab
+
+        except Exception as exc:
+            self.logger.exception(
+                "Evidence id=%s was added to the case, but %s failed", evidence_id, step
+            )
+            try:
+                if evidence_id in self._evidence_tabs:
+                    self._close_evidence_tab_by_id(evidence_id)
+                    evidence_tab_widget.deleteLater()
+                elif evidence_tab_widget is not None:
+                    self._discard_evidence_tab(evidence_tab_widget)
+                self._evidence_log_widgets.pop(evidence_id, None)
+            except Exception:
+                self.logger.exception("Could not discard the tab of evidence id=%s", evidence_id)
+            text = (
+                f"{source_path.name} was added to the case, but {step} failed:\n{exc}\n\n"
+                "The evidence stays in the case. Its tab appears when the case is "
+                "opened again; do not add the image a second time."
+            )
+            if failure_note:
+                text += f"\n\n{failure_note}"
+            _show_plain_warning(self, "Evidence Tab Failed", text)
+            return None
 
     def _remove_evidence_dialog(self) -> None:
         """
@@ -2646,13 +2849,37 @@ class MainWindow(QMainWindow):
                         processed=processed
                     )
                 )
+            # The Download tab was refreshed before this task started: load
+            # the perceptual hashes and sizes it wrote (Find Similar reads
+            # the hash from the loaded rows).
+            self._refresh_downloaded_images(evidence_id)
 
         def on_error(error: str, tb: str) -> None:
             self.logger.warning("Image post-processing error: %s", error)
+            # Images processed before the error have their data
+            self._refresh_downloaded_images(evidence_id)
 
         task.signals.result.connect(on_result)
         task.signals.error.connect(on_error)
+        # Keep the task until it has finished: without a reference it is
+        # deleted together with its signals when this method returns, and
+        # neither handler runs. The handler below takes the key, not the
+        # task, so the task is not kept alive by its own signal.
+        key = id(task)
+        self._post_process_tasks[key] = task
+        task.signals.finished.connect(lambda key=key: self._post_process_tasks.pop(key, None))
         start_task(task, self.thread_pool)
+
+    def _refresh_downloaded_images(self, evidence_id: int) -> None:
+        """Reload the Images list of an evidence's Download tab, if the tab is still open.
+
+        A hidden tab reloads the list when it is shown next.
+        """
+        index = self._evidence_tabs.get(int(evidence_id))
+        evidence_tabs = self.main_tabs.widget(index) if index is not None else None
+        download_tab = evidence_tabs.property("download_tab") if evidence_tabs is not None else None
+        if download_tab is not None:
+            download_tab.refresh_images()
 
     def _on_download_paused(self) -> None:
         """Handle download paused signal from DownloadTab."""
@@ -2924,17 +3151,23 @@ class MainWindow(QMainWindow):
         if evidence_tab_widget is None or not hasattr(evidence_tab_widget, 'count'):
             return
         for j in range(evidence_tab_widget.count()):
-            tab = evidence_tab_widget.widget(j)
-            for method_name in ('shutdown', 'cancel_tasks'):
-                method = getattr(tab, method_name, None)
-                if method is None:
-                    continue
-                try:
-                    method()
-                except Exception as e:
-                    self.logger.warning(
-                        "Error during %s of %s: %s", method_name, type(tab).__name__, e
-                    )
+            self._shutdown_sub_tab(evidence_tab_widget.widget(j))
+
+    def _shutdown_sub_tab(self, tab: Optional[QWidget]) -> None:
+        """Call ``shutdown()`` and ``cancel_tasks()`` of one sub-tab where available.
+
+        A failing call is logged and does not stop the other.
+        """
+        for method_name in ('shutdown', 'cancel_tasks'):
+            method = getattr(tab, method_name, None)
+            if method is None:
+                continue
+            try:
+                method()
+            except Exception as e:
+                self.logger.warning(
+                    "Error during %s of %s: %s", method_name, type(tab).__name__, e
+                )
 
     def _shutdown_all_evidence_tabs(self) -> None:
         """Stop the background work of all evidence tabs (case switch, window close)."""
@@ -3148,21 +3381,12 @@ class MainWindow(QMainWindow):
             self._case_wide_progress = None
         self._case_wide_worker = None
 
-        # Show summary
-        succeeded = len(results.get('succeeded', []))
-        failed = len(results.get('failed', []))
-        skipped = len(results.get('skipped', []))
-
-        msg = f"Case-wide processing complete.\n\n"
-        msg += f"✅ Succeeded: {succeeded} evidence(s)\n"
-        msg += f"❌ Failed: {failed} evidence(s)\n"
-        msg += f"⏭️ Skipped: {skipped} evidence(s)"
-
-        if failed > 0:
-            msg += "\n\nCheck individual evidence logs for details."
-            QMessageBox.warning(self, "Completed with Errors", msg)
+        # Show summary; evidences with partial runs are listed (#107)
+        summary = case_wide_summary(results)
+        if summary.warning:
+            QMessageBox.warning(self, summary.title, summary.text)
         else:
-            QMessageBox.information(self, "Complete", msg)
+            QMessageBox.information(self, summary.title, summary.text)
 
         # Show the new data: the current evidence refreshes what is shown,
         # the others refresh their sub-tabs when shown (issue #63).
@@ -3172,11 +3396,13 @@ class MainWindow(QMainWindow):
             evidence_tab_widget = self.main_tabs.widget(i)
             if not isinstance(evidence_tab_widget, QTabWidget):
                 continue
-            # Extractor run status: refreshed now if shown, else on next show
+            # Extractor run status: refreshed now if shown, else on next show;
+            # the status rows only of the evidences that were processed
+            processed = evidence_tab_widget.property("evidence_id") in processed_ids
             extraction_tab = evidence_tab_widget.property("extraction_tab")
             if extraction_tab is not None and hasattr(extraction_tab, 'refresh_status'):
-                extraction_tab.refresh_status()
-            if evidence_tab_widget.property("evidence_id") in processed_ids:
+                extraction_tab.refresh_status(status_rows=processed)
+            if processed:
                 self._refresh_evidence_subtabs(evidence_tab_widget)
         self._refresh_counts()
 

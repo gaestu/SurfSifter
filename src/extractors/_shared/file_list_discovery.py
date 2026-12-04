@@ -8,13 +8,20 @@ walking the filesystem (which only scans the auto-selected main partition).
 Features:
 - SQL-based discovery (fast, seconds vs minutes)
 - Multi-partition support with partition_index preservation
-- Fallback to filesystem walk when file_list is empty
 - Context manager for safe partition handle management
+
+The file list is the only source for discovery (#91). An extractor that uses
+it calls ``require_file_list`` first and never searches a filesystem in its
+place: not when the evidence has no file list (the run ends with an error
+through ``abort_on_file_list_error``), and not when the file list has no
+match (nothing was found).
 
 Usage:
     from extractors._shared.file_list_discovery import (
         discover_from_file_list,
-        open_partition_for_extraction,
+        open_listed_partition,
+        PartitionUnavailable,
+        record_skipped_partition,
     )
 
     # Discover History files across all partitions
@@ -24,11 +31,18 @@ Usage:
         path_patterns=["%Chrome%", "%Google%Chrome%"],
     )
 
-    # Extract from each partition
-    for partition_idx, matches in result.matches_by_partition.items():
-        with open_partition_for_extraction(ewf_paths, partition_idx) as fs:
-            for match in matches:
-                data = fs.open_for_read(match.file_path).read()
+    # Read every file from the partition the file list gives for it, and
+    # skip a partition that cannot be read (#79, #90)
+    for partition_idx, matches in sorted(result.matches_by_partition.items()):
+        try:
+            with open_listed_partition(evidence_fs, partition_idx) as fs:
+                for match in matches:
+                    data = fs.read_file(match.file_path)
+        except PartitionUnavailable as exc:
+            record_skipped_partition(
+                manifest_data, callbacks, partition_idx,
+                [match.file_path for match in matches], exc.reason,
+            )
 
 See Also:
     - planning/wip/multi_partition_discovery.md for design
@@ -37,13 +51,20 @@ See Also:
 from __future__ import annotations
 
 import fnmatch
-import logging
+import json
+import posixpath
 import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
+
+from core.logging import get_logger
+from .file_list_marks import is_realloc as _is_realloc
+from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from .path_utils import glob_pattern_to_regex, normalize_evidence_path
 
 if TYPE_CHECKING:
     from core.evidence_fs import PyEwfTskFS
@@ -51,13 +72,113 @@ if TYPE_CHECKING:
 __all__ = [
     "FileListMatch",
     "FileListDiscoveryResult",
+    "FileListError",
+    "FileListMissingError",
+    "FileListQueryError",
     "discover_from_file_list",
+    "discover_root_globs",
+    "listed_file_states",
+    "LISTED",
+    "LISTED_DELETED",
     "open_partition_for_extraction",
     "glob_to_sql_like",
     "get_ewf_paths_from_evidence_fs",
+    "get_open_partition_index",
+    "is_on_open_filesystem",
+    "unreadable_partition_reason",
+    "record_skipped_partition",
+    "record_failed_copy",
+    "record_failed_copies",
+    "record_discovery_notes",
+    "open_listed_partition",
+    "open_partition_handle",
+    "close_partition_handle",
+    "PartitionUnavailable",
+    "NO_EWF_PATHS_REASON",
+    "check_file_list_available",
+    "require_file_list",
+    "abort_extraction",
+    "abort_on_file_list_error",
+    "file_list_error_message",
+    "file_list_error_title",
+    "FILE_LIST_ERROR_TITLE",
+    "FILE_LIST_REQUIRED_TITLE",
+    "FILE_LIST_REQUIRED_MESSAGE",
 ]
 
-LOGGER = logging.getLogger(__name__)
+# Under the application logger, so that a failed query reaches processing.log
+LOGGER = get_logger("extractors._shared.file_list_discovery")
+
+# Serialises open_partition_handle (worker threads open partitions with it)
+_OPEN_HANDLE_LOCK = threading.Lock()
+
+# Largest number of patterns (file name and path patterns together) in one
+# query. SQLite fails with "Expression tree is too large" at a depth of 1000,
+# which a list of about 990 OR-ed patterns reaches, and builds before 3.32
+# accept at most 999 bound values per query. 850 stays below both and leaves
+# room for the extension and partition filters. Selections of up to 850
+# patterns stay one query.
+MAX_PATTERNS_PER_QUERY = 850
+
+# Title of the error a run ends with when a file_list query failed
+FILE_LIST_ERROR_TITLE = "File list discovery failed"
+
+# Title and message of the error a run ends with when the evidence has no
+# file list. The same text for every extractor.
+FILE_LIST_REQUIRED_TITLE = "File list required"
+FILE_LIST_REQUIRED_MESSAGE = (
+    "No file list for this evidence. The extractor finds files through the "
+    "file list and does not search the filesystem. Run the File List extractor first."
+)
+
+# Why the files of a numbered partition are not copied from evidence that is
+# not an EWF image (directory evidence)
+NO_EWF_PATHS_REASON = "the evidence has no EWF paths, so the partition cannot be opened"
+
+
+class FileListError(RuntimeError):
+    """
+    The file list cannot be used for discovery, so the run must end with an
+    error (see ``abort_on_file_list_error``).
+
+    Either the evidence has no file list (``FileListMissingError``) or a
+    query of it failed (``FileListQueryError``). In both cases the extractor
+    must not search a filesystem in its place.
+    """
+
+
+class FileListMissingError(FileListError):
+    """
+    The evidence has no file list: no database connection was passed, or the
+    ``file_list`` table has no rows for the evidence.
+
+    Raised by ``require_file_list``. The message is always
+    ``FILE_LIST_REQUIRED_MESSAGE``: every extractor reports the same text.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(FILE_LIST_REQUIRED_MESSAGE)
+
+
+class FileListQueryError(FileListError):
+    """
+    A file_list query failed, so it is not known which files exist.
+
+    Raised by ``check_file_list_available`` and ``discover_from_file_list``
+    (and by the helpers built on them) for a database error: a locked
+    database, a missing ``file_list`` table, a query SQLite rejects. The
+    message is the SQLite error. An extractor that opens the evidence
+    database itself raises it too when the database cannot be opened.
+
+    It must end the run with an error (see ``abort_on_file_list_error``). It
+    must not be handled like "no file list" or "no match", and the open
+    partition must not be searched in its place.
+
+    ``listed_file_states`` raises it too. That lookup is not discovery: it
+    checks files that could not be read, and a caller that gets the error
+    treats those files as present (failed copies, run ``partial``) instead
+    of ending the run (Chromium Extensions, #135).
+    """
 
 
 @dataclass
@@ -80,6 +201,9 @@ class FileListMatch:
     size_bytes: Optional[int] = None
     extension: Optional[str] = None
     deleted: bool = False
+    # fls marked the deleted name "(deleted-realloc)": its metadata record is
+    # allocated again and may describe another file now (#121)
+    realloc: bool = False
 
     def to_dict(self) -> Dict:
         """Convert to dictionary for extractor compatibility."""
@@ -96,6 +220,8 @@ class FileListMatch:
         }
         if self.deleted:
             d["deleted"] = True
+        if self.realloc:
+            d["realloc"] = True
         return d
 
 
@@ -109,11 +235,14 @@ class FileListDiscoveryResult:
         total_matches: Total number of matches across all partitions
         partitions_with_matches: List of partition indices that have matches
         query_info: Optional info about the query performed (for logging)
+        notes: Parts of the search that were left out, for the caller to put
+            into its run log and manifest. The matches are still valid.
     """
     matches_by_partition: Dict[int, List[FileListMatch]] = field(default_factory=dict)
     total_matches: int = 0
     partitions_with_matches: List[int] = field(default_factory=list)
     query_info: Optional[str] = None
+    notes: List[str] = field(default_factory=list)
 
     @property
     def is_multi_partition(self) -> bool:
@@ -199,12 +328,22 @@ def _build_filename_clause(
     Build SQL clause for filename matching.
 
     Supports both exact matches and wildcard patterns.
+
+    Raises:
+        ValueError: For a pattern with ``%`` but no ``*`` or ``?``: an SQL
+            ``LIKE`` pattern, which would be compared as an exact name and
+            match nothing (#110).
     """
     if not filename_patterns:
         return ""
 
     clauses = []
     for pattern in filename_patterns:
+        if '%' in pattern and '*' not in pattern and '?' not in pattern:
+            raise ValueError(
+                f"File name pattern {pattern!r} is an SQL LIKE pattern; "
+                "file name patterns are exact names or globs (use '*' and '?')"
+            )
         if '*' in pattern or '?' in pattern:
             # Wildcard pattern - use LIKE
             like_pattern = glob_to_sql_like(pattern)
@@ -221,11 +360,15 @@ def _build_filename_clause(
 def _build_path_clause(
     path_patterns: List[str],
     params: List,
+    patterns_are_like: bool = False,
 ) -> str:
     """
     Build SQL clause for path matching.
 
-    Path patterns are SQL LIKE patterns (use % for wildcards).
+    Path patterns are SQL LIKE patterns (use % for wildcards). A pattern with
+    ``*`` and no ``%`` is taken for a glob and converted, unless
+    ``patterns_are_like``: then every pattern is used as given, so that a
+    ``*`` in an escaped literal path stays a ``*`` (#109).
     """
     if not path_patterns:
         return ""
@@ -235,7 +378,7 @@ def _build_path_clause(
         # Path patterns are expected to be SQL LIKE format
         # Support both % (SQL style) and * (glob style)
         sql_pattern = pattern
-        if '*' in pattern and '%' not in pattern:
+        if not patterns_are_like and '*' in pattern and '%' not in pattern:
             sql_pattern = glob_to_sql_like(pattern)
 
         # Ensure patterns without a leading slash or wildcard still match
@@ -283,6 +426,7 @@ def discover_from_file_list(
     extension_filter: Optional[List[str]] = None,
     exclude_deleted: bool = True,
     partition_filter: Optional[Set[int]] = None,
+    path_patterns_are_like: bool = False,
 ) -> FileListDiscoveryResult:
     """
     Query file_list for matching artifacts across ALL partitions.
@@ -301,9 +445,24 @@ def discover_from_file_list(
             Examples: [".sqlite", ".db", ".json"]
         exclude_deleted: If True (default), exclude deleted files
         partition_filter: If provided, only return matches from these partitions
+        path_patterns_are_like: If True, path patterns are SQL LIKE patterns
+            only (with ``ESCAPE '\\'``) and never converted from a glob. For
+            patterns built from evidence paths with ``escape_like``, in which
+            a ``*`` is part of a name (#109).
 
     Returns:
-        FileListDiscoveryResult with matches grouped by partition_index
+        FileListDiscoveryResult with matches grouped by partition_index.
+        An empty result means that no row matches.
+
+    Raises:
+        FileListQueryError: If a query fails. No partial result is returned.
+        ValueError: If a file name pattern is an SQL ``LIKE`` pattern (``%``
+            without ``*`` or ``?``). File name patterns are exact names or
+            globs; such a pattern would match nothing.
+
+    Any number of patterns is accepted. More than MAX_PATTERNS_PER_QUERY file
+    name and path patterns together are spread over several queries; a row is
+    returned once, and the result is then ordered by rowid.
 
     Examples:
         # Find all Chrome History files
@@ -324,26 +483,360 @@ def discover_from_file_list(
         LOGGER.warning("discover_from_file_list called with no patterns - returning empty result")
         return FileListDiscoveryResult(query_info="No patterns specified")
 
-    # Build query
+    # SQLite limits the depth of an expression (1000 by default), and a list
+    # of OR-ed patterns is one level per pattern. Many patterns are therefore
+    # spread over several queries. With one chunk each, this is one query.
+    filename_chunks, path_chunks = _chunk_pattern_lists(filename_patterns, path_patterns)
+    query_count = len(filename_chunks) * len(path_chunks)
+
+    query_info = f"filename={filename_patterns}, path={path_patterns}, ext={extension_filter}"
+
+    # A row matches when it matches a file name pattern AND a path pattern, so
+    # the union over all pairs of chunks is the result of the single query.
+    rows_by_rowid: Dict[int, FileListMatch] = {}
+
+    try:
+        for filename_chunk in filename_chunks:
+            for path_chunk in path_chunks:
+                query, params = _build_discovery_query(
+                    evidence_id,
+                    filename_chunk,
+                    path_chunk,
+                    extension_filter,
+                    exclude_deleted,
+                    partition_filter,
+                    path_patterns_are_like,
+                )
+
+                LOGGER.debug("file_list discovery query: %s", query)
+                LOGGER.debug("file_list discovery params: %s", params)
+
+                for row in evidence_conn.execute(query, params):
+                    rowid = row[0]
+                    # A row can match patterns of more than one chunk
+                    if rowid not in rows_by_rowid:
+                        rows_by_rowid[rowid] = _row_to_match(row)
+
+    except sqlite3.Error as e:
+        LOGGER.error("file_list query failed: %s", e)
+        raise FileListQueryError(str(e)) from e
+
+    if query_count > 1:
+        # Several queries: order by rowid, so that the result does not depend
+        # on how the patterns were spread over the queries.
+        ordered = [rows_by_rowid[rowid] for rowid in sorted(rows_by_rowid)]
+    else:
+        # One query: keep the order SQLite returned
+        ordered = list(rows_by_rowid.values())
+
+    matches_by_partition: Dict[int, List[FileListMatch]] = {}
+    for match in ordered:
+        matches_by_partition.setdefault(match.partition_index, []).append(match)
+
+    # Build result
+    partitions_with_matches = sorted(matches_by_partition.keys())
+
+    result = FileListDiscoveryResult(
+        matches_by_partition=matches_by_partition,
+        total_matches=len(ordered),
+        partitions_with_matches=partitions_with_matches,
+        query_info=query_info,
+    )
+
+    LOGGER.info(
+        "file_list discovery: %d matches across %d partition(s) (%d quer%s)",
+        len(ordered),
+        len(partitions_with_matches),
+        query_count,
+        "y" if query_count == 1 else "ies",
+    )
+
+    return result
+
+
+# States of a path in the file list (``listed_file_states``)
+LISTED = "listed"
+LISTED_DELETED = "deleted"
+
+
+def _listing_key(path: str) -> str:
+    """Key under which a file list path and an evidence path are compared.
+
+    ``/`` between parts and a leading ``/`` (as ``fls`` writes), ``.`` and
+    ``..`` parts resolved, and lower case: NTFS, FAT and APFS (by default)
+    ignore case, and the folder part of an extractor's path can come from a
+    search pattern. ``lower()``, not ``casefold()``, as in
+    ``listed_file_copy._destination``.
+    """
+    return _normalized_path(path).lower()
+
+
+def _normalized_path(path: str) -> str:
+    """Evidence path with ``/`` between parts, a leading ``/`` and no ``.``
+    or ``..`` parts; the case is kept."""
+    return posixpath.normpath(normalize_evidence_path(str(path)))
+
+
+def _file_name(path: str) -> str:
+    """Last part of an evidence path, in the case it is given."""
+    return _normalized_path(path).rsplit("/", 1)[-1]
+
+
+def _is_sqlite_text(text: str) -> bool:
+    """True if ``text`` can be bound as an SQLite text parameter (UTF-8)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _same_listed_partition(
+    row_partition: int, partition_index: Optional[int], directory_evidence: bool
+) -> bool:
+    """True if a file list row (partition as ``_row_to_match`` gives it) is on
+    ``partition_index``. On directory evidence every row without a partition
+    number (NULL, 0, -1) describes the one filesystem (see
+    ``is_on_open_filesystem``)."""
+    wanted = 0 if partition_index is None else partition_index
+    if directory_evidence and wanted <= 0:
+        return row_partition <= 0
+    return row_partition == wanted
+
+
+def listed_file_states(
+    evidence_conn: sqlite3.Connection,
+    evidence_id: int,
+    partition_index: Optional[int],
+    paths: Sequence[str],
+    *,
+    directory_evidence: bool = False,
+) -> Dict[str, str]:
+    """
+    Look up evidence paths in the file list, deleted rows included.
+
+    For a file that could not be read, this tells whether the file list has
+    it: then it is on the evidence, also when its path cannot be opened
+    (#135). Rows are found by their exact file name (the ``file_name``
+    index, one query for up to MAX_PATTERNS_PER_QUERY names); folder and
+    name are then compared without case, see ``_listing_key``. A row counts
+    only on ``partition_index``, with NULL read as 0 as discovery reads it,
+    and on directory evidence every row without a partition number.
+
+    Args:
+        evidence_conn: Evidence database connection
+        evidence_id: Evidence ID of the file list rows
+        partition_index: Partition of the files
+        paths: Evidence paths, as the extractor reads them
+        directory_evidence: The evidence has no EWF paths
+
+    Returns:
+        For each path that the file list has: ``LISTED`` if a row of it is
+        not deleted, else ``LISTED_DELETED``. A path without a row is not in
+        the result.
+
+    Raises:
+        FileListQueryError: If a query fails. No partial result is returned.
+    """
+    wanted: Dict[str, List[str]] = {}
+    for path in paths:
+        wanted.setdefault(_listing_key(path), []).append(path)
+    # The file list has the name as it is on the disk. The name as given and
+    # its lower-case form are looked up; another case of a name is not found.
+    # A name that SQLite cannot take as text (a lone surrogate from a path
+    # that is not valid UTF-8) cannot be in the file list: it is not looked
+    # up, and its path is not listed.
+    lookup_names = sorted({
+        name
+        for path in paths
+        for name in (_file_name(path), _file_name(path).lower())
+        if name and _is_sqlite_text(name)
+    })
+
+    states: Dict[str, str] = {}
+    try:
+        for start in range(0, len(lookup_names), MAX_PATTERNS_PER_QUERY):
+            chunk = lookup_names[start:start + MAX_PATTERNS_PER_QUERY]
+            placeholders = ", ".join("?" for _ in chunk)
+            # "+evidence_id" keeps SQLite from reading every row of the
+            # evidence through its evidence_id indexes: the file_name index
+            # finds the few rows of these names. The result does not depend
+            # on the order of the rows.
+            query = (
+                "SELECT rowid, file_path, file_name, partition_index, inode, size_bytes,"
+                " extension, deleted, metadata FROM file_list"
+                f" WHERE +evidence_id = ? AND file_name IN ({placeholders})"
+            )
+            for row in evidence_conn.execute(query, [evidence_id, *chunk]):
+                match = _row_to_match(row)
+                if not _same_listed_partition(
+                    match.partition_index, partition_index, directory_evidence
+                ):
+                    continue
+                for path in wanted.get(_listing_key(match.file_path), []):
+                    if not match.deleted:
+                        states[path] = LISTED
+                    else:
+                        states.setdefault(path, LISTED_DELETED)
+    except sqlite3.Error as e:
+        LOGGER.error("file_list query failed: %s", e)
+        raise FileListQueryError(str(e)) from e
+    return states
+
+
+def discover_root_globs(
+    evidence_conn: sqlite3.Connection,
+    evidence_id: int,
+    glob_patterns: Sequence[str],
+    exclude_deleted: bool = True,
+) -> List[Tuple[str, FileListMatch]]:
+    """
+    Find the files of ALL partitions that match glob patterns which start at
+    the filesystem root.
+
+    For extractors whose files are at fixed places below the root, such as
+    ``Windows/System32/config/SYSTEM`` or ``Users/*/NTUSER.DAT`` (#93). The
+    path patterns of ``discover_from_file_list`` match anywhere in a path;
+    here a pattern is compared with the whole path, segment by segment:
+
+    - a pattern and a path match only with the same number of segments, so
+      ``Windows/System32/config/SYSTEM`` does not match
+      ``Windows.old/Windows/System32/config/SYSTEM``;
+    - ``*`` and ``?`` match inside one segment; ``**`` and character classes
+      (``[...]``) are not supported, a pattern with one of them is refused;
+    - the comparison ignores case, also on a case-sensitive filesystem.
+
+    The comparison is ``path_utils.glob_pattern_to_regex``, the glob rules
+    of the shared path helpers.
+
+    Args:
+        evidence_conn: Evidence database connection
+        evidence_id: Evidence ID for file_list records
+        glob_patterns: Patterns relative to the filesystem root, with ``/``
+            between segments and no leading ``/``
+        exclude_deleted: If True (default), exclude deleted files
+
+    Returns:
+        ``(pattern, match)`` pairs ordered by partition, then path. A file is
+        returned once, with the first pattern that matches it. Empty if no
+        row matches.
+
+    Raises:
+        FileListQueryError: If the query fails.
+        ValueError: If a pattern is empty, has an empty segment, a ``[`` or
+            a ``**``, or its last segment is an SQL ``LIKE`` pattern (see
+            ``discover_from_file_list``).
+    """
+    compiled: List[Tuple[str, "re.Pattern[str]"]] = []
+    for pattern in glob_patterns:
+        if not pattern or not all(pattern.strip("/").split("/")):
+            raise ValueError(f"Root glob pattern {pattern!r} has an empty segment")
+        if "[" in pattern:
+            # The file list query would compare it as a literal character,
+            # the comparison below as a character class
+            raise ValueError(
+                f"Root glob pattern {pattern!r} has a '[': character classes are not supported"
+            )
+        if "**" in pattern:
+            # It would match across segments
+            raise ValueError(
+                f"Root glob pattern {pattern!r} has a '**': recursive wildcards are not supported"
+            )
+        compiled.append((pattern, glob_pattern_to_regex(pattern.strip("/"))))
+    if not compiled:
+        return []
+
+    # One query for all patterns. It is broader than the patterns (a LIKE
+    # pattern is not bound to segments, and every file name is combined with
+    # every path), so each row is compared with the patterns afterwards.
+    filename_patterns = list(dict.fromkeys(
+        pattern.strip("/").split("/")[-1] for pattern, _ in compiled
+    ))
+    path_patterns = list(dict.fromkeys(
+        "%" + glob_to_sql_like(pattern.strip("/")) for pattern, _ in compiled
+    ))
+    result = discover_from_file_list(
+        evidence_conn,
+        evidence_id,
+        filename_patterns=filename_patterns,
+        path_patterns=path_patterns,
+        exclude_deleted=exclude_deleted,
+    )
+
+    found: List[Tuple[str, FileListMatch]] = []
+    for match in result.get_all_matches():
+        path = match.file_path.strip("/")
+        for pattern, regex in compiled:
+            if regex.fullmatch(path):
+                found.append((pattern, match))
+                break
+
+    found.sort(key=lambda pair: (pair[1].partition_index, pair[1].file_path))
+    return found
+
+
+def _chunk_pattern_lists(
+    filename_patterns: Optional[List[str]],
+    path_patterns: Optional[List[str]],
+) -> Tuple[List[Optional[List[str]]], List[Optional[List[str]]]]:
+    """
+    Split the patterns so that no query has more than MAX_PATTERNS_PER_QUERY.
+
+    Every file name chunk is combined with every path chunk, so a file name
+    chunk and a path chunk together stay within the limit. With both kinds,
+    file name patterns get at most half of it. No patterns of a kind give one
+    part without a clause (``None``).
+    """
+    if filename_patterns and path_patterns:
+        filename_size = min(len(filename_patterns), max(1, MAX_PATTERNS_PER_QUERY // 2))
+    else:
+        filename_size = max(1, MAX_PATTERNS_PER_QUERY)
+    path_size = max(1, MAX_PATTERNS_PER_QUERY - (filename_size if filename_patterns else 0))
+    return _chunk_patterns(filename_patterns, filename_size), _chunk_patterns(path_patterns, path_size)
+
+
+def _chunk_patterns(patterns: Optional[List[str]], size: int) -> List[Optional[List[str]]]:
+    """Split a pattern list into parts of at most ``size``; no patterns give ``[None]``."""
+    if not patterns:
+        return [None]
+    return [patterns[start:start + size] for start in range(0, len(patterns), size)]
+
+
+def _build_discovery_query(
+    evidence_id: int,
+    filename_patterns: Optional[List[str]],
+    path_patterns: Optional[List[str]],
+    extension_filter: Optional[List[str]],
+    exclude_deleted: bool,
+    partition_filter: Optional[Set[int]],
+    path_patterns_are_like: bool = False,
+) -> Tuple[str, List]:
+    """Build one file_list query and its parameters."""
     params: List = [evidence_id]
 
     query_parts = [
-        "SELECT file_path, file_name, partition_index, inode, size_bytes, extension, deleted",
+        "SELECT rowid, file_path, file_name, partition_index, inode, size_bytes, extension, deleted, metadata",
         "FROM file_list",
         "WHERE evidence_id = ?",
     ]
+
+    # SQLite normally tests the conditions of a row in the order they are written. The
+    # path patterns are the most expensive (one LIKE each), so they come last:
+    # they are only tested on the rows whose file name and extension match.
+    # A search by extension alone with many path patterns took seconds on a
+    # large file list with the path clause before the extension clause (#136).
 
     # Add filename clause
     if filename_patterns:
         query_parts.append(_build_filename_clause(filename_patterns, params))
 
-    # Add path clause
-    if path_patterns:
-        query_parts.append(_build_path_clause(path_patterns, params))
-
     # Add extension clause
     if extension_filter:
         query_parts.append(_build_extension_clause(extension_filter, params))
+
+    # Add path clause
+    if path_patterns:
+        query_parts.append(_build_path_clause(path_patterns, params, path_patterns_are_like))
 
     # Exclude deleted files
     if exclude_deleted:
@@ -355,96 +848,61 @@ def discover_from_file_list(
         query_parts.append(f"AND partition_index IN ({placeholders})")
         params.extend(sorted(partition_filter))
 
-    query = '\n'.join(query_parts)
+    return '\n'.join(query_parts), params
 
-    LOGGER.debug("file_list discovery query: %s", query)
-    LOGGER.debug("file_list discovery params: %s", params)
 
-    # Execute query
-    matches_by_partition: Dict[int, List[FileListMatch]] = {}
-    total_matches = 0
+def _row_to_match(row) -> FileListMatch:
+    """Convert a row of the discovery query (after its rowid) to a FileListMatch."""
+    file_path = row[1] or ""
+    file_name = row[2] or ""
+    partition_index = row[3]
+    inode = row[4]
+    size_bytes = row[5]
+    extension = row[6]
+    deleted_flag = bool(row[7]) if row[7] else False
+    realloc_flag = _is_realloc(row[8])
 
-    try:
-        cursor = evidence_conn.execute(query, params)
+    # Handle None partition_index (legacy data)
+    if partition_index is None:
+        partition_index = 0
+    else:
+        try:
+            partition_index = int(partition_index)
+        except (TypeError, ValueError):
+            partition_index = 0
 
-        for row in cursor:
-            file_path = row[0] or ""
-            file_name = row[1] or ""
-            partition_index = row[2]
-            inode = row[3]
-            size_bytes = row[4]
-            extension = row[5]
-            deleted_flag = bool(row[6]) if row[6] else False
-
-            # Handle None partition_index (legacy data)
-            if partition_index is None:
-                partition_index = 0
-            else:
+    # Parse inode - may be integer or NTFS MFT format like "3869-128-4"
+    parsed_inode = None
+    if inode is not None:
+        try:
+            parsed_inode = int(inode)
+        except (TypeError, ValueError):
+            # NTFS MFT format: "MFT_RECORD-ATTRIBUTE_TYPE-ATTRIBUTE_ID"
+            # Extract MFT record number (first component)
+            if isinstance(inode, str) and '-' in inode:
                 try:
-                    partition_index = int(partition_index)
-                except (TypeError, ValueError):
-                    partition_index = 0
+                    parsed_inode = int(inode.split('-')[0])
+                except (ValueError, IndexError):
+                    parsed_inode = None
 
-            # Parse inode - may be integer or NTFS MFT format like "3869-128-4"
-            parsed_inode = None
-            if inode is not None:
-                try:
-                    parsed_inode = int(inode)
-                except (TypeError, ValueError):
-                    # NTFS MFT format: "MFT_RECORD-ATTRIBUTE_TYPE-ATTRIBUTE_ID"
-                    # Extract MFT record number (first component)
-                    if isinstance(inode, str) and '-' in inode:
-                        try:
-                            parsed_inode = int(inode.split('-')[0])
-                        except (ValueError, IndexError):
-                            parsed_inode = None
+    # Parse size_bytes
+    parsed_size = None
+    if size_bytes is not None:
+        try:
+            parsed_size = int(size_bytes)
+        except (TypeError, ValueError):
+            pass
 
-            # Parse size_bytes
-            parsed_size = None
-            if size_bytes is not None:
-                try:
-                    parsed_size = int(size_bytes)
-                except (TypeError, ValueError):
-                    pass
-
-            match = FileListMatch(
-                file_path=file_path,
-                file_name=file_name,
-                partition_index=partition_index,
-                inode=parsed_inode,
-                size_bytes=parsed_size,
-                extension=extension,
-                deleted=deleted_flag,
-            )
-
-            matches_by_partition.setdefault(partition_index, []).append(match)
-            total_matches += 1
-
-    except sqlite3.Error as e:
-        LOGGER.error("file_list query failed: %s", e)
-        return FileListDiscoveryResult(
-            query_info=f"Query failed: {e}",
-        )
-
-    # Build result
-    partitions_with_matches = sorted(matches_by_partition.keys())
-
-    query_info = f"filename={filename_patterns}, path={path_patterns}, ext={extension_filter}"
-
-    result = FileListDiscoveryResult(
-        matches_by_partition=matches_by_partition,
-        total_matches=total_matches,
-        partitions_with_matches=partitions_with_matches,
-        query_info=query_info,
+    return FileListMatch(
+        file_path=file_path,
+        file_name=file_name,
+        partition_index=partition_index,
+        inode=parsed_inode,
+        size_bytes=parsed_size,
+        extension=extension,
+        deleted=deleted_flag,
+        realloc=realloc_flag,
     )
-
-    LOGGER.info(
-        "file_list discovery: %d matches across %d partition(s)",
-        total_matches,
-        len(partitions_with_matches),
-    )
-
-    return result
 
 
 def get_ewf_paths_from_evidence_fs(evidence_fs) -> Optional[List[Path]]:
@@ -455,7 +913,10 @@ def get_ewf_paths_from_evidence_fs(evidence_fs) -> Optional[List[Path]]:
         evidence_fs: Evidence filesystem (PyEwfTskFS or similar)
 
     Returns:
-        List of EWF segment paths, or None if not an EWF-backed filesystem
+        List of EWF segment paths, or None if not an EWF-backed filesystem.
+        A ``source_path`` that is a folder is never an EWF image, whatever
+        its name: directory evidence (``MountedFS``) has its folder there,
+        and a folder named like ``case.E01`` used to count as an image (#118).
     """
     # Try ewf_paths attribute (PyEwfTskFS)
     ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
@@ -466,10 +927,518 @@ def get_ewf_paths_from_evidence_fs(evidence_fs) -> Optional[List[Path]]:
     source_path = getattr(evidence_fs, 'source_path', None)
     if source_path:
         source = Path(source_path)
-        if source.suffix.lower() in ('.e01', '.ex01'):
+        if source.suffix.lower() in ('.e01', '.ex01') and not source.is_dir():
             return [source]
 
     return None
+
+
+def get_open_partition_index(evidence_fs) -> int:
+    """
+    Partition index of the open evidence filesystem.
+
+    Directory evidence (``MountedFS``) is one filesystem without a partition
+    number; it gives 0.
+    """
+    index = getattr(evidence_fs, "partition_index", 0)
+    if isinstance(index, bool) or not isinstance(index, int):
+        return 0
+    return index
+
+
+def is_on_open_filesystem(evidence_fs, partition_index: Optional[int]) -> bool:
+    """
+    Return True if the file list rows of ``partition_index`` are files of the
+    open evidence filesystem itself.
+
+    That holds for:
+
+    - ``None``: the files were found by a search of the open filesystem, not
+      through the file list;
+    - the open filesystem's own partition index;
+    - on evidence without EWF paths (directory evidence), rows without a
+      partition number (-1, and 0 for rows from older versions). Such evidence
+      is one filesystem, and a file list imported without a partition column
+      describes it.
+
+    On an EWF image a row without a partition number is not matched to the
+    open partition here; the extractors open it as before.
+    """
+    if partition_index is None:
+        return True
+    if partition_index == get_open_partition_index(evidence_fs):
+        return True
+    if get_ewf_paths_from_evidence_fs(evidence_fs) is None:
+        return partition_index <= 0
+    return False
+
+
+def unreadable_partition_reason(evidence_fs, partition_index: Optional[int]) -> Optional[str]:
+    """
+    Return why the files that the file list gives for ``partition_index``
+    cannot be read, or None if they can.
+
+    Evidence without EWF paths is one filesystem, and no other partition of it
+    can be opened. Rows with another partition number must then be skipped
+    (see ``record_skipped_partition``). Their paths must never be read from
+    the open filesystem: a file with the same path there would be copied and
+    recorded for a partition it was not read from.
+
+    On an EWF image this returns None: the partition is opened by the caller,
+    which handles a failure to open it. ``open_listed_partition`` does both and
+    is what new callers should use.
+    """
+    if is_on_open_filesystem(evidence_fs, partition_index):
+        return None
+    if get_ewf_paths_from_evidence_fs(evidence_fs) is None:
+        return NO_EWF_PATHS_REASON
+    return None
+
+
+def record_skipped_partition(
+    manifest_data: Dict[str, Any],
+    callbacks,
+    partition_index: Optional[int],
+    paths: Sequence[str],
+    reason: str,
+    artifact: str = "file",
+) -> str:
+    """
+    Record that the files found on a partition were not copied.
+
+    Writes a warning to the run log and adds to the manifest:
+
+    - a note with the number of files, the partition and the reason;
+    - one ``skipped_files`` entry per path;
+    - status ``partial``, if the status was ``ok``.
+
+    The partition is taken out of the manifest's ``partitions_scanned`` list,
+    if it has one: extractors fill that list from discovery, before they know
+    which partitions can be read.
+
+    Args:
+        manifest_data: Manifest of the run
+        callbacks: Extractor callbacks (``on_log``)
+        partition_index: Partition the file list gives for the files
+        paths: Paths of the files that were not copied
+        reason: Why they were not copied
+        artifact: What the files are, for the note (e.g. "cookie database")
+
+    Returns:
+        The note
+    """
+    note = (
+        f"Skipped {len(paths)} {artifact}(s) on partition {partition_index}: {reason}"
+    )
+    # The reason can hold a partition name from the disk (#111)
+    log_line = (
+        f"Skipped {len(paths)} {artifact}(s) on partition {partition_index}: "
+        f"{log_safe(reason, EVIDENCE_TEXT_LIMIT)}"
+    )
+    callbacks.on_log(log_line, "warning")
+    LOGGER.warning(log_line)
+
+    manifest_data.setdefault("notes", []).append(note)
+    skipped_files = manifest_data.setdefault("skipped_files", [])
+    for path in paths:
+        skipped_files.append({
+            "logical_path": path,
+            "partition_index": partition_index,
+            "reason": reason,
+        })
+    if manifest_data.get("status") == "ok":
+        manifest_data["status"] = "partial"
+
+    partitions_scanned = manifest_data.get("partitions_scanned")
+    if isinstance(partitions_scanned, list) and partition_index in partitions_scanned:
+        manifest_data["partitions_scanned"] = [
+            listed for listed in partitions_scanned if listed != partition_index
+        ]
+
+    return note
+
+
+def record_discovery_notes(
+    manifest_data: Dict[str, Any],
+    callbacks,
+    notes: Sequence[str],
+) -> List[str]:
+    """
+    Record the parts of a file list search that were left out
+    (``FileListDiscoveryResult.notes``), for example an embedded Chromium
+    root whose path is too long for a query (#109).
+
+    For each note that the manifest does not have yet:
+
+    - a warning in the run log;
+    - the note in the manifest;
+    - status ``partial``, if the status was ``ok``.
+
+    A note that the manifest already has is not added again: an extractor
+    that searches for several artifacts gets the same note from each search.
+    The search itself has written the note to the application log.
+
+    Args:
+        manifest_data: Manifest of the run (or a record with ``status`` and
+            ``notes`` that becomes the manifest)
+        callbacks: Extractor callbacks (``on_log``)
+        notes: Notes of the search
+
+    Returns:
+        The notes that were added
+    """
+    recorded = manifest_data.setdefault("notes", [])
+    added: List[str] = []
+    for note in notes:
+        if note in recorded:
+            continue
+        # The note can hold a path from the evidence (#111)
+        callbacks.on_log(log_safe(note, EVIDENCE_TEXT_LIMIT), "warning")
+        recorded.append(note)
+        added.append(note)
+    if added and manifest_data.get("status") == "ok":
+        manifest_data["status"] = "partial"
+    return added
+
+
+def record_failed_copy(
+    manifest_data: Dict[str, Any],
+    callbacks,
+    path: str,
+    partition_index: Optional[int],
+    error: Any,
+) -> str:
+    """
+    Record that a file found through the file list could not be copied.
+
+    Writes a warning to the run log, adds a note to the manifest and sets the
+    status to ``partial``, if it was ``ok``. A run with files that were not
+    copied must not end with ``ok`` and no note (#90). The caller keeps the
+    manifest entry of the file (``copy_status: error``) and reports the
+    failure to the statistics.
+
+    Returns:
+        The note
+    """
+    note = f"Failed to copy {path} (partition {partition_index}): {error}"
+    # Path and error text come from the evidence (#111)
+    log_line = (
+        f"Failed to copy {log_safe(path, EVIDENCE_TEXT_LIMIT)} (partition {partition_index}): "
+        f"{log_safe(error, EVIDENCE_TEXT_LIMIT)}"
+    )
+    callbacks.on_log(log_line, "warning")
+    LOGGER.warning(log_line)
+    manifest_data.setdefault("notes", []).append(note)
+    if manifest_data.get("status") == "ok":
+        manifest_data["status"] = "partial"
+    return note
+
+
+def record_failed_copies(
+    manifest_data: Dict[str, Any],
+    callbacks,
+    partition_index: Optional[int],
+    paths: Sequence[str],
+    reason: str,
+    artifact: str = "file",
+    reasons: Optional[Sequence[str]] = None,
+) -> Optional[str]:
+    """
+    Record that several files found through the file list on one partition
+    could not be copied, with one note for the partition.
+
+    Like ``record_failed_copy``, but with one note for all of them, so that a
+    partition with thousands of such files does not give thousands of notes:
+
+    - a warning in the run log and a note with the number of files;
+    - one ``failed_files`` entry per path (``logical_path``,
+      ``partition_index``, ``reason``); ``reasons``, if given, has the reason
+      of each path (same length as ``paths``), and ``reason`` is then the
+      text of the note;
+    - status ``partial``, if the status was ``ok``.
+
+    The caller reports the count to the statistics.
+
+    Returns:
+        The note, or None if there are no paths
+    """
+    if not paths:
+        return None
+    if reasons is not None and len(reasons) != len(paths):
+        raise ValueError("reasons must have one entry per path")
+    note = (
+        f"Failed to copy {len(paths)} {artifact}(s) on partition {partition_index}: {reason}"
+    )
+    log_line = (
+        f"Failed to copy {len(paths)} {artifact}(s) on partition {partition_index}: "
+        f"{log_safe(reason, EVIDENCE_TEXT_LIMIT)}"
+    )
+    callbacks.on_log(log_line, "warning")
+    LOGGER.warning(log_line)
+
+    manifest_data.setdefault("notes", []).append(note)
+    failed_files = manifest_data.setdefault("failed_files", [])
+    for index, path in enumerate(paths):
+        failed_files.append({
+            "logical_path": path,
+            "partition_index": partition_index,
+            "reason": reasons[index] if reasons is not None else reason,
+        })
+    if manifest_data.get("status") == "ok":
+        manifest_data["status"] = "partial"
+    return note
+
+
+def abort_extraction(
+    manifest_data: Dict[str, Any],
+    output_dir: Path,
+    callbacks,
+    *,
+    extractor_name: str,
+    evidence_id: int,
+    error: str,
+    message: str,
+    collector=None,
+    manifest_path: Optional[Path] = None,
+) -> bool:
+    """
+    End an extraction run with status ``error``.
+
+    Reports the error to the run log (``callbacks.on_error``), sets the
+    manifest status to ``error``, adds the message to the manifest notes,
+    writes the manifest and finishes the statistics run with ``error``.
+
+    Args:
+        manifest_data: Manifest of the run
+        output_dir: Output folder of the run
+        callbacks: Extractor callbacks (``on_error``)
+        extractor_name: Name of the extractor, for the statistics
+        evidence_id: Evidence ID, for the statistics
+        error: Short title of the error
+        message: What failed, for the run log and the manifest
+        collector: Statistics collector the run was started on, or None
+        manifest_path: Where the manifest is written; default
+            ``output_dir / "manifest.json"``
+
+    Returns:
+        False, the result of a failed ``run_extraction``
+    """
+    callbacks.on_error(error, message)
+    LOGGER.error("%s: %s", extractor_name, message)
+
+    manifest_data["status"] = "error"
+    manifest_data.setdefault("notes", []).append(message)
+
+    if manifest_path is None:
+        manifest_path = Path(output_dir) / "manifest.json"
+    try:
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest_data, indent=2, default=str))
+    finally:
+        # Also when the manifest cannot be written: the run must not stay open
+        if collector:
+            collector.finish_run(evidence_id, extractor_name, status="error")
+
+    return False
+
+
+def abort_on_file_list_error(
+    exc: FileListError,
+    artifact: str,
+    manifest_data: Dict[str, Any],
+    output_dir: Path,
+    callbacks,
+    *,
+    extractor_name: str,
+    evidence_id: int,
+    collector=None,
+    manifest_path: Optional[Path] = None,
+) -> bool:
+    """
+    End an extraction run because the file list cannot be used: the evidence
+    has none (``FileListMissingError``) or a query of it failed
+    (``FileListQueryError``).
+
+    For a missing file list the run log and the manifest ask for the File
+    List extractor (``FILE_LIST_REQUIRED_MESSAGE``). For a failed query they
+    name the database error, so that it is not taken for a missing file list.
+    See ``abort_extraction`` for what is written.
+
+    Args:
+        exc: The error raised by the file list helper
+        artifact: What was searched, for the message of a failed query
+            (e.g. "history databases")
+
+    Returns:
+        False, the result of a failed ``run_extraction``
+
+    Example:
+        try:
+            files = self._discover_files_multi_partition(...)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
+    """
+    return abort_extraction(
+        manifest_data,
+        output_dir,
+        callbacks,
+        extractor_name=extractor_name,
+        evidence_id=evidence_id,
+        error=file_list_error_title(exc),
+        message=file_list_error_message(exc, artifact),
+        collector=collector,
+        manifest_path=manifest_path,
+    )
+
+
+def file_list_error_title(exc: BaseException) -> str:
+    """
+    Short title of the error for a run that ends because the file list cannot
+    be used: ``FILE_LIST_REQUIRED_TITLE`` for a missing file list,
+    ``FILE_LIST_ERROR_TITLE`` for a failed query.
+
+    For extractors that write their manifest in their own way and cannot use
+    ``abort_on_file_list_error``.
+    """
+    if isinstance(exc, FileListMissingError):
+        return FILE_LIST_REQUIRED_TITLE
+    return FILE_LIST_ERROR_TITLE
+
+
+def file_list_error_message(exc: BaseException, artifact: str) -> str:
+    """
+    Message for a run that ends because the file list cannot be used: the
+    request to run File List for a missing file list, the database error for
+    a failed query.
+
+    For extractors that write their manifest in their own way and cannot use
+    ``abort_on_file_list_error``.
+    """
+    if isinstance(exc, FileListMissingError):
+        return str(exc)
+    return f"File list discovery for {artifact} failed (database error): {exc}"
+
+
+class PartitionUnavailable(Exception):
+    """
+    The files that the file list gives for a partition cannot be read.
+
+    Raised by ``open_listed_partition`` before any file is read. ``reason``
+    is the text for ``record_skipped_partition``.
+    """
+
+    def __init__(self, partition_index: Optional[int], reason: str) -> None:
+        super().__init__(f"partition {partition_index}: {reason}")
+        self.partition_index = partition_index
+        self.reason = reason
+
+
+@contextmanager
+def open_listed_partition(evidence_fs, partition_index: Optional[int]) -> Iterator:
+    """
+    Yield the filesystem to read the files that the file list gives for
+    ``partition_index``.
+
+    - Files of the open filesystem (``is_on_open_filesystem``) are read from
+      ``evidence_fs`` itself.
+    - Files of another partition of an EWF image are read from that
+      partition, opened from the EWF paths and closed on exit.
+
+    Never yields the open filesystem for another partition's files: a file
+    with the same path there would be copied and recorded for a partition it
+    was not read from.
+
+    Raises:
+        PartitionUnavailable: before anything is yielded, if the partition
+            cannot be read: the evidence has no EWF paths
+            (``NO_EWF_PATHS_REASON``), opening the partition failed, or
+            opening it gave another partition than the one requested.
+            Callers skip its files with ``record_skipped_partition``.
+            Exceptions raised inside the ``with`` block are not converted.
+
+    Example:
+        try:
+            with open_listed_partition(evidence_fs, partition_index) as fs:
+                for match in matches:
+                    data = fs.read_file(match.file_path)
+        except PartitionUnavailable as exc:
+            record_skipped_partition(
+                manifest_data, callbacks, partition_index,
+                [m.file_path for m in matches], exc.reason,
+            )
+    """
+    if is_on_open_filesystem(evidence_fs, partition_index):
+        yield evidence_fs
+        return
+
+    reason = unreadable_partition_reason(evidence_fs, partition_index)
+    if reason:
+        raise PartitionUnavailable(partition_index, reason)
+
+    fs = open_partition_handle(get_ewf_paths_from_evidence_fs(evidence_fs), partition_index)
+    LOGGER.debug("Opened partition %s for extraction", partition_index)
+    try:
+        yield fs
+    finally:
+        close_partition_handle(fs, partition_index)
+
+
+def open_partition_handle(ewf_paths, partition_index: Optional[int]):
+    """
+    Open a partition of an EWF image as a new filesystem handle, and check
+    that it is the partition that was asked for.
+
+    For code that needs a handle of its own, such as a worker thread. Other
+    callers use ``open_listed_partition``, which also reads the open
+    partition's files from the open filesystem. The caller closes the handle.
+
+    Raises:
+        PartitionUnavailable: opening the partition failed, or it gave another
+            partition (``PyEwfTskFS`` falls back to a filesystem at offset 0
+            and then reports partition 0). No handle is left open.
+    """
+    from core.evidence_fs import open_ewf_partition
+
+    try:
+        # One open at a time: it parses the partition table with pyewf /
+        # pytsk3, which are not safe to use from several threads
+        with _OPEN_HANDLE_LOCK:
+            fs = open_ewf_partition(ewf_paths, partition_index=partition_index)
+    except Exception as exc:
+        raise PartitionUnavailable(
+            partition_index,
+            f"the partition could not be opened ({type(exc).__name__}: {exc})",
+        ) from exc
+
+    # PyEwfTskFS falls back to a filesystem at offset 0 when it finds one;
+    # that is not the partition the file list gives for the files.
+    opened_index = getattr(fs, "partition_index", partition_index)
+    if (
+        isinstance(partition_index, int) and partition_index >= 1
+        and isinstance(opened_index, int) and not isinstance(opened_index, bool)
+        and opened_index != partition_index
+    ):
+        close_partition_handle(fs, partition_index)
+        raise PartitionUnavailable(
+            partition_index,
+            f"opening the partition gave partition {opened_index} instead",
+        )
+    return fs
+
+
+def close_partition_handle(fs, partition_index: Optional[int]) -> None:
+    """Close a partition handle that was opened for extraction (for example by
+    ``open_partition_handle``); errors are only logged."""
+    close_method = getattr(fs, "close", None)
+    if callable(close_method):
+        try:
+            close_method()
+        except Exception as exc:
+            LOGGER.debug("Error closing partition %s handle: %s", partition_index, exc)
 
 
 @contextmanager
@@ -483,6 +1452,16 @@ def open_partition_for_extraction(
     Handles proper resource cleanup and logging. Use this when you need
     to extract files from a partition different from the main evidence_fs.
 
+    New callers should use ``open_listed_partition``: it reads the open
+    partition's files from the open filesystem, applies the rule for evidence
+    without EWF paths (#79) and reports a partition that cannot be opened.
+
+    Without a partition index the first argument must be the filesystem
+    itself. A list of EWF paths is rejected (#91): it would be yielded as the
+    "filesystem", and nothing would be read from it. With a partition index
+    the first argument must be a list or tuple of EWF paths; a filesystem is
+    rejected (#101).
+
     Args:
         evidence_fs_or_paths: Either an existing evidence_fs object to use directly
                               (when partition_index is None), or a list of EWF paths
@@ -495,6 +1474,9 @@ def open_partition_for_extraction(
 
     Raises:
         RuntimeError: If partition cannot be opened
+        TypeError: If ``partition_index`` is None and the first argument is a
+            list of paths, not a filesystem; or if ``partition_index`` is given
+            and the first argument is not a list or tuple of EWF paths
 
     Example:
         # For multi-partition support:
@@ -504,16 +1486,29 @@ def open_partition_for_extraction(
                 for match in result.matches_by_partition[partition_idx]:
                     data = fs.open_for_read(match.file_path).read()
 
-        # For single partition fallback (partition_index=None):
+        # Evidence without EWF paths (directory evidence), partition_index=None:
         with open_partition_for_extraction(evidence_fs, None) as fs:
             # fs is the original evidence_fs
     """
     # If partition_index is None, use the provided evidence_fs directly
     if partition_index is None:
+        if isinstance(evidence_fs_or_paths, (list, tuple, str, Path)):
+            raise TypeError(
+                "open_partition_for_extraction needs the evidence filesystem when "
+                "partition_index is None, not EWF paths"
+            )
         yield evidence_fs_or_paths
         return
 
-    # Otherwise, open the specified partition from EWF paths
+    # Otherwise, open the specified partition from EWF paths. A filesystem
+    # object here used to fail with "'MountedFS' object is not subscriptable"
+    # (#101); evidence without EWF paths has no other partition to open.
+    if not isinstance(evidence_fs_or_paths, (list, tuple)):
+        raise TypeError(
+            "open_partition_for_extraction needs the EWF paths when a partition "
+            f"index is given, not {type(evidence_fs_or_paths).__name__}"
+        )
+
     from core.evidence_fs import open_ewf_partition
 
     ewf_paths = evidence_fs_or_paths
@@ -525,13 +1520,7 @@ def open_partition_for_extraction(
         yield fs
     finally:
         if fs is not None:
-            try:
-                # PyEwfTskFS may have a close method
-                close_method = getattr(fs, 'close', None)
-                if close_method and callable(close_method):
-                    close_method()
-            except Exception as e:
-                LOGGER.debug("Error closing partition %d handle: %s", partition_index, e)
+            close_partition_handle(fs, partition_index)
 
 
 def check_file_list_available(
@@ -546,7 +1535,13 @@ def check_file_list_available(
         evidence_id: Evidence ID
 
     Returns:
-        Tuple of (is_available, file_count)
+        Tuple of (is_available, file_count). ``(False, 0)`` means that the
+        file list has no rows for this evidence.
+
+    Raises:
+        FileListQueryError: If the query fails (locked database, missing
+            ``file_list`` table). That is not "no file list": whether there
+            is one is unknown.
     """
     try:
         cursor = evidence_conn.execute(
@@ -554,9 +1549,53 @@ def check_file_list_available(
             (evidence_id,),
         )
         count = cursor.fetchone()[0]
-        return count > 0, count
-    except sqlite3.Error:
-        return False, 0
+    except sqlite3.Error as e:
+        LOGGER.error("file_list availability check failed: %s", e)
+        raise FileListQueryError(str(e)) from e
+    return count > 0, count
+
+
+def require_file_list(evidence_conn, evidence_id: int) -> int:
+    """
+    Return the number of file list rows of the evidence, or raise if it has
+    no file list.
+
+    Every extractor that finds its files through the file list calls this
+    before discovery. The file list is the only source: without one the run
+    ends with an error (``abort_on_file_list_error``), and no filesystem is
+    searched in its place (#91). A search of the open filesystem would cover
+    one partition only, and the run would look complete.
+
+    Args:
+        evidence_conn: Evidence database connection, or None
+        evidence_id: Evidence ID
+
+    Returns:
+        Number of file list rows for the evidence (at least 1)
+
+    Raises:
+        FileListMissingError: If ``evidence_conn`` is None or the file list
+            has no rows for the evidence.
+        FileListQueryError: If the query fails (see
+            ``check_file_list_available``).
+
+    Example:
+        try:
+            count = require_file_list(evidence_conn, evidence_id)
+            result = discover_from_file_list(evidence_conn, evidence_id, ...)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
+    """
+    if evidence_conn is None:
+        raise FileListMissingError()
+    available, count = check_file_list_available(evidence_conn, evidence_id)
+    if not available:
+        raise FileListMissingError()
+    return count
 
 
 def get_partition_stats(

@@ -25,10 +25,11 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Iterator, Optional, Dict, Any, List
+from typing import Iterable, Iterator, Optional, Dict, Any, List, Union
 
 from ..._shared.sqlite_helpers import safe_execute, table_exists
 from ..._shared.timestamps import webkit_to_datetime, webkit_to_iso
+from ._patterns import EmbeddedRootPaths
 
 
 # ===========================================================================
@@ -38,12 +39,18 @@ from ..._shared.timestamps import webkit_to_datetime, webkit_to_iso
 _PROFILE_MARKERS = {"default", "guest profile", "system profile"}
 
 
-def detect_browser_from_path(path, embedded_roots: Optional[List[str]] = None) -> Optional[str]:
+def detect_browser_from_path(
+    path,
+    embedded_roots: Optional[Union[Iterable[str], EmbeddedRootPaths]] = None,
+) -> Optional[str]:
     """
     Detect which Chromium browser a file belongs to based on path.
 
     Args:
         path: Full path to a file (str or Path)
+        embedded_roots: Embedded root paths of the file's partition. Pass an
+            ``EmbeddedRootPaths`` built once per discovery: a list is
+            normalised again in every call (#130).
 
     Returns:
         Browser key (chrome family variants, edge family variants, brave
@@ -93,13 +100,10 @@ def detect_browser_from_path(path, embedded_roots: Optional[List[str]] = None) -
         return "vivaldi"
 
     if embedded_roots:
-        normalized_path = path_lower.strip("/")
-        for root in embedded_roots:
-            root_norm = str(root).lower().replace("\\", "/").strip("/")
-            if not root_norm:
-                continue
-            if normalized_path == root_norm or normalized_path.startswith(f"{root_norm}/"):
-                return "chromium_embedded"
+        if not isinstance(embedded_roots, EmbeddedRootPaths):
+            embedded_roots = EmbeddedRootPaths(embedded_roots)
+        if embedded_roots.contains_path(path_lower.strip("/")):
+            return "chromium_embedded"
 
     return None
 

@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+from urllib.parse import parse_qsl
 
 from ._schemas import (
     KNOWN_ENTRY_TYPES,
@@ -107,6 +108,72 @@ def unix_to_iso8601(timestamp: float) -> Optional[str]:
 
 
 # =============================================================================
+# Origin Attributes
+# =============================================================================
+
+def split_origin_attributes(host_key: str) -> Tuple[str, str]:
+    """
+    Split the host part of a key into the host and its origin-attribute suffix.
+
+    Firefox writes a non-default OriginAttributes suffix (``^key=value&...``)
+    right after the host, for example
+    ``tracker.example^partitionKey=%28https%2Cnews.example%29``. Like Firefox
+    (``OriginAttributes::PopulateFromOrigin``), the key is split at the last
+    ``^``.
+
+    Args:
+        host_key: The key without the ``:TYPE`` part
+
+    Returns:
+        (host, suffix); the suffix keeps its leading ``^`` and is empty when
+        the key has none.
+    """
+    index = host_key.rfind('^')
+    if index < 0:
+        return host_key, ""
+    return host_key[:index], host_key[index:]
+
+
+def _escape_unprintable(text: str) -> str:
+    """Write characters that are not printable, and the backslash, as escapes (``\\n``, ``\\x00``, ``\\\\``)."""
+    return "".join(
+        char if char.isprintable() and char != "\\" else char.encode("unicode_escape").decode("ascii")
+        for char in text
+    )
+
+
+def format_origin_attributes(suffix: str) -> str:
+    """
+    Describe an origin-attribute suffix for notes.
+
+    Returns the suffix as written in the file and, when decoding changes it,
+    the decoded attributes in parentheses, for example
+    ``^partitionKey=%28https%2Cnews.example%29 (partitionKey=(https,news.example))``.
+    Values are decoded as Firefox's ``URLParams`` does (``+`` is a space,
+    ``%XX`` a byte). Firefox writes a ``:`` in ``firstPartyDomain`` and
+    ``partitionKey`` as ``+`` before encoding; that ``+`` is kept as decoded.
+    A decoded character that is not printable (``%0A``, ``%00``, ...) is
+    written as an escape (``\\n``, ``\\x00``), so a note stays one line.
+
+    Args:
+        suffix: The suffix with its leading ``^``, or an empty string
+
+    Returns:
+        The description, or an empty string when there is no suffix
+    """
+    if not suffix:
+        return ""
+    raw = suffix[1:] if suffix.startswith('^') else suffix
+    pairs = parse_qsl(raw, keep_blank_values=True, errors="replace")
+    decoded = "&".join(
+        f"{_escape_unprintable(key)}={_escape_unprintable(value)}" for key, value in pairs
+    )
+    if not decoded or decoded == raw:
+        return suffix
+    return f"{suffix} ({decoded})"
+
+
+# =============================================================================
 # Line Parsing Functions
 # =============================================================================
 
@@ -122,7 +189,10 @@ def parse_line(
     """
     Parse a single SiteSecurityServiceState line.
 
-    Firefox format: <host>:<type>\t<score>\t<last_access>\t<expiry_ms>,<state>,<include_subdomains>
+    Firefox format: <host>[^<origin attributes>]:<type>\t<score>\t<last_access>\t<expiry_ms>,<state>,<include_subdomains>
+
+    The returned ``host`` has no origin-attribute suffix; the suffix is in
+    ``origin_attributes`` (with its leading ``^``, empty if none).
 
     Args:
         line: Raw line from file
@@ -170,8 +240,23 @@ def parse_line(
         LOGGER.debug("Line %d: invalid host:type format: %s", line_num, host_type)
         return None
 
-    host = match.group(1)
+    host, origin_attributes = split_origin_attributes(match.group(1))
     entry_type = match.group(2)
+
+    if not host:
+        if warning_collector:
+            warning_collector.add_warning(
+                warning_type="format_error",
+                category=WARNING_CATEGORY,
+                severity="warning",
+                artifact_type=WARNING_ARTIFACT_TYPE,
+                source_file=source_file,
+                item_name=f"line_{line_num}",
+                item_value="empty_host",
+                context_json={"host_type": host_type[:100]},
+            )
+        LOGGER.debug("Line %d: empty host before the origin attributes", line_num)
+        return None
 
     # Track entry type for warning collection
     if found_entry_types is not None:
@@ -242,6 +327,7 @@ def parse_line(
 
     return {
         "host": host,
+        "origin_attributes": origin_attributes,
         "entry_type": entry_type,
         "score": score,
         "last_access_days": last_access_days,

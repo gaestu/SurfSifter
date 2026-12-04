@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.common.screen_fit import limit_to_screen
+
 
 # Maximum file size (in bytes) before requiring confirmation
 MAX_IMAGE_AUTO_LOAD_SIZE = 50 * 1024 * 1024  # 50 MB
@@ -99,10 +101,10 @@ class ImagePreviewDialog(QDialog):
         self._full_pixmap = None
 
         self.setWindowTitle("Image Preview")
-        self.setMinimumSize(900, 600)
-        self.resize(1100, 750)
+        self.setMinimumSize(900, 450)
 
         self._setup_ui()
+        limit_to_screen(self, 1100, 750)
         self._load_thumbnail()
 
     def _setup_ui(self) -> None:
@@ -214,7 +216,10 @@ class ImagePreviewDialog(QDialog):
         all_fs_paths = []
         all_cache_urls = []
         all_cache_keys = []
-        all_fs_timestamps = []  # (path, mtime, crtime, atime, inode)
+        all_fs_timestamps = []  # (path, mtime, crtime, atime, inode, partition)
+        # One entry per path and partition: the same path on two partitions
+        # is two files (#122)
+        seen_fs_locations = set()
 
         if self.discoveries:
             for disc in self.discoveries:
@@ -229,7 +234,9 @@ class ImagePreviewDialog(QDialog):
 
                 # Collect filesystem paths with timestamps
                 fs_path = disc.get('fs_path')
-                if fs_path and fs_path not in all_fs_paths:
+                partition = disc.get('partition_index')
+                if fs_path and (fs_path, partition) not in seen_fs_locations:
+                    seen_fs_locations.add((fs_path, partition))
                     all_fs_paths.append(fs_path)
                     all_fs_timestamps.append({
                         'path': fs_path,
@@ -237,6 +244,7 @@ class ImagePreviewDialog(QDialog):
                         'crtime': disc.get('fs_crtime'),
                         'atime': disc.get('fs_atime'),
                         'inode': disc.get('fs_inode'),
+                        'partition': partition,
                     })
 
                 # Collect cache URLs
@@ -308,6 +316,9 @@ class ImagePreviewDialog(QDialog):
                     ts_parts.append(f"Accessed: {ts_info['atime']}")
                 if ts_info.get('inode') is not None:
                     ts_parts.append(f"Inode: {ts_info['inode']}")
+                # Not recorded before #122, and not by carvers or caches
+                if ts_info.get('partition') is not None:
+                    ts_parts.append(f"Partition: {ts_info['partition']}")
                 if ts_parts:
                     lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;<small>{' | '.join(ts_parts)}</small>")
             lines.append("")

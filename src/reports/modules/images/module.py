@@ -2,6 +2,9 @@
 
 Displays a grid of images with hash, timestamp, and optional filepath.
 Filters by tag and hash match.
+
+When the images shown were found by Filesystem Images on more than one
+partition, each card says on which partitions (issue #122).
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from typing import Any, Dict, List, Optional
 from jinja2 import Environment, FileSystemLoader
 
 from ...dates import format_datetime
+from ...partitions import fetch_image_partitions, image_partition_labels
 from ..base import (
     BaseReportModule,
     FilterField,
@@ -314,6 +318,12 @@ class ImagesModule(BaseReportModule):
             if image_ids:
                 image_cache_keys_map = self._fetch_image_cache_keys(db_conn, image_ids)
 
+        # Partitions of the Filesystem Images discoveries; shown only when the
+        # images come from more than one partition (#122)
+        partition_labels = image_partition_labels(
+            fetch_image_partitions(db_conn, image_ids), translations
+        )
+
         # Process images
         images = []
         for row in rows:
@@ -328,6 +338,7 @@ class ImagesModule(BaseReportModule):
                 urls=image_urls_map.get(row_dict["id"], []) if include_url else [],
                 cache_keys=image_cache_keys_map.get(row_dict["id"], []) if include_cache_key else [],
             )
+            image_data["partition_label"] = partition_labels.get(row_dict["id"], "")
             images.append(image_data)
 
         # Build filter description

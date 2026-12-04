@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, Qt
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QIcon, QPixmap
 
 if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess
@@ -82,7 +82,9 @@ class ImageClustersModel(QAbstractListModel):
                     return icon
                 thumb = self._ensure_thumbnail(representative)
                 if thumb is not None:
-                    icon = QIcon(str(thumb))
+                    # From a pixmap: an icon made from the file path is scaled to
+                    # the full icon size by Qt, whatever the proportions (JPEG)
+                    icon = QIcon(QPixmap(str(thumb)))
                     self._thumb_cache[int(image_id)] = icon
                     return icon
 
@@ -259,4 +261,8 @@ class ImageClustersModel(QAbstractListModel):
         if image_path is None or not image_path.exists():
             return None
         cache_dir = cache_base / ".thumbs"
-        return ensure_thumbnail(image_path, cache_dir, size=(self.thumb_size, self.thumb_size))
+        # Nothing but the thumbnail cache writes to .thumbs, so the cache
+        # files of earlier versions can be removed from it
+        return ensure_thumbnail(
+            image_path, cache_dir, size=(self.thumb_size, self.thumb_size), remove_unsized=True
+        )

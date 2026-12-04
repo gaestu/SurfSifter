@@ -53,11 +53,19 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    check_file_list_available,
+    require_file_list,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
+    FileListError,
+    abort_on_file_list_error,
 )
-from .._patterns import FIREFOX_BROWSERS, get_artifact_patterns
+from .._patterns import (
+    FIREFOX_BROWSERS,
+    detect_browser_from_path,
+    get_profile_root_like_patterns,
+)
 from ._parsers import (
     decompress_session_file,
     parse_session_data,
@@ -71,9 +79,12 @@ from core.database import (
     insert_session_tab_histories,
     insert_closed_tabs,
     insert_session_form_datas,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_sessions_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
     insert_urls,
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
@@ -84,7 +95,7 @@ LOGGER = get_logger("extractors.browser.firefox.sessions")
 PROFILE_PATTERNS = [
     re.compile(r"Profiles/([^/]+)/"),
     re.compile(r"\.mozilla/firefox/([^/]+)/"),
-    re.compile(r"TorBrowser/Data/Browser/([^/]+)/"),
+    re.compile(r"TorBrowser[/-]Data/Browser/([^/]+)/"),  # bundle, and macOS TorBrowser-Data
     re.compile(r"profile\.default"),
 ]
 
@@ -204,10 +215,17 @@ class FirefoxSessionsExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Try multi-partition discovery first, fall back to single partition
-        files_by_partition = self._discover_files_multi_partition(
-            evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
-        )
+        # Find the session files through the file list (all partitions)
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers_to_search, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "session files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         total_files = sum(len(files) for files in files_by_partition.values())
         manifest_data["multi_partition"] = len(files_by_partition) > 1
@@ -222,51 +240,61 @@ class FirefoxSessionsExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, total_files, "Copying session files")
 
-            # Get EWF paths for multi-partition extraction
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-
             file_idx = 0
-            for partition_idx, files in files_by_partition.items():
-                # Use appropriate filesystem for this partition
-                if len(files_by_partition) > 1 and ewf_paths:
-                    # Multi-partition: open specific partition
-                    try:
-                        with open_partition_for_extraction(ewf_paths, partition_idx) as fs_to_use:
-                            for file_info in files:
-                                if callbacks.is_cancelled():
-                                    manifest_data["status"] = "cancelled"
-                                    break
+            cancelled = False
+            # Every file is read from the partition the file list gives for
+            # it, also when all files are on one other partition. A partition
+            # that cannot be read is skipped (#79, #90).
+            for partition_idx in sorted(files_by_partition):
+                files = files_by_partition[partition_idx]
+                if not files:
+                    continue
+                if callbacks.is_cancelled():
+                    cancelled = True
+                    break
 
-                                file_idx += 1
-                                callbacks.on_progress(file_idx, total_files, f"Copying {file_info['browser']} session (partition {partition_idx})")
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        for file_info in files:
+                            if callbacks.is_cancelled():
+                                cancelled = True
+                                break
 
+                            file_idx += 1
+                            callbacks.on_progress(
+                                file_idx, total_files,
+                                f"Copying {file_info['browser']} session (partition {partition_idx})",
+                            )
+
+                            try:
                                 extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
                                 manifest_data["files"].append(extracted)
-                    except Exception as e:
-                        error_msg = f"Failed to open partition {partition_idx}: {e}"
-                        LOGGER.error(error_msg, exc_info=True)
-                        manifest_data["notes"].append(error_msg)
-                        manifest_data["status"] = "partial"
-                else:
-                    # Single partition: use existing filesystem
-                    for file_info in files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            break
+                                if extracted.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_idx, extracted.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+                            except Exception as e:
+                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [f["logical_path"] for f in files],
+                        exc.reason, "session file",
+                    )
+                    file_idx += len(files)
+                if cancelled:
+                    break
 
-                        file_idx += 1
-                        callbacks.on_progress(file_idx, total_files, f"Copying {file_info['browser']} session")
-
-                        try:
-                            extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
-                            manifest_data["files"].append(extracted)
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            manifest_data["status"] = "partial"
-                            if stats:
-                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+            if cancelled:
+                manifest_data["status"] = "cancelled"
 
         # Finish statistics tracking
         if stats:
@@ -350,9 +378,13 @@ class FirefoxSessionsExtractor(BaseExtractor):
         }
 
         # Clear previous data for this run
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d session records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         callbacks.on_progress(0, len(files), "Parsing session files")
 
@@ -480,7 +512,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
@@ -489,37 +520,32 @@ class FirefoxSessionsExtractor(BaseExtractor):
         """
         Discover Firefox session files across ALL partitions using file_list.
 
-        Falls back to single-partition iter_paths() if file_list is empty.
+        The file list is the only source: no filesystem is searched.
 
         Args:
-            evidence_fs: Evidence filesystem
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        if evidence_conn:
-            available, count = check_file_list_available(evidence_conn, evidence_id)
-        else:
-            available, count = False, 0
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Build path patterns for file_list query
-        path_patterns = []
+        # Path patterns from the profile roots of the selected browsers;
+        # Firefox ESR alone gets the roots of Firefox (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
         filename_patterns = [
             "sessionstore.jsonlz4",
             "recovery.jsonlz4",
@@ -531,33 +557,18 @@ class FirefoxSessionsExtractor(BaseExtractor):
             "previous.js",
         ]
 
-        for browser in browsers:
-            if browser not in FIREFOX_BROWSERS:
-                continue
-            if browser == "firefox":
-                path_patterns.extend([
-                    "%Mozilla%Firefox%Profiles%",
-                    "%.mozilla%firefox%",
-                ])
-            elif browser == "tor":
-                path_patterns.extend([
-                    "%Tor Browser%TorBrowser%Data%Browser%",
-                    "%tor-browser%Browser%TorBrowser%",
-                ])
-
         # Query file_list
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=filename_patterns,
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:
-            callbacks.on_log("No matches in file_list, falling back to iter_paths", "info")
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+            callbacks.on_log("No session files found in file_list", "info")
+            return {}
 
         callbacks.on_log(result.get_partition_summary(), "info")
 
@@ -591,56 +602,10 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
         return files_by_partition
 
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for Firefox session files (single partition fallback)."""
-        session_files = []
-
-        for browser_key in browsers:
-            if browser_key not in FIREFOX_BROWSERS:
-                continue
-
-            patterns = get_artifact_patterns(browser_key, "sessions")
-            display_name = FIREFOX_BROWSERS[browser_key]["display_name"]
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = self._extract_profile_from_path(path_str)
-                        file_type = self._classify_session_file(path_str)
-
-                        session_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": file_type,
-                            "artifact_type": "sessions",
-                            "display_name": display_name,
-                            "partition_index": partition_index,
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} session: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return session_files
-
     def _detect_browser_from_path(self, path: str) -> str:
-        """Detect browser type from file path."""
-        path_lower = path.lower()
-
-        if "tor browser" in path_lower or "tor-browser" in path_lower or "torbrowser" in path_lower:
-            return "tor"
-        elif "firefox" in path_lower or ".mozilla" in path_lower:
-            return "firefox"
-
-        return "firefox"  # Default
+        """Detect browser type from file path: ``detect_browser_from_path()``,
+        which also gives ``firefox_esr`` (#136)."""
+        return detect_browser_from_path(path)
 
     def _classify_session_file(self, path: str) -> str:
         """Classify session file type based on filename."""

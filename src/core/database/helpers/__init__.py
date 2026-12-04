@@ -5,7 +5,8 @@ This package provides domain-specific CRUD operations for all artifact tables.
 
 Exports:
 - Generic CRUD: insert_rows, insert_row, get_rows, delete_by_run, get_distinct_values, get_count
-- SQL utilities: escape_like, LIKE_ESCAPE_CHAR
+- SQL utilities: escape_like, LIKE_ESCAPE_CHAR, bindable_value, bindable_record
+- Transactions: write_transaction
 - Statistics: upsert_extractor_statistics, get_extractor_statistics_*
 - Browser History: insert_browser_history*, get_browser_history*, delete_browser_history_by_run
 - Cookies: insert_cookie*, get_cookies, get_cookie_*, delete_cookies_by_run
@@ -27,7 +28,7 @@ Exports:
 - Storage: local_storage, session_storage, indexeddb, tokens, identifiers
 - Sync Data: insert_sync_data*, get_sync_data*
 - Favicons: insert_favicon*, get_favicons*, favicon_mappings, top_sites
-- Browser Inventory: get_browser_inventory
+- Browser Inventory: insert_browser_inventory, get_browser_inventory, delete_browser_inventory_by_run
 - Browser Config: insert_browser_config*, get_browser_config*, delete_browser_config_by_run
 - Batch Operations: get_evidence_table_counts, purge_evidence_data
 - OS Indicators: insert_os_indicator*, get_os_indicators*, platform_detections
@@ -45,7 +46,8 @@ from .generic import (
     insert_row,
     insert_rows,
 )
-from .sql_utils import LIKE_ESCAPE_CHAR, escape_like
+from .sql_utils import LIKE_ESCAPE_CHAR, bindable_record, bindable_value, escape_like
+from .transactions import write_transaction
 from .statistics import (
     delete_extractor_statistics_by_evidence,
     delete_extractor_statistics_by_run,
@@ -524,7 +526,9 @@ from .firefox_cache_index import (
 
 # Favicons
 from .favicons import (
+    FaviconInsert,
     insert_favicon,
+    insert_favicon_with_status,
     insert_favicons,
     get_favicons,
     get_favicon_by_hash,
@@ -546,6 +550,7 @@ from .favicons import (
 from .browser_inventory import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
+    delete_browser_inventory_by_run,
     get_browser_inventory,
     get_latest_browser_inventory,
 )
@@ -692,7 +697,11 @@ __all__ = [
     "insert_rows",
     # SQL utilities
     "LIKE_ESCAPE_CHAR",
+    "bindable_record",
+    "bindable_value",
     "escape_like",
+    # Transactions
+    "write_transaction",
     # Statistics
     "delete_extractor_statistics_by_evidence",
     "delete_extractor_statistics_by_run",
@@ -1045,7 +1054,9 @@ __all__ = [
     "delete_synced_devices_by_run",
     "get_sync_stats",
     # Favicons
+    "FaviconInsert",
     "insert_favicon",
+    "insert_favicon_with_status",
     "insert_favicons",
     "get_favicons",
     "get_favicon_by_hash",
@@ -1064,6 +1075,7 @@ __all__ = [
     # Browser Inventory
     "insert_browser_inventory",
     "update_inventory_ingestion_status",
+    "delete_browser_inventory_by_run",
     "get_browser_inventory",
     "get_latest_browser_inventory",
     # Batch Operations

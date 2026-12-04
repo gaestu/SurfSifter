@@ -53,10 +53,14 @@ def upsert_extractor_statistics(db_manager, stats: "ExtractorRunStats") -> None:
     conn.execute("""
         INSERT INTO extractor_statistics (
             evidence_id, extractor_name, run_id, started_at, finished_at,
-            duration_seconds, status, discovered, ingested, failed, skipped
+            duration_seconds, status, discovered, ingested, failed, skipped,
+            extraction_status, ingestion_status,
+            extraction_failed, extraction_skipped
         ) VALUES (
             :evidence_id, :extractor_name, :run_id, :started_at, :finished_at,
-            :duration_seconds, :status, :discovered, :ingested, :failed, :skipped
+            :duration_seconds, :status, :discovered, :ingested, :failed, :skipped,
+            :extraction_status, :ingestion_status,
+            :extraction_failed, :extraction_skipped
         )
         ON CONFLICT(evidence_id, extractor_name) DO UPDATE SET
             run_id = excluded.run_id,
@@ -67,7 +71,11 @@ def upsert_extractor_statistics(db_manager, stats: "ExtractorRunStats") -> None:
             discovered = excluded.discovered,
             ingested = excluded.ingested,
             failed = excluded.failed,
-            skipped = excluded.skipped
+            skipped = excluded.skipped,
+            extraction_status = excluded.extraction_status,
+            ingestion_status = excluded.ingestion_status,
+            extraction_failed = excluded.extraction_failed,
+            extraction_skipped = excluded.extraction_skipped
     """, data)
     conn.commit()
 

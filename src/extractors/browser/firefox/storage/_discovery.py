@@ -7,7 +7,7 @@ using file_list SQL queries for fast, comprehensive discovery.
 Features:
 - Fast SQL-based discovery (seconds vs minutes for filesystem walk)
 - Multi-partition support with partition_index preservation
-- Fallback to filesystem walk if file_list is empty
+- The file list is the only source: no filesystem is searched
 - Path hash to prevent overwrites when same browser exists in multiple locations
 
 Initial implementation with multi-partition support
@@ -55,7 +55,6 @@ def detect_browser_from_path(path: str) -> str:
 def discover_storage_multi_partition(
     evidence_conn,
     evidence_id: int,
-    evidence_fs,
     browsers: List[str],
     config: Dict[str, Any],
     callbacks: "ExtractorCallbacks",
@@ -63,24 +62,30 @@ def discover_storage_multi_partition(
     """
     Discover Firefox storage files across ALL partitions.
 
-    Uses file_list SQL queries for fast multi-partition discovery,
-    with fallback to filesystem walk if file_list is empty.
+    Uses file_list SQL queries for fast multi-partition discovery. The file
+    list is the only source: no filesystem is searched.
 
     Args:
-        evidence_conn: Evidence database connection
+        evidence_conn: Evidence database connection, or None
         evidence_id: Evidence ID
-        evidence_fs: Evidence filesystem (for fallback)
         browsers: List of browser keys to search
         config: Extraction config
         callbacks: Extractor callbacks
 
     Returns:
-        Dict mapping partition_index -> list of storage location dicts
+        Dict mapping partition_index -> list of storage location dicts;
+        empty if the file list has no match
+
+    Raises:
+        FileListMissingError: If the evidence has no file list
+        FileListQueryError: If a file list query fails
     """
     from extractors._shared.file_list_discovery import (
         discover_from_file_list,
-        FileListDiscoveryResult,
+        require_file_list,
     )
+
+    require_file_list(evidence_conn, evidence_id)
 
     files_by_partition: Dict[int, List[Dict]] = {}
 
@@ -140,8 +145,13 @@ def discover_storage_multi_partition(
                 # Determine storage format based on path
                 storage_format = _detect_storage_format(file_path, storage_type)
 
-                # Extract origin from modern storage paths
-                origin = _extract_origin_from_storage_path(file_path) if storage_format == "modern_ls" else None
+                # Origin from the folder of modern Local Storage and of
+                # IndexedDB (storage/default/<origin>/ls|idb/, #139)
+                origin = (
+                    _extract_origin_from_storage_path(file_path)
+                    if storage_format in ("modern_ls", "indexeddb")
+                    else None
+                )
 
                 loc = {
                     "logical_path": file_path,
@@ -164,19 +174,6 @@ def discover_storage_multi_partition(
                     f"Found {browser or 'firefox'} {storage_type} ({storage_format}) on partition {partition_idx}: {file_path}",
                     "info"
                 )
-
-    # If no results from file_list, fall back to filesystem walk
-    if not files_by_partition:
-        callbacks.on_log(
-            "No storage found in file_list, falling back to filesystem scan",
-            "warning"
-        )
-        partition_index = getattr(evidence_fs, 'partition_index', 0)
-        locations = _discover_storage_filesystem(evidence_fs, browsers, config, callbacks)
-        if locations:
-            for loc in locations:
-                loc["partition_index"] = partition_index
-            files_by_partition[partition_index] = locations
 
     # Log summary
     total_locations = sum(len(locs) for locs in files_by_partition.values())
@@ -307,79 +304,6 @@ def _decode_firefox_origin_dir(encoded: str) -> str:
     return origin
 
 
-def _discover_storage_filesystem(
-    evidence_fs,
-    browsers: List[str],
-    config: Dict[str, Any],
-    callbacks: "ExtractorCallbacks"
-) -> List[Dict]:
-    """
-    Fallback: discover storage via filesystem walk (single partition).
-
-    Used when file_list is empty.
-    """
-    locations = []
-
-    for browser_key in browsers:
-        if browser_key not in FIREFOX_BROWSERS:
-            continue
-
-        display_name = FIREFOX_BROWSERS[browser_key]["display_name"]
-
-        # Local Storage
-        if config.get("local_storage", True):
-            patterns = get_artifact_patterns(browser_key, "local_storage")
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        if not path_str.endswith(".sqlite"):
-                            continue
-
-                        profile = extract_profile_from_path(path_str)
-                        storage_format = _detect_storage_format(path_str, "local_storage")
-                        origin = _extract_origin_from_storage_path(path_str) if storage_format == "modern_ls" else None
-
-                        locations.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "origin": origin,
-                            "storage_type": "local_storage",
-                            "storage_format": storage_format,
-                            "display_name": display_name,
-                        })
-                        callbacks.on_log(f"Found {browser_key} Local Storage: {path_str}", "info")
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        # IndexedDB
-        if config.get("indexeddb", True):
-            patterns = get_artifact_patterns(browser_key, "indexeddb")
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        if not path_str.endswith(".sqlite"):
-                            continue
-
-                        profile = extract_profile_from_path(path_str)
-                        origin = _extract_origin_from_storage_path(path_str)
-
-                        locations.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "origin": origin,
-                            "storage_type": "indexeddb",
-                            "storage_format": "indexeddb",
-                            "display_name": display_name,
-                        })
-                        callbacks.on_log(f"Found {browser_key} IndexedDB: {path_str}", "info")
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-    return locations
-
-
 def extract_storage_file(
     evidence_fs,
     loc: Dict,
@@ -415,13 +339,14 @@ def extract_storage_file(
 
         if storage_type == "local_storage":
             if storage_format == "modern_ls":
-                origin_safe = loc.get("origin", "unknown")
+                origin_safe = loc.get("origin") or "unknown"
                 origin_safe = origin_safe.replace("://", "_").replace(".", "_").replace("/", "_").replace(":", "_")
                 dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_ls_{origin_safe}.sqlite"
             else:
                 dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_webappsstore.sqlite"
         else:
-            origin_safe = loc.get("origin", "unknown")
+            # A file whose folder gives no origin is copied too (#139)
+            origin_safe = loc.get("origin") or "unknown"
             origin_safe = origin_safe.replace("://", "_").replace(".", "_").replace("/", "_").replace(":", "_")
             dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_indexeddb_{origin_safe}.sqlite"
 

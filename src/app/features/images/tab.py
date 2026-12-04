@@ -5,7 +5,6 @@ Workers extracted to separate module.
 
 from __future__ import annotations
 
-import hashlib
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,12 +38,13 @@ from PySide6.QtWidgets import (
     QApplication,
     QMenu,
 )
-from PySide6.QtGui import QDesktopServices, QPainter
+from PySide6.QtGui import QDesktopServices, QPainter, QPalette, QPen
 
 from app.common.dialogs import TagArtifactsDialog, HashListSelectorDialog, ImagePreviewDialog
 from app.data import STATS_IMAGES, STATS_PROCESS_LOG
 from app.data.case_data import CaseDataAccess
 from app.features.images.models import ImagesListModel, ImageClustersModel, ImagesTableModel
+from app.features.images.similar_dialog import SimilarImagesDialog
 from core.matching import ReferenceListManager
 from core.logging import get_logger
 from core.enums import BROWSER_IMAGE_SOURCES
@@ -71,10 +71,36 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
     CHECKBOX_MARGIN = 4
     BADGE_SIZE = 18
     BADGE_MARGIN = 4
+    # Space around the icon in a cell, and between the icon and a text line
+    CELL_MARGIN = 4
+    TEXT_GAP = 4
+    SELECTION_FRAME = 2
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        """The same cell for every item: the icon size of the view plus a margin.
+
+        The views use uniform item sizes: Qt asks for the size of one item
+        (the last one) and uses it for every cell. The default hint follows
+        the thumbnail of that item: a small or wide image, or one without a
+        thumbnail, made all cells too small and the other images were cut.
+        """
+        icon_size = option.decorationSize
+        width = icon_size.width() + 2 * self.CELL_MARGIN
+        height = icon_size.height() + 2 * self.CELL_MARGIN
+        if index.data(Qt.DisplayRole):
+            # One line of text below the icon (the Clusters view). The width
+            # stays that of the icon: a longer text is shortened with "…".
+            height += option.fontMetrics.height() + self.TEXT_GAP
+        return QSize(width, height)
 
     def initStyleOption(self, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         """Initialize style option, suppressing Qt's default checkbox rendering."""
+        icon_box = QSize(option.decorationSize)
         super().initStyleOption(option, index)
+        # Qt shrinks the decoration size to the size of the thumbnail. Every
+        # item keeps the full icon box instead: the thumbnail is centred in
+        # it, and a text line below is at the same height in every cell.
+        option.decorationSize = icon_box
         # Clear the check state so Qt doesn't draw its own checkbox
         # We handle checkbox rendering ourselves in paint()
         option.checkState = Qt.Unchecked
@@ -82,8 +108,26 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         """Paint the item with checkbox overlay and browser badge."""
-        # Draw the base item (thumbnail) - checkbox suppressed via initStyleOption
-        super().paint(painter, option, index)
+        # Draw the base item (thumbnail) - checkbox suppressed via initStyleOption.
+        # The style puts the icon box one pixel below the top of the rect it
+        # is given; moved down, the box has the same margin above as at the
+        # sides (and, without a text line, as below).
+        base_option = QStyleOptionViewItem(option)
+        base_option.rect = option.rect.adjusted(0, self.CELL_MARGIN - 1, 0, 0)
+        super().paint(painter, base_option, index)
+
+        # A frame around a selected cell. The style marks the selection on
+        # the text line and tints the thumbnail; a cell without text has no
+        # such line, and a small thumbnail shows little of the tint.
+        if option.state & QStyle.State_Selected:
+            painter.save()
+            pen = QPen(option.palette.color(QPalette.Highlight))
+            pen.setWidth(self.SELECTION_FRAME)
+            pen.setJoinStyle(Qt.MiterJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+            painter.restore()
 
         # Get check state from model
         check_state = index.data(Qt.CheckStateRole)
@@ -1483,12 +1527,15 @@ class ImagesTab(QWidget):
 
     def _on_hash_check_progress(self, current: int, total: int) -> None:
         """Update hash check progress dialog."""
-        if total > 0:
+        # shutdown() sets the attribute to None
+        dialog = getattr(self, "_hash_check_progress", None)
+        if total > 0 and dialog is not None:
             progress = int((current / total) * 100)
-            self._hash_check_progress.setValue(progress)
-            self._hash_check_progress.setLabelText(
-                f"Checking images... {progress}%"
-            )
+            # setValue() of a modal dialog that is shown processes events, so
+            # _on_hash_check_finished can run inside it: label first, nothing
+            # after.
+            dialog.setLabelText(f"Checking images... {progress}%")
+            dialog.setValue(progress)
 
     def _on_hash_check_finished(self, results: dict) -> None:
         """Handle hash check completion."""
@@ -1561,25 +1608,19 @@ class ImagesTab(QWidget):
             )
             return
 
-        # Build result message
-        lines = [
-            f"Found {len(similar_images)} similar image(s) (threshold: {threshold} bits):",
-            ""
-        ]
-
+        # One row per image, in the order of the search (nearest first). A
+        # dialog with a table, not a message box: a message box does not
+        # scroll, and with many results it was higher than the screen.
+        rows = []
         for img in similar_images:
             distance = img.get("hamming_distance", "?")
             filename = img.get("filename", "Unknown")
-            similarity = self._describe_similarity(distance)
-            lines.append(
-                f"• {filename} (distance: {distance} bits - {similarity})"
-            )
+            rows.append((filename, distance, self._describe_similarity(distance)))
 
-        QMessageBox.information(
-            self,
-            "Similar Images",
-            "\n".join(lines)
-        )
+        dialog = SimilarImagesDialog(rows, threshold, parent=self)
+        dialog.exec()
+        # It holds one table row per result: not kept until the tab is deleted
+        dialog.deleteLater()
 
     def _describe_similarity(self, distance: int) -> str:
         """Describe the similarity level based on Hamming distance."""
@@ -1744,40 +1785,16 @@ class ImagesTab(QWidget):
 
     def _get_thumbnail_path(self, row: Dict[str, Any]) -> Optional[Path]:
         """
-        Get cached thumbnail path for an image.
+        Thumbnail of an image for the preview dialog, at the size of the Grid.
 
-        Validates thumbnail file has actual content (not empty placeholder).
+        Taken from the Grid model, whatever view the preview was opened
+        from: the cache keeps one file per size, and the preview enlarges
+        the thumbnail, so the 32 px file of the Table would not do. The file
+        is generated when it is not cached yet.
         """
         if not self.case_data:
             return None
-
-        cache_base = self.case_folder or self.case_data.case_folder
-        if cache_base is None:
-            return None
-
-        rel_path = row.get("rel_path")
-        if not rel_path:
-            return None
-
-        # Match thumbnailer's key generation
-        image_path = self.case_data.resolve_image_path(
-            rel_path,
-            evidence_id=self.evidence_id,
-            discovered_by=row.get("discovered_by"),
-        )
-        if image_path is None:
-            return None
-        key = hashlib.md5(str(image_path).encode("utf-8")).hexdigest()
-        thumb_path = cache_base / ".thumbs" / f"{key}.jpg"
-
-        # Validate thumbnail has actual content (not empty placeholder)
-        if thumb_path.exists():
-            try:
-                if thumb_path.stat().st_size >= 100:  # Minimum valid JPEG size
-                    return thumb_path
-            except OSError:
-                pass
-        return None
+        return self.model.thumbnail_path(row)
 
     # ---------------------------------------------------------------
     # Phase 2: Checkbox Tagging

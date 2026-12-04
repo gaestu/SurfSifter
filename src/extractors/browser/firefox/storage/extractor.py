@@ -43,6 +43,14 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_list_discovery import (
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
+    FileListError,
+    abort_on_file_list_error,
+)
 from .._patterns import FIREFOX_BROWSERS
 from .widget import FirefoxStorageWidget
 from ._discovery import (
@@ -192,14 +200,20 @@ class FirefoxStorageExtractor(BaseExtractor):
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
         # Multi-partition discovery using file_list SQL queries
-        files_by_partition = discover_storage_multi_partition(
-            evidence_conn=evidence_conn,
-            evidence_id=evidence_id,
-            evidence_fs=evidence_fs,
-            browsers=browsers_to_search,
-            config=config,
-            callbacks=callbacks,
-        )
+        try:
+            files_by_partition = discover_storage_multi_partition(
+                evidence_conn=evidence_conn,
+                evidence_id=evidence_id,
+                browsers=browsers_to_search,
+                config=config,
+                callbacks=callbacks,
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "storage files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         # Flatten locations for extraction
         all_locations = []
@@ -217,28 +231,61 @@ class FirefoxStorageExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_locations), "Copying storage data")
 
-            for i, loc in enumerate(all_locations):
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90).
+            location_index = 0
+            cancelled = False
+            for partition_idx in sorted(files_by_partition):
+                locations = files_by_partition[partition_idx]
+                if not locations:
+                    continue
                 if callbacks.is_cancelled():
-                    manifest_data["status"] = "cancelled"
-                    manifest_data["notes"].append("Extraction cancelled by user")
+                    cancelled = True
+                    break
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as partition_fs:
+                        for loc in locations:
+                            if callbacks.is_cancelled():
+                                cancelled = True
+                                break
+
+                            location_index += 1
+                            try:
+                                callbacks.on_progress(
+                                    location_index, len(all_locations),
+                                    f"Copying {loc['browser']} {loc['storage_type']} (partition {partition_idx})"
+                                )
+
+                                extracted = extract_storage_file(partition_fs, loc, output_dir, callbacks)
+                                manifest_data["storage_locations"].append(extracted)
+                                if extracted.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, loc["logical_path"],
+                                        partition_idx, extracted.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+
+                            except Exception as e:
+                                error_msg = f"Failed to extract {loc['storage_type']} from {loc['browser']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [loc["logical_path"] for loc in locations],
+                        exc.reason, "storage file",
+                    )
+                    location_index += len(locations)
+                if cancelled:
                     break
 
-                try:
-                    callbacks.on_progress(
-                        i + 1, len(all_locations),
-                        f"Copying {loc['browser']} {loc['storage_type']}"
-                    )
-
-                    extracted = extract_storage_file(evidence_fs, loc, output_dir, callbacks)
-                    manifest_data["storage_locations"].append(extracted)
-
-                except Exception as e:
-                    error_msg = f"Failed to extract {loc['storage_type']} from {loc['browser']}: {e}"
-                    LOGGER.error(error_msg, exc_info=True)
-                    manifest_data["notes"].append(error_msg)
-                    manifest_data["status"] = "partial"
-                    if stats:
-                        stats.report_failed(evidence_id, self.metadata.name, files=1)
+            if cancelled:
+                manifest_data["status"] = "cancelled"
+                manifest_data["notes"].append("Extraction cancelled by user")
 
         # Finish statistics tracking
         if stats:
@@ -282,11 +329,14 @@ class FirefoxStorageExtractor(BaseExtractor):
         from core.database import (
             insert_local_storages, delete_local_storage_by_run,
             insert_indexeddb_database, insert_indexeddb_entries,
-            delete_indexeddb_entries_by_run,
-            insert_urls, insert_emails,
+            delete_indexeddb_entries_by_run, delete_indexeddb_databases_by_run,
+            insert_urls, delete_urls_by_run, insert_emails, delete_emails_by_run,
+            delete_extraction_warnings_by_run,
             insert_storage_tokens, delete_storage_tokens_by_run,
             insert_storage_identifiers, delete_storage_identifiers_by_run,
         )
+        from core.database.helpers.transactions import write_transaction
+        from extractors._shared.log_text import log_safe
         from .analyzer import StorageValueAnalyzer
         from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
@@ -331,6 +381,12 @@ class FirefoxStorageExtractor(BaseExtractor):
             delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
             delete_storage_tokens_by_run(evidence_conn, evidence_id, run_id)
             delete_storage_identifiers_by_run(evidence_conn, evidence_id, run_id)
+            # Ingesting the run again replaces its URLs, e-mail addresses,
+            # IndexedDB databases and warnings (#132).
+            delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
+            delete_urls_by_run(evidence_conn, evidence_id, run_id)
+            delete_emails_by_run(evidence_conn, evidence_id, run_id)
+            delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
             excerpt_size = manifest_config.get("excerpt_size", 4096)
 
@@ -353,6 +409,9 @@ class FirefoxStorageExtractor(BaseExtractor):
 
             local_count = 0
             indexeddb_count = 0
+            indexeddb_database_count = 0
+            # IndexedDB databases that could not be written (#139)
+            failed_databases = 0
 
             # Accumulators for analyzed artifacts
             all_urls = []
@@ -418,25 +477,68 @@ class FirefoxStorageExtractor(BaseExtractor):
                         )
 
                         for db_record, entries in db_results:
+                            db_origin = db_record.get("origin") or origin or ""
+                            # A database row and its entries are one unit:
+                            # both or neither (#139)
                             try:
-                                db_id = insert_indexeddb_database(evidence_conn, evidence_id, db_record)
-                                if entries:
+                                with write_transaction(evidence_conn):
+                                    db_id = insert_indexeddb_database(
+                                        evidence_conn,
+                                        evidence_id,
+                                        browser=db_record.get("browser") or browser,
+                                        origin=db_origin,
+                                        database_name=db_record.get("database_name") or "",
+                                        profile=db_record.get("profile") or profile,
+                                        version=db_record.get("database_version"),
+                                        object_stores=db_record.get("object_stores"),
+                                        total_entries=db_record.get("total_entries", len(entries)),
+                                        run_id=run_id,
+                                        source_path=db_record.get("source_path") or "",
+                                        partition_index=db_record.get("partition_index"),
+                                        fs_type=db_record.get("fs_type"),
+                                        logical_path=db_record.get("logical_path"),
+                                        forensic_path=db_record.get("forensic_path"),
+                                        notes=db_record.get("notes"),
+                                    )
                                     for entry in entries:
                                         entry["database_id"] = db_id
-                                    insert_indexeddb_entries(evidence_conn, evidence_id, entries)
-                                    indexeddb_count += len(entries)
-
-                                    # Analyze IndexedDB values (no limit!)
-                                    if analyzer:
-                                        self._analyze_indexeddb_entries(
-                                            entries, analyzer, loc, run_id, browser, profile,
-                                            db_record.get("origin", origin),
-                                            all_urls, all_emails, all_tokens, all_identifiers
-                                        )
+                                    written = insert_indexeddb_entries(
+                                        evidence_conn, evidence_id, entries, commit=False
+                                    )
                             except Exception as e:
                                 LOGGER.error("Failed to insert IndexedDB: %s", e)
+                                if evidence_conn.in_transaction:
+                                    # The rollback failed: any later commit on this connection would
+                                    # store the half-written database. Stop here, write nothing more
+                                    # (no warnings, no statistics), as the Sync Data extractors (#134).
+                                    callbacks.on_error(
+                                        "IndexedDB ingestion stopped",
+                                        "A database could not be written and its transaction could not be rolled back",
+                                    )
+                                    raise
+                                failed_databases += 1
+                                callbacks.on_log(
+                                    "IndexedDB database not written: "
+                                    f"{log_safe(db_origin)} / {log_safe(db_record.get('database_name'))} "
+                                    f"({log_safe(db_record.get('source_path'))}, partition "
+                                    f"{db_record.get('partition_index')}): {log_safe(e)}",
+                                    "warning",
+                                )
+                                continue
+                            indexeddb_database_count += 1
+                            indexeddb_count += written
+
+                            # Analyze IndexedDB values (no limit!)
+                            if analyzer and entries:
+                                self._analyze_indexeddb_entries(
+                                    entries, analyzer, loc, run_id, browser, profile,
+                                    db_origin,
+                                    all_urls, all_emails, all_tokens, all_identifiers
+                                )
 
                 except Exception as e:
+                    if evidence_conn.in_transaction:
+                        raise  # a database transaction left open, see above
                     LOGGER.error("Failed to parse storage %s: %s", loc.get("extracted_path"), e)
                     callbacks.on_log(f"Failed to parse {storage_type}: {e}", "error")
 
@@ -479,12 +581,30 @@ class FirefoxStorageExtractor(BaseExtractor):
                     records=total,
                     local_storage=local_count,
                     indexeddb=indexeddb_count,
+                    indexeddb_databases=indexeddb_database_count,
                     urls=url_count,
                     emails=email_count,
                     tokens=token_count,
                     identifiers=identifier_count,
                 )
-                stats.finish_run(evidence_id, self.metadata.name, "success")
+                if failed_databases:
+                    stats.report_failed(
+                        evidence_id, self.metadata.name, indexeddb_databases=failed_databases
+                    )
+                stats.finish_run(
+                    evidence_id, self.metadata.name, "partial" if failed_databases else "success"
+                )
+
+            if indexeddb_database_count or indexeddb_count:
+                callbacks.on_log(
+                    f"Ingested {indexeddb_database_count} IndexedDB databases with {indexeddb_count} entries",
+                    "info",
+                )
+            if failed_databases:
+                callbacks.on_log(
+                    f"{failed_databases} IndexedDB databases could not be written (see the warnings above)",
+                    "warning",
+                )
 
             callbacks.on_log(
                 f"Analyzed: {url_count} URLs, {email_count} emails, {token_count} tokens, {identifier_count} identifiers",
@@ -501,9 +621,12 @@ class FirefoxStorageExtractor(BaseExtractor):
             }
 
         finally:
-            # Ensure warnings are always flushed, even on error
+            # Ensure warnings are always flushed, even on error; not while a
+            # transaction is left open after a failed rollback (its commit
+            # would store a half-written database)
             try:
-                warning_collector.flush_to_database(evidence_conn)
+                if not evidence_conn.in_transaction:
+                    warning_collector.flush_to_database(evidence_conn)
             except Exception:
                 pass
 

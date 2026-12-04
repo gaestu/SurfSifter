@@ -20,3 +20,4 @@ Grid subtab - thumbnail gallery of images.
 
 ## Notes
 - Double-click opens a full preview dialog.
+- **Find Similar** lists images whose perceptual hash differs from that of the selected image by at most 10 bits. Every image of the evidence that has a perceptual hash is compared. The result opens in the **Similar Images** window: a table with file name, distance in bits and similarity (identical, very similar, similar), nearest image first; images with the same distance are listed in the order they were stored. The selected image itself is listed too, with distance 0. The table scrolls. A file name that is too long for its column is shortened in the middle; its tooltip shows the whole name. Control characters in a file name (tab, line break) are shown as symbols (␉, ␊). **Copy List** copies all rows to the clipboard (tab-separated).

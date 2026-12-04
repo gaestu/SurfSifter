@@ -10,7 +10,7 @@ A cross-platform forensic workstation for analyzing browser artifacts, cached me
 
 ## Status
 
-**v0.4.0-beta** — Feature-complete core functionality, actively tested. [Download pre-built releases](https://github.com/gaestu/surfsifter/releases) or build from source.
+**v0.5.0-beta** — Feature-complete core functionality, actively tested. [Download pre-built releases](https://github.com/gaestu/surfsifter/releases) or build from source.
 
 Mostly tested on fedora and ubuntu - running on windows is still abigious :-) I recommend to use wsl on windows for running the app.
 
@@ -93,7 +93,7 @@ python -m app.main
 ### Evidence Handling
 - **Read-only E01/EWF access** via libewf + pytsk3 (no evidence modification)
 - Multi-partition support with automatic segment detection
-- SleuthKit integration for filesystem enumeration
+- SleuthKit integration for filesystem enumeration (required for the file list)
 - Parallel extraction engine (3-4x speedup on multi-core systems)
 
 ### Browser Artifact Extraction
@@ -165,7 +165,7 @@ python -m app.main
 - **Windows Registry** (via regipy: system info, network profiles, startup programs, user activity)
 - **Jump Lists** (AutomaticDestinations, CustomDestinations, Recent Items with browser URL extraction)
 - **Platform fingerprinting** (OS version, computer name, system identifiers)
-- **File list correlation** (SleuthKit fls generation, FTK/EnCase CSV import, hash/path/extension matching)
+- **File list** of every partition of an E01 image that `fls` can read (generated with SleuthKit `fls`; file name matching against reference lists)
 
 ### Analysis Tools
 
@@ -205,6 +205,12 @@ For packaged-binary installs on Ubuntu/Fedora, prefer:
 wget -qO- https://raw.githubusercontent.com/gaestu/surfsifter/main/scripts/install.sh | bash
 ```
 The installer handles distro package mapping and tool verification.
+
+**SleuthKit (`fls`) is required for the file list.** Release builds bundle the binaries (`vendor/sleuthkit/`). A source checkout has no bundled binaries and takes them from the system `PATH`:
+```bash
+sudo apt-get install sleuthkit   # Debian/Ubuntu; Fedora: sudo dnf install sleuthkit
+```
+Without `fls`, SurfSifter cannot generate a file list: adding an E01 image shows a warning, and the File List extractor fails with "SleuthKit (fls) is required". There is no other source for the file list.
 
 **Python packages** (auto-installed by Poetry):
 - Python ≥3.10, <3.14

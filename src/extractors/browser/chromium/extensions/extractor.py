@@ -42,24 +42,34 @@ import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    check_file_list_available,
+    FileListError,
+    abort_on_file_list_error,
+    require_file_list,
     glob_to_sql_like,
-    open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
+    listed_file_states,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_failed_copies,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS
 from .._patterns import get_artifact_patterns
 from .._embedded_discovery import (
+    EmbeddedRoot,
     discover_artifacts_with_embedded_roots,
     discover_embedded_roots,
     get_embedded_root_paths,
+    skipped_root_note,
 )
 from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
@@ -78,13 +88,57 @@ from ._schemas import (
     WEB_REQUEST_PERMISSIONS,
 )
 from ._discovery import discover_extensions
+from ._output_names import relative_output_path
 from ._preferences import parse_all_preferences, merge_preferences_data
-from ._scripts import extract_extension_scripts, extract_extension_manifest
+from ._scripts import (
+    extract_extension_manifest,
+    extract_extension_scripts,
+    missing_scripts_log_line,
+)
 
 # Import warning support
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.browser.chromium.extensions")
+
+# Why a script whose output path would leave the extension folder is not
+# copied (#115)
+REFUSED_SCRIPT_REASON = (
+    "the script path leaves the output folder of the extension or is not a valid path"
+)
+
+
+def _record_failed_script(
+    manifest_data: Dict[str, Any],
+    callbacks: ExtractorCallbacks,
+    output_dir: Path,
+    source_path: str,
+    partition_index: Optional[int],
+    script_type: str,
+    error: str,
+    local_path: Optional[str] = None,
+) -> None:
+    """
+    Record a script of an extension that was not copied: a note and a run
+    log warning (``record_failed_copy``, run ``partial``) and a ``files``
+    entry with ``copy_status: error`` for the extracted files audit (#115,
+    #135). ``local_path`` is a partly written copy that could not be removed;
+    the entry then names it. The caller reports the count to the statistics.
+    """
+    record_failed_copy(manifest_data, callbacks, source_path, partition_index, error)
+    entry = {
+        "source_path": source_path,
+        "logical_path": source_path,
+        "partition_index": partition_index,
+        "type": script_type,
+        "artifact_type": "extension_script",
+        "copy_status": "error",
+        "error": error,
+    }
+    if local_path:
+        entry["path"] = local_path
+        entry["local_filename"] = relative_output_path(local_path, output_dir)
+    manifest_data["files"].append(entry)
 
 
 class ChromiumExtensionsExtractor(BaseExtractor):
@@ -134,11 +188,10 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection + multi-partition)."""
+        """Return configuration widget (browser selection)."""
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -219,71 +272,149 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         }
 
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        scan_all_partitions = config.get("scan_all_partitions", True)
         evidence_conn = config.get("evidence_conn")
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs) if scan_all_partitions else None
+        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
-        partitions: List[Optional[int]] = [None]
-        embedded_roots_all = []
-        if scan_all_partitions and evidence_conn is not None:
+        # The file list is the only source for the partitions to search (#91):
+        # without a file list the run ends with an error, and a partition
+        # without a file list row of an extension file is not searched.
+        # File list paths that select each partition, for the skip record
+        paths_by_partition: Dict[Optional[int], List[str]] = {}
+        # Embedded roots too long for a file list query
+        skipped_roots: List[EmbeddedRoot] = []
+        # Discovered once for the run, by the call below (#100)
+        embedded_roots_all: List[EmbeddedRoot] = []
+        try:
             partitions = self._discover_relevant_partitions(
-                evidence_conn, evidence_id, browsers_to_search
+                evidence_conn, evidence_id, browsers_to_search,
+                paths_by_partition=paths_by_partition,
+                skipped_roots=skipped_roots,
+                embedded_roots_found=embedded_roots_all,
+                callbacks=callbacks,
             )
-            if not partitions:
-                partitions = [None]
-            embedded_roots_all = discover_embedded_roots(evidence_conn, evidence_id)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "extension files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        # Every embedded root of a partition that is opened is searched on
+        # the partition, also one the file list search left out. A root on a
+        # partition that is not opened is missed: the run is partial (#109).
+        record_discovery_notes(manifest_data, callbacks, [
+            skipped_root_note(root) for root in skipped_roots
+            if root.partition_index not in partitions
+        ])
 
         preferences_data = {"extensions": {}, "files_parsed": []}
         extensions: List[Dict[str, Any]] = []
+        skipped_a_partition = False
+        searched_open_filesystem = False
+        # Names of the copies of this run, so that none overwrites another (#115)
+        used_output_names: set[str] = set()
 
         for partition_index in partitions:
-            with open_partition_for_extraction(
-                ewf_paths if ewf_paths else evidence_fs, partition_index
-            ) as partition_fs:
-                if partition_fs is None:
-                    continue
+            # A partition that cannot be read is not searched (#79, #90, #111)
+            try:
+                with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                    if not ewf_paths:
+                        searched_open_filesystem = True
 
-                partition_embedded_roots = (
-                    get_embedded_root_paths(embedded_roots_all, partition_index)
-                    if embedded_roots_all
-                    else None
-                )
+                    partition_embedded_roots = (
+                        get_embedded_root_paths(embedded_roots_all, partition_index)
+                        if embedded_roots_all
+                        else None
+                    )
 
-                callbacks.on_step("Parsing Preferences files for extension state")
-                pref_result = parse_all_preferences(
-                    partition_fs,
-                    browsers_to_search,
-                    output_dir,
-                    callbacks,
-                    embedded_roots=partition_embedded_roots,
-                    warning_collector=warning_collector,
-                )
-                preferences_data["extensions"].update(pref_result.get("extensions", {}))
-                preferences_data["files_parsed"].extend(pref_result.get("files_parsed", []))
+                    callbacks.on_step("Parsing Preferences files for extension state")
+                    pref_result = parse_all_preferences(
+                        partition_fs,
+                        browsers_to_search,
+                        output_dir,
+                        callbacks,
+                        embedded_roots=partition_embedded_roots,
+                        warning_collector=warning_collector,
+                        partition_index=partition_index,
+                        used_output_names=used_output_names,
+                    )
+                    # Keys hold the partition, so no partition replaces the
+                    # Preferences data of another (#115)
+                    preferences_data["extensions"].update(pref_result.get("extensions", {}))
+                    preferences_data["files_parsed"].extend(pref_result.get("files_parsed", []))
 
-                callbacks.on_step("Scanning for browser extension manifests")
-                partition_extensions = discover_extensions(
-                    partition_fs,
-                    browsers_to_search,
-                    callbacks,
-                    embedded_roots=partition_embedded_roots,
-                    warning_collector=warning_collector,
+                    callbacks.on_step("Scanning for browser extension manifests")
+                    partition_extensions = discover_extensions(
+                        partition_fs,
+                        browsers_to_search,
+                        callbacks,
+                        embedded_roots=partition_embedded_roots,
+                        warning_collector=warning_collector,
+                    )
+                    for ext in partition_extensions:
+                        ext["partition_index"] = partition_index
+                    extensions.extend(partition_extensions)
+
+                    if not pref_result.get("files_parsed") and not partition_extensions:
+                        # The file list gives extension files on the
+                        # partition, but none of them was found (#90)
+                        missing = paths_by_partition.get(partition_index, [])
+                        record_failed_copies(
+                            manifest_data, callbacks, partition_index, missing,
+                            "the file was not found on the partition or could not be read",
+                            "extension file",
+                        )
+                        if stats and missing:
+                            stats.report_failed(
+                                evidence_id, self.metadata.name, files=len(missing)
+                            )
+            except PartitionUnavailable as exc:
+                record_skipped_partition(
+                    manifest_data, callbacks, partition_index,
+                    paths_by_partition.get(partition_index, []),
+                    exc.reason, "extension file",
                 )
-                for ext in partition_extensions:
-                    ext["partition_index"] = partition_index
-                extensions.extend(partition_extensions)
+                skipped_a_partition = True
+
+        if skipped_a_partition and searched_open_filesystem:
+            # The file list only selects the filesystems to search. The search
+            # itself covers the whole open filesystem, so it can find a file
+            # at a path that the file list gives for a skipped partition. Such
+            # a file is on the open filesystem and is recorded for it.
+            note = (
+                "The open filesystem was searched as a whole. Extensions found on it are "
+                "recorded for it, also at paths that the file list gives for a skipped partition."
+            )
+            callbacks.on_log(note, "warning")
+            manifest_data["notes"].append(note)
 
         manifest_data["preferences_files"] = list(preferences_data.get("files_parsed", []))
+        # The Preferences copies are audited like the other copies (#115)
+        for prefs_file in manifest_data["preferences_files"]:
+            manifest_data["files"].append({
+                "path": prefs_file["dest_path"],
+                "local_filename": relative_output_path(prefs_file["dest_path"], output_dir),
+                "source_path": prefs_file["source_path"],
+                "logical_path": prefs_file["source_path"],
+                "partition_index": prefs_file.get("partition_index"),
+                "size_bytes": prefs_file.get("size_bytes"),
+                "md5": prefs_file.get("md5"),
+                "sha256": prefs_file.get("sha256"),
+                "type": "preferences",
+                "artifact_type": "chromium_preferences",
+            })
 
-        # Phase 3: Merge Preferences data with manifest data
+        # Phase 3: Merge Preferences data with manifest data (same partition
+        # and profile folder only, #115)
         callbacks.on_step("Merging extension data")
         extensions = merge_preferences_data(extensions, preferences_data)
 
-        # Deduplicate extensions by (source_path, extension_id, version)
+        # Deduplicate extensions by (partition, source_path, extension_id,
+        # version): the same path on two partitions is two extensions (#115)
         seen_extensions = set()
         unique_extensions = []
         for ext in extensions:
             key = (
+                ext.get("partition_index"),
                 ext.get("source_path", ""),
                 ext.get("extension_id", ""),
                 ext.get("version", ""),
@@ -304,11 +435,18 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         extensions = unique_extensions
 
         if not extensions:
-            manifest_data["status"] = "skipped"
+            # A run that skipped a partition stays partial (#79)
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Chromium browser extensions found")
             LOGGER.info("No Chromium browser extensions found")
         else:
             callbacks.on_progress(0, len(extensions), "Processing extensions")
+
+            # Extensions of a partition that cannot be read now are skipped,
+            # with one record per partition (#90, #111)
+            skipped_extensions: Dict[Optional[int], List[str]] = {}
+            skip_reasons: Dict[Optional[int], str] = {}
 
             for i, ext_info in enumerate(extensions):
                 if callbacks.is_cancelled():
@@ -319,47 +457,123 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     callbacks.on_progress(i + 1, len(extensions), f"Processing {ext_info['browser']} extension")
 
                     # Copy manifest and calculate hashes
-                    ext_partition_index = ext_info.get("partition_index") if scan_all_partitions else None
-                    with open_partition_for_extraction(
-                        ewf_paths if ewf_paths else evidence_fs, ext_partition_index
-                    ) as ext_fs:
-                        if ext_fs is None:
-                            raise RuntimeError(f"Cannot open partition {ext_partition_index}")
-
-                        ext_info = extract_extension_manifest(ext_fs, ext_info, output_dir)
-
-                        # Extract script files
-                        ext_output_dir = ext_info.pop("_output_dir", None)
-                        if ext_output_dir:
-                            extracted_scripts = extract_extension_scripts(
-                                ext_fs, ext_info, ext_output_dir, callbacks
+                    ext_partition_index = ext_info.get("partition_index")
+                    if ext_partition_index in skip_reasons:
+                        skipped_extensions[ext_partition_index].append(ext_info.get("source_path"))
+                        continue
+                    refused_scripts: List[str] = []
+                    failed_scripts: List[Dict[str, Any]] = []
+                    missing_scripts: List[Dict[str, Any]] = []
+                    try:
+                        with open_listed_partition(evidence_fs, ext_partition_index) as ext_fs:
+                            ext_info = extract_extension_manifest(
+                                ext_fs, ext_info, output_dir, used_output_names
                             )
-                            ext_info["extracted_scripts"] = extracted_scripts
+
+                            # Extract script files
+                            ext_output_dir = ext_info.pop("_output_dir", None)
+                            if ext_output_dir:
+                                extracted_scripts = extract_extension_scripts(
+                                    ext_fs, ext_info, ext_output_dir, callbacks,
+                                    refused=refused_scripts,
+                                    failed=failed_scripts,
+                                    missing=missing_scripts,
+                                    file_list_lookup=self._file_list_lookup(
+                                        evidence_conn, evidence_id, ext_partition_index,
+                                        directory_evidence=ewf_paths is None,
+                                    ),
+                                )
+                                ext_info["extracted_scripts"] = extracted_scripts
+                                # Named in the manifest, not on the evidence:
+                                # recorded here and in the run log, the
+                                # status does not change (#135)
+                                ext_info["missing_scripts"] = missing_scripts
+                    except PartitionUnavailable as exc:
+                        skip_reasons[ext_partition_index] = exc.reason
+                        skipped_extensions[ext_partition_index] = [ext_info.get("source_path")]
+                        continue
 
                     manifest_data["extensions"].append(ext_info)
+                    # Each file entry names the evidence path and partition of
+                    # the copy, for the extracted files audit (#115)
                     if ext_info.get("file_path"):
                         manifest_data["files"].append({
                             "path": ext_info["file_path"],
+                            "local_filename": relative_output_path(
+                                ext_info["file_path"], output_dir
+                            ),
+                            "source_path": ext_info.get("source_path"),
+                            "logical_path": ext_info.get("source_path"),
+                            "partition_index": ext_partition_index,
+                            "size_bytes": ext_info.get("file_size_bytes"),
                             "md5": ext_info.get("md5"),
                             "sha256": ext_info.get("sha256"),
                             "type": "manifest",
+                            "artifact_type": "extension_manifest",
                         })
 
                     # Add extracted scripts to files list
                     for script in ext_info.get("extracted_scripts", []):
                         manifest_data["files"].append({
                             "path": script["local_path"],
+                            "local_filename": relative_output_path(
+                                script["local_path"], output_dir
+                            ),
+                            "source_path": script.get("source_path"),
+                            "logical_path": script.get("source_path"),
+                            "partition_index": ext_partition_index,
+                            "size_bytes": script.get("size_bytes"),
                             "md5": script.get("md5"),
                             "sha256": script.get("sha256"),
                             "type": script.get("type", "script"),
-                            "source_path": script.get("source_path"),
+                            "artifact_type": "extension_script",
                         })
+
+                    # Scripts whose output path would leave the extension
+                    # folder are not copied (#115)
+                    for refused_path in refused_scripts:
+                        _record_failed_script(
+                            manifest_data, callbacks, output_dir, refused_path,
+                            ext_partition_index, "script", REFUSED_SCRIPT_REASON,
+                        )
+
+                    # Scripts on the evidence that could not be read or
+                    # copied (#135)
+                    for failed_script in failed_scripts:
+                        _record_failed_script(
+                            manifest_data, callbacks, output_dir,
+                            failed_script["source_path"], ext_partition_index,
+                            failed_script["type"], failed_script["error"],
+                            local_path=failed_script.get("local_path"),
+                        )
+                    failed_count = len(refused_scripts) + len(failed_scripts)
+                    if stats and failed_count:
+                        stats.report_failed(
+                            evidence_id, self.metadata.name, files=failed_count
+                        )
+
+                    if missing_scripts:
+                        log_line = missing_scripts_log_line(ext_info, missing_scripts)
+                        callbacks.on_log(log_line, "info")
+                        LOGGER.info(log_line)
+
+                    if callbacks.is_cancelled():
+                        # A cancel during the scripts of the last extension
+                        # left scripts out; the loop checks only before the
+                        # next extension (#135)
+                        manifest_data["status"] = "cancelled"
 
                 except Exception as e:
                     error_msg = f"Failed to extract {ext_info.get('extension_id', 'unknown')}: {e}"
                     LOGGER.error(error_msg, exc_info=True)
                     manifest_data["notes"].append(error_msg)
                     manifest_data["status"] = "partial"
+
+            for skipped_partition, skipped_paths in skipped_extensions.items():
+                record_skipped_partition(
+                    manifest_data, callbacks, skipped_partition, skipped_paths,
+                    skip_reasons[skipped_partition], "extension",
+                )
 
         # Discover unsupported Chromium artifacts
         if evidence_conn is not None:
@@ -484,7 +698,9 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             )
             records.append(record)
 
-        # Deduplicate records by (browser, profile, extension_id, version, source_path)
+        # Deduplicate records by (browser, profile, extension_id, version,
+        # source_path, partition): the same path on two partitions is two
+        # records (#115)
         seen_records = set()
         unique_records = []
         for record in records:
@@ -494,6 +710,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 record.get("extension_id", ""),
                 record.get("version", ""),
                 record.get("source_path", ""),
+                record.get("partition_index"),
             )
             if key not in seen_records:
                 seen_records.add(key)
@@ -668,16 +885,63 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
         return risk_factors
 
+    @staticmethod
+    def _file_list_lookup(
+        evidence_conn,
+        evidence_id: int,
+        partition_index: Optional[int],
+        *,
+        directory_evidence: bool,
+    ) -> Optional[Callable[[Sequence[str]], Dict[str, str]]]:
+        """
+        Lookup of script paths in the file list of an extension's partition,
+        for scripts that could not be read (#135). None without a database
+        connection: such scripts are then failed copies.
+        """
+        if evidence_conn is None:
+            return None
+
+        def lookup(paths):
+            return listed_file_states(
+                evidence_conn, evidence_id, partition_index, paths,
+                directory_evidence=directory_evidence,
+            )
+
+        return lookup
+
     def _discover_relevant_partitions(
         self,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
+        paths_by_partition: Optional[Dict[Optional[int], List[str]]] = None,
+        skipped_roots: Optional[List[EmbeddedRoot]] = None,
+        embedded_roots_found: Optional[List[EmbeddedRoot]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
     ) -> List[Optional[int]]:
-        """Find partitions containing extension manifests or Preferences files."""
-        available, _ = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            return [None]
+        """
+        Find partitions containing extension manifests or Preferences files.
+
+        The file list is the only source. Without a match the list is empty,
+        and no partition is searched.
+
+        If ``paths_by_partition`` is given, the file list paths found on each
+        partition are added to it. If ``skipped_roots`` is given, the embedded
+        roots that the search left out are added to it (#109).
+
+        The embedded Chromium roots are discovered once, here, and added to
+        ``embedded_roots_found`` if it is given (#100); with ``callbacks``,
+        their number goes to the evidence log.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
+        """
+        require_file_list(evidence_conn, evidence_id)
+
+        embedded_roots = discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
+        if embedded_roots_found is not None:
+            embedded_roots_found.extend(embedded_roots)
 
         partitions: set[Optional[int]] = set()
         for artifact, filenames in (
@@ -700,10 +964,17 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 artifact=artifact,
                 filename_patterns=filenames,
                 path_patterns=sorted(path_patterns) if path_patterns else None,
+                skipped_roots=skipped_roots,
+                embedded_roots=embedded_roots,
             )
             partitions.update(result.matches_by_partition.keys())
+            if paths_by_partition is not None:
+                for partition, matches in result.matches_by_partition.items():
+                    paths_by_partition.setdefault(partition, []).extend(
+                        match.file_path for match in matches
+                    )
 
-        return sorted(partitions) if partitions else [None]
+        return sorted(partitions)
 
     def _generate_run_id(self) -> str:
         """Generate unique run ID."""

@@ -24,7 +24,9 @@ from core.database import (
     insert_ethereum_addresses,
     insert_telephone_numbers,
     delete_discoveries_by_run,
+    delete_extracted_files_by_extractor,
 )
+from core.database.helpers.generic import discovered_by_condition
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
 from extractors._shared.carving.processor import ParallelImageProcessor
 from extractors._shared.carving.enrichment import ingest_with_enrichment
@@ -441,6 +443,14 @@ class BulkExtractorExtractor(BaseExtractor):
         has_carved_images = bool(self._detect_carved_images(output_dir))
         total_phases = 2 + (1 if carve_images and has_carved_images else 0)
 
+        # Overwrite also replaces the carved images of earlier ingestions
+        # (#132): every ingestion without a run ID in its config gets a new
+        # one, so the delete by run in _ingest_carved_images never finds them.
+        # As for the other artifact types, only what this ingestion imports
+        # again is deleted: without images to import, the earlier ones stay.
+        if config.get("overwrite_mode") == "overwrite" and carve_images and has_carved_images:
+            self._delete_bulk_extractor_images(evidence_conn, evidence_id)
+
         callbacks.on_step(f"Phase 1/{total_phases}: Parsing bulk_extractor output files")
         callbacks.on_log(f"Importing artifact types: {', '.join(artifact_types)}", "info")
 
@@ -607,6 +617,27 @@ class BulkExtractorExtractor(BaseExtractor):
             )
 
         evidence_conn.commit()
+
+    def _delete_bulk_extractor_images(self, evidence_conn, evidence_id: int) -> None:
+        """
+        Delete the carved image records of every earlier Bulk Extractor run.
+
+        Deletes this extractor's ``image_discoveries`` and its
+        ``extracted_files`` audit records of the evidence. The ``images``
+        rows stay: they are shared by hash with other extractors and are
+        found again by the next image ingestion.
+
+        Args:
+            evidence_conn: Database connection
+            evidence_id: Evidence ID
+        """
+        condition, params = discovered_by_condition([self.metadata.name])
+        evidence_conn.execute(
+            "DELETE FROM image_discoveries WHERE evidence_id = ?" + condition,
+            [evidence_id, *params],
+        )
+        # Commits the discoveries delete too
+        delete_extracted_files_by_extractor(evidence_conn, evidence_id, self.metadata.name)
 
     def _detect_carved_images(self, output_dir: Path) -> List[Path]:
         """

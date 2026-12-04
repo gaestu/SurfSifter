@@ -1,0 +1,27 @@
+-- HSTS entries: partition and entry type in the unique key (issue #94).
+--
+-- The unique index idx_hsts_entries_unique covered (evidence_id, hashed_host,
+-- source_path). hsts_entries is written with INSERT OR REPLACE, so a second
+-- entry with the same host and path silently replaced the first:
+--
+--   * the same profile path on two partitions (dual boot, cloned system)
+--   * an `example.com:HSTS` and an `example.com:HPKP` line in one Firefox file
+--
+-- The table gets an `entry_type` column (NULL on rows written before this
+-- migration: their type cannot be recovered) and the unique key becomes
+--
+--   (evidence_id, hashed_host, source_path,
+--    COALESCE(partition_index, -1), COALESCE(entry_type, ''))
+--
+-- under the name idx_hsts_entries_unique_key; idx_hsts_entries_unique is
+-- dropped. The old key is stricter than the new one, so existing rows cannot
+-- violate it.
+--
+-- Marker migration: SQLite has no ADD COLUMN IF NOT EXISTS, and the index
+-- needs the column. Both are created by
+-- core.database.manager._ensure_hsts_entries_key, which runs after the
+-- migrations whenever an evidence database is opened.
+--
+-- Migration 0008: hsts_entries_partition_entry_type_key
+
+SELECT 1;

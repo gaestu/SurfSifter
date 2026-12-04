@@ -267,7 +267,7 @@ def parse_favicons_database(
     Returns:
         Tuple of (favicon_count, mapping_count, url_list)
     """
-    from core.database import insert_favicon, insert_favicon_mappings
+    from core.database import insert_favicon_mappings, insert_favicon_with_status
 
     favicon_count = 0
     mapping_count = 0
@@ -352,8 +352,11 @@ def parse_favicons_database(
                     # Relative path for storage
                     rel_path = f"chromium_favicons/icons/{browser}/{icon_sha256[:2]}/{icon_sha256}.{ext}"
 
-                    # Insert favicon record (no icon_data, only disk path)
-                    favicon_id = insert_favicon(
+                    # Insert favicon record (no icon_data, only disk path).
+                    # A bitmap already stored from this database writes no
+                    # row; its pages are mapped to the existing row, but it
+                    # is not counted again (#116).
+                    favicon_id, inserted = insert_favicon_with_status(
                         evidence_conn, evidence_id,
                         browser=browser,
                         icon_url=icon_url,
@@ -375,7 +378,8 @@ def parse_favicons_database(
                     )
 
                     if favicon_id:
-                        favicon_count += 1
+                        if inserted:
+                            favicon_count += 1
                         icon_id_map[row["icon_id"]] = favicon_id
 
                         # Cross-post to images table

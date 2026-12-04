@@ -322,11 +322,6 @@ class TestMultiPartitionSupport:
         extractor = FirefoxSyncDataExtractor()
         assert hasattr(extractor, "_discover_files_multi_partition")
 
-    def test_discover_sync_files_filesystem_method_exists(self):
-        """Test fallback filesystem discovery method exists."""
-        extractor = FirefoxSyncDataExtractor()
-        assert hasattr(extractor, "_discover_sync_files_filesystem")
-
     def test_extract_file_accepts_partition_index(self):
         """Test _extract_file accepts partition_index parameter."""
         import inspect

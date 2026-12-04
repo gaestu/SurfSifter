@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fnmatch
 import json
 import sqlite3
 from io import BytesIO
@@ -10,6 +9,7 @@ from PIL import Image
 
 from extractors.browser.safari.favicons import SafariFaviconsExtractor
 from extractors.extractor_registry import ExtractorRegistry
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 class _Callbacks:
@@ -35,11 +35,12 @@ class _FakeEvidenceFS:
         self.fs_type = "APFS"
         self.source_path = "/tmp/evidence.E01"
         self.partition_index = 0
+        self.searched: list[str] = []
 
     def iter_paths(self, pattern: str):
-        for path in self.file_map:
-            if fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(f"/{path}", pattern):
-                yield path
+        # The extractor must not search the filesystem (#91)
+        self.searched.append(pattern)
+        return iter(())
 
     def read_file(self, path: str) -> bytes:
         if path in self.file_map:
@@ -48,6 +49,12 @@ class _FakeEvidenceFS:
         if alt in self.file_map:
             return self.file_map[alt]
         raise FileNotFoundError(path)
+
+
+def _add_files_to_file_list(conn, evidence_id, fs) -> None:
+    """Record the files of the fake filesystem in the file list, as fls does."""
+    for path in fs.file_map:
+        add_to_file_list(conn, evidence_id, "/" + path, 0)
 
 
 def _png_bytes(size: tuple[int, int] = (64, 64)) -> bytes:
@@ -88,7 +95,9 @@ def test_metadata_and_registry_discovery() -> None:
     assert isinstance(registry.get("safari_favicons"), SafariFaviconsExtractor)
 
 
-def test_extraction_copies_db_touch_template_and_profiles(tmp_path: Path) -> None:
+def test_extraction_copies_db_touch_template_and_profiles(
+    tmp_path: Path, case_context, evidence_db,
+) -> None:
     favicons_db = _favicons_db_bytes(tmp_path)
     fs = _FakeEvidenceFS(
         {
@@ -99,15 +108,18 @@ def test_extraction_copies_db_touch_template_and_profiles(tmp_path: Path) -> Non
         }
     )
 
+    _add_files_to_file_list(evidence_db, case_context.evidence_id, fs)
+
     extractor = SafariFaviconsExtractor()
     output_dir = tmp_path / "out"
     ok = extractor.run_extraction(
         fs,
         output_dir,
-        {"evidence_id": 1},
+        {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db},
         _Callbacks(),
     )
     assert ok is True
+    assert fs.searched == []
 
     manifests = sorted(output_dir.glob("*/manifest.json"))
     assert manifests, "No extraction manifest generated"

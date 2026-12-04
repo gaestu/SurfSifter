@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, OrderColumn, TABLE_SCHEMAS
-from .generic import delete_by_run, get_count, get_rows, insert_row, insert_rows
+from .generic import delete_by_run, discovered_by_condition, get_count, get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_image",
@@ -340,6 +340,7 @@ def insert_image_discovery(
     fs_atime_epoch: Optional[float] = None,
     fs_ctime_epoch: Optional[float] = None,
     fs_inode: Optional[int] = None,
+    partition_index: Optional[int] = None,
     carved_offset_bytes: Optional[int] = None,
     carved_block_size: Optional[int] = None,
     carved_tool_output: Optional[str] = None,
@@ -352,7 +353,6 @@ def insert_image_discovery(
     # Legacy parameters (deprecated, kept for backward compat; target removal )
     source_path: Optional[str] = None,
     offset: Optional[int] = None,
-    partition_index: Optional[int] = None,
     fs_type: Optional[str] = None,
     logical_path: Optional[str] = None,
     forensic_path: Optional[str] = None,
@@ -379,6 +379,9 @@ def insert_image_discovery(
         fs_atime_epoch: Access time (Unix epoch)
         fs_ctime_epoch: Metadata change time (Unix epoch)
         fs_inode: Inode/MFT entry number
+        partition_index: Partition the file was read from (filesystem_images,
+            #122); part of the unique key, so the same path on two partitions
+            gives two rows
         carved_offset_bytes: Byte offset in evidence (for carvers)
         carved_block_size: Block size used for offset
         carved_tool_output: Path in carver output directory
@@ -408,6 +411,7 @@ def insert_image_discovery(
         "fs_atime_epoch": fs_atime_epoch,
         "fs_ctime_epoch": fs_ctime_epoch,
         "fs_inode": fs_inode,
+        "partition_index": partition_index,
         "carved_offset_bytes": carved_offset_bytes or offset,  # Legacy compat
         "carved_block_size": carved_block_size,
         "carved_tool_output": carved_tool_output,
@@ -455,7 +459,8 @@ def get_image_discoveries(
         """
         SELECT * FROM image_discoveries
         WHERE evidence_id = ? AND image_id = ?
-        ORDER BY discovered_by, run_id
+        ORDER BY discovered_by, run_id,
+                 partition_index IS NULL, partition_index, fs_path, id
         """,
         (evidence_id, image_id),
     ).fetchall()
@@ -554,7 +559,8 @@ def insert_image_with_discovery(
         discovery_data: Discovery record dict (must include discovered_by, run_id)
             Optional discovery_data keys:
             - extractor_version: Extractor version string
-            - fs_path, fs_mtime_epoch, fs_crtime_epoch, fs_atime_epoch, fs_ctime_epoch, fs_inode (filesystem)
+            - fs_path, fs_mtime_epoch, fs_crtime_epoch, fs_atime_epoch, fs_ctime_epoch, fs_inode,
+              partition_index (filesystem)
             - carved_offset_bytes, carved_block_size, carved_tool_output (carving)
             - cache_url, cache_key, cache_filename, cache_response_time, source_metadata_json (cache)
 
@@ -629,6 +635,7 @@ def insert_image_with_discovery(
         fs_atime_epoch=discovery_data.get("fs_atime_epoch"),
         fs_ctime_epoch=discovery_data.get("fs_ctime_epoch"),
         fs_inode=discovery_data.get("fs_inode"),
+        partition_index=discovery_data.get("partition_index"),
         # Carving context
         carved_offset_bytes=discovery_data.get("carved_offset_bytes"),
         carved_block_size=discovery_data.get("carved_block_size"),
@@ -699,6 +706,8 @@ def delete_discoveries_by_run(
     conn: sqlite3.Connection,
     evidence_id: int,
     run_id: str,
+    *,
+    discovered_by: Optional[Iterable[str]] = None,
 ) -> int:
     """
     Delete discovery records for a specific run (cleanup before re-ingest).
@@ -707,12 +716,21 @@ def delete_discoveries_by_run(
         conn: Database connection
         evidence_id: Evidence ID
         run_id: Run ID to delete
+        discovered_by: Only delete rows written by these extractors when the
+            run ID can be shared (#132); see ``discovered_by_condition``. An
+            empty iterable deletes nothing.
 
     Returns:
         Number of rows deleted
     """
-    cursor = conn.execute(
-        "DELETE FROM image_discoveries WHERE evidence_id = ? AND run_id = ?",
-        (evidence_id, run_id)
-    )
+    sql = "DELETE FROM image_discoveries WHERE evidence_id = ? AND run_id = ?"
+    params: List[Any] = [evidence_id, run_id]
+    if discovered_by is not None:
+        names = list(discovered_by)
+        if not names:
+            return 0
+        condition, condition_params = discovered_by_condition(names)
+        sql += condition
+        params.extend(condition_params)
+    cursor = conn.execute(sql, params)
     return cursor.rowcount

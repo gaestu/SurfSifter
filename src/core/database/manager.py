@@ -141,6 +141,24 @@ CASE_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 EVIDENCE_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations_evidence"
 
 
+# One lock per database file, shared by every DatabaseManager of the process:
+# loaders open their own CaseDataAccess (and so their own DatabaseManager), so
+# a lock per instance would not keep two threads from creating and migrating
+# a new evidence database at the same time (issue #106).
+_OPEN_LOCKS: Dict[str, threading.Lock] = {}
+_OPEN_LOCKS_GUARD = threading.Lock()
+
+
+def _open_lock(path_key: str) -> threading.Lock:
+    """Return the lock that serialises opening the database at ``path_key``."""
+    with _OPEN_LOCKS_GUARD:
+        lock = _OPEN_LOCKS.get(path_key)
+        if lock is None:
+            lock = threading.Lock()
+            _OPEN_LOCKS[path_key] = lock
+        return lock
+
+
 class DatabaseManager:
     """
     Helper responsible for resolving and opening case/evidence databases.
@@ -310,7 +328,6 @@ class DatabaseManager:
         creating excessive file descriptors while maintaining thread safety.
         """
         real_path = path.resolve()
-        db_exists = real_path.exists()
         thread_id = threading.get_ident()
         cache_key = (thread_id, str(real_path))
 
@@ -331,44 +348,18 @@ class DatabaseManager:
                         pass
                     del self._conn_cache[cache_key]
 
-        # Create new connection (outside lock to avoid blocking other threads)
-        if init_case:
-            conn = init_db(self.case_folder, real_path)
-        else:
-            if not real_path.parent.exists():
-                real_path.parent.mkdir(parents=True, exist_ok=True)
-
-            conn = sqlite3.connect(real_path, check_same_thread=False)
-            conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA busy_timeout = 10000;")  # Wait up to 10s for locks
-
-            # Phase 1 performance optimizations for large datasets
-            conn.execute("PRAGMA synchronous = NORMAL;")  # Faster writes, safe for forensic use
-            conn.execute("PRAGMA cache_size = -64000;")  # 64MB cache (default is ~2MB)
-            conn.execute("PRAGMA temp_store = MEMORY;")  # Use RAM for temp tables
-
-            conn.row_factory = sqlite3.Row
-            if db_exists:
-                _assert_evidence_baseline(conn, real_path)
-            migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
-            # Ensure  columns exist (handles v1.8.x upgrade path)
-            _ensure_file_list_partition_columns(conn)
-            # Ensure  columns exist (handles  upgrade path)
-            _ensure_cookies_origin_attributes_columns(conn)
-            # Ensure  columns exist (handles  upgrade path)
-            _ensure_extensions_preferences_columns(conn)
-            # Ensure  columns exist (handles pre- upgrade path)
-            _ensure_jump_list_working_directory_column(conn)
-            # Ensure  columns exist (handles pre- upgrade path)
-            _ensure_browser_history_forensic_columns(conn)
-            # Ensure  columns exist (handles pre- upgrade path)
-            _ensure_autofill_enhancement_columns(conn)
-            # Ensure DPAPI decrypt columns exist (handles pre-DPAPI upgrade path)
-            _ensure_dpapi_decrypt_columns(conn)
-            # URL search index objects (issue #62); never raises, so missing
-            # FTS5 support cannot block opening the case.
-            ensure_url_search_index(conn)
+        # Create the new connection outside the cache lock, but one thread at a
+        # time per database file (issue #106): the existence check, baseline
+        # check, migrations and column upgrades read the schema and then
+        # change it, so two threads opening a new database at the same time
+        # would apply the same migration twice or check a half-migrated
+        # database. A thread that waited finds the finished database and
+        # these steps find nothing left to do.
+        with _open_lock(str(real_path)):
+            if init_case:
+                conn = init_db(self.case_folder, real_path)
+            else:
+                conn = _open_evidence_conn(real_path)
 
         # Cache the connection
         with self._cache_lock:
@@ -384,6 +375,68 @@ class DatabaseManager:
             LOGGER.debug("Cached new connection: %s (total: %d)", cache_key, len(self._conn_cache))
 
         return conn
+
+
+def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
+    """
+    Open an evidence database, creating and migrating it when needed.
+
+    The caller holds the open lock of ``real_path``. A connection whose setup
+    fails is closed before the error is raised.
+    """
+    if not real_path.parent.exists():
+        real_path.parent.mkdir(parents=True, exist_ok=True)
+    db_exists = real_path.exists()
+
+    conn = sqlite3.connect(real_path, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 10000;")  # Wait up to 10s for locks
+
+        # Phase 1 performance optimizations for large datasets
+        conn.execute("PRAGMA synchronous = NORMAL;")  # Faster writes, safe for forensic use
+        conn.execute("PRAGMA cache_size = -64000;")  # 64MB cache (default is ~2MB)
+        conn.execute("PRAGMA temp_store = MEMORY;")  # Use RAM for temp tables
+
+        conn.row_factory = sqlite3.Row
+        if db_exists:
+            _assert_evidence_baseline(conn, real_path)
+        migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
+        # Ensure  columns exist (handles v1.8.x upgrade path)
+        _ensure_file_list_partition_columns(conn)
+        # Ensure  columns exist (handles  upgrade path)
+        _ensure_cookies_origin_attributes_columns(conn)
+        # Ensure  columns exist (handles  upgrade path)
+        _ensure_extensions_preferences_columns(conn)
+        # Ensure  columns exist (handles pre- upgrade path)
+        _ensure_jump_list_working_directory_column(conn)
+        # Ensure  columns exist (handles pre- upgrade path)
+        _ensure_browser_history_forensic_columns(conn)
+        # Ensure  columns exist (handles pre- upgrade path)
+        _ensure_autofill_enhancement_columns(conn)
+        # Ensure DPAPI decrypt columns exist (handles pre-DPAPI upgrade path)
+        _ensure_dpapi_decrypt_columns(conn)
+        # Per-phase run outcome in extractor statistics (issue #102)
+        _ensure_extractor_statistics_phase_columns(conn)
+        # Failed and skipped counts of the extraction in extractor statistics (issue #141)
+        _ensure_extractor_statistics_extraction_counts_columns(conn)
+        # Partition and entry type in the hsts_entries unique key (issue #94)
+        _ensure_hsts_entries_key(conn)
+        # Partition of the source file in os_indicators (issue #93)
+        _ensure_os_indicators_partition_column(conn)
+        # Partition of the source file in image_discoveries and its key (issue #122)
+        _ensure_image_discoveries_partition_key(conn)
+        # URL search index objects (issue #62); never raises, so missing
+        # FTS5 support cannot block opening the case.
+        ensure_url_search_index(conn)
+    except BaseException:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    return conn
 
 
 def _ensure_file_list_partition_columns(conn: sqlite3.Connection) -> None:
@@ -859,6 +912,173 @@ def _ensure_dpapi_decrypt_columns(conn: sqlite3.Connection) -> None:
 
     if needs_commit:
         conn.commit()
+
+
+def _ensure_extractor_statistics_phase_columns(conn: sqlite3.Connection) -> None:
+    """Ensure extractor_statistics has the per-phase status columns (marker migration 0007)."""
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "extractor_statistics" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(extractor_statistics)")}
+    needs_commit = False
+    for col_name in ("extraction_status", "ingestion_status"):
+        if col_name not in existing:
+            conn.execute(
+                f"ALTER TABLE extractor_statistics ADD COLUMN {col_name} TEXT DEFAULT NULL"
+            )
+            LOGGER.info("Added %s column to extractor_statistics", col_name)
+            needs_commit = True
+
+    if needs_commit:
+        conn.commit()
+
+
+def _ensure_extractor_statistics_extraction_counts_columns(conn: sqlite3.Connection) -> None:
+    """
+    Ensure extractor_statistics has the extraction's failed and skipped counts
+    (marker migration 0014, issue #141).
+
+    NULL means unknown (rows written before the migration).
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "extractor_statistics" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(extractor_statistics)")}
+    needs_commit = False
+    for col_name in ("extraction_failed", "extraction_skipped"):
+        if col_name not in existing:
+            conn.execute(
+                f"ALTER TABLE extractor_statistics ADD COLUMN {col_name} TEXT DEFAULT NULL"
+            )
+            LOGGER.info("Added %s column to extractor_statistics", col_name)
+            needs_commit = True
+
+    if needs_commit:
+        conn.commit()
+
+
+def _ensure_os_indicators_partition_column(conn: sqlite3.Connection) -> None:
+    """
+    Ensure os_indicators has the partition_index column (marker migration 0011, #93).
+
+    Rows written before the migration keep NULL: the partition their hive or
+    plist was read from was not recorded.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "os_indicators" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(os_indicators)")}
+    if "partition_index" not in existing:
+        conn.execute(
+            "ALTER TABLE os_indicators ADD COLUMN partition_index INTEGER DEFAULT NULL"
+        )
+        LOGGER.info("Added partition_index column to os_indicators")
+        conn.commit()
+
+
+# Unique index of hsts_entries since migration 0008 (#94), and the one it replaces
+HSTS_ENTRIES_UNIQUE_KEY_INDEX = "idx_hsts_entries_unique_key"
+HSTS_ENTRIES_FORMER_UNIQUE_INDEX = "idx_hsts_entries_unique"
+
+
+def _ensure_hsts_entries_key(conn: sqlite3.Connection) -> None:
+    """Ensure hsts_entries has entry_type and the partition-aware unique key (marker migration 0008).
+
+    Adds ``entry_type`` (NULL on existing rows), creates the unique index on
+    (evidence_id, hashed_host, source_path, partition, entry type) and drops
+    the former index without partition and entry type (issue #94). The old
+    key is stricter than the new one, so creating the new index cannot fail
+    on existing rows.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "hsts_entries" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(hsts_entries)")}
+    indexes = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='hsts_entries'"
+    )}
+    if (
+        "entry_type" in existing
+        and HSTS_ENTRIES_UNIQUE_KEY_INDEX in indexes
+        and HSTS_ENTRIES_FORMER_UNIQUE_INDEX not in indexes
+    ):
+        return
+
+    with conn:
+        if "entry_type" not in existing:
+            conn.execute("ALTER TABLE hsts_entries ADD COLUMN entry_type TEXT DEFAULT NULL")
+            LOGGER.info("Added entry_type column to hsts_entries")
+        conn.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {HSTS_ENTRIES_UNIQUE_KEY_INDEX} "
+            "ON hsts_entries(evidence_id, hashed_host, source_path, "
+            "COALESCE(partition_index, -1), COALESCE(entry_type, ''))"
+        )
+        conn.execute(f"DROP INDEX IF EXISTS {HSTS_ENTRIES_FORMER_UNIQUE_INDEX}")
+    LOGGER.info("hsts_entries unique key includes partition and entry type")
+
+
+# Unique index of image_discoveries since migration 0012 (#122), and the one it replaces
+IMAGE_DISCOVERIES_UNIQUE_KEY_INDEX = "idx_image_disc_unique_partition"
+IMAGE_DISCOVERIES_FORMER_UNIQUE_INDEX = "idx_image_disc_unique"
+
+
+def _ensure_image_discoveries_partition_key(conn: sqlite3.Connection) -> None:
+    """Ensure image_discoveries has partition_index and the partition-aware key (marker migration 0012).
+
+    Adds ``partition_index`` (NULL on existing rows: the partition was not
+    recorded), creates the unique index with the former key plus the
+    partition, and drops the former index (issue #122). The old key is
+    stricter than the new one, so creating the new index cannot fail on
+    existing rows.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "image_discoveries" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(image_discoveries)")}
+    indexes = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='image_discoveries'"
+    )}
+    if (
+        "partition_index" in existing
+        and IMAGE_DISCOVERIES_UNIQUE_KEY_INDEX in indexes
+        and IMAGE_DISCOVERIES_FORMER_UNIQUE_INDEX not in indexes
+    ):
+        return
+
+    with conn:
+        if "partition_index" not in existing:
+            conn.execute(
+                "ALTER TABLE image_discoveries ADD COLUMN partition_index INTEGER DEFAULT NULL"
+            )
+            LOGGER.info("Added partition_index column to image_discoveries")
+        conn.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {IMAGE_DISCOVERIES_UNIQUE_KEY_INDEX} "
+            "ON image_discoveries("
+            "evidence_id, image_id, discovered_by, run_id, "
+            "COALESCE(fs_path, ''), "
+            "COALESCE(partition_index, -1), "
+            "COALESCE(carved_offset_bytes, -1), "
+            "COALESCE(carved_tool_output, ''), "
+            "COALESCE(cache_key, ''), "
+            "COALESCE(cache_filename, ''))"
+        )
+        conn.execute(f"DROP INDEX IF EXISTS {IMAGE_DISCOVERIES_FORMER_UNIQUE_INDEX}")
+    LOGGER.info("image_discoveries unique key includes the partition")
 
 
 def _assert_evidence_baseline(conn: sqlite3.Connection, db_path: Path) -> None:

@@ -36,12 +36,15 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import MultiPartitionWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    get_ewf_paths_from_evidence_fs,
-    open_partition_for_extraction,
+    require_file_list,
+    FileListError,
+    abort_on_file_list_error,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
 )
 from .._patterns import (
     detect_browser_from_path,
@@ -50,6 +53,9 @@ from .._patterns import (
 from core.logging import get_logger
 from core.database import (
     insert_bookmark_row,
+    delete_browser_inventory_by_run,
+    delete_bookmarks_by_run,
+    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -108,8 +114,8 @@ class IEFavoritesExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (multi-partition option)."""
-        return MultiPartitionWidget(parent, default_scan_all=True)
+        """No configuration options."""
+        return None
 
     def get_status_widget(
         self,
@@ -150,7 +156,7 @@ class IEFavoritesExtractor(BaseExtractor):
 
         Workflow:
             1. Generate run_id
-            2. Scan evidence for .url files (multi-partition if enabled)
+            2. Scan evidence for .url files (all partitions via file_list)
             3. Copy files to output_dir/ with metadata
             4. Write manifest.json
         """
@@ -192,41 +198,26 @@ class IEFavoritesExtractor(BaseExtractor):
         # Scan for .url files
         callbacks.on_step("Scanning for .url favorites files")
 
-        if evidence_conn is None:
-            error_msg = (
-                "file_list discovery requires evidence_conn; cannot run Favorites "
-                "extraction without file_list data"
+        try:
+            count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Favorites .url files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
             )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
-
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            error_msg = (
-                "file_list is empty/unavailable for this evidence; cannot run Favorites "
-                "extraction without file_list data. Run file_list extraction first."
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
-        files_by_partition = self._discover_files_multi_partition(
-            evidence_conn, evidence_id, callbacks
-        )
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Favorites .url files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
 
         # Flatten for counting
         all_files = []
@@ -253,25 +244,15 @@ class IEFavoritesExtractor(BaseExtractor):
             callbacks.on_log(f"Starting extraction of {len(all_files)} favorites file(s)", "info")
             callbacks.on_progress(0, len(all_files), "Extracting favorites")
 
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
             file_index = 0
 
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-
-                fs_ctx = (
-                    open_partition_for_extraction(evidence_fs, None)
-                    if (partition_index == current_partition or ewf_paths is None)
-                    else open_partition_for_extraction(ewf_paths, partition_index)
-                )
 
                 try:
-                    with fs_ctx as fs_to_use:
-                        if fs_to_use is None:
-                            callbacks.on_log(f"Failed to open partition {partition_index}", "warning")
-                            continue
-
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
                         for file_info in partition_files:
                             if callbacks.is_cancelled():
                                 manifest_data["status"] = "cancelled"
@@ -290,11 +271,23 @@ class IEFavoritesExtractor(BaseExtractor):
                                 result["partition_index"] = partition_index
                                 manifest_data["files"].append(result)
                             except Exception as e:
-                                error_msg = f"Failed to extract {file_info.get('logical_path')}: {e}"
-                                LOGGER.error(error_msg, exc_info=True)
-                                manifest_data["notes"].append(error_msg)
-                except Exception as e:
-                    LOGGER.error("Failed to open partition %d: %s", partition_index, e)
+                                LOGGER.error(
+                                    "Failed to extract %s: %s", file_info.get("logical_path"), e,
+                                    exc_info=True,
+                                )
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info.get("logical_path"),
+                                    partition_index, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        exc.reason, "favorites file",
+                    )
+                    file_index += len(partition_files)
 
         # Finish statistics
         if collector:
@@ -363,6 +356,9 @@ class IEFavoritesExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
+        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
         evidence_label = config.get("evidence_label", "")
         files = manifest_data.get("files", [])
 

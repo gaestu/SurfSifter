@@ -16,12 +16,14 @@ from urllib.parse import urlparse
 from core.logging import get_logger
 from core.database import (
     insert_urls,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     insert_image_with_discovery,
     delete_urls_by_run,
     insert_firefox_cache_index_entries,
     delete_firefox_cache_index_by_run,
+    delete_extraction_warnings_by_run,
 )
 from core.statistics_collector import StatisticsCollector
 from ...._shared.extraction_warnings import (
@@ -33,6 +35,7 @@ from ...._shared.extraction_warnings import (
 from ....callbacks import ExtractorCallbacks
 
 from .parser import parse_cache2_entry
+from .deleted_files import RECOVERED_NOTE, withheld_from_index, withheld_from_ingestion
 from .image_carver import carve_image_from_cache_entry
 from .strategies import CHUNK_SIZE
 from ._index import parse_cache_index, parse_journal, CacheIndex
@@ -109,6 +112,13 @@ class CacheIngestionHandler:
             "images_inserted": 0,
             "supporting_files_skipped": 0,
             "failed_extractions_skipped": 0,
+            # Recovered deleted files whose content may belong to another
+            # file: copied, but nothing ingested from them (#121)
+            "deleted_withheld": 0,
+            # Images in recovered files, whose body is not verified, and
+            # recovered index/journal files: not carved / not parsed (#121)
+            "deleted_images_not_carved": 0,
+            "deleted_index_withheld": 0,
             "inventory_entries": 0,
             "index_entries": 0,
             "doomed_entries": 0,
@@ -135,9 +145,10 @@ class CacheIngestionHandler:
                 evidence_id, evidence_label, self.extractor_name, run_id
             )
 
-        # Check manifest status
+        # Check manifest status. "partial" is a finished run in which the files
+        # of an unreadable partition were skipped; the copied files are ingested.
         status = manifest.get("status", "ok")
-        if status != "ok":
+        if status not in ("ok", "partial"):
             error_msg = f"Extraction status is '{status}', not 'ok'. Re-run extraction."
             callbacks.on_log(error_msg, level="error")
             stats["errors"].append(error_msg)
@@ -190,6 +201,7 @@ class CacheIngestionHandler:
             stats["index_entries"] = index_stats.get("index_entries_inserted", 0)
             stats["doomed_entries"] = index_stats.get("doomed_count", 0)
             stats["trash_entries"] = index_stats.get("trash_count", 0)
+            stats["deleted_index_withheld"] = index_stats.get("deleted_index_withheld", 0)
 
             # Flush collected warnings to database before commit
             warning_count = warning_collector.flush_to_database(evidence_conn)
@@ -262,18 +274,26 @@ class CacheIngestionHandler:
         """
         deleted = 0
 
-        # Delete URLs from previous run
-        deleted += delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        # Delete URLs from previous run. The run id can be the batch run id
+        # of Run All, shared with Jump Lists and Bulk Extractor, or empty:
+        # only this extractor's rows (#132).
+        deleted += delete_urls_by_run(
+            evidence_conn, evidence_id, run_id, discovered_by=[self.extractor_name]
+        )
+
+        # Its warnings too (#132)
+        deleted += delete_extraction_warnings_by_run(
+            evidence_conn, evidence_id, self.extractor_name, run_id
+        )
 
         # Delete firefox_cache_index entries from previous run
         deleted += delete_firefox_cache_index_by_run(evidence_conn, evidence_id, run_id)
 
-        # Delete inventory entries from previous run
-        cursor = evidence_conn.execute(
-            "DELETE FROM browser_cache_inventory WHERE evidence_id = ? AND run_id = ?",
-            (evidence_id, run_id),
+        # Delete inventory entries from previous run. The run id can be the
+        # batch run id of Run All or empty, so only this extractor's rows.
+        deleted += delete_browser_inventory_by_run(
+            evidence_conn, evidence_id, run_id, artifact_types=("cache_firefox",)
         )
-        deleted += cursor.rowcount
 
         if deleted > 0:
             LOGGER.info("Cleared %d records from previous run %s", deleted, run_id)
@@ -409,6 +429,9 @@ class CacheIngestionHandler:
                 if result.get("skipped_failed"):
                     stats["failed_extractions_skipped"] += 1
 
+                if result.get("withheld"):
+                    stats["deleted_withheld"] += 1
+
             except Exception as e:
                 error_msg = f"Failed to parse {file_entry.get('source_path', 'unknown')}: {e}"
                 LOGGER.warning(error_msg, exc_info=True)
@@ -416,6 +439,20 @@ class CacheIngestionHandler:
                 stats["errors"].append(error_msg)
 
             callbacks.on_progress(idx + 1, total_files)
+
+        if stats.get("deleted_images_not_carved"):
+            callbacks.on_log(
+                f"No image carved from {stats['deleted_images_not_carved']} recovered "
+                "deleted cache file(s): their body is not verified"
+            )
+
+        if stats["deleted_withheld"]:
+            callbacks.on_log(
+                f"Not ingested: {stats['deleted_withheld']} recovered deleted cache "
+                "file(s) whose content may belong to another file "
+                "(content_check in the manifest)",
+                level="warning",
+            )
 
         # Batch insert URLs
         if url_batch:
@@ -476,6 +513,7 @@ class CacheIngestionHandler:
             "parsed": False,
             "skipped_supporting": False,
             "skipped_failed": False,
+            "withheld": False,
             "url_record": None,
             "inventory_entry": None,
         }
@@ -491,6 +529,13 @@ class CacheIngestionHandler:
             result["skipped_failed"] = True
             LOGGER.debug("Skipping entry without extracted_path: %s", file_entry.get("source_path", "unknown"))
             return result
+
+        # A recovered deleted file whose record may hold another file: the
+        # copy stays, nothing is ingested from it (#121)
+        if withheld_from_ingestion(file_entry):
+            result["withheld"] = True
+            return result
+        deleted = bool(file_entry.get("deleted"))
 
         # Skip supporting files (index, doomed, trash)
         artifact_type = file_entry.get("artifact_type", "cache_firefox")
@@ -526,10 +571,15 @@ class CacheIngestionHandler:
                 file_entry=file_entry,
                 run_id=run_id,
                 cache_filename=cache_filename,
+                deleted=deleted,
             )
 
-        # Carve images from response body
-        if parse_result.is_image and parse_result.body_size > 0:
+        # Carve images from response body. Not from a recovered file: its
+        # body can be in clusters another file reuses, and the content check
+        # covers the key only (#121)
+        if parse_result.is_image and parse_result.body_size > 0 and deleted:
+            stats["deleted_images_not_carved"] = stats.get("deleted_images_not_carved", 0) + 1
+        elif parse_result.is_image and parse_result.body_size > 0:
             carved = self._carve_and_insert_image(
                 extracted_path=extracted_path,
                 parse_result=parse_result,
@@ -558,7 +608,7 @@ class CacheIngestionHandler:
             fs_type=file_entry.get("fs_type"),
             forensic_path=file_entry.get("forensic_path"),
             extraction_tool=f"cache_firefox:{self.extractor_version}",
-            extraction_notes=f"URL: {parse_result.url[:100]}" if parse_result.url else None,
+            extraction_notes=self._inventory_notes(parse_result.url, deleted),
             file_size_bytes=file_entry.get("size_bytes"),
             file_md5=file_entry.get("md5"),
             file_sha256=file_entry.get("sha256"),
@@ -573,14 +623,27 @@ class CacheIngestionHandler:
         result["parsed"] = True
         return result
 
+    @staticmethod
+    def _inventory_notes(url: Optional[str], deleted: bool) -> Optional[str]:
+        """extraction_notes of the inventory row: the URL, and that the file
+        was recovered from a deleted cache file (#121)."""
+        parts = []
+        if deleted:
+            parts.append(RECOVERED_NOTE)
+        if url:
+            parts.append(f"URL: {url[:100]}")
+        return "; ".join(parts) or None
+
     def _build_url_record(
         self,
         parse_result,
         file_entry: Dict[str, Any],
         run_id: str,
         cache_filename: str,
+        deleted: bool = False,
     ) -> Dict[str, Any]:
-        """Build URL record for database insertion."""
+        """Build URL record for database insertion. ``deleted``: the file
+        was recovered from a deleted file list row (#121)."""
         parsed_url = urlparse(parse_result.url)
         meta = parse_result.metadata
 
@@ -609,7 +672,7 @@ class CacheIngestionHandler:
             "first_seen_utc": first_seen,
             "last_seen_utc": last_seen,
             "source_path": file_entry.get("logical_path", file_entry.get("source_path")),
-            "notes": None,
+            "notes": RECOVERED_NOTE if deleted else None,
             "context": None,
             "run_id": run_id,
             "cache_key": parse_result.cache_key,
@@ -862,6 +925,13 @@ class CacheIngestionHandler:
                 continue
             if not file_entry.get("extracted_path"):
                 continue
+            if withheld_from_ingestion(file_entry):
+                continue
+            # A recovered index or journal is not parsed: its rows could not
+            # be told from the live index's rows (#121)
+            if withheld_from_index(file_entry):
+                stats["deleted_index_withheld"] = stats.get("deleted_index_withheld", 0) + 1
+                continue
 
             artifact_type = file_entry.get("artifact_type", "cache_firefox")
             if artifact_type == "cache_index":
@@ -875,6 +945,11 @@ class CacheIngestionHandler:
 
         stats["doomed_count"] = len(doomed_files)
         stats["trash_count"] = len(trash_files)
+        if stats.get("deleted_index_withheld"):
+            callbacks.on_log(
+                f"Not parsed into the cache index table: {stats['deleted_index_withheld']} "
+                "recovered deleted index or journal file(s); their copies are in the run folder"
+            )
 
         if not index_files and not journal_files:
             LOGGER.debug("No cache index or journal files found in manifest")
@@ -897,11 +972,20 @@ class CacheIngestionHandler:
         for fe in manifest.get("files", []):
             if not fe.get("success", True) or not fe.get("extracted_path"):
                 continue
+            # Content that may belong to another file is not correlated (#121)
+            if withheld_from_ingestion(fe):
+                continue
             at = fe.get("artifact_type", "cache_firefox")
             source_name = Path(fe.get("source_path", "")).name.upper()
-            if at in _ARTIFACT_SOURCE_MAP:
+            # A recovered entry file does not count as the entry file of an
+            # index row (has_entry_file, entry_source); its URL is still
+            # looked up, unless a file that is not deleted has the name (#121)
+            recovered = bool(fe.get("deleted"))
+            if at in _ARTIFACT_SOURCE_MAP and not recovered:
                 entry_file_lookup[source_name] = _ARTIFACT_SOURCE_MAP[at]
-            if at in _CACHE_ARTIFACT_TYPES:
+            if at in _CACHE_ARTIFACT_TYPES and not (
+                recovered and source_name in _hash_to_file_entry
+            ):
                 _hash_to_file_entry[source_name] = fe
 
         # Process each index file

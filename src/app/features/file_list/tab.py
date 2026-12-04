@@ -816,7 +816,8 @@ class FileListTab(QWidget):
             QMessageBox.information(
                 self,
                 "No File List Data",
-                "No file list entries found. Import a file list CSV first before matching."
+                "No file list entries found. Generate the file list first: run File List "
+                "in the Extraction tab (E01 images only)."
             )
             return
 
@@ -886,10 +887,14 @@ class FileListTab(QWidget):
 
     def _update_match_progress(self, current, total):
         """Update match progress dialog."""
-        if total > 0:
+        # shutdown() sets the attribute to None
+        dialog = getattr(self, "progress_dialog", None)
+        if total > 0 and dialog is not None:
             progress = int((current / total) * 100)
-            self.progress_dialog.setValue(progress)
-            self.progress_dialog.setLabelText(f"Matching... {progress}%")
+            # setValue() of a modal dialog that is shown processes events, so
+            # _match_finished can run inside it: label first, nothing after.
+            dialog.setLabelText(f"Matching... {progress}%")
+            dialog.setValue(progress)
 
     def _match_finished(self, results):
         """Handle match completion."""

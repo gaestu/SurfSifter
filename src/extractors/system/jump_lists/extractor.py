@@ -16,8 +16,10 @@ Extracted artifact types:
 - Start Menu Pinned: User-pinned applications to Start Menu
 - Quick Launch: Legacy quick launch items
 
-Multi-partition support: Uses file_list table for discovery across ALL partitions
-in E01 images, with fallback to filesystem iteration for mounted paths.
+Multi-partition support: the files are found through the file list, on every
+partition of the image, and each is read from its own partition. The file list
+is required: without one the run ends with an error, and no filesystem is
+searched in its place (#91, #110).
 
 Location patterns:
   %APPDATA%/Microsoft/Windows/Recent/AutomaticDestinations/
@@ -52,9 +54,13 @@ from .lnk_parser import extract_url_from_lnk, parse_lnk_data
 # Multi-partition discovery support
 from extractors._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    check_file_list_available,
+    require_file_list,
+    FileListError,
+    abort_on_file_list_error,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -70,96 +76,79 @@ SOURCE_TYPE_START_MENU_PINNED = "start_menu_pinned"
 SOURCE_TYPE_QUICK_LAUNCH = "quick_launch"
 
 
-# Path patterns for Jump List, Recent Item, and other forensically valuable LNK files.
-# Each entry: (glob_pattern, source_type, file_list_path_pattern, file_list_filename_pattern)
+# File list searches for Jump List, Recent Item, and other forensically valuable LNK files.
+# Each entry: (source_type, path_pattern, filename_pattern), one file list search.
+#
+# path_pattern is an SQL LIKE pattern for the path; filename_pattern is a glob
+# (``*``, ``?``) or an exact name: discover_from_file_list compares any other
+# file name pattern as an exact name (#110). The path patterns are broad;
+# _matches_source_type decides the source type of each match.
 #
 # AutomaticDestinations = recent/frequent items (MRU/MFU)
 # CustomDestinations = user-pinned items (Tasks section)
 # Standalone .lnk = shortcuts created when files are opened or user-pinned items
+#
+# Locations (Windows Vista and later; Windows XP under Documents and Settings):
+#   Users/*/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/
+#   Users/*/AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations/
+#   Users/*/AppData/Roaming/Microsoft/Windows/Recent/*.lnk
+#   Documents and Settings/*/Recent/*.lnk
+#   Users/*/Desktop/*.lnk, Users/Public/Desktop/*.lnk
+#   Users/*/AppData/Roaming/Microsoft/Internet Explorer/Quick Launch/User Pinned/{TaskBar,StartMenu}/*.lnk
+#   Users/*/AppData/Roaming/Microsoft/Internet Explorer/Quick Launch/*.lnk
 JUMPLIST_PATTERNS = [
     # === Jump Lists (OLE containers) ===
     # AutomaticDestinations (recent/frequent)
     (
-        "Users/*/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/*.automaticDestinations-ms",
         SOURCE_TYPE_JUMPLIST_AUTO,
         "%/Recent/AutomaticDestinations/%",
-        "%.automaticDestinations-ms",
-    ),
-    (
-        "Documents and Settings/*/Application Data/Microsoft/Windows/Recent/AutomaticDestinations/*.automaticDestinations-ms",
-        SOURCE_TYPE_JUMPLIST_AUTO,
-        "%/Recent/AutomaticDestinations/%",
-        "%.automaticDestinations-ms",
+        "*.automaticDestinations-ms",
     ),
     # CustomDestinations (pinned tasks)
     (
-        "Users/*/AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations/*.customDestinations-ms",
         SOURCE_TYPE_JUMPLIST_CUSTOM,
         "%/Recent/CustomDestinations/%",
-        "%.customDestinations-ms",
+        "*.customDestinations-ms",
     ),
-    (
-        "Documents and Settings/*/Application Data/Microsoft/Windows/Recent/CustomDestinations/*.customDestinations-ms",
-        SOURCE_TYPE_JUMPLIST_CUSTOM,
-        "%/Recent/CustomDestinations/%",
-        "%.customDestinations-ms",
-    ),
-    
+
     # === Recent Items (standalone LNK files) ===
     # These are created when user opens any file
     (
-        "Users/*/AppData/Roaming/Microsoft/Windows/Recent/*.lnk",
-        SOURCE_TYPE_RECENT_ITEM,
-        "%/Roaming/Microsoft/Windows/Recent/%.lnk",
-        "%.lnk",
-    ),
-    (
-        "Documents and Settings/*/Recent/*.lnk",
         SOURCE_TYPE_RECENT_ITEM,
         "%/Recent/%.lnk",
-        "%.lnk",
+        "*.lnk",
     ),
-    
+
     # === Desktop Shortcuts ===
     # User-created or installed shortcuts on desktop (shows intent)
     (
-        "Users/*/Desktop/*.lnk",
         SOURCE_TYPE_DESKTOP,
         "%/Desktop/%.lnk",
-        "%.lnk",
+        "*.lnk",
     ),
-    (
-        "Users/Public/Desktop/*.lnk",
-        SOURCE_TYPE_DESKTOP,
-        "%/Public/Desktop/%.lnk",
-        "%.lnk",
-    ),
-    
+
     # === Taskbar Pinned Items ===
     # User-pinned applications to taskbar (shows intent)
     (
-        "Users/*/AppData/Roaming/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/*.lnk",
         SOURCE_TYPE_TASKBAR_PINNED,
         "%/User Pinned/TaskBar/%.lnk",
-        "%.lnk",
+        "*.lnk",
     ),
-    
+
     # === Start Menu Pinned Items ===
     # User-pinned applications to Start Menu (shows intent)
     (
-        "Users/*/AppData/Roaming/Microsoft/Internet Explorer/Quick Launch/User Pinned/StartMenu/*.lnk",
         SOURCE_TYPE_START_MENU_PINNED,
         "%/User Pinned/StartMenu/%.lnk",
-        "%.lnk",
+        "*.lnk",
     ),
-    
+
     # === Quick Launch Items ===
     # Direct Quick Launch items (not in User Pinned subfolders)
     (
-        "Users/*/AppData/Roaming/Microsoft/Internet Explorer/Quick Launch/*.lnk",
         SOURCE_TYPE_QUICK_LAUNCH,
         "%/Quick Launch/%.lnk",
-        "%.lnk",
+        "*.lnk",
     ),
 ]
 
@@ -324,18 +313,32 @@ class SystemJumpListsExtractor(BaseExtractor):
         success = False
         status = "failed"
         file_count = 0
+        # Set when the evidence has no file list or a file_list query failed:
+        # the run is then ended by abort_on_file_list_error, not by the
+        # finally block below
+        file_list_failed = False
 
         try:
-            callbacks.on_step("Scanning for Jump List files")
+            callbacks.on_step("Finding Jump List files in the file list")
             
             # Get evidence_conn for file_list discovery (multi-partition support)
             evidence_conn = config.get("evidence_conn")
             
-            jumplist_files = self._discover_jumplist_files(
-                evidence_fs, callbacks,
-                evidence_conn=evidence_conn,
-                evidence_id=evidence_id,
-            )
+            try:
+                jumplist_files = self._discover_jumplist_files(
+                    callbacks,
+                    evidence_conn=evidence_conn,
+                    evidence_id=evidence_id,
+                )
+            except FileListError as exc:
+                # No file list, or a file list query failed: no filesystem
+                # search in its place (#91, #97)
+                file_list_failed = True
+                return abort_on_file_list_error(
+                    exc, "Jump List files", manifest_data, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    collector=stats,
+                )
 
             if not jumplist_files:
                 manifest_data["status"] = "skipped"
@@ -352,56 +355,80 @@ class SystemJumpListsExtractor(BaseExtractor):
                 # Pre-load browser AppIDs once (avoid reloading for every file)
                 browser_appids = load_browser_appids()
                 
-                # Group files by partition for efficient multi-partition extraction
+                # Group files by partition: each file is read from the
+                # partition the file list gives for it (#90)
                 files_by_partition: Dict[int, List[Dict]] = {}
                 for file_info in jumplist_files:
                     part_idx = file_info.get("partition_index")
                     files_by_partition.setdefault(part_idx, []).append(file_info)
-                
-                # Get EWF paths for multi-partition support
-                ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-                
+
                 file_idx = 0
-                for partition_idx, partition_files in files_by_partition.items():
-                    # Open partition (or use existing evidence_fs if partition_idx is None)
-                    with open_partition_for_extraction(
-                        ewf_paths if ewf_paths and partition_idx is not None else evidence_fs,
-                        partition_idx if ewf_paths else None
-                    ) as fs:
-                        for file_info in partition_files:
-                            if callbacks.is_cancelled():
-                                manifest_data["status"] = "cancelled"
-                                status = "cancelled"
-                                break
-
-                            try:
-                                file_idx += 1
-                                LOGGER.info(
-                                    "Extracting file %d/%d: %s",
-                                    file_idx, len(jumplist_files),
-                                    file_info['logical_path'],
-                                )
-                                callbacks.on_progress(
-                                    file_idx, len(jumplist_files), f"Copying {file_info['filename']}"
-                                )
-
-                                extracted_file = self._extract_file(
-                                    fs,
-                                    file_info,
-                                    output_dir,
-                                    callbacks,
-                                    browser_appids=browser_appids,
-                                )
-                                manifest_data["files"].append(extracted_file)
-
-                            except Exception as e:
-                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                                LOGGER.error(error_msg, exc_info=True)
-                                manifest_data["notes"].append(error_msg)
-                                manifest_data["status"] = "partial"
-                    
+                cancelled = False
+                for partition_idx in sorted(files_by_partition):
+                    partition_files = files_by_partition[partition_idx]
                     if callbacks.is_cancelled():
+                        cancelled = True
                         break
+
+                    try:
+                        # Files of the open partition are read from the open
+                        # filesystem, the others from their own partition.
+                        with open_listed_partition(evidence_fs, partition_idx) as fs:
+                            for file_info in partition_files:
+                                if callbacks.is_cancelled():
+                                    cancelled = True
+                                    break
+
+                                try:
+                                    file_idx += 1
+                                    LOGGER.info(
+                                        "Extracting file %d/%d: %s (partition %s)",
+                                        file_idx, len(jumplist_files),
+                                        file_info['logical_path'], partition_idx,
+                                    )
+                                    callbacks.on_progress(
+                                        file_idx, len(jumplist_files), f"Copying {file_info['filename']}"
+                                    )
+
+                                    extracted_file = self._extract_file(
+                                        fs,
+                                        file_info,
+                                        output_dir,
+                                        callbacks,
+                                        browser_appids=browser_appids,
+                                    )
+                                    manifest_data["files"].append(extracted_file)
+                                    if extracted_file.get("copy_status") == "error":
+                                        record_failed_copy(
+                                            manifest_data, callbacks,
+                                            file_info["logical_path"], partition_idx,
+                                            extracted_file.get("error_message"),
+                                        )
+                                        if stats:
+                                            stats.report_failed(evidence_id, self.metadata.name, files=1)
+
+                                except Exception as e:
+                                    error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
+                                    LOGGER.error(error_msg, exc_info=True)
+                                    manifest_data["notes"].append(error_msg)
+                                    manifest_data["status"] = "partial"
+                    except PartitionUnavailable as exc:
+                        # Partition cannot be opened, or a numbered row on
+                        # evidence without EWF paths (#79): its files are not
+                        # copied, and the run is partial
+                        record_skipped_partition(
+                            manifest_data, callbacks, partition_idx,
+                            [file_info["logical_path"] for file_info in partition_files],
+                            exc.reason, "Jump List file",
+                        )
+                        file_idx += len(partition_files)
+
+                    if cancelled:
+                        break
+
+                if cancelled:
+                    manifest_data["status"] = "cancelled"
+                    status = "cancelled"
 
                 if manifest_data["status"] != "cancelled":
                     status = "success" if manifest_data["status"] == "ok" else "partial"
@@ -426,26 +453,29 @@ class SystemJumpListsExtractor(BaseExtractor):
             raise
 
         finally:
-            # Always write manifest
-            callbacks.on_step("Writing manifest")
-            manifest_path = output_dir / "manifest.json"
-            manifest_path.write_text(json.dumps(manifest_data, indent=2))
+            # After a failed file_list query the manifest is written and the
+            # statistics run is finished already (abort_on_file_list_error)
+            if not file_list_failed:
+                # Always write manifest
+                callbacks.on_step("Writing manifest")
+                manifest_path = output_dir / "manifest.json"
+                manifest_path.write_text(json.dumps(manifest_data, indent=2))
 
-            # Record extracted files to audit table
-            from extractors._shared.extracted_files_audit import record_browser_files
-            record_browser_files(
-                evidence_conn=config.get("evidence_conn"),
-                evidence_id=evidence_id,
-                run_id=run_id,
-                extractor_name=self.metadata.name,
-                extractor_version=self.metadata.version,
-                manifest_data=manifest_data,
-                callbacks=callbacks,
-            )
+                # Record extracted files to audit table
+                from extractors._shared.extracted_files_audit import record_browser_files
+                record_browser_files(
+                    evidence_conn=config.get("evidence_conn"),
+                    evidence_id=evidence_id,
+                    run_id=run_id,
+                    extractor_name=self.metadata.name,
+                    extractor_version=self.metadata.version,
+                    manifest_data=manifest_data,
+                    callbacks=callbacks,
+                )
 
-            if stats:
-                stats.report_discovered(evidence_id, self.metadata.name, files=file_count)
-                stats.finish_run(evidence_id, self.metadata.name, status)
+                if stats:
+                    stats.report_discovered(evidence_id, self.metadata.name, files=file_count)
+                    stats.finish_run(evidence_id, self.metadata.name, status)
 
     def run_ingestion(
         self,
@@ -700,125 +730,85 @@ class SystemJumpListsExtractor(BaseExtractor):
 
     def _discover_jumplist_files(
         self,
-        evidence_fs,
         callbacks: ExtractorCallbacks,
         evidence_conn=None,
         evidence_id: int = 1,
     ) -> List[Dict]:
         """
-        Scan evidence for Jump List files with multi-partition support.
-        
-        Uses file_list table for fast discovery across ALL partitions.
-        Falls back to iter_paths if file_list is empty (e.g., mounted paths).
-        
+        Find the Jump List files of every partition through the file list.
+
+        The file list is the only source: no filesystem is searched, also
+        when the file list has no match (#91, #110).
+
         Args:
-            evidence_fs: Evidence filesystem interface
             callbacks: Progress callbacks
             evidence_conn: Evidence database connection (for file_list query)
             evidence_id: Evidence ID (for file_list query)
-        
+
         Returns:
-            List of file info dicts with logical_path, filename, appid, user, 
-            source_type, and partition_index.
+            List of file info dicts with logical_path, filename, appid, user,
+            source_type, partition_index and inode. Empty if the file list
+            has no match.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list.
+            FileListQueryError: If a file_list query fails (database error).
         """
+        count = require_file_list(evidence_conn, evidence_id)
+        callbacks.on_log(f"Using file_list for discovery ({count} files indexed)", "info")
+
         jumplist_files = []
-        seen_paths = set()  # Deduplicate across patterns
-        
-        # Try file_list discovery first (enables multi-partition support)
-        use_file_list = False
-        if evidence_conn is not None:
-            try:
-                available, count = check_file_list_available(evidence_conn, evidence_id)
-                if available:
-                    callbacks.on_log(f"Using file_list for discovery ({count} files indexed)", "info")
-                    use_file_list = True
-                else:
-                    callbacks.on_log("file_list empty, using filesystem scan", "info")
-            except Exception as e:
-                LOGGER.debug("file_list check failed: %s", e)
-        
-        if use_file_list:
-            # Query file_list for each pattern type
-            for pattern, source_type, path_pattern, filename_pattern in JUMPLIST_PATTERNS:
-                try:
-                    result = discover_from_file_list(
-                        evidence_conn,
-                        evidence_id,
-                        filename_patterns=[filename_pattern],
-                        path_patterns=[path_pattern],
-                    )
-                    
-                    for match in result.get_all_matches():
-                        path_str = match.file_path
-                        
-                        # Filter paths more precisely using the glob pattern
-                        # path_pattern is a broad SQL LIKE pattern, need to verify
-                        if not self._matches_source_type(path_str, source_type):
-                            continue
-                        
-                        if path_str in seen_paths:
-                            continue
-                        seen_paths.add(path_str)
-                        
-                        filename = match.file_name
-                        appid = filename.split('.')[0] if not filename.lower().endswith('.lnk') else ""
-                        user = self._extract_user_from_path(path_str)
-                        
-                        jumplist_files.append({
-                            "logical_path": path_str,
-                            "filename": filename,
-                            "appid": appid,
-                            "user": user,
-                            "source_type": source_type,
-                            "partition_index": match.partition_index,
-                            "inode": match.inode,
-                        })
-                        
-                        callbacks.on_log(f"Found {source_type}: {filename}", "debug")
-                        
-                except Exception as e:
-                    LOGGER.debug("file_list query for %s failed: %s", source_type, e)
-            
-            if jumplist_files:
-                # Log partition distribution
-                partitions = set(f["partition_index"] for f in jumplist_files)
+        # The same path on two partitions is two files
+        seen: set[tuple[Optional[int], str]] = set()
+
+        for source_type, path_pattern, filename_pattern in JUMPLIST_PATTERNS:
+            result = discover_from_file_list(
+                evidence_conn,
+                evidence_id,
+                filename_patterns=[filename_pattern],
+                path_patterns=[path_pattern],
+            )
+
+            for match in result.get_all_matches():
+                path_str = match.file_path
+
+                # The path patterns are broad SQL LIKE patterns; the source
+                # type is decided here
+                if not self._matches_source_type(path_str, source_type):
+                    continue
+
+                key = (match.partition_index, path_str)
+                if key in seen:
+                    continue
+                seen.add(key)
+
+                filename = match.file_name
+                appid = filename.split('.')[0] if not filename.lower().endswith('.lnk') else ""
+                user = self._extract_user_from_path(path_str)
+
+                jumplist_files.append({
+                    "logical_path": path_str,
+                    "filename": filename,
+                    "appid": appid,
+                    "user": user,
+                    "source_type": source_type,
+                    "partition_index": match.partition_index,
+                    "inode": match.inode,
+                })
+
                 callbacks.on_log(
-                    f"Discovered {len(jumplist_files)} files across {len(partitions)} partition(s)",
-                    "info"
+                    f"Found {source_type} on partition {match.partition_index}: {filename}",
+                    "debug",
                 )
-        
-        # Fallback to iter_paths if file_list didn't find anything  
-        if not jumplist_files:
-            callbacks.on_log("Using filesystem scan for discovery", "info")
-            
-            for pattern, source_type, _, _ in JUMPLIST_PATTERNS:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        if path_str in seen_paths:
-                            continue
-                        seen_paths.add(path_str)
-                        
-                        filename = path_str.split('/')[-1]
-                        appid = filename.split('.')[0] if not filename.lower().endswith('.lnk') else ""
-                        user = self._extract_user_from_path(path_str)
-                        
-                        jumplist_files.append({
-                            "logical_path": path_str,
-                            "filename": filename,
-                            "appid": appid,
-                            "user": user,
-                            "source_type": source_type,
-                            "partition_index": None,  # Unknown from iter_paths
-                        })
-                        
-                        callbacks.on_log(f"Found {source_type}: {filename}", "debug")
-                        
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-        
-        callbacks.on_log(f"Total: {len(jumplist_files)} Jump List files found", "info")
+
+        partitions = sorted({f["partition_index"] for f in jumplist_files})
+        callbacks.on_log(
+            f"Total: {len(jumplist_files)} Jump List files found"
+            + (f" on partition(s) {', '.join(str(p) for p in partitions)}" if partitions else ""),
+            "info",
+        )
         return jumplist_files
-    
+
     def _matches_source_type(self, path: str, source_type: str) -> bool:
         """
         Verify a path matches the expected source type.
@@ -868,6 +858,26 @@ class SystemJumpListsExtractor(BaseExtractor):
             except ValueError:
                 return "unknown"
 
+    @staticmethod
+    def _output_name(file_info: Dict) -> str:
+        """
+        Name of the copy in the output folder.
+
+        The same file name occurs on several partitions (dual boot, cloned
+        system) and for several users (a Jump List is named after the AppID),
+        so the name holds the partition, the user and a hash of the source
+        path: ``p{partition}_{user}_{sha256(path)[:8]}_{file name}``, as in
+        the IE / Edge Legacy extractors. Path separators and parent-directory
+        names cannot leave the output folder.
+        """
+        source_path = file_info["logical_path"]
+        partition_index = file_info.get("partition_index")
+        user = str(file_info.get("user") or "unknown")
+        safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
+        original_name = str(file_info.get("filename") or "").replace("/", "_").replace("\\", "_")
+        path_hash = hashlib.sha256(source_path.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+        return f"p{partition_index}_{safe_user}_{path_hash}_{original_name}"
+
     def _extract_file(
         self,
         evidence_fs,
@@ -877,10 +887,11 @@ class SystemJumpListsExtractor(BaseExtractor):
         browser_appids: Optional[Dict[str, str]] = None,
     ) -> Dict:
         """Copy Jump List file to workspace."""
+        dest_name = self._output_name(file_info)
         try:
             source_path = file_info["logical_path"]
             filename = file_info["filename"]
-            dest_path = output_dir / filename
+            dest_path = output_dir / dest_name
 
             callbacks.on_log(f"Copying {source_path}", "info")
             LOGGER.info("Reading %s from evidence", source_path)
@@ -906,7 +917,7 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "md5": md5,
                 "sha256": sha256,
                 # Store relative path (filename only) for portability - absolute paths break when cases are moved
-                "extracted_path": filename,
+                "extracted_path": dest_name,
                 "filename": filename,
                 "appid": file_info["appid"],
                 "user": file_info["user"],
@@ -915,6 +926,7 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "browser": browser,
                 "source_type": file_info.get("source_type", ""),
                 "partition_index": file_info.get("partition_index"),
+                "inode": file_info.get("inode"),
             }
 
         except Exception as e:
@@ -923,9 +935,17 @@ class SystemJumpListsExtractor(BaseExtractor):
             return {
                 "copy_status": "error",
                 "error_message": str(e),
+                # For the extracted_files audit: its error text, and the name
+                # the copy would have had, which keeps the failures of the
+                # same path on two partitions apart (no file is written)
+                "error": str(e),
+                "local_filename": dest_name,
                 "filename": file_info.get("filename"),
                 "appid": file_info.get("appid"),
                 "logical_path": file_info.get("logical_path"),
+                "source_type": file_info.get("source_type", ""),
+                "partition_index": file_info.get("partition_index"),
+                "inode": file_info.get("inode"),
             }
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:

@@ -43,17 +43,21 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    check_file_list_available,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
+    require_file_list,
+    FileListError,
+    abort_on_file_list_error,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
-    get_artifact_patterns,
     extract_profile_from_path,
     detect_browser_from_path,
     get_browser_display_name,
     get_all_browsers,
+    get_profile_root_like_patterns,
 )
 from ._schemas import classify_autofill_file
 from ._parsers import (
@@ -68,10 +72,12 @@ from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_autofill_entries,
     insert_credentials,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_autofill_by_run,
     delete_credentials_by_run,
+    delete_extraction_warnings_by_run,
 )
 from core.database.helpers.deleted_form_history import (
     insert_deleted_form_history_entries,
@@ -86,7 +92,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
     Extract autofill data from Firefox-based browsers.
 
     Dual-helper strategy:
-    - Extraction: Scans filesystem, copies formhistory.sqlite and logins.json files
+    - Extraction: Finds formhistory.sqlite and logins.json files through the file list, copies them
     - Ingestion: Parses copied databases/JSON, inserts with forensic fields
 
     Supported browsers: Firefox, Firefox ESR, Tor Browser
@@ -134,14 +140,13 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """
-        Return configuration widget (browser selection + multi-partition).
+        Return configuration widget (browser selection).
 
-        Uses BrowserConfigWidget with Firefox browsers and multi-partition option.
+        Uses BrowserConfigWidget with Firefox browsers.
         """
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -184,13 +189,13 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
         Workflow:
             1. Generate run_id
-            2. Scan evidence for Firefox autofill files (multi-partition if enabled)
+            2. Scan evidence for Firefox autofill files (all partitions via file_list)
             3. Copy matching files to output_dir/ with collision-safe naming
             4. Calculate hashes, copy companion files (-wal, -shm)
             5. Write manifest.json
 
         Multi-partition support:
-            When scan_all_partitions=True (default), uses file_list discovery to
+            Uses file_list discovery to
             find autofill files across ALL partitions, not just the main partition.
         """
         callbacks.on_step("Initializing Firefox autofill extraction")
@@ -199,7 +204,6 @@ class FirefoxAutofillExtractor(BaseExtractor):
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
-        scan_all_partitions = config.get("scan_all_partitions", True)
 
         # Start statistics tracking
         stats = StatisticsCollector.instance()
@@ -219,7 +223,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "extraction_tool": self._get_extraction_tool_version(),
             "e01_context": self._get_e01_context(evidence_fs),
-            "multi_partition_extraction": scan_all_partitions,
+            "multi_partition_extraction": True,
             "partitions_scanned": [],
             "partitions_with_artifacts": [],
             "files": [],
@@ -229,27 +233,19 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
 
-        # Scan for autofill files - use multi-partition if enabled and evidence_conn available
+        # Find the autofill files through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox autofill databases")
 
-        files_by_partition: Dict[int, List[Dict]] = {}
-
-        if scan_all_partitions and evidence_conn is not None:
-            # Multi-partition discovery via file_list
+        try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        else:
-            # Single partition fallback
-            if scan_all_partitions and evidence_conn is None:
-                callbacks.on_log(
-                    "Multi-partition requested but no evidence_conn - using single partition",
-                    "warning"
-                )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers_to_search, callbacks)
-            if files:
-                files_by_partition[partition_index] = files
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "autofill files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         # Count total files and partitions
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -271,8 +267,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 f"Found {total_files} autofill file(s) on {len(manifest_data['partitions_with_artifacts'])} partition(s)"
             )
 
-            # Extract files from each partition
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
 
             for partition_index in sorted(files_by_partition.keys()):
@@ -284,51 +280,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
                     f"Processing partition {partition_index}: {len(partition_files)} files"
                 )
 
-                # Determine how to access this partition
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-                if partition_index == current_partition:
-                    # Use existing evidence_fs
-                    fs_to_use = evidence_fs
-                    need_close = False
-                elif ewf_paths:
-                    # Open specific partition
-                    fs_to_use = None
-                    need_close = True
-                else:
-                    # Can't access different partition
-                    callbacks.on_log(
-                        f"Cannot access partition {partition_index} - skipping",
-                        "warning"
-                    )
-                    continue
-
                 try:
-                    if need_close:
-                        # Open partition using context manager
-                        with open_partition_for_extraction(ewf_paths, partition_index) as fs:
-                            for file_info in partition_files:
-                                if callbacks.is_cancelled():
-                                    manifest_data["status"] = "cancelled"
-                                    break
-
-                                file_index += 1
-                                callbacks.on_progress(
-                                    file_index, total_files,
-                                    f"Copying {file_info['browser']} {file_info['file_type']}"
-                                )
-
-                                try:
-                                    extracted_file = self._extract_file(
-                                        fs, file_info, output_dir, callbacks
-                                    )
-                                    manifest_data["files"].append(extracted_file)
-                                except Exception as e:
-                                    error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                                    LOGGER.error(error_msg, exc_info=True)
-                                    manifest_data["notes"].append(error_msg)
-                                    manifest_data["status"] = "partial"
-                    else:
-                        # Use existing filesystem
+                    with open_listed_partition(evidence_fs, partition_index) as fs:
                         for file_info in partition_files:
                             if callbacks.is_cancelled():
                                 manifest_data["status"] = "cancelled"
@@ -342,18 +295,28 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
                             try:
                                 extracted_file = self._extract_file(
-                                    fs_to_use, file_info, output_dir, callbacks
+                                    fs, file_info, output_dir, callbacks
                                 )
                                 manifest_data["files"].append(extracted_file)
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
                             except Exception as e:
                                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
                                 manifest_data["notes"].append(error_msg)
                                 manifest_data["status"] = "partial"
-
-                except Exception as e:
-                    LOGGER.error("Error accessing partition %d: %s", partition_index, e)
-                    manifest_data["notes"].append(f"Partition {partition_index} error: {e}")
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in partition_files],
+                        exc.reason, "autofill file",
+                    )
+                    file_index += len(partition_files)
 
                 if callbacks.is_cancelled():
                     break
@@ -569,60 +532,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
         return ";".join(versions)
 
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Scan evidence for Firefox autofill files (single partition fallback).
-
-        Args:
-            evidence_fs: Evidence filesystem
-            browsers: List of browser keys to search
-            callbacks: Progress/log callbacks
-
-        Returns:
-            List of file info dicts
-        """
-        autofill_files = []
-
-        for browser_key in browsers:
-            if browser_key not in FIREFOX_BROWSERS:
-                callbacks.on_log(f"Unknown Firefox browser: {browser_key}", "warning")
-                continue
-
-            browser_config = FIREFOX_BROWSERS[browser_key]
-
-            patterns = get_artifact_patterns(browser_key, "autofill")
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        file_type = classify_autofill_file(path_str)
-                        profile = extract_profile_from_path(path_str)
-
-                        autofill_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": file_type,
-                            "artifact_type": "autofill",
-                            "display_name": browser_config["display_name"],
-                            "partition_index": getattr(evidence_fs, 'partition_index', 0),
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} {file_type}: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return autofill_files
-
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
@@ -631,42 +542,31 @@ class FirefoxAutofillExtractor(BaseExtractor):
         """
         Discover Firefox autofill files across all partitions via file_list.
 
+        The file list is the only source: no filesystem is searched.
+
         Args:
-            evidence_fs: Evidence filesystem (for fallback)
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Build path patterns for Firefox profiles
-        path_patterns = [
-            # Windows
-            "%Mozilla%Firefox%Profiles%",
-            # macOS
-            "%Application Support%Firefox%Profiles%",
-            # Linux
-            "%.mozilla/firefox%",
-            # Tor Browser
-            "%Tor Browser%TorBrowser%Data%Browser%",
-            "%tor-browser%TorBrowser%Data%Browser%",
-        ]
+        # Path patterns from the profile roots of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
 
         # Query file_list for autofill-related files
         result = discover_from_file_list(
@@ -680,16 +580,12 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 "signons.sqlite",
             ],
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         if result.is_empty:
-            callbacks.on_log(
-                "No Firefox autofill files found in file_list, falling back to filesystem scan",
-                "warning"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+            callbacks.on_log("No Firefox autofill files found in file_list", "info")
+            return {}
 
         if result.is_multi_partition:
             callbacks.on_log(
@@ -823,12 +719,15 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
         """Clear autofill data from a previous run."""
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = 0
         deleted += delete_autofill_by_run(evidence_conn, evidence_id, run_id)
         deleted += delete_credentials_by_run(evidence_conn, evidence_id, run_id)
         deleted += delete_deleted_form_history_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d autofill records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its warnings too (#132).
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _parse_autofill_file(
         self,

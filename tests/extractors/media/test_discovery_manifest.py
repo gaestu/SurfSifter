@@ -182,6 +182,51 @@ class TestDiscoveryManifest:
         assert summary["by_partition"]["counts"]["partition_0"] == 1
         assert summary["by_partition"]["counts"]["partition_2"] == 1
 
+    def test_equal_tasks_on_two_partitions_keep_their_partition(self, tmp_path):
+        """Two tasks with equal fields (a cloned partition) compare equal (#122).
+
+        The partition comes from the grouping by identity; a lookup by value
+        gave both rows the first partition.
+        """
+        from extractors.media.filesystem_images.parallel_extractor import ExtractionTask
+
+        def make_task():
+            return ExtractionTask(
+                fs_path="Users/test/pic.jpg",
+                filename="pic.jpg",
+                size_bytes=1024,
+                mtime_epoch=1.0, crtime_epoch=2.0, atime_epoch=3.0, ctime_epoch=None,
+                inode=100,
+            )
+
+        on_1, on_2 = make_task(), make_task()
+        assert on_1 == on_2
+        tasks = [on_1, on_2]
+
+        FilesystemImagesExtractor._write_discovery_manifest(
+            tmp_path, tasks, {1: [on_1], 2: [on_2]}, MagicMock()
+        )
+
+        with open(tmp_path / "files_to_extract.csv", newline="", encoding="utf-8") as f:
+            rows = list(csv.reader(f))[1:]
+        assert [row[4] for row in rows] == ["1", "2"]
+
+    def test_task_missing_from_grouping_is_auto(self, tmp_path):
+        """Unchanged: a task without a partition is written as -1."""
+        from extractors.media.filesystem_images.parallel_extractor import ExtractionTask
+
+        task = ExtractionTask(
+            fs_path="Users/test/pic.jpg", filename="pic.jpg", size_bytes=1,
+            mtime_epoch=None, crtime_epoch=None, atime_epoch=None, ctime_epoch=None,
+            inode=None,
+        )
+
+        FilesystemImagesExtractor._write_discovery_manifest(tmp_path, [task], {}, MagicMock())
+
+        with open(tmp_path / "files_to_extract.csv", newline="", encoding="utf-8") as f:
+            [row] = list(csv.reader(f))[1:]
+        assert row[4] == "-1"
+
     def test_size_distribution_buckets(self, tmp_path):
         """Test that size distribution buckets are calculated correctly."""
         from extractors.media.filesystem_images.parallel_extractor import ExtractionTask

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from core.logging import get_logger
+from extractors._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 
 LOGGER = get_logger("extractors.cache_simple.workers")
 
@@ -161,8 +162,10 @@ def extraction_worker(
     """
     Worker thread for concurrent extraction.
 
-    Each worker creates its own PyEwfTskFS instance with the pre-computed
-    partition_index, avoiding redundant partition scans.
+    Each worker opens its own handle of the partition with
+    ``open_partition_handle``, which refuses a filesystem of another
+    partition (#111). A worker that cannot open the partition puts one
+    ``__WORKER_INIT_ERROR__`` result and ends.
 
     Args:
         ewf_paths: List of E01 segment paths
@@ -175,12 +178,17 @@ def extraction_worker(
         stop_event: Signal to stop the worker
         worker_id: Worker identifier for logging
     """
-    from core.evidence_fs import PyEwfTskFS
+    from extractors._shared.file_list_discovery import (
+        PartitionUnavailable,
+        close_partition_handle,
+        open_partition_handle,
+    )
 
     evidence_fs = None
     try:
-        # Each worker opens its own E01 handle
-        evidence_fs = PyEwfTskFS(ewf_paths, partition_index)
+        # Each worker opens its own E01 handle, of the partition asked for
+        # (open_partition_handle opens one handle at a time)
+        evidence_fs = open_partition_handle(ewf_paths, partition_index)
         LOGGER.debug("Worker %d initialized with E01 handle", worker_id)
 
         while not stop_event.is_set():
@@ -235,7 +243,10 @@ def extraction_worker(
                 )
 
             except Exception as e:
-                LOGGER.warning("Worker %d failed to extract %s: %s", worker_id, file_info.get("path", "?"), e)
+                LOGGER.warning(
+                    "Worker %d failed to extract %s: %s", worker_id,
+                    log_safe(file_info.get("path", "?"), EVIDENCE_TEXT_LIMIT), log_safe(e, EVIDENCE_TEXT_LIMIT),
+                )
                 result = ExtractionResult(
                     source_path=file_info.get("path", ""),
                     extracted_path="",
@@ -252,8 +263,13 @@ def extraction_worker(
             work_queue.task_done()
 
     except Exception as e:
-        LOGGER.error("Worker %d failed to initialize: %s", worker_id, e)
-        # Put error result to signal main thread
+        LOGGER.error("Worker %d failed to initialize: %s", worker_id, log_safe(e, EVIDENCE_TEXT_LIMIT))
+        # Put error result to signal main thread. The error is the reason
+        # for the skip record of the partition's files (#111).
+        if isinstance(e, PartitionUnavailable):
+            reason = e.reason
+        else:
+            reason = f"the partition could not be opened ({type(e).__name__}: {e})"
         result_queue.put(ExtractionResult(
             source_path="__WORKER_INIT_ERROR__",
             extracted_path="",
@@ -263,15 +279,12 @@ def extraction_worker(
             browser="",
             profile="",
             success=False,
-            error=f"Worker {worker_id} init failed: {e}",
+            error=reason,
         ))
     finally:
         # Cleanup
-        if evidence_fs:
-            try:
-                del evidence_fs
-            except Exception:
-                pass
+        if evidence_fs is not None:
+            close_partition_handle(evidence_fs, partition_index)
         LOGGER.debug("Worker %d shutdown", worker_id)
 
 

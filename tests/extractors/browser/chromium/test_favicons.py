@@ -10,6 +10,7 @@ Tests cover:
 - StatisticsCollector integration
 - Browser pattern coverage
 - Schema warning support
+- The same database path on two partitions (#112)
 """
 
 import hashlib
@@ -20,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from core.database import FaviconInsert
 from extractors.browser.chromium.favicons import ChromiumFaviconsExtractor
 from extractors.browser.chromium.favicons._parsers import (
     parse_favicons_database,
@@ -28,6 +30,15 @@ from extractors.browser.chromium.favicons._parsers import (
     detect_image_extension,
 )
 from extractors.browser.chromium._patterns import CHROMIUM_BROWSERS, CHROMIUM_ARTIFACTS, get_patterns
+from tests.fixtures.file_list_discovery import (
+    EWF_PATHS,
+    PartitionFS,
+    add_to_file_list,
+    make_partition_roots,
+    mock_callbacks,
+    patch_open_ewf_partition,
+    write_file,
+)
 
 
 # =============================================================================
@@ -308,10 +319,10 @@ class TestChromiumFaviconsDbParsing:
         output_dir.mkdir()
 
         # Mock the db functions where they're imported from (core.database)
-        with patch("core.database.insert_favicon") as mock_insert:
+        with patch("core.database.insert_favicon_with_status") as mock_insert:
             with patch("core.database.insert_favicon_mappings") as mock_insert_mappings:
                 with patch("core.database.insert_image_with_discovery"):
-                    mock_insert.return_value = 1
+                    mock_insert.return_value = FaviconInsert(1, True)
                     mock_insert_mappings.return_value = 1
 
                     favicon_count, mapping_count, url_list = parse_favicons_database(
@@ -471,17 +482,18 @@ class TestChromiumFaviconsProfileExtraction:
 class TestChromiumFaviconsStatistics:
     """Test StatisticsCollector integration."""
 
-    def test_extraction_starts_statistics_run(self, tmp_path):
+    def test_extraction_starts_statistics_run(self, tmp_path, evidence_db, case_context):
         """Test that extraction starts a statistics run."""
         extractor = ChromiumFaviconsExtractor()
 
         mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
         mock_fs.source_path = "/test/image.E01"
         mock_fs.fs_type = "NTFS"
+        # A file list without a favicon or top sites database: the run finds nothing
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
 
         callbacks = MagicMock()
-        config = {"evidence_id": 1}
+        config = {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db}
         output_dir = tmp_path / "output"
 
         with patch("extractors.browser.chromium.favicons.extractor.StatisticsCollector") as mock_stats_class:
@@ -492,6 +504,11 @@ class TestChromiumFaviconsStatistics:
 
             mock_stats.start_run.assert_called_once()
             mock_stats.finish_run.assert_called_once()
+
+        # The run ended as a run that found nothing, not with an error
+        callbacks.on_error.assert_not_called()
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        assert manifest["status"] == "skipped"
 
 
 # =============================================================================
@@ -519,3 +536,186 @@ class TestChromiumFaviconsRunId:
         extractor = ChromiumFaviconsExtractor()
         run_ids = {extractor._generate_run_id() for _ in range(10)}
         assert len(run_ids) == 10
+
+
+# =============================================================================
+# Same Path on Two Partitions (#112)
+# =============================================================================
+
+PROFILE_DIR = "Users/A/AppData/Local/Google/Chrome/User Data/Default"
+PNG_HEADER = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+
+def _favicons_db_bytes(tmp_path: Path, marker: str, icon_data: bytes | None = None) -> bytes:
+    """A Chromium Favicons database whose page URL contains ``marker``.
+
+    The icon also contains ``marker`` unless ``icon_data`` is given.
+    """
+    if icon_data is None:
+        icon_data = PNG_HEADER + marker.encode()
+    db_path = tmp_path / f"build_favicons_{marker}"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE favicons (id INTEGER PRIMARY KEY, url TEXT NOT NULL, icon_type INTEGER DEFAULT 1)")
+    conn.execute(
+        "CREATE TABLE favicon_bitmaps (id INTEGER PRIMARY KEY, icon_id INTEGER NOT NULL,"
+        " last_updated INTEGER DEFAULT 0, image_data BLOB, width INTEGER DEFAULT 16, height INTEGER DEFAULT 16)"
+    )
+    conn.execute("CREATE TABLE icon_mapping (id INTEGER PRIMARY KEY, page_url TEXT NOT NULL, icon_id INTEGER NOT NULL)")
+    conn.execute("INSERT INTO favicons (id, url) VALUES (1, ?)", (f"https://{marker}.example/favicon.ico",))
+    conn.execute(
+        "INSERT INTO favicon_bitmaps (id, icon_id, last_updated, image_data) VALUES (1, 1, 13355376000000000, ?)",
+        (icon_data,),
+    )
+    conn.execute("INSERT INTO icon_mapping (page_url, icon_id) VALUES (?, 1)", (f"https://{marker}.example/",))
+    conn.commit()
+    conn.close()
+    return db_path.read_bytes()
+
+
+def _top_sites_db_bytes(tmp_path: Path, marker: str) -> bytes:
+    """A Chromium Top Sites database whose URL contains ``marker``."""
+    db_path = tmp_path / f"build_top_sites_{marker}"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE top_sites (url TEXT NOT NULL, title TEXT, url_rank INTEGER)")
+    conn.execute("INSERT INTO top_sites (url, title, url_rank) VALUES (?, ?, 0)", (f"https://{marker}.example/", marker))
+    conn.commit()
+    conn.close()
+    return db_path.read_bytes()
+
+
+SAME_PATH_CASES = [
+    pytest.param("favicons", "Favicons", _favicons_db_bytes, id="favicons"),
+    pytest.param("top_sites", "Top Sites", _top_sites_db_bytes, id="top_sites"),
+]
+
+
+class TestChromiumFaviconsSamePathOnTwoPartitions:
+    """A database at the same path on two partitions is copied from both (#112)."""
+
+    @pytest.fixture
+    def roots(self, tmp_path, monkeypatch):
+        roots = make_partition_roots(tmp_path, count=2)
+        patch_open_ewf_partition(monkeypatch, roots)
+        return roots
+
+    def _list_on_both_partitions(self, tmp_path, roots, evidence_db, case_context, file_name, build):
+        """Write a different database at the same path on partitions 1 and 2."""
+        rel_path = f"{PROFILE_DIR}/{file_name}"
+        contents = {}
+        for partition_index, root in roots.items():
+            content = build(tmp_path, f"partition{partition_index}")
+            write_file(root, rel_path, content)
+            add_to_file_list(evidence_db, case_context.evidence_id, f"/{rel_path}", partition_index)
+            contents[partition_index] = content
+        assert contents[1] != contents[2]
+        return f"/{rel_path}", contents
+
+    def _run(self, tmp_path, roots, evidence_db, case_context):
+        output_dir = tmp_path / "output"
+        callbacks = mock_callbacks()
+        config = {
+            "evidence_id": case_context.evidence_id,
+            "evidence_label": case_context.evidence_label,
+            "evidence_conn": evidence_db,
+            "browsers": ["chrome"],
+        }
+        ChromiumFaviconsExtractor().run_extraction(
+            PartitionFS(roots[1], 1, EWF_PATHS), output_dir, config, callbacks
+        )
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        return output_dir, config, callbacks, manifest
+
+    @pytest.mark.parametrize("artifact_type,file_name,build", SAME_PATH_CASES)
+    def test_same_path_on_two_partitions_is_copied_from_both(
+        self, artifact_type, file_name, build, tmp_path, roots, evidence_db, case_context,
+    ):
+        source_path, contents = self._list_on_both_partitions(
+            tmp_path, roots, evidence_db, case_context, file_name, build
+        )
+
+        _, _, callbacks, manifest = self._run(tmp_path, roots, evidence_db, case_context)
+
+        copies = sorted(
+            (f for f in manifest["files"] if f["artifact_type"] == artifact_type),
+            key=lambda f: f["partition_index"],
+        )
+        assert [f["partition_index"] for f in copies] == [1, 2]
+        assert all(f["source_path"] == source_path for f in copies)
+
+        # Each copy is a file of its own, with the content of its own partition
+        local_paths = [Path(f["local_path"]) for f in copies]
+        assert local_paths[0] != local_paths[1]
+        for copy, partition_index in zip(copies, (1, 2)):
+            expected = contents[partition_index]
+            assert Path(copy["local_path"]).read_bytes() == expected
+            assert copy["sha256"] == hashlib.sha256(expected).hexdigest()
+            assert f"_p{partition_index}_" in Path(copy["local_path"]).name
+
+        # Nothing was left out
+        assert manifest["status"] == "ok"
+        assert "skipped_files" not in manifest
+        assert "failed_files" not in manifest
+        callbacks.on_error.assert_not_called()
+
+    def test_ingested_rows_keep_the_partition_of_each_copy(
+        self, tmp_path, roots, evidence_db, case_context,
+    ):
+        self._list_on_both_partitions(
+            tmp_path, roots, evidence_db, case_context, "Favicons", _favicons_db_bytes
+        )
+        self._list_on_both_partitions(
+            tmp_path, roots, evidence_db, case_context, "Top Sites", _top_sites_db_bytes
+        )
+        output_dir, config, callbacks, manifest = self._run(tmp_path, roots, evidence_db, case_context)
+        assert len(manifest["files"]) == 4
+
+        ChromiumFaviconsExtractor().run_ingestion(
+            output_dir, evidence_db, case_context.evidence_id, config, callbacks
+        )
+
+        favicons = evidence_db.execute(
+            "SELECT icon_url, partition_index FROM favicons WHERE evidence_id = ? ORDER BY partition_index",
+            (case_context.evidence_id,),
+        ).fetchall()
+        assert [tuple(row) for row in favicons] == [
+            ("https://partition1.example/favicon.ico", 1),
+            ("https://partition2.example/favicon.ico", 2),
+        ]
+        top_sites = evidence_db.execute(
+            "SELECT url, partition_index FROM top_sites WHERE evidence_id = ? ORDER BY partition_index",
+            (case_context.evidence_id,),
+        ).fetchall()
+        assert [tuple(row) for row in top_sites] == [
+            ("https://partition1.example/", 1),
+            ("https://partition2.example/", 2),
+        ]
+
+    def test_same_icon_on_two_partitions_keeps_the_partition_of_each_page(
+        self, tmp_path, roots, evidence_db, case_context,
+    ):
+        """The same icon in both databases gives each partition its own favicon row.
+
+        Before migration 0010 the icon was stored once, and the page of
+        partition 2 was mapped to the row of partition 1.
+        """
+        shared_icon = PNG_HEADER + b"shared"
+        self._list_on_both_partitions(
+            tmp_path, roots, evidence_db, case_context, "Favicons",
+            lambda path, marker: _favicons_db_bytes(path, marker, icon_data=shared_icon),
+        )
+        output_dir, config, callbacks, _ = self._run(tmp_path, roots, evidence_db, case_context)
+
+        ChromiumFaviconsExtractor().run_ingestion(
+            output_dir, evidence_db, case_context.evidence_id, config, callbacks
+        )
+
+        mappings = evidence_db.execute(
+            "SELECT m.page_url, f.partition_index, f.icon_sha256 FROM favicon_mappings m"
+            " JOIN favicons f ON f.id = m.favicon_id WHERE m.evidence_id = ? ORDER BY m.page_url",
+            (case_context.evidence_id,),
+        ).fetchall()
+        sha256 = hashlib.sha256(shared_icon).hexdigest()
+        assert [tuple(row) for row in mappings] == [
+            ("https://partition1.example/", 1, sha256),
+            ("https://partition2.example/", 2, sha256),
+        ]

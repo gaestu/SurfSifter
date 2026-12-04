@@ -6,7 +6,7 @@ Tests cover:
 - Registry: discovery
 - Patterns: cookie file patterns for all Chromium browsers
 - Parsers: Cookie dataclass, SameSite mapping, encryption detection
-- Extraction: filesystem discovery, manifest creation
+- Extraction: file list discovery, manifest creation
 - Ingestion: database inserts, statistics
 - Error handling: cancellation, empty config, missing files
 """
@@ -27,6 +27,38 @@ from extractors.browser.chromium._parsers import (
     get_cookie_stats,
 )
 from extractors.browser.chromium.cookies._parsers import _resolve_column_names
+from tests.fixtures.file_list_discovery import (
+    EWF_PATHS,
+    PartitionFS,
+    add_to_file_list,
+    make_partition_roots,
+    mock_callbacks,
+    patch_open_ewf_partition,
+    write_file,
+)
+
+CHROME_FILE = "Users/alice/AppData/Local/Google/Chrome/User Data/Default/Network/Cookies"
+EDGE_FILE = "Users/alice/AppData/Local/Microsoft/Edge/User Data/Default/Network/Cookies"
+
+
+@pytest.fixture
+def partition(tmp_path, monkeypatch):
+    """Folder of partition 1, the open partition of an image."""
+    roots = make_partition_roots(tmp_path, count=1)
+    patch_open_ewf_partition(monkeypatch, roots)
+    return roots[1]
+
+
+def add_listed_file(conn, evidence_id, root, path, content=b""):
+    """Create a cookie database on partition 1 and list it in the file list."""
+    write_file(root, path, content)
+    add_to_file_list(conn, evidence_id, f"/{path}", 1)
+
+
+def run_config(evidence_db, case_context, **extra):
+    """Run config with the evidence database; discovery uses its file list only."""
+    return {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id, **extra}
+
 from extractors.browser.chromium._patterns import (
     CHROMIUM_BROWSERS,
     CHROMIUM_ARTIFACTS,
@@ -295,24 +327,23 @@ class TestExtraction:
         can_run, msg = ext.can_run_extraction(mock_fs)
         assert can_run is True
 
-    def test_extraction_creates_manifest(self, tmp_path):
-        """Extraction creates manifest.json."""
+    def test_extraction_creates_manifest(self, tmp_path, partition, evidence_db, case_context):
+        """Extraction creates manifest.json, also when the file list has no cookie database."""
         ext = ChromiumCookiesExtractor()
 
-        # Mock filesystem with no files
-        mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
+        # A file list without a cookie database
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
+        fs = PartitionFS(partition, 1, EWF_PATHS)
 
-        # Mock callbacks
-        callbacks = MagicMock()
+        callbacks = mock_callbacks()
 
         output_dir = tmp_path / "output"
         output_dir.mkdir()
 
-        config = {"browsers": ["chrome"]}
+        config = run_config(evidence_db, case_context, browsers=["chrome"])
 
         ext.run_extraction(
-            evidence_fs=mock_fs,
+            evidence_fs=fs,
             output_dir=output_dir,
             callbacks=callbacks,
             config=config,
@@ -326,7 +357,9 @@ class TestExtraction:
 
         assert manifest["extractor"] == "chromium_cookies"
         assert "run_id" in manifest
+        assert manifest["status"] == "ok"
         assert manifest["files"] == []  # No files found
+        callbacks.on_error.assert_not_called()
 
 
 # =============================================================================
@@ -354,6 +387,166 @@ class TestIngestion:
         assert can_run is True
 
 
+class TestIngestionPartition:
+    """A cookie row gets the partition its database was read from (issue #93).
+
+    DPAPI Decrypt uses only the keys of the partition of a row; a row without
+    a partition is tried with the keys of all partitions.
+    """
+
+    SOURCE = f"/{CHROME_FILE}"
+
+    @staticmethod
+    def cookie_database(path: Path, names: list[str]) -> None:
+        """A Cookies database with one encrypted cookie per name."""
+        conn = sqlite3.connect(path)
+        conn.execute("""
+            CREATE TABLE cookies (
+                host_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value TEXT,
+                path TEXT NOT NULL,
+                creation_utc INTEGER NOT NULL,
+                expires_utc INTEGER NOT NULL,
+                last_access_utc INTEGER NOT NULL,
+                is_secure INTEGER NOT NULL,
+                is_httponly INTEGER NOT NULL,
+                samesite INTEGER NOT NULL DEFAULT -1,
+                is_persistent INTEGER NOT NULL DEFAULT 1,
+                has_expires INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 1,
+                encrypted_value BLOB
+            )
+        """)
+        for number, name in enumerate(names):
+            conn.execute(
+                "INSERT INTO cookies VALUES ('.example.com', ?, '', '/', ?, 13350000000000000, "
+                "13320000000000000, 1, 1, 1, 1, 1, 1, X'763130001234')",
+                (name, 13300000000000000 + number),
+            )
+        conn.commit()
+        conn.close()
+
+    def manifest_entry(self, output_dir: Path, local_filename: str, names: list[str], **extra) -> dict:
+        """Manifest entry of a copied cookie database, as the extraction writes it."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        self.cookie_database(output_dir / local_filename, names)
+        return {
+            "source_path": self.SOURCE,
+            "local_filename": local_filename,
+            "browser": "chrome",
+            "profile": "Default",
+            **extra,
+        }
+
+    def ingest(self, output_dir: Path, files: list[dict], evidence_db, case_context) -> dict:
+        (output_dir / "manifest.json").write_text(json.dumps({
+            "extractor": "chromium_cookies", "run_id": "run-1", "status": "ok", "notes": [], "files": files,
+        }))
+        return ChromiumCookiesExtractor().run_ingestion(
+            output_dir, evidence_db, case_context.evidence_id,
+            run_config(evidence_db, case_context), mock_callbacks(),
+        )
+
+    @staticmethod
+    def rows(evidence_db) -> list[tuple]:
+        return [
+            tuple(row) for row in evidence_db.execute(
+                "SELECT name, partition_index, source_path, encrypted FROM cookies ORDER BY name"
+            )
+        ]
+
+    @pytest.mark.parametrize("partition_index", [0, 1, 2, 5])
+    def test_row_gets_the_partition_of_the_manifest_entry(
+        self, partition_index, tmp_path, evidence_db, case_context,
+    ):
+        output_dir = tmp_path / "output"
+        entry = self.manifest_entry(
+            output_dir, f"p{partition_index}_chrome_Cookies", ["first", "second"],
+            partition_index=partition_index,
+        )
+
+        result = self.ingest(output_dir, [entry], evidence_db, case_context)
+
+        assert result == {"cookies": 2, "encrypted": 2, "failed_files": 0}
+        assert self.rows(evidence_db) == [
+            ("first", partition_index, self.SOURCE, 1),
+            ("second", partition_index, self.SOURCE, 1),
+        ]
+
+    def test_manifest_entry_without_a_partition_gives_null(self, tmp_path, evidence_db, case_context):
+        """A manifest written before the partition was recorded in it."""
+        output_dir = tmp_path / "output"
+        entry = self.manifest_entry(output_dir, "chrome_Cookies", ["first"])
+        assert "partition_index" not in entry
+
+        result = self.ingest(output_dir, [entry], evidence_db, case_context)
+
+        assert result["cookies"] == 1
+        assert self.rows(evidence_db) == [("first", None, self.SOURCE, 1)]
+
+    def test_same_path_on_two_partitions(self, tmp_path, evidence_db, case_context):
+        """Each database gives its rows its own partition."""
+        output_dir = tmp_path / "output"
+        files = [
+            self.manifest_entry(output_dir, "p1_chrome_Cookies", ["of-partition-1"], partition_index=1),
+            self.manifest_entry(output_dir, "p2_chrome_Cookies", ["of-partition-2"], partition_index=2),
+            self.manifest_entry(output_dir, "chrome_Cookies", ["of-no-partition"]),
+        ]
+
+        self.ingest(output_dir, files, evidence_db, case_context)
+
+        assert self.rows(evidence_db) == [
+            ("of-no-partition", None, self.SOURCE, 1),
+            ("of-partition-1", 1, self.SOURCE, 1),
+            ("of-partition-2", 2, self.SOURCE, 1),
+        ]
+
+    def test_ingest_file_takes_the_partition_from_its_file_info(self, tmp_path, evidence_db, case_context):
+        """The ingestion of one database, without the manifest around it."""
+        db_path = tmp_path / "Cookies"
+        self.cookie_database(db_path, ["first"])
+        file_info = {"source_path": self.SOURCE, "browser": "chrome", "profile": "Default", "partition_index": 3}
+
+        count, encrypted = ChromiumCookiesExtractor()._ingest_file(
+            db_path, evidence_db, case_context.evidence_id, file_info, "run-1", mock_callbacks(),
+        )
+        evidence_db.commit()
+
+        assert (count, encrypted) == (1, 1)
+        assert self.rows(evidence_db) == [("first", 3, self.SOURCE, 1)]
+
+    def test_extraction_then_ingestion_records_the_partition(
+        self, tmp_path, monkeypatch, evidence_db, case_context,
+    ):
+        """The manifest entry of the extraction has the partition, and the rows take it over."""
+        roots = make_partition_roots(tmp_path)
+        patch_open_ewf_partition(monkeypatch, roots)
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        for partition_index in (1, 2):
+            database = scratch / f"Cookies{partition_index}"
+            self.cookie_database(database, [f"of-partition-{partition_index}"])
+            write_file(roots[partition_index], CHROME_FILE, database.read_bytes())
+            add_to_file_list(evidence_db, case_context.evidence_id, self.SOURCE, partition_index)
+        ext = ChromiumCookiesExtractor()
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        config = run_config(evidence_db, case_context, browsers=["chrome"])
+
+        ext.run_extraction(
+            evidence_fs=PartitionFS(roots[1], 1, EWF_PATHS), output_dir=output_dir,
+            callbacks=mock_callbacks(), config=config,
+        )
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        ext.run_ingestion(output_dir, evidence_db, case_context.evidence_id, config, mock_callbacks())
+
+        assert sorted(entry["partition_index"] for entry in manifest["files"]) == [1, 2]
+        assert [(name, partition) for name, partition, _path, _encrypted in self.rows(evidence_db)] == [
+            ("of-partition-1", 1), ("of-partition-2", 2),
+        ]
+
+
 # =============================================================================
 # Test Error Handling
 # =============================================================================
@@ -361,14 +554,14 @@ class TestIngestion:
 class TestErrorHandling:
     """Test error handling."""
 
-    def test_handles_cancelled_extraction(self, tmp_path):
+    def test_handles_cancelled_extraction(self, tmp_path, partition, evidence_db, case_context):
         """Extraction handles cancellation gracefully."""
         ext = ChromiumCookiesExtractor()
 
-        mock_fs = MagicMock()
-        mock_fs.iter_paths.side_effect = lambda p: iter([])
+        add_listed_file(evidence_db, case_context.evidence_id, partition, CHROME_FILE)
+        fs = PartitionFS(partition, 1, EWF_PATHS)
 
-        callbacks = MagicMock()
+        callbacks = mock_callbacks()
         callbacks.is_cancelled.return_value = True  # Cancelled immediately
 
         output_dir = tmp_path / "output"
@@ -376,37 +569,39 @@ class TestErrorHandling:
 
         # Should not raise
         ext.run_extraction(
-            evidence_fs=mock_fs,
+            evidence_fs=fs,
             output_dir=output_dir,
             callbacks=callbacks,
-            config={"browsers": ["chrome"]},
+            config=run_config(evidence_db, case_context, browsers=["chrome"]),
         )
 
         # Should have created manifest even if cancelled
-        assert (output_dir / "manifest.json").exists()
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        assert manifest["status"] == "cancelled"
+        assert manifest["files"] == []
 
-    def test_handles_empty_config(self, tmp_path):
-        """Empty config uses default browsers."""
+    def test_handles_empty_config(self, tmp_path, partition, evidence_db, case_context):
+        """A config without a browser selection uses the default browsers."""
         ext = ChromiumCookiesExtractor()
 
-        mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
-
-        callbacks = MagicMock()
+        for path in (CHROME_FILE, EDGE_FILE):
+            add_listed_file(evidence_db, case_context.evidence_id, partition, path)
+        fs = PartitionFS(partition, 1, EWF_PATHS)
 
         output_dir = tmp_path / "output"
         output_dir.mkdir()
 
-        # Empty config should default to all browsers
+        # No "browsers" in the config: defaults to all browsers
         ext.run_extraction(
-            evidence_fs=mock_fs,
+            evidence_fs=fs,
             output_dir=output_dir,
-            callbacks=callbacks,
-            config={},  # Empty config
+            callbacks=mock_callbacks(),
+            config=run_config(evidence_db, case_context),
         )
 
-        # Should have queried multiple browsers
-        assert mock_fs.iter_paths.call_count > 0
+        # The files of more than one browser were found
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        assert sorted(f["browser"] for f in manifest["files"]) == ["chrome", "edge"]
 
 
 # =============================================================================

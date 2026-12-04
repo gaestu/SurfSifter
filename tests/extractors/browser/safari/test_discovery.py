@@ -5,26 +5,34 @@ Tests cover:
 - get_safari_filename_patterns(): correct filenames per artifact
 - get_safari_path_patterns(): correct SQL LIKE patterns per artifact
 - discover_safari_files(): file_list query with mocked database
-- discover_safari_files_fallback(): filesystem iteration fallback
 - Multi-partition discovery across partitions
+- A failed file_list query raises FileListQueryError (issue #97)
+- A missing file list raises FileListMissingError; no filesystem is searched
+  in its place (issue #91)
 """
 
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from extractors._shared.file_list_discovery import (
+    FileListMissingError,
+    FileListQueryError,
+)
 from extractors.browser.safari._discovery import (
     discover_safari_files,
-    discover_safari_files_fallback,
     get_safari_filename_patterns,
     get_safari_path_patterns,
 )
 from extractors.browser.safari._patterns import SAFARI_ARTIFACTS
+from extractors.browser.safari.extensions._discovery import discover_app_extensions
+from extractors.browser.safari.storage._discovery import discover_storage_files
+from tests.fixtures.file_list_discovery import QueryRecorder
 
 
 # =============================================================================
@@ -50,7 +58,8 @@ def _create_file_list_db(rows: List[dict]) -> sqlite3.Connection:
             inode INTEGER,
             size_bytes INTEGER,
             extension TEXT,
-            deleted INTEGER DEFAULT 0
+            deleted INTEGER DEFAULT 0,
+            metadata TEXT
         )
         """
     )
@@ -77,25 +86,27 @@ def _create_file_list_db(rows: List[dict]) -> sqlite3.Connection:
     return conn
 
 
-class FakeEvidenceFS:
-    """Minimal evidence filesystem mock for fallback tests."""
+_HISTORY_ROW = {
+    "evidence_id": 1,
+    "file_path": "/Users/alice/Library/Safari/History.db",
+    "file_name": "History.db",
+    "partition_index": 1,
+}
 
-    def __init__(self, paths: Dict[str, bytes], partition_index: int = 0):
-        self._paths = paths
-        self.partition_index = partition_index
+_APPEX_ROW = {
+    "evidence_id": 1,
+    "file_path": "/Applications/Foo.app/Contents/PlugIns/Bar.appex/Contents/Info.plist",
+    "file_name": "Info.plist",
+    "partition_index": 1,
+}
 
-    def iter_paths(self, pattern: str):
-        """Yield paths that would match the given glob pattern."""
-        import fnmatch
-
-        for path in self._paths:
-            if fnmatch.fnmatch(path, pattern):
-                yield path
-
-    def read_file(self, path: str) -> bytes:
-        if path in self._paths:
-            return self._paths[path]
-        raise FileNotFoundError(path)
+# A file list row that no Safari extractor matches: the evidence has a file list
+_UNRELATED_ROW = {
+    "evidence_id": 1,
+    "file_path": "/Data/readme.txt",
+    "file_name": "readme.txt",
+    "partition_index": 1,
+}
 
 
 # =============================================================================
@@ -210,12 +221,25 @@ class TestGetSafariPathPatterns:
 class TestDiscoverSafariFiles:
     """Test file_list-based multi-partition discovery."""
 
-    def test_returns_empty_when_no_conn(self):
-        result = discover_safari_files(None, 1, artifact_names=["history"])
-        assert result == {}
+    def test_raises_when_no_conn(self):
+        with pytest.raises(FileListMissingError):
+            discover_safari_files(None, 1, artifact_names=["history"])
 
-    def test_returns_empty_when_file_list_empty(self):
+    def test_raises_when_file_list_empty(self):
         conn = _create_file_list_db([])
+        callbacks = MagicMock()
+        with pytest.raises(FileListMissingError):
+            discover_safari_files(conn, 1, artifact_names=["history"], callbacks=callbacks)
+        # No search of a filesystem is announced
+        callbacks.on_log.assert_not_called()
+
+    def test_raises_when_file_list_has_rows_of_other_evidence_only(self):
+        conn = _create_file_list_db([dict(_HISTORY_ROW, evidence_id=2)])
+        with pytest.raises(FileListMissingError):
+            discover_safari_files(conn, 1, artifact_names=["history"])
+
+    def test_returns_empty_when_file_list_has_no_match(self):
+        conn = _create_file_list_db([_UNRELATED_ROW])
         result = discover_safari_files(conn, 1, artifact_names=["history"])
         assert result == {}
 
@@ -371,77 +395,118 @@ class TestDiscoverSafariFiles:
 
 
 # =============================================================================
-# discover_safari_files_fallback
+# A failed file_list query (issue #97)
 # =============================================================================
 
 
-class TestDiscoverSafariFilesFallback:
-    """Test filesystem-based fallback discovery."""
+# Which query fails: the first is the availability check, the second the search
+_FAILING_QUERY = pytest.mark.parametrize("failing_query", [1, 2], ids=["check", "search"])
 
-    def test_returns_empty_when_no_files_found(self):
-        fs = FakeEvidenceFS({})
-        result = discover_safari_files_fallback(fs, artifact_names=["history"])
-        assert result == {}
 
-    def test_single_file_found(self):
-        fs = FakeEvidenceFS(
-            {
-                "Users/joe/Library/Safari/History.db": b"data",
-            },
-            partition_index=0,
-        )
-        result = discover_safari_files_fallback(fs, artifact_names=["history"])
-        assert 0 in result
-        assert len(result[0]) == 1
-        file_info = result[0][0]
-        assert file_info["logical_path"] == "Users/joe/Library/Safari/History.db"
-        assert file_info["user"] == "joe"
-        assert file_info["browser"] == "safari"
-        assert file_info["partition_index"] == 0
-        assert file_info["inode"] is None
+class TestFileListQueryErrors:
+    """A database error is raised; it is not returned as "no file list" or "no match"."""
 
-    def test_preserves_partition_index(self):
-        fs = FakeEvidenceFS(
-            {
-                "Users/joe/Library/Safari/History.db": b"data",
-            },
-            partition_index=5,
-        )
-        result = discover_safari_files_fallback(fs, artifact_names=["history"])
-        assert 5 in result
-        assert result[5][0]["partition_index"] == 5
+    @_FAILING_QUERY
+    def test_discover_safari_files_raises_when_database_is_locked(self, failing_query):
+        conn = QueryRecorder(_create_file_list_db([_HISTORY_ROW]), fail_on_query=failing_query)
+        callbacks = MagicMock()
 
-    def test_deduplicates_paths(self):
-        """Same path should not appear twice even if matched by multiple patterns."""
-        fs = FakeEvidenceFS(
-            {
-                "Users/joe/Library/Safari/History.db": b"data",
-                "/Users/joe/Library/Safari/History.db": b"data",
-            },
-        )
-        result = discover_safari_files_fallback(fs, artifact_names=["history"])
-        total = sum(len(v) for v in result.values())
-        # The two paths are different strings so both would be returned
-        # but only if the patterns match both
-        assert total >= 1
+        with pytest.raises(FileListQueryError, match="database is locked"):
+            discover_safari_files(conn, 1, artifact_names=["history"], callbacks=callbacks)
 
-    def test_multiple_artifacts(self):
-        fs = FakeEvidenceFS(
-            {
-                "Users/u/Library/Safari/LastSession.plist": b"x",
-                "Users/u/Library/Safari/RecentlyClosedTabs.plist": b"y",
-            },
-        )
-        result = discover_safari_files_fallback(
-            fs, artifact_names=["sessions", "recently_closed_tabs"]
-        )
-        total = sum(len(v) for v in result.values())
-        assert total == 2
+        assert len(conn.queries) == failing_query
+        # Not announced as a missing file list
+        callbacks.on_log.assert_not_called()
 
-    def test_unknown_artifact_ignored(self):
-        fs = FakeEvidenceFS({})
-        result = discover_safari_files_fallback(fs, artifact_names=["nonexistent"])
-        assert result == {}
+    def test_discover_safari_files_raises_when_table_is_missing(self):
+        conn = sqlite3.connect(":memory:")
+
+        with pytest.raises(FileListQueryError, match="no such table: file_list"):
+            discover_safari_files(conn, 1, artifact_names=["history"])
+
+    @_FAILING_QUERY
+    def test_discover_app_extensions_raises_when_database_is_locked(self, failing_query):
+        conn = QueryRecorder(_create_file_list_db([_APPEX_ROW]), fail_on_query=failing_query)
+        callbacks = MagicMock()
+
+        with pytest.raises(FileListQueryError, match="database is locked"):
+            discover_app_extensions(conn, 1, callbacks=callbacks)
+
+        assert len(conn.queries) == failing_query
+        callbacks.on_log.assert_not_called()
+
+    def test_discover_app_extensions_raises_when_table_is_missing(self):
+        conn = sqlite3.connect(":memory:")
+
+        with pytest.raises(FileListQueryError, match="no such table: file_list"):
+            discover_app_extensions(conn, 1)
+
+    def test_app_extensions_are_found_without_a_database_error(self):
+        """Control: the rows of the tests above are found when the queries succeed."""
+        conn = _create_file_list_db([_HISTORY_ROW, _APPEX_ROW])
+
+        assert list(discover_safari_files(conn, 1, artifact_names=["history"])) == [1]
+        assert list(discover_app_extensions(conn, 1)) == [1]
+
+    @_FAILING_QUERY
+    def test_discover_storage_files_raises_when_database_is_locked(self, failing_query):
+        """The error passes through discover_storage_files."""
+        conn = QueryRecorder(_create_file_list_db([_HISTORY_ROW]), fail_on_query=failing_query)
+
+        with pytest.raises(FileListQueryError, match="database is locked"):
+            discover_storage_files(conn, 1, config={})
+
+        assert len(conn.queries) == failing_query
+
+
+# =============================================================================
+# A missing file list (issue #91)
+# =============================================================================
+
+
+class TestFileListRequired:
+    """Without a file list the discovery raises; "no match" is an empty result."""
+
+    @pytest.mark.parametrize("make_conn", [lambda: None, lambda: _create_file_list_db([])],
+                             ids=["no-connection", "empty-file-list"])
+    def test_discover_app_extensions_raises_without_file_list(self, make_conn):
+        callbacks = MagicMock()
+
+        with pytest.raises(FileListMissingError):
+            discover_app_extensions(make_conn(), 1, callbacks=callbacks)
+
+        callbacks.on_log.assert_not_called()
+
+    def test_discover_app_extensions_returns_empty_without_a_match(self):
+        assert discover_app_extensions(_create_file_list_db([_UNRELATED_ROW]), 1) == {}
+
+    @pytest.mark.parametrize("make_conn", [lambda: None, lambda: _create_file_list_db([])],
+                             ids=["no-connection", "empty-file-list"])
+    @pytest.mark.parametrize(
+        "config",
+        [{}, {"local_storage": False, "indexeddb": False}],
+        ids=["default", "nothing-selected"],
+    )
+    def test_discover_storage_files_raises_without_file_list(self, make_conn, config):
+        with pytest.raises(FileListMissingError):
+            discover_storage_files(make_conn(), 1, config=config)
+
+    def test_discover_storage_files_returns_empty_without_a_match(self):
+        assert discover_storage_files(_create_file_list_db([_UNRELATED_ROW]), 1, config={}) == {}
+
+    def test_discover_storage_files_finds_local_storage(self):
+        """Control: a storage file in the file list is found and classified."""
+        conn = _create_file_list_db([{
+            "evidence_id": 1,
+            "file_path": "/Users/alice/Library/Safari/LocalStorage/https_example.com_0.localstorage",
+            "file_name": "https_example.com_0.localstorage",
+            "partition_index": 2,
+        }])
+
+        result = discover_storage_files(conn, 1, config={})
+
+        assert list(result) == [2]
+        assert result[2][0]["storage_type"] == "local_storage"
 
 
 # =============================================================================
@@ -476,20 +541,20 @@ class TestExtractorMultiPartitionSupport:
         assert cls is not None
 
     def test_history_extraction_uses_file_list(self):
-        """History extractor should attempt file_list discovery."""
+        """History extractor uses file_list discovery and does not search the filesystem."""
         from extractors.browser.safari.history import SafariHistoryExtractor
 
         extractor = SafariHistoryExtractor()
 
-        # Create a mock evidence_fs
+        # A filesystem that has a History.db; a search would find it
         evidence_fs = MagicMock()
-        evidence_fs.iter_paths.return_value = iter([])
+        evidence_fs.iter_paths.return_value = iter(["Users/joe/Library/Safari/History.db"])
         evidence_fs.partition_index = 0
         evidence_fs.source_path = "/test.E01"
         evidence_fs.fs_type = "hfs+"
 
-        # Create a mock evidence_conn with empty file_list
-        conn = _create_file_list_db([])
+        # A file list without a Safari history database
+        conn = _create_file_list_db([_UNRELATED_ROW])
 
         callbacks = MagicMock()
         callbacks.is_cancelled.return_value = False
@@ -510,10 +575,11 @@ class TestExtractorMultiPartitionSupport:
 
         # Should succeed (with no files found)
         assert result is True
+        evidence_fs.iter_paths.assert_not_called()
+        evidence_fs.read_file.assert_not_called()
 
     def test_history_extraction_multi_partition_manifest(self):
         """History extraction should write multi_partition metadata to manifest."""
-        from contextlib import contextmanager
         from extractors.browser.safari.history import SafariHistoryExtractor
 
         extractor = SafariHistoryExtractor()
@@ -559,18 +625,22 @@ class TestExtractorMultiPartitionSupport:
         import json
         import tempfile
 
-        # Mock open_partition_for_extraction to avoid real EWF file access
-        @contextmanager
-        def _mock_open_partition(fs_or_paths, partition_index=None):
-            yield evidence_fs
+        # Partition 3 is opened from the EWF paths: a filesystem of its own
+        # (open_ewf_partition is mocked to avoid real EWF file access)
+        partition_3_fs = MagicMock()
+        partition_3_fs.partition_index = 3
+        partition_3_fs.fs_type = "hfs+"
+        partition_3_fs.read_file.return_value = b"SQLite format 3\x00"
 
         with tempfile.TemporaryDirectory() as td:
             output_dir = Path(td) / "output"
             with patch(
-                "extractors.browser.safari.history.extractor.open_partition_for_extraction",
-                side_effect=_mock_open_partition,
-            ):
+                "core.evidence_fs.open_ewf_partition",
+                return_value=partition_3_fs,
+            ) as open_partition:
                 extractor.run_extraction(evidence_fs, output_dir, config, callbacks)
+            open_partition.assert_called_once()
+            assert open_partition.call_args.kwargs["partition_index"] == 3
 
             manifest_path = output_dir / "manifest.json"
             assert manifest_path.exists()

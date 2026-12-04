@@ -254,17 +254,17 @@ class TestCookiesTableModel:
     """Tests for CookiesTableModel."""
 
     def test_column_count(self):
-        """Should have 11 columns."""
+        """Should have 13 columns, one header per column."""
         from app.features.browser_inventory.cookies.model import CookiesTableModel
-        assert len(CookiesTableModel.HEADERS) == 11
-        assert len(CookiesTableModel.COLUMNS) == 11
+        assert len(CookiesTableModel.HEADERS) == 13
+        assert len(CookiesTableModel.COLUMNS) == 13
 
     def test_headers(self):
         """Should have correct header names."""
         from app.features.browser_inventory.cookies.model import CookiesTableModel
         expected_headers = [
-            "Domain", "Name", "Value", "Browser", "Profile",
-            "Secure", "HttpOnly", "SameSite", "Expires", "Encrypted", "Tags"
+            "Domain", "Name", "Value", "Decrypted Value", "Browser", "Profile",
+            "Secure", "HttpOnly", "SameSite", "Expires", "Encrypted", "Decrypt", "Tags"
         ]
         assert CookiesTableModel.HEADERS == expected_headers
 
@@ -396,23 +396,25 @@ class TestBrowserInventoryTabStructure:
         assert hasattr(BrowserInventoryTab, "load_inventory")
         assert callable(getattr(BrowserInventoryTab, "load_inventory"))
 
-    def test_has_subtab_related_attributes(self):
-        """Should have subtab-related method definitions."""
+    def test_cookies_bookmarks_downloads_are_lazy_subtabs(self):
+        """Cookies, Bookmarks and Downloads are subtabs that load on first visit.
+
+        The tab used to build and load them itself (``_build_cookies_widget``,
+        ``_load_cookies``, ``_apply_cookies_filters``, ...). Each is now a
+        ``BaseArtifactSubtab`` with its own lazy load and filters.
+        """
         pytest.importorskip("PySide6")
-        from app.features.browser_inventory import BrowserInventoryTab
+        from app.features.browser_inventory._base import BaseArtifactSubtab
+        from app.features.browser_inventory.bookmarks import BookmarksSubtab
+        from app.features.browser_inventory.cookies import CookiesSubtab
+        from app.features.browser_inventory.downloads import DownloadsSubtab
 
-        # Check for subtab building methods
-        assert hasattr(BrowserInventoryTab, "_build_inventory_widget")
-        assert hasattr(BrowserInventoryTab, "_build_cookies_widget")
-        assert hasattr(BrowserInventoryTab, "_build_bookmarks_widget")
-        assert hasattr(BrowserInventoryTab, "_build_downloads_widget")
-
-        # Check for lazy loading methods
-        assert hasattr(BrowserInventoryTab, "_load_cookies")
-        assert hasattr(BrowserInventoryTab, "_load_bookmarks")
-        assert hasattr(BrowserInventoryTab, "_load_downloads")
-
-        # Check for filter methods
-        assert hasattr(BrowserInventoryTab, "_apply_cookies_filters")
-        assert hasattr(BrowserInventoryTab, "_apply_bookmarks_filters")
-        assert hasattr(BrowserInventoryTab, "_apply_downloads_filters")
+        for subtab in (CookiesSubtab, BookmarksSubtab, DownloadsSubtab):
+            assert issubclass(subtab, BaseArtifactSubtab)
+            # Lazy loading
+            assert callable(getattr(subtab, "load"))
+            assert callable(getattr(subtab, "mark_needs_reload"))
+            assert hasattr(subtab, "is_loaded")
+            # Filters
+            assert "_apply_filters" in subtab.__dict__
+            assert "_setup_filters" in subtab.__dict__

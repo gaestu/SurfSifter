@@ -5,7 +5,8 @@ Main extractor class for extracting images from evidence filesystem
 with full path context and timestamp preservation.
 
 Removed slow filesystem walker fallback. Now requires file_list table.
-        Fails with clear error if file_list empty and SleuthKit unavailable.
+Without a file list, or when it cannot be read, the run ends with status
+error (#123); the file list is not generated here.
 Zero-content detection for OneDrive/sparse files that extract as all zeros.
 Discovery manifest (files_to_extract.csv + discovery_summary.json) for debugging.
 Sparse file detection for OneDrive "Files On-Demand" placeholders.
@@ -25,7 +26,7 @@ import time
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, Set, TYPE_CHECKING
 from uuid import uuid4
 
 from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout
@@ -47,6 +48,16 @@ from core.database import (
     delete_extracted_files_by_run,
 )
 from extractors._shared.carving.processor import ParallelImageProcessor
+from extractors._shared.file_list_discovery import (
+    FileListError,
+    FileListQueryError,
+    PartitionUnavailable,
+    abort_on_file_list_error,
+    get_open_partition_index,
+    open_listed_partition,
+    record_skipped_partition,
+    require_file_list,
+)
 from core.statistics_collector import StatisticsCollector
 
 LOGGER = get_logger("extractors.filesystem_images")
@@ -64,6 +75,23 @@ def _format_size(size_bytes: int) -> str:
         return f"{size_bytes} B"
 
 
+def _file_list_rows(evidence_conn, query: str, params: List[Any]) -> Iterator[Any]:
+    """
+    Rows of a file_list query.
+
+    Raises:
+        FileListQueryError: If the query or reading its rows fails with a
+            database error (#123). Errors raised by the caller's loop body
+            are not caught here.
+    """
+    try:
+        for row in evidence_conn.execute(query, params):
+            yield row
+    except sqlite3.Error as exc:
+        LOGGER.error("file_list query failed: %s", exc)
+        raise FileListQueryError(str(exc)) from exc
+
+
 def generate_run_id() -> str:
     """Generate unique run ID for this extraction."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -77,7 +105,7 @@ class FilesystemImagesExtractor(BaseExtractor):
 
     Key features:
     - Requires file_list table for discovery (- walker removed)
-    - Auto-generates file_list via SleuthKit fls for EWF images
+    - Ends with status error without a file list or on a file list database error
     - Optional signature verification during extraction
     - Flags extension/signature mismatches as forensically interesting
     - Zero-content detection for OneDrive/sparse placeholders
@@ -141,8 +169,9 @@ class FilesystemImagesExtractor(BaseExtractor):
         exclude_patterns: List[str],
     ) -> bool:
         # Normalize Windows backslashes to forward slashes for consistent glob matching
-        # This ensures patterns like "Users/*/Pictures/**" match paths from FTK/EnCase CSV
-        # imports which may contain Windows-style paths like "C:\Users\John\Pictures\photo.jpg"
+        # This ensures patterns like "Users/*/Pictures/**" match the rows of a file list
+        # imported from a CSV in an older case (the import was removed), which may
+        # contain Windows-style paths like "C:\Users\John\Pictures\photo.jpg"
         path_lower = path_value.replace("\\", "/").lower()
         if include_patterns:
             if not any(fnmatch(path_lower, pat.lower()) for pat in include_patterns):
@@ -151,6 +180,23 @@ class FilesystemImagesExtractor(BaseExtractor):
             if any(fnmatch(path_lower, pat.lower()) for pat in exclude_patterns):
                 return False
         return True
+
+    @staticmethod
+    def _task_partitions(
+        tasks_by_partition: Dict[int, List["ExtractionTask"]],
+    ) -> Dict[int, int]:
+        """Partition of every task from the grouping, keyed by ``id(task)``.
+
+        By identity, not by value: two tasks with equal fields on two
+        partitions (same path, size, timestamps and inode, for example a
+        cloned partition) compare equal, so a lookup by value gave both the
+        first partition (#122).
+        """
+        return {
+            id(task): part_idx
+            for part_idx, part_tasks in tasks_by_partition.items()
+            for task in part_tasks
+        }
 
     @staticmethod
     def _write_discovery_manifest(
@@ -174,18 +220,15 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Write CSV with all discovered files
         callbacks.on_step(f"Writing discovery manifest ({len(tasks):,} files)...")
 
+        task_partitions = FilesystemImagesExtractor._task_partitions(tasks_by_partition)
+
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(["fs_path", "filename", "extension", "size_bytes", "partition_index", "inode"])
 
             for task in tasks:
                 ext = PurePosixPath(task.filename).suffix.lower() if task.filename else ""
-                # Determine partition_index from tasks_by_partition
-                partition_index = -1
-                for part_idx, part_tasks in tasks_by_partition.items():
-                    if task in part_tasks:
-                        partition_index = part_idx
-                        break
+                partition_index = task_partitions.get(id(task), -1)
 
                 writer.writerow([
                     task.fs_path,
@@ -274,7 +317,6 @@ class FilesystemImagesExtractor(BaseExtractor):
         evidence_id: int,
         run_id: str,
         files_manifest: List[Dict[str, Any]],
-        tasks_by_partition: Dict[int, List["ExtractionTask"]],
         was_cancelled: bool,
     ) -> None:
         """
@@ -289,8 +331,8 @@ class FilesystemImagesExtractor(BaseExtractor):
             callbacks: Extractor callbacks for logging
             evidence_id: Evidence ID
             run_id: Unique run ID for this extraction
-            files_manifest: List of file records from extraction
-            tasks_by_partition: Tasks grouped by partition (for partition_index lookup)
+            files_manifest: List of file records from extraction; each one
+                carries the partition its file was read from (#122)
             was_cancelled: Whether extraction was cancelled
         """
         if not files_manifest:
@@ -316,13 +358,6 @@ class FilesystemImagesExtractor(BaseExtractor):
             return
 
         try:
-            # Build reverse lookup for partition_index from tasks_by_partition
-            # fs_path -> partition_index
-            path_to_partition: Dict[str, int] = {}
-            for part_idx, tasks in tasks_by_partition.items():
-                for task in tasks:
-                    path_to_partition[task.fs_path] = part_idx
-
             # Clean up previous run if re-extracting
             deleted = delete_extracted_files_by_run(evidence_conn, evidence_id, run_id)
             if deleted > 0:
@@ -338,8 +373,9 @@ class FilesystemImagesExtractor(BaseExtractor):
                 rel_path = file_info.get("rel_path", "")
                 filename = file_info.get("filename", "")
 
-                # Determine partition from task lookup
-                partition_index = path_to_partition.get(fs_path)
+                # The partition the file was read from. A lookup by path
+                # gave the same path on two partitions the last one (#122).
+                partition_index = file_info.get("partition_index")
 
                 record = {
                     "dest_rel_path": f"extracted/{rel_path}" if rel_path else "",
@@ -413,6 +449,15 @@ class FilesystemImagesExtractor(BaseExtractor):
 
             owns_connection: If True, caller must close the connection.
                             If False, connection is managed externally (from config's db_manager).
+
+            All five are None / False if there is no case or evidence to
+            open: then there is no file list.
+
+        Raises:
+            FileListQueryError: If reading the case database fails with a
+                database error, or the evidence database cannot be opened
+                (#123). That is not "no file list": whether there is one is
+                unknown.
         """
         evidence_id = config.get("evidence_id")
         evidence_label = config.get("evidence_label")
@@ -422,13 +467,20 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Fast path: use db_manager from config if available
         # Connection lifecycle is managed by the caller's db_manager
         ext_db_manager = config.get("db_manager")
+        ext_db_error: Optional[Exception] = None
         if ext_db_manager is not None and evidence_id is not None and evidence_label is not None:
             try:
                 evidence_conn = ext_db_manager.get_evidence_conn(evidence_id, evidence_label)
                 # Return owns_connection=False - caller's db_manager owns this connection
                 return None, evidence_conn, evidence_id, evidence_label, False
             except Exception as exc:
-                callbacks.on_log(f"db_manager connection failed, falling back: {exc}", level="debug")
+                # Tried once more below with a DatabaseManager of our own
+                ext_db_error = exc
+                callbacks.on_log(
+                    f"Opening the evidence database through the case's database manager "
+                    f"failed, opening it directly: {exc}",
+                    level="debug",
+                )
 
         if case_root and not isinstance(case_root, Path):
             case_root = Path(case_root)
@@ -462,25 +514,38 @@ class FilesystemImagesExtractor(BaseExtractor):
                         evidence_label = label
                         break
             except sqlite3.Error as exc:
-                callbacks.on_log(f"File list lookup failed to read case database: {exc}", level="warning")
+                LOGGER.error("Reading the evidences of the case database failed: %s", exc)
+                raise FileListQueryError(str(exc)) from exc
 
-        if case_root is None or case_db_path is None:
-            return None, None, None, None, False
-        if evidence_id is None or evidence_label is None:
-            callbacks.on_log(
-                "File list lookup skipped: unable to resolve evidence ID/label",
-                level="warning",
-            )
+        if case_root is None or case_db_path is None or evidence_id is None or evidence_label is None:
+            if ext_db_error is not None:
+                # The case's database manager could not open the evidence
+                # database, and there is no case database to try again with
+                LOGGER.error("Opening the evidence database failed: %s", ext_db_error)
+                raise FileListQueryError(str(ext_db_error)) from ext_db_error
+            if case_root is not None and case_db_path is not None:
+                callbacks.on_log(
+                    "File list lookup skipped: unable to resolve evidence ID/label",
+                    level="warning",
+                )
             return None, None, None, None, False
 
+        db_manager = None
         try:
             db_manager = DatabaseManager(case_root, case_db_path=case_db_path)
             evidence_conn = db_manager.get_evidence_conn(evidence_id, evidence_label)
             # owns_connection=True - we created the db_manager, so we own it
             return db_manager, evidence_conn, evidence_id, evidence_label, True
         except Exception as exc:
-            callbacks.on_log(f"File list lookup skipped: {exc}", level="warning")
-            return None, None, None, None, False
+            if db_manager is not None:
+                try:
+                    db_manager.close_all()
+                except Exception:
+                    pass
+            # Not "no file list": the database that holds it could not be
+            # opened (SQLite error, failed schema check, unusable label)
+            LOGGER.error("Opening the evidence database failed: %s", exc)
+            raise FileListQueryError(str(exc)) from exc
 
     def _collect_tasks_from_file_list(
         self,
@@ -529,8 +594,7 @@ class FilesystemImagesExtractor(BaseExtractor):
               {ntfs_filter}
         """
 
-        cursor = evidence_conn.execute(query, params)
-        for row in cursor:
+        for row in _file_list_rows(evidence_conn, query, params):
             if callbacks.is_cancelled():
                 return tasks, tasks_by_partition, processed, found, True
 
@@ -696,8 +760,10 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         Workflow:
         1. Query file_list table for image candidates (requires pre-populated file_list)
-           - If file_list empty and EWF image: auto-generate via SleuthKit fls
-           - If file_list unavailable: fail with clear error message
+           - The file list is the only source; it is not generated here
+             (#123). Without one, or when it cannot be read, the run ends
+             with status ``error`` through ``abort_on_file_list_error``.
+           - A cancel during discovery ends the run with ``cancelled``.
         2. For each image (parallel extraction phase):
            - Compute MD5/SHA256 via streaming
            - Optionally verify signature matches extension
@@ -717,7 +783,6 @@ class FilesystemImagesExtractor(BaseExtractor):
         from core.evidence_fs import PyEwfTskFS
         from core.config import ParallelConfig
         from extractors.image_signatures import SUPPORTED_IMAGE_EXTENSIONS
-        from extractors.system.file_list import SleuthKitFileListGenerator
 
         run_id = generate_run_id()
         evidence_id = config.get("evidence_id", 1)
@@ -807,7 +872,6 @@ class FilesystemImagesExtractor(BaseExtractor):
         callbacks.on_step("Phase 1: Discovering images...")
         tasks: List[ExtractionTask] = []
         tasks_by_partition: Dict[int, List[ExtractionTask]] = {}
-        used_file_list = False
         discovery_cancelled = False
 
         file_list_extensions = sorted(extensions or SUPPORTED_IMAGE_EXTENSIONS)
@@ -816,6 +880,28 @@ class FilesystemImagesExtractor(BaseExtractor):
         file_list_evidence_id = None
         file_list_evidence_label = None
         file_list_owns_conn = False  # Track if we need to close the connection
+
+        def discovery_manifest(cancelled: bool) -> Dict[str, Any]:
+            """Manifest of a run that ends in discovery: nothing extracted."""
+            return {
+                "run_id": run_id,
+                "extractor": self.metadata.name,
+                "extractor_version": self.VERSION,
+                "extraction_time": datetime.now(timezone.utc).isoformat(),
+                "total_files": 0,
+                "total_bytes": 0,
+                "error_count": 0,
+                "was_cancelled": cancelled,
+                "config": {
+                    "include_patterns": include_patterns,
+                    "exclude_patterns": exclude_patterns,
+                    "min_size_bytes": min_size,
+                    "max_size_bytes": max_size,
+                    "use_signature_detection": use_signatures,
+                    "preserve_folder_structure": preserve_structure,
+                },
+                "files": [],
+            }
 
         try:
             file_list_manager, file_list_conn, file_list_evidence_id, file_list_evidence_label, file_list_owns_conn = (
@@ -826,86 +912,47 @@ class FilesystemImagesExtractor(BaseExtractor):
             if not isinstance(evidence_fs, PyEwfTskFS):
                 allowed_partitions = {0, -1}
 
-            if file_list_conn is not None and file_list_evidence_id is not None:
-                cursor = file_list_conn.execute(
-                    "SELECT COUNT(*) FROM file_list WHERE evidence_id = ?",
-                    (file_list_evidence_id,),
+            # The file list is the only source, and it is not generated here
+            # (#123): without one the run ends with "File list required" as
+            # in every other extractor that uses it (#91). Generate it with
+            # the File List extractor, which records the run (#104, #105).
+            file_list_count = require_file_list(file_list_conn, file_list_evidence_id)
+
+            callbacks.on_step(f"Phase 1: Querying file_list ({file_list_count:,} entries)...")
+            callbacks.on_log(
+                f"Using file_list table for discovery ({file_list_count:,} entries)",
+                level="info",
+            )
+            LOGGER.info(
+                "Starting file_list discovery: %d total entries, filtering for %d extensions",
+                file_list_count, len(file_list_extensions)
+            )
+            tasks, tasks_by_partition, _, _, discovery_cancelled = (
+                self._collect_tasks_from_file_list(
+                    file_list_conn,
+                    file_list_evidence_id,
+                    include_patterns,
+                    exclude_patterns,
+                    min_size,
+                    max_size,
+                    file_list_extensions,
+                    allowed_partitions,
+                    callbacks,
                 )
-                file_list_count = cursor.fetchone()[0]
-
-                if file_list_count > 0:
-                    callbacks.on_step(f"Phase 1: Querying file_list ({file_list_count:,} entries)...")
-                    callbacks.on_log(
-                        f"Using file_list table for discovery ({file_list_count:,} entries)",
-                        level="info",
-                    )
-                    LOGGER.info(
-                        "Starting file_list discovery: %d total entries, filtering for %d extensions",
-                        file_list_count, len(file_list_extensions)
-                    )
-                    tasks, tasks_by_partition, _, _, discovery_cancelled = (
-                        self._collect_tasks_from_file_list(
-                            file_list_conn,
-                            file_list_evidence_id,
-                            include_patterns,
-                            exclude_patterns,
-                            min_size,
-                            max_size,
-                            file_list_extensions,
-                            allowed_partitions,
-                            callbacks,
-                        )
-                    )
-                    used_file_list = True
-                elif isinstance(evidence_fs, PyEwfTskFS):
-                    generator = SleuthKitFileListGenerator(
-                        file_list_conn,
-                        file_list_evidence_id,
-                        evidence_fs.ewf_paths,
-                    )
-                    if generator.fls_available:
-                        callbacks.on_step("Phase 1: Generating file list (fls)...")
-
-                        def fls_progress(processed: int, part_idx: int, message: str) -> None:
-                            callbacks.on_step(f"Phase 1: Generating file list... {message}")
-
-                        result = generator.generate(progress_callback=fls_progress)
-                        if result.success:
-                            callbacks.on_log(
-                                f"File list generated with fls: {result.total_files:,} files",
-                                level="info",
-                            )
-                            tasks, tasks_by_partition, _, _, discovery_cancelled = (
-                                self._collect_tasks_from_file_list(
-                                    file_list_conn,
-                                    file_list_evidence_id,
-                                    include_patterns,
-                                    exclude_patterns,
-                                    min_size,
-                                    max_size,
-                                    file_list_extensions,
-                                    allowed_partitions,
-                                    callbacks,
-                                )
-                            )
-                            used_file_list = True
-                        else:
-                            callbacks.on_log(
-                                f"fls file list generation failed: {result.error_message}",
-                                level="warning",
-                            )
-                    else:
-                        # fls not available and no file_list - cannot proceed
-                        error_msg = (
-                            "File list required for image extraction. "
-                            "Run 'Generate File List' extractor first, "
-                            "or install SleuthKit (fls) for automatic generation."
-                        )
-                        callbacks.on_error(error_msg)
-                        LOGGER.error(error_msg)
-                        if stats:
-                            stats.finish_run(evidence_id, self.metadata.name, "failed")
-                        return False
+            )
+            # The loop checks for a cancel per row only; a cancel during the
+            # query with no matching row would otherwise end "No images found"
+            if not discovery_cancelled and callbacks.is_cancelled():
+                discovery_cancelled = True
+        except FileListError as exc:
+            # No file list, a database error in a file list query, or an
+            # evidence database that cannot be opened: status error, manifest,
+            # statistics finished (#97, #123)
+            return abort_on_file_list_error(
+                exc, "images", discovery_manifest(False), output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
         finally:
             # Only close resources we own
             if file_list_manager is not None:
@@ -919,44 +966,40 @@ class FilesystemImagesExtractor(BaseExtractor):
                     pass
 
         if discovery_cancelled:
-            callbacks.on_log("Discovery cancelled by user", level="warning")
-            return False
-
-        if not used_file_list:
-            # No file_list and not an EWF image (or fls failed) - cannot proceed
-            error_msg = (
-                "File list required for image extraction. "
-                "Run 'Generate File List' extractor first to populate the file_list table."
-            )
-            callbacks.on_error(error_msg)
-            LOGGER.error(error_msg)
-            if stats:
-                stats.finish_run(evidence_id, self.metadata.name, "failed")
+            # Same outcome as a cancel during the copy: a cancelled run is not
+            # reused or ingested (#96, #123)
+            note = "Discovery cancelled by user"
+            callbacks.on_log(note, level="warning")
+            LOGGER.info("Extraction cancelled during discovery")
+            manifest_data = discovery_manifest(True)
+            manifest_data["status"] = "cancelled"
+            manifest_data["notes"] = [note]
+            try:
+                (output_dir / "manifest.json").write_text(
+                    json.dumps(manifest_data, indent=2), encoding="utf-8"
+                )
+            finally:
+                # Also when the manifest cannot be written: the run must not stay open
+                if stats:
+                    stats.finish_run(evidence_id, self.metadata.name, "cancelled")
             return False
 
         if not tasks:
             callbacks.on_log("No images found")
-            # Write empty manifest
-            manifest_data = {
-                "run_id": run_id,
-                "extractor": self.metadata.name,
-                "extractor_version": self.VERSION,
-                "extraction_time": datetime.now(timezone.utc).isoformat(),
-                "total_files": 0,
-                "total_bytes": 0,
-                "error_count": 0,
-                "config": {
-                    "include_patterns": include_patterns,
-                    "exclude_patterns": exclude_patterns,
-                    "min_size_bytes": min_size,
-                    "max_size_bytes": max_size,
-                    "use_signature_detection": use_signatures,
-                    "preserve_folder_structure": preserve_structure,
-                },
-                "files": [],
-            }
+            # The file list was searched in full and has no matching image:
+            # status ok, statistics success with 0 files. The statistics run
+            # used to stay open, and the manifest had no status (#123).
+            manifest_data = discovery_manifest(False)
+            manifest_data["status"] = "ok"
+            manifest_data["notes"] = ["No image in the file list matches the selected formats, patterns and size limits (deleted files are not searched)"]
             manifest_path = output_dir / "manifest.json"
-            manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+            try:
+                manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+            finally:
+                # Also when the manifest cannot be written: the run must not stay open
+                if stats:
+                    stats.report_discovered(evidence_id, self.metadata.name, files=0)
+                    stats.finish_run(evidence_id, self.metadata.name, "success")
             return True
 
         # Calculate total estimated size for logging
@@ -978,7 +1021,34 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Phase 2: Extraction
         # Check if we can AND should use parallel extraction
         # Conditions: PyEwfTskFS only + parallel not disabled via config/env
-        from core.evidence_fs import open_ewf_partition
+
+        # Partition of every task, from the grouping: for the entries of
+        # copied images (#122) and of images that could not be copied (#111)
+        task_partitions = self._task_partitions(tasks_by_partition)
+
+        def partition_fields(task: ExtractionTask, read_partition: Optional[int]) -> Dict[str, Any]:
+            """Partition fields of a manifest entry.
+
+            ``partition_index`` is the partition the image was read from. A
+            file list row without a partition number (-1) on an EWF image is
+            read from the partition that opening -1 selects; the entry gets
+            that partition, and ``listed_partition_index`` keeps -1 (as
+            Firefox HSTS, #114).
+            """
+            listed = task_partitions.get(id(task))
+            if read_partition is None or read_partition == listed:
+                return {"partition_index": listed}
+            return {"partition_index": read_partition, "listed_partition_index": listed}
+
+        def failed_entry(
+            task: ExtractionTask, error: Any, read_partition: Optional[int] = None,
+        ) -> Dict[str, Any]:
+            return {
+                "logical_path": task.fs_path,
+                **partition_fields(task, read_partition),
+                "inode": task.inode,
+                "reason": str(error),
+            }
 
         # Calculate effective max_workers
         max_workers = parallel_workers or parallel_cfg.max_workers
@@ -990,6 +1060,7 @@ class FilesystemImagesExtractor(BaseExtractor):
             batch_tasks: List[ExtractionTask],
             label: Optional[str],
             path_prefix: Optional[str],
+            read_partition: Optional[int] = None,
         ) -> tuple[
             List[Dict[str, Any]],
             int,
@@ -998,6 +1069,7 @@ class FilesystemImagesExtractor(BaseExtractor):
             int,
             bool,
             int,
+            List[Dict[str, Any]],
         ]:
             label_suffix = f" ({label})" if label else ""
             can_parallel = isinstance(batch_fs, PyEwfTskFS) and parallel_cfg.enable_parallel
@@ -1053,10 +1125,14 @@ class FilesystemImagesExtractor(BaseExtractor):
                 )
 
                 files_manifest: List[Dict[str, Any]] = []
+                failed: List[Dict[str, Any]] = []
                 for result in summary.results:
                     if result.success:
+                        # The worker threads hand back the task objects
+                        # they were given, so the lookup by id works.
                         entry = {
                             "fs_path": result.task.fs_path,
+                            **partition_fields(result.task, read_partition),
                             "filename": result.task.filename,
                             "rel_path": result.rel_path,
                             "size_bytes": result.task.size_bytes,
@@ -1082,6 +1158,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                             f"Error: {result.task.fs_path} - {result.error}",
                             level="warning",
                         )
+                        failed.append(failed_entry(result.task, result.error, read_partition))
 
                 if summary.used_parallel:
                     elapsed = time.monotonic() - start_time
@@ -1110,6 +1187,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                     summary.used_parallel,
                     summary.signature_mismatches,
                     summary.sparse_count,
+                    failed,
                 )
 
             if not parallel_cfg.enable_parallel and isinstance(batch_fs, PyEwfTskFS):
@@ -1119,6 +1197,7 @@ class FilesystemImagesExtractor(BaseExtractor):
             callbacks.on_step(f"Phase 2: Sequential extraction{label_suffix}...")
 
             files_manifest: List[Dict[str, Any]] = []
+            failed: List[Dict[str, Any]] = []
             total_bytes = 0
             error_count = 0
             signature_mismatches = 0
@@ -1267,6 +1346,7 @@ class FilesystemImagesExtractor(BaseExtractor):
 
                     entry = {
                         "fs_path": task.fs_path,
+                        **partition_fields(task, read_partition),
                         "filename": task.filename,
                         "rel_path": rel_path,
                         "size_bytes": task.size_bytes,
@@ -1289,6 +1369,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                     error_count += 1
                     LOGGER.warning("Error extracting %s: %s", task.fs_path, e)
                     callbacks.on_log(f"Error: {task.fs_path} - {e}", level="warning")
+                    failed.append(failed_entry(task, e, read_partition))
 
             return (
                 files_manifest,
@@ -1299,6 +1380,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                 False,
                 signature_mismatches,
                 sparse_count,
+                failed,
             )
 
         # Track actual extraction mode for manifest
@@ -1310,8 +1392,11 @@ class FilesystemImagesExtractor(BaseExtractor):
         total_bytes = 0
         error_count = 0
         files_manifest: List[Dict[str, Any]] = []
+        failed_files: List[Dict[str, Any]] = []
+        # Notes and skipped_files of partitions that cannot be read (#111)
+        partition_record: Dict[str, Any] = {"status": "ok"}
 
-        if used_file_list and isinstance(evidence_fs, PyEwfTskFS) and tasks_by_partition:
+        if isinstance(evidence_fs, PyEwfTskFS) and tasks_by_partition:
             partition_keys = sorted(tasks_by_partition.keys())
             use_partition_prefix = len(partition_keys) > 1
 
@@ -1325,54 +1410,53 @@ class FilesystemImagesExtractor(BaseExtractor):
                 if use_partition_prefix:
                     path_prefix = "partition_auto" if partition_index == -1 else f"partition_{partition_index}"
 
-                # Track whether we need to close batch_fs (only if we opened it)
-                should_close_batch_fs = False
-                batch_fs = None
-
-                if partition_index == evidence_fs.partition_index:
-                    batch_fs = evidence_fs
-                else:
-                    try:
-                        batch_fs = open_ewf_partition(
-                            evidence_fs.ewf_paths,
-                            partition_index=partition_index,
-                        )
-                        should_close_batch_fs = True
-                    except Exception as exc:
-                        callbacks.on_log(f"Failed to open {label}: {exc}", level="warning")
-                        error_count += len(batch_tasks)
-                        continue
-
+                # The images are read from the partition the file list gives
+                # for them; the open partition is read through evidence_fs.
+                # A partition that cannot be opened, or that opens as another
+                # one, is skipped (#111). Handles opened for other partitions
+                # are closed on exit.
                 try:
-                    (
-                        batch_manifest,
-                        batch_bytes,
-                        batch_errors,
-                        batch_cancelled,
-                        batch_workers,
-                        batch_used_parallel,
-                        batch_mismatches,
-                        batch_sparse,
-                    ) = extract_task_batch(batch_fs, batch_tasks, label, path_prefix)
+                    with open_listed_partition(evidence_fs, partition_index) as batch_fs:
+                        # Rows without a partition number (-1) are read from
+                        # the partition that opening -1 selected; record it
+                        read_partition = None
+                        if partition_index == -1:
+                            opened = get_open_partition_index(batch_fs)
+                            if opened >= 0:
+                                read_partition = opened
+                        (
+                            batch_manifest,
+                            batch_bytes,
+                            batch_errors,
+                            batch_cancelled,
+                            batch_workers,
+                            batch_used_parallel,
+                            batch_mismatches,
+                            batch_sparse,
+                            batch_failed,
+                        ) = extract_task_batch(
+                            batch_fs, batch_tasks, label, path_prefix, read_partition,
+                        )
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        partition_record, callbacks, partition_index,
+                        [task.fs_path for task in batch_tasks],
+                        exc.reason, "image",
+                    )
+                    continue
 
-                    files_manifest.extend(batch_manifest)
-                    total_bytes += batch_bytes
-                    error_count += batch_errors
-                    signature_mismatches += batch_mismatches
-                    sparse_count += batch_sparse
-                    used_parallel = used_parallel or batch_used_parallel
-                    effective_workers = max(effective_workers, batch_workers)
+                files_manifest.extend(batch_manifest)
+                failed_files.extend(batch_failed)
+                total_bytes += batch_bytes
+                error_count += batch_errors
+                signature_mismatches += batch_mismatches
+                sparse_count += batch_sparse
+                used_parallel = used_parallel or batch_used_parallel
+                effective_workers = max(effective_workers, batch_workers)
 
-                    if batch_cancelled:
-                        extraction_cancelled = True
-                        break
-                finally:
-                    # Close handles opened for other partitions to avoid leaks
-                    if should_close_batch_fs and batch_fs is not None:
-                        try:
-                            batch_fs.close()
-                        except Exception as close_exc:
-                            LOGGER.debug("Error closing partition handle: %s", close_exc)
+                if batch_cancelled:
+                    extraction_cancelled = True
+                    break
         else:
             (
                 files_manifest,
@@ -1383,7 +1467,24 @@ class FilesystemImagesExtractor(BaseExtractor):
                 used_parallel,
                 signature_mismatches,
                 sparse_count,
+                failed_files,
             ) = extract_task_batch(evidence_fs, tasks, None, None)
+
+        # An image that could not be copied leaves the run partial (#90,
+        # #111): one note with the count, the images under failed_files.
+        if error_count:
+            note = f"Failed to copy {error_count} image(s); they are listed under failed_files"
+            callbacks.on_log(note, level="warning")
+            LOGGER.warning(note)
+            partition_record.setdefault("notes", []).append(note)
+            if partition_record["status"] == "ok":
+                partition_record["status"] = "partial"
+            if stats:
+                stats.report_failed(evidence_id, self.metadata.name, files=error_count)
+        if extraction_cancelled:
+            run_status = "cancelled"
+        else:
+            run_status = partition_record["status"]
 
         # Write manifest - ALWAYS write even on cancellation for auditability
         # The manifest accurately records what was actually extracted
@@ -1396,6 +1497,10 @@ class FilesystemImagesExtractor(BaseExtractor):
             "total_bytes": total_bytes,
             "error_count": error_count,
             "was_cancelled": extraction_cancelled,
+            # Same outcome as the statistics; a cancelled run is not reused
+            # or ingested (#96). "partial" if a partition was skipped or an
+            # image could not be copied (#111).
+            "status": run_status,
             # Audit fields - record what actually happened
             "extraction_mode": {
                 "used_parallel": used_parallel,
@@ -1424,6 +1529,12 @@ class FilesystemImagesExtractor(BaseExtractor):
             },
             "files": files_manifest,
         }
+        if partition_record.get("notes"):
+            manifest_data["notes"] = partition_record["notes"]
+        if partition_record.get("skipped_files"):
+            manifest_data["skipped_files"] = partition_record["skipped_files"]
+        if failed_files:
+            manifest_data["failed_files"] = failed_files
 
         manifest_path = output_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
@@ -1432,7 +1543,7 @@ class FilesystemImagesExtractor(BaseExtractor):
         # This records what was extracted for forensic audit purposes
         self._record_extracted_files(
             output_dir, config, callbacks, evidence_id, run_id,
-            files_manifest, tasks_by_partition, extraction_cancelled
+            files_manifest, extraction_cancelled
         )
 
         if extraction_cancelled:
@@ -1457,7 +1568,10 @@ class FilesystemImagesExtractor(BaseExtractor):
         )
 
         if stats:
-            stats.finish_run(evidence_id, self.metadata.name, "success")
+            stats.finish_run(
+                evidence_id, self.metadata.name,
+                "success" if run_status == "ok" else run_status,
+            )
         return True
 
     def run_ingestion(
@@ -1603,6 +1717,8 @@ class FilesystemImagesExtractor(BaseExtractor):
                     "run_id": run_id,
                     "extractor_version": self.VERSION,
                     "fs_path": file_info.get("fs_path"),
+                    # None for manifests written before #122
+                    "partition_index": file_info.get("partition_index"),
                     "fs_mtime_epoch": file_info.get("mtime_epoch"),
                     "fs_crtime_epoch": file_info.get("crtime_epoch"),
                     "fs_atime_epoch": file_info.get("atime_epoch"),

@@ -14,8 +14,9 @@ import sqlite3
 from pathlib import Path
 from typing import Dict, Any, Optional, List, TYPE_CHECKING
 
+from core.database.helpers.sql_utils import bindable_record
 from core.logging import get_logger
-from ....image_signatures import detect_image_type, get_extension_for_format
+from ....image_signatures import detect_image_type
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
@@ -32,6 +33,52 @@ from ._schemas import (
 )
 
 LOGGER = get_logger("extractors.browser.chromium.storage.parsers")
+
+# image_discoveries.discovered_by of an image carved from an IndexedDB value:
+# the name the Images tab, the reports and v_image_sources know
+INDEXEDDB_IMAGE_SOURCE = "browser_storage_indexeddb"
+
+
+def indexeddb_origin_to_url(origin_str: Optional[str]) -> Optional[str]:
+    """Convert an IndexedDB origin identifier to a URL.
+
+    Chromium stores the origin of an IndexedDB database as an identifier:
+    - https_example.com_0@1  -> https://example.com
+    - http_localhost_8080@2  -> http://localhost:8080
+    - file__0                -> file://
+
+    Returns None for a text that is not such an identifier.
+    """
+    if not origin_str:
+        return None
+
+    # Remove the @N suffix (storage bucket marker)
+    if "@" in origin_str:
+        origin_str = origin_str.rsplit("@", 1)[0]
+
+    # Split by underscore: scheme_domain_port
+    parts = origin_str.split("_")
+    if len(parts) < 2 or not parts[0]:
+        return None
+
+    scheme = parts[0]
+    # Rejoin middle parts (domain might have underscores)
+    rest = "_".join(parts[1:])
+
+    # Check if last underscore-separated part is a port
+    last_underscore_idx = rest.rfind("_")
+    if last_underscore_idx >= 0:
+        potential_port = rest[last_underscore_idx + 1:]
+        if potential_port.isdigit() and potential_port != "0":
+            domain = rest[:last_underscore_idx]
+            return f"{scheme}://{domain}:{potential_port}"
+        elif potential_port == "0":
+            # Port 0 means default port (omit from URL)
+            domain = rest[:last_underscore_idx]
+            return f"{scheme}://{domain}"
+
+    # No port found, whole rest is domain
+    return f"{scheme}://{rest}"
 
 
 def classify_value_type(value: str) -> str:
@@ -439,7 +486,12 @@ def parse_indexeddb_storage(
         warning_collector: Optional collector for extraction warnings
 
     Returns:
-        List of tuples: (db_record, entries, extracted_images)
+        List of tuples: (db_record, entries, extracted_images). The keys of
+        db_record and of the entries are columns of indexeddb_databases and
+        indexeddb_entries, plus ``origin_identifier`` in db_record (the
+        origin as stored; ``origin`` holds its URL form when it can be
+        converted). extracted_images holds (image_data, discovery_data) for
+        insert_image_with_discovery().
     """
     from extractors._shared.leveldb_wrapper import LevelDBWrapper, is_leveldb_available
 
@@ -471,36 +523,45 @@ def parse_indexeddb_storage(
         wrapper = LevelDBWrapper(path, include_deleted=include_deleted)
         try:
             for db_info in wrapper.iter_indexeddb_databases():
-                origin = db_info.get("origin", "")
-                db_name = db_info.get("name", "")
+                origin_identifier = db_info.get("origin") or ""
+                db_name = db_info.get("name") or ""
+                # The URL form, as Local Storage and Session Storage write
+                # it; the identifier as stored is kept in the notes (#139)
+                origin_url = indexeddb_origin_to_url(origin_identifier)
+                origin = origin_url or origin_identifier
+                store_names = [name for name in db_info.get("object_stores") or [] if name]
+                raw_entries = db_info.get("entries") or []
 
-                db_record = {
+                db_record = bindable_record({
                     "run_id": run_id,
                     "browser": browser,
                     "profile": profile,
                     "origin": origin,
+                    "origin_identifier": origin_identifier,
                     "database_name": db_name,
-                    "version": db_info.get("version"),
-                    "object_store_count": db_info.get("object_store_count", 0),
+                    "database_version": db_info.get("version"),
+                    "object_stores": json.dumps(store_names, ensure_ascii=False) if store_names else None,
+                    "total_entries": len(raw_entries),
                     "source_path": loc.get("logical_path"),
                     "partition_index": loc.get("partition_index"),
                     "fs_type": loc.get("fs_type"),
                     "logical_path": loc.get("logical_path"),
                     "forensic_path": loc.get("forensic_path"),
-                }
+                    "notes": f"origin identifier: {origin_identifier}" if origin_url else None,
+                })
 
                 entries = []
                 extracted_images = []
 
                 # Log interesting origins
-                if warning_collector and is_interesting_indexeddb_origin(origin):
+                if warning_collector and is_interesting_indexeddb_origin(origin_identifier):
                     from extractors._shared.extraction_warnings import (
                         SEVERITY_INFO,
                         CATEGORY_LEVELDB,
                     )
                     warning_collector.add_warning(
                         warning_type="interesting_origin",
-                        item_name=origin,
+                        item_name=origin_identifier,
                         severity=SEVERITY_INFO,
                         category=CATEGORY_LEVELDB,
                         artifact_type=ARTIFACT_TYPE_INDEXEDDB,
@@ -509,27 +570,44 @@ def parse_indexeddb_storage(
                         context_json={"database_name": db_name, "object_store_count": db_info.get("object_store_count", 0)},
                     )
 
-                for entry in db_info.get("entries", []):
-                    value = entry.get("value", "")
-                    value_str = str(value) if value else ""
+                for entry in raw_entries:
+                    value = entry.get("value")
+                    # A stored 0 or false is a value, not an empty one
+                    value_str = "" if value is None else str(value)
+                    object_store = entry.get("object_store") or ""
+                    key = str(entry.get("key", ""))
+                    key_type = entry.get("key_type") or "string"
 
-                    entry_record = {
+                    entry_record = bindable_record({
                         "run_id": run_id,
-                        "object_store": entry.get("object_store", ""),
-                        "key": str(entry.get("key", "")),
+                        "object_store": object_store,
+                        "key": key,
                         "value": value_str[:excerpt_size] if len(value_str) > excerpt_size else value_str,
                         "value_type": classify_value_type(value_str),
                         "value_size": len(value_str.encode('utf-8', errors='replace')),
-                    }
+                        # The text of a number key and of a string key can
+                        # be the same
+                        "notes": None if key_type == "string" else f"key_type={key_type}",
+                    })
                     entries.append(entry_record)
 
                     # Check for image blobs
                     if extract_images and isinstance(value, bytes):
                         img_result = extract_image_from_blob(
-                            value, origin, entry.get("key", ""),
+                            value, origin, key,
                             run_id, evidence_id, images_dir,
                             warning_collector=warning_collector,
                             source_file=source_file,
+                            record_context={
+                                "browser": browser,
+                                "profile": profile,
+                                "origin_identifier": origin_identifier,
+                                "database_name": db_name,
+                                "object_store": object_store,
+                                "key_type": key_type,
+                                "source_path": loc.get("logical_path"),
+                                "partition_index": loc.get("partition_index"),
+                            },
                         )
                         if img_result:
                             extracted_images.append(img_result)
@@ -568,38 +646,44 @@ def extract_image_from_blob(
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     source_file: Optional[str] = None,
+    record_context: Optional[Dict[str, Any]] = None,
 ) -> Optional[tuple]:
     """
     Extract image from IndexedDB blob data.
 
     Args:
         blob_data: Raw blob bytes
-        origin: IndexedDB origin
-        key: Record key
+        origin: IndexedDB origin (the URL form when it could be converted)
+        key: Record key as text
         run_id: Extraction run ID
         evidence_id: Evidence ID
         images_dir: Directory to save extracted images
+            (``<output folder>/<run id>/indexeddb_images``)
         warning_collector: Optional collector for extraction warnings
         source_file: Source file for warning context
+        record_context: Where the value was stored: browser, profile,
+            origin_identifier, database_name, object_store, key_type,
+            source_path (the IndexedDB folder on the evidence) and
+            partition_index
 
     Returns:
-        Tuple of (image_data, discovery_data) or None
+        Tuple of (image_data, discovery_data) for
+        insert_image_with_discovery(), or None
     """
     if len(blob_data) < 8:
         return None
 
-    image_type = detect_image_type(blob_data)
-    if not image_type:
+    detected = detect_image_type(blob_data)
+    if not detected:
         return None
-
-    ext = get_extension_for_format(image_type) or ".bin"
+    image_format, ext = detected
 
     # Calculate hashes
     md5 = hashlib.md5(blob_data).hexdigest()
     sha256 = hashlib.sha256(blob_data).hexdigest()
 
     # Save image
-    filename = f"{sha256[:16]}{ext}"
+    filename = f"{sha256[:16]}{ext or '.bin'}"
     dest_path = images_dir / filename
 
     try:
@@ -623,19 +707,46 @@ def extract_image_from_blob(
             )
         return None
 
-    # Build image record
+    context = record_context or {}
+    origin_identifier = context.get("origin_identifier") or origin
+    database_name = context.get("database_name") or ""
+    object_store = context.get("object_store") or ""
+    key_type = context.get("key_type") or "string"
+
+    # Build image record. rel_path is relative to the extractor's output
+    # folder, where core.image_paths looks for images of this source.
     image_data = {
+        "rel_path": f"{images_dir.parent.name}/{images_dir.name}/{filename}",
+        "filename": filename,
         "md5": md5,
         "sha256": sha256,
         "size_bytes": len(blob_data),
-        "format": image_type,
-        "extracted_path": str(dest_path),
     }
+
+    # The record the value was stored in. It is part of the unique key of
+    # image_discoveries, so the same image in two records gives two rows.
+    record_address = f"{origin_identifier}/{database_name}/{object_store}/{key}"
+    if key_type != "string":
+        record_address += f" ({key_type})"
 
     discovery_data = {
-        "discovered_by": "chromium_browser_storage",
-        "discovery_path": f"indexeddb:{origin}:{key}",
+        "discovered_by": INDEXEDDB_IMAGE_SOURCE,
         "run_id": run_id,
+        "fs_path": context.get("source_path"),
+        "partition_index": context.get("partition_index"),
+        "cache_url": origin,
+        "cache_key": record_address,
+        "source_metadata_json": {
+            "browser": context.get("browser"),
+            "profile": context.get("profile"),
+            "origin": origin,
+            "origin_identifier": origin_identifier,
+            "database_name": database_name,
+            "object_store": object_store,
+            "key": key,
+            "key_type": key_type,
+            "image_format": image_format,
+        },
     }
 
-    return (image_data, discovery_data)
+    return (bindable_record(image_data), discovery_data)

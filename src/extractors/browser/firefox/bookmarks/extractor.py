@@ -39,9 +39,13 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    check_file_list_available,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
+    require_file_list,
+    FileListError,
+    abort_on_file_list_error,
 )
 from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -61,6 +65,7 @@ from .._patterns import (
     get_patterns,
     get_browser_display_name,
     get_all_browsers,
+    get_profile_root_like_patterns,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -75,10 +80,13 @@ from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_bookmark_row,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
     delete_bookmarks_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
 )
 
 
@@ -92,7 +100,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
     Supports: Firefox, Firefox ESR, Tor Browser
 
     Dual-phase workflow:
-    - Extraction: Scans filesystem, copies places.sqlite AND bookmarkbackups/*.jsonlz4
+    - Extraction: Finds places.sqlite AND bookmarkbackups/*.jsonlz4 through the file list, copies them
     - Ingestion: Parses SQLite databases and JSON backups, inserts with forensic fields
 
     Features:
@@ -307,9 +315,16 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
         # Discover bookmarks files across all partitions
         callbacks.on_step("Discovering Firefox bookmarks files")
-        files_by_partition = self._discover_files_multi_partition(
-            evidence_fs, evidence_conn, evidence_id, browsers, callbacks
-        )
+        try:
+            files_by_partition = self._discover_files_multi_partition(
+                evidence_fs, evidence_conn, evidence_id, browsers, callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "bookmark files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -330,8 +345,8 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 f"Found {total_files} bookmarks file(s) on {len(files_by_partition)} partition(s)"
             )
 
-            # Extract files from each partition
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
+            # Every file is read from the partition the file list gives for
+            # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
 
             for partition_index in sorted(files_by_partition.keys()):
@@ -343,53 +358,8 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                     f"Processing partition {partition_index}: {len(partition_files)} files"
                 )
 
-                # Determine how to access this partition
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-                if partition_index == current_partition:
-                    # Use existing evidence_fs
-                    fs_to_use = evidence_fs
-                    need_close = False
-                elif ewf_paths:
-                    # Open specific partition
-                    fs_to_use = None
-                    need_close = True
-                else:
-                    # Can't access different partition
-                    callbacks.on_log(
-                        f"Cannot access partition {partition_index} - skipping",
-                        "warning"
-                    )
-                    continue
-
                 try:
-                    if need_close:
-                        # Open partition using context manager
-                        with open_partition_for_extraction(ewf_paths, partition_index) as fs:
-                            for file_info in partition_files:
-                                if callbacks.is_cancelled():
-                                    manifest_data["status"] = "cancelled"
-                                    break
-
-                                file_index += 1
-                                callbacks.on_progress(
-                                    file_index, total_files,
-                                    f"Copying {file_info['browser']} {file_info.get('source_type', 'bookmarks')}"
-                                )
-
-                                try:
-                                    extracted_file = self._extract_file(
-                                        fs, file_info, output_dir, callbacks
-                                    )
-                                    manifest_data["files"].append(extracted_file)
-                                except Exception as e:
-                                    error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                                    LOGGER.error(error_msg, exc_info=True)
-                                    manifest_data["notes"].append(error_msg)
-                                    manifest_data["status"] = "partial"
-                                    if stats:
-                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
-                    else:
-                        # Use existing filesystem
+                    with open_listed_partition(evidence_fs, partition_index) as fs:
                         for file_info in partition_files:
                             if callbacks.is_cancelled():
                                 manifest_data["status"] = "cancelled"
@@ -403,9 +373,16 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
                             try:
                                 extracted_file = self._extract_file(
-                                    fs_to_use, file_info, output_dir, callbacks
+                                    fs, file_info, output_dir, callbacks
                                 )
                                 manifest_data["files"].append(extracted_file)
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
                             except Exception as e:
                                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
@@ -413,12 +390,13 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                                 manifest_data["status"] = "partial"
                                 if stats:
                                     stats.report_failed(evidence_id, self.metadata.name, files=1)
-
-                except Exception as e:
-                    error_msg = f"Failed to process partition {partition_index}: {e}"
-                    LOGGER.error(error_msg, exc_info=True)
-                    manifest_data["notes"].append(error_msg)
-                    manifest_data["status"] = "partial"
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in partition_files],
+                        exc.reason, "bookmarks file",
+                    )
+                    file_index += len(partition_files)
 
         # Write manifest
         callbacks.on_step("Writing manifest")
@@ -618,9 +596,13 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
         """Clear bookmark data from a previous run."""
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d bookmark records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _discover_backup_json_keys(
         self,
@@ -774,38 +756,28 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
         Args:
             evidence_fs: Evidence filesystem (for partition info)
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty - cannot discover bookmarks files",
-                "warning"
-            )
-            return {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Build path patterns for Firefox profiles
-        path_patterns = [
-            # Windows
-            "%Mozilla%Firefox%Profiles%",
-            # macOS
-            "%Application Support%Firefox%Profiles%",
-            # Linux
-            "%.mozilla/firefox%",
-            # Tor Browser
-            "%Tor Browser%TorBrowser%Data%Browser%",
-            "%tor-browser%TorBrowser%Data%Browser%",
-        ]
+        # Path patterns from the profile roots of the selected browsers (#136)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            callbacks.on_log("No Firefox family browser selected", "info")
+            return {}
 
         # Query file_list for bookmarks-related files
         # Live bookmarks: places.sqlite
@@ -814,6 +786,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             evidence_id,
             filename_patterns=["places.sqlite"],
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
         )
 
         # Backup bookmarks: *.jsonlz4 in bookmarkbackups

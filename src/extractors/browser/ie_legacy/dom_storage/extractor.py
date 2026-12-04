@@ -33,12 +33,15 @@ from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import MultiPartitionWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    check_file_list_available,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    require_file_list,
+    FileListError,
+    abort_on_file_list_error,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_skipped_partition,
 )
 from .._patterns import (
     get_patterns,
@@ -53,6 +56,8 @@ from .._ese_reader import (
 from core.logging import get_logger
 from core.database import (
     insert_local_storage,
+    delete_browser_inventory_by_run,
+    delete_local_storage_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -103,8 +108,8 @@ class IEDOMStorageExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget."""
-        return MultiPartitionWidget(parent, default_scan_all=True)
+        """No configuration options."""
+        return None
 
     def get_status_widget(
         self,
@@ -194,44 +199,29 @@ class IEDOMStorageExtractor(BaseExtractor):
         callbacks.on_step(f"Searching {len(patterns)} DOM Storage patterns")
 
         # Discover files via file_list only (fail-fast when unavailable).
-        if evidence_conn is None:
-            error_msg = (
-                "file_list discovery requires evidence_conn; cannot run DOM Storage extraction "
-                "without file_list data"
+        try:
+            count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "DOMStore files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
             )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
-
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            error_msg = (
-                "file_list is empty/unavailable for this evidence; cannot run DOM Storage "
-                "extraction without file_list data. Run file_list extraction first."
-            )
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, "")
-            manifest_data["status"] = "error"
-            manifest_data["notes"].append(error_msg)
-            if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="error")
-            callbacks.on_step("Writing manifest")
-            (output_dir / "manifest.json").write_text(json.dumps(manifest_data, indent=2))
-            return False
 
         callbacks.on_step(f"Using file_list index for discovery ({count:,} files indexed)")
         include_deleted = config.get("include_deleted", False)
-        result = discover_from_file_list(
-            evidence_conn, evidence_id,
-            path_patterns=patterns,
-            exclude_deleted=not include_deleted,
-        )
+        try:
+            result = discover_from_file_list(
+                evidence_conn, evidence_id,
+                path_patterns=patterns,
+                exclude_deleted=not include_deleted,
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "DOMStore files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
         # Convert FileListMatch objects to expected dict format
         discovered_files = [
             {
@@ -256,10 +246,6 @@ class IEDOMStorageExtractor(BaseExtractor):
 
         partitions_with_artifacts = set()
 
-        # Get EWF paths for multi-partition extraction
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-        current_partition = getattr(evidence_fs, 'partition_index', 0)
-
         # Group files by partition to avoid reopening partitions repeatedly
         files_by_partition: Dict[int, List[Dict]] = {}
         for file_info in discovered_files:
@@ -269,30 +255,11 @@ class IEDOMStorageExtractor(BaseExtractor):
         total_files = len(discovered_files)
         file_index = 0
 
+        # Every file is read from the partition the file list gives for it.
+        # A partition that cannot be read is skipped (#79, #90, #111).
         for partition_index in sorted(files_by_partition.keys()):
-            if ewf_paths is None and partition_index != current_partition:
-                msg = (
-                    f"EWF paths unavailable; skipping partition {partition_index} "
-                    "for DOM Storage extraction"
-                )
-                callbacks.on_log(msg, "warning")
-                manifest_data["notes"].append(msg)
-                continue
-
-            fs_ctx = (
-                open_partition_for_extraction(evidence_fs, None)
-                if (partition_index == current_partition or ewf_paths is None)
-                else open_partition_for_extraction(ewf_paths, partition_index)
-            )
-
             try:
-                with fs_ctx as fs_to_use:
-                    if fs_to_use is None:
-                        msg = f"Failed to open partition {partition_index}; skipping"
-                        callbacks.on_log(msg, "warning")
-                        manifest_data["notes"].append(msg)
-                        continue
-
+                with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
                     for file_info in files_by_partition[partition_index]:
                         if callbacks.is_cancelled():
                             manifest_data["status"] = "cancelled"
@@ -335,12 +302,22 @@ class IEDOMStorageExtractor(BaseExtractor):
                             error_msg = f"Failed to extract {file_info.get('logical_path', 'unknown')}: {e}"
                             LOGGER.error(error_msg, exc_info=True)
                             callbacks.on_error(error_msg, "")
-                            manifest_data["notes"].append(error_msg)
-            except Exception as e:
-                error_msg = f"Failed to open partition {partition_index}: {e}"
-                LOGGER.error(error_msg, exc_info=True)
-                callbacks.on_log(error_msg, "warning")
-                manifest_data["notes"].append(error_msg)
+                            record_failed_copy(
+                                manifest_data, callbacks, file_info.get("logical_path", ""),
+                                partition_index, e,
+                            )
+                            if collector:
+                                collector.report_failed(evidence_id, self.metadata.name, files=1)
+            except PartitionUnavailable as exc:
+                record_skipped_partition(
+                    manifest_data, callbacks, partition_index,
+                    [
+                        file_info.get("logical_path", "")
+                        for file_info in files_by_partition[partition_index]
+                    ],
+                    exc.reason, "DOMStore file",
+                )
+                file_index += len(files_by_partition[partition_index])
 
         manifest_data["partitions_with_artifacts"] = sorted(partitions_with_artifacts)
 
@@ -391,6 +368,8 @@ class IEDOMStorageExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
+        delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
         evidence_label = config.get("evidence_label", "")
 
         collector = self._get_statistics_collector()

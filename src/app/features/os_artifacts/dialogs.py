@@ -10,13 +10,24 @@ from typing import Dict, Any, Optional
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
-    QVBoxLayout,
     QHBoxLayout,
     QFormLayout,
     QLabel,
     QTextEdit,
     QPushButton,
 )
+
+from app.common.screen_fit import limit_to_screen
+from app.common.widgets import add_dialog_body
+
+
+def _partition_text(row_data: Dict[str, Any]) -> str:
+    """Partition the row's hive or plist was read from (issue #93).
+
+    "N/A" for a row written before the partition was recorded.
+    """
+    partition = row_data.get("partition_index")
+    return "N/A" if partition is None else str(partition)
 
 
 class JumpListDetailsDialog(QDialog):
@@ -35,13 +46,13 @@ class JumpListDetailsDialog(QDialog):
 
         self.setWindowTitle("Jump List Entry Details")
         self.setModal(True)
-        self.resize(600, 500)
 
         self._setup_ui()
+        limit_to_screen(self, 600, 500)
 
     def _setup_ui(self) -> None:
         """Create UI layout."""
-        layout = QVBoxLayout(self)
+        layout = add_dialog_body(self, read_only=True)
 
         # Form layout for fields
         form = QFormLayout()
@@ -139,7 +150,7 @@ class JumpListDetailsDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         button_layout.addWidget(close_btn)
 
-        layout.addLayout(button_layout)
+        self.layout().addLayout(button_layout)
 
     def _copy_url(self) -> None:
         """Copy URL to clipboard."""
@@ -166,13 +177,13 @@ class SoftwareDetailsDialog(QDialog):
 
         self.setWindowTitle("Installed Software Details")
         self.setModal(True)
-        self.resize(600, 550)
 
         self._setup_ui()
+        limit_to_screen(self, 600, 550)
 
     def _setup_ui(self) -> None:
         """Create UI layout."""
-        layout = QVBoxLayout(self)
+        layout = add_dialog_body(self, read_only=True)
 
         # Form layout for fields
         form = QFormLayout()
@@ -274,7 +285,9 @@ class SoftwareDetailsDialog(QDialog):
         if hive:
             registry_info.append(f"Hive: {hive}")
 
-        registry_text.setPlainText("\n".join(registry_info) or "N/A")
+        registry_info.append(f"Partition: {_partition_text(self.row_data)}")
+
+        registry_text.setPlainText("\n".join(registry_info))
         layout.addWidget(registry_text)
 
         # Uninstall command
@@ -296,7 +309,7 @@ class SoftwareDetailsDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         button_layout.addWidget(close_btn)
 
-        layout.addLayout(button_layout)
+        self.layout().addLayout(button_layout)
 
 
 class AppExecutionDetailsDialog(QDialog):
@@ -315,13 +328,13 @@ class AppExecutionDetailsDialog(QDialog):
 
         self.setWindowTitle("Application Execution Details")
         self.setModal(True)
-        self.resize(600, 500)
 
         self._setup_ui()
+        limit_to_screen(self, 600, 500)
 
     def _setup_ui(self) -> None:
         """Create UI layout."""
-        layout = QVBoxLayout(self)
+        layout = add_dialog_body(self, read_only=True)
 
         form = QFormLayout()
 
@@ -387,6 +400,8 @@ class AppExecutionDetailsDialog(QDialog):
         if hive:
             registry_info.append(f"Hive: {hive}")
 
+        registry_info.append(f"Partition: {_partition_text(self.row_data)}")
+
         path = self.row_data.get("path") or ""
         if path:
             registry_info.append(f"Registry Path: {path}")
@@ -395,7 +410,7 @@ class AppExecutionDetailsDialog(QDialog):
         if rot13_name:
             registry_info.append(f"Original ROT13 Name: {rot13_name}")
 
-        registry_text.setPlainText("\n".join(registry_info) or "N/A")
+        registry_text.setPlainText("\n".join(registry_info))
         layout.addWidget(registry_text)
 
         # Buttons
@@ -412,7 +427,7 @@ class AppExecutionDetailsDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         button_layout.addWidget(close_btn)
 
-        layout.addLayout(button_layout)
+        self.layout().addLayout(button_layout)
 
     def _copy_path(self) -> None:
         """Copy decoded path to clipboard."""
@@ -439,13 +454,13 @@ class UserActivityDetailsDialog(QDialog):
 
         self.setWindowTitle("User Activity Details")
         self.setModal(True)
-        self.resize(600, 500)
 
         self._setup_ui()
+        limit_to_screen(self, 600, 500)
 
     def _setup_ui(self) -> None:
         """Create UI layout."""
-        layout = QVBoxLayout(self)
+        layout = add_dialog_body(self, read_only=True)
 
         form = QFormLayout()
 
@@ -502,6 +517,11 @@ class UserActivityDetailsDialog(QDialog):
             path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             form.addRow("Source Path:", path_label)
 
+        # Partition of the source file
+        partition_label = QLabel(_partition_text(self.row_data))
+        partition_label.setTextFormat(Qt.PlainText)
+        form.addRow("Partition:", partition_label)
+
         # Provenance
         provenance = self.row_data.get("provenance") or "N/A"
         form.addRow("Provenance:", QLabel(provenance))
@@ -535,7 +555,7 @@ class UserActivityDetailsDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         button_layout.addWidget(close_btn)
 
-        layout.addLayout(button_layout)
+        self.layout().addLayout(button_layout)
 
     def _copy_value(self) -> None:
         """Copy value to clipboard."""

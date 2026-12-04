@@ -36,6 +36,9 @@
                 {% if image.timestamp %}
                 <div class="image-timestamp">{{ image.timestamp }}</div>
                 {% endif %}
+                {% if image.partition_label %}
+                <div class="image-partition">{{ t.partition | default('Partition') }}: {{ image.partition_label }}</div>
+                {% endif %}
                 {% if image.exif_display %}
                 <div class="image-exif">
                     {% for exif_line in image.exif_display %}
@@ -180,6 +183,11 @@
 .image-timestamp {
     color: #666;
     margin-top: 4px;
+}
+
+.image-partition {
+    color: #666;
+    margin-top: 2px;
 }
 
 .image-exif {

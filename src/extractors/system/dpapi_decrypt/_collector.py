@@ -1,39 +1,48 @@
 """
 DPAPI evidence collector — gather DPAPI-related files from evidence image.
 
-Collects:
-- SYSTEM/SAM/SECURITY registry hives (or reuses from registry extractor output)
+Collects, for every partition of the image:
+- SYSTEM/SAM/SECURITY registry hives
 - DPAPI master key files from each user profile
 - Chromium Local State files for each supported browser
+
+The files are found through the file list and each one is read from the
+partition the file list gives for it (#93). A partition is one unit: its
+hives, its users, their master keys and their Local State files are kept
+together in the manifest and in the output folder, because a master key can
+only be unlocked with the hives of its own Windows installation.
+
+The file list is the only source: without one the run ends with an error
+(#91), and no filesystem is searched in its place.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
-from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.logging import get_logger
 from ...callbacks import ExtractorCallbacks
+from ..._shared.file_list_discovery import discover_root_globs, require_file_list
+from ..._shared.listed_file_copy import copy_listed_files, safe_name
 
 LOGGER = get_logger("extractors.system.dpapi_decrypt._collector")
 
-# --- Hive patterns (case-insensitive leading directories) ---
+# All patterns start at the root of a partition and are compared without
+# case, segment by segment (discover_root_globs).
+
+# --- Hive patterns ---
 
 HIVE_PATTERNS: Dict[str, str] = {
-    "SYSTEM": "[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ss][Yy][Ss][Tt][Ee][Mm]32/[Cc][Oo][Nn][Ff][Ii][Gg]/SYSTEM",
-    "SAM": "[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ss][Yy][Ss][Tt][Ee][Mm]32/[Cc][Oo][Nn][Ff][Ii][Gg]/SAM",
-    "SECURITY": "[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ss][Yy][Ss][Tt][Ee][Mm]32/[Cc][Oo][Nn][Ff][Ii][Gg]/SECURITY",
+    "SYSTEM": "Windows/System32/config/SYSTEM",
+    "SAM": "Windows/System32/config/SAM",
+    "SECURITY": "Windows/System32/config/SECURITY",
 }
 
 # --- DPAPI master key patterns ---
 # Users/*/AppData/Roaming/Microsoft/Protect/<SID>/<GUID>  (master key files inside SID dirs)
-DPAPI_PROTECT_PATTERN = (
-    "[Uu][Ss][Ee][Rr][Ss]/*/AppData/Roaming/Microsoft/Protect/*/*"
-)
+DPAPI_PROTECT_PATTERN = "Users/*/AppData/Roaming/Microsoft/Protect/*/*"
 
 # GUID regex: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 _GUID_RE = re.compile(
@@ -42,415 +51,340 @@ _GUID_RE = re.compile(
 
 # --- Chromium Local State paths ---
 CHROMIUM_LOCAL_STATE_PATTERNS = [
-    ("chrome", "[Uu][Ss][Ee][Rr][Ss]/*/AppData/Local/Google/Chrome/User Data/Local State"),
-    ("edge", "[Uu][Ss][Ee][Rr][Ss]/*/AppData/Local/Microsoft/Edge/User Data/Local State"),
-    ("brave", "[Uu][Ss][Ee][Rr][Ss]/*/AppData/Local/BraveSoftware/Brave-Browser/User Data/Local State"),
-    ("opera", "[Uu][Ss][Ee][Rr][Ss]/*/AppData/Roaming/Opera Software/Opera Stable/Local State"),
-    ("vivaldi", "[Uu][Ss][Ee][Rr][Ss]/*/AppData/Local/Vivaldi/User Data/Local State"),
+    ("chrome", "Users/*/AppData/Local/Google/Chrome/User Data/Local State"),
+    ("edge", "Users/*/AppData/Local/Microsoft/Edge/User Data/Local State"),
+    ("brave", "Users/*/AppData/Local/BraveSoftware/Brave-Browser/User Data/Local State"),
+    ("opera", "Users/*/AppData/Roaming/Opera Software/Opera Stable/Local State"),
+    ("vivaldi", "Users/*/AppData/Local/Vivaldi/User Data/Local State"),
 ]
 
-
-# --- Data classes ---
-
-
-@dataclass
-class CollectedChromiumProfile:
-    browser: str
-    profile_name: str
-    profile_root: str
-    local_state_bytes: Optional[bytes] = None
-    local_state_hash: Optional[str] = None
-    local_state_path: str = ""
+ARTIFACT_HIVE = "Registry Hive"
+ARTIFACT_MASTER_KEY = "DPAPI Master Key"
+ARTIFACT_PREFERRED = "DPAPI Preferred File"
+ARTIFACT_LOCAL_STATE = "Chromium Local State"
 
 
-@dataclass
-class CollectedUser:
-    sid: str
-    username: str
-    profile_path: str
-    master_key_files: Dict[str, bytes] = field(default_factory=dict)   # GUID → bytes
-    master_key_hashes: Dict[str, str] = field(default_factory=dict)    # GUID → sha256 hex
-    preferred_file: Optional[bytes] = None
-    chromium_profiles: List[CollectedChromiumProfile] = field(default_factory=list)
+def new_manifest(run_id: str, version: str) -> Dict[str, Any]:
+    """Manifest of a DPAPI collection run before any file is found."""
+    from datetime import datetime, timezone
+
+    return {
+        "run_id": run_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "extractor": "system_dpapi_decrypt",
+        "version": version,
+        "status": "ok",
+        "notes": [],
+        "partitions": [],
+        "files": [],
+    }
 
 
-@dataclass
-class CollectedEvidence:
-    windows_root: str
-    system_hive: Optional[bytes] = None
-    system_hive_hash: Optional[str] = None
-    sam_hive: Optional[bytes] = None
-    sam_hive_hash: Optional[str] = None
-    security_hive: Optional[bytes] = None
-    security_hive_hash: Optional[str] = None
-    users: List[CollectedUser] = field(default_factory=list)
-    run_id: str = ""
+def manifest_partitions(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    The partitions of a manifest, each with ``partition_index``, ``hives``
+    and ``users``.
 
-    def to_manifest(self, version: str) -> Dict[str, Any]:
-        """Serialize to manifest.json dict."""
-        from datetime import datetime, timezone
-
-        hives: Dict[str, Any] = {}
-        for name in ("SYSTEM", "SAM", "SECURITY"):
-            data = getattr(self, f"{name.lower()}_hive")
-            h = getattr(self, f"{name.lower()}_hive_hash")
-            if data is not None:
-                hives[name] = {
-                    "local_path": f"hives/{name}",
-                    "hash": f"sha256:{h}" if h else None,
-                }
-
-        users_list: List[Dict[str, Any]] = []
-        files_list: List[Dict[str, Any]] = []
-
-        for user in self.users:
-            mk_list = []
-            for guid, mk_hash in user.master_key_hashes.items():
-                local_path = f"master_keys/{user.sid}/{guid}"
-                mk_list.append({
-                    "guid": guid,
-                    "local_path": local_path,
-                    "hash": f"sha256:{mk_hash}",
-                })
-                files_list.append({
-                    "source_path": f"{user.profile_path}/AppData/Roaming/Microsoft/Protect/{user.sid}/{guid}",
-                    "local_filename": guid,
-                    "sha256": mk_hash,
-                    "artifact_type": "DPAPI Master Key",
-                })
-
-            preferred_info = None
-            if user.preferred_file is not None:
-                preferred_info = {
-                    "local_path": f"master_keys/{user.sid}/Preferred",
-                }
-
-            chrom_list = []
-            for cp in user.chromium_profiles:
-                local_state_rel = f"local_state/{cp.browser}_{user.username}/Local State"
-                chrom_list.append({
-                    "browser": cp.browser,
-                    "profile_root": cp.profile_root,
-                    "local_state_path": local_state_rel,
-                    "local_state_hash": f"sha256:{cp.local_state_hash}" if cp.local_state_hash else None,
-                })
-                files_list.append({
-                    "source_path": cp.local_state_path,
-                    "local_filename": "Local State",
-                    "sha256": cp.local_state_hash,
-                    "artifact_type": "Chromium Local State",
-                })
-
-            users_list.append({
-                "sid": user.sid,
-                "username": user.username,
-                "profile_path": user.profile_path,
-                "master_keys": mk_list,
-                "preferred": preferred_info,
-                "chromium_profiles": chrom_list,
-            })
-
-        # Add hive files to files list
-        for name, hive_info in hives.items():
-            h_val = getattr(self, f"{name.lower()}_hive_hash")
-            files_list.append({
-                "source_path": f"{self.windows_root}/System32/config/{name}",
-                "local_filename": name,
-                "sha256": h_val,
-                "artifact_type": "Registry Hive",
-            })
-
-        return {
-            "run_id": self.run_id,
-            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "extractor": "system_dpapi_decrypt",
-            "version": version,
-            "windows_root": self.windows_root,
-            "hives": hives,
-            "users": users_list,
-            "files": files_list,
-        }
-
-
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _read_evidence_file(evidence_fs, path: str) -> bytes:
-    """Read a file from evidence_fs into bytes using chunked read."""
-    with evidence_fs.open_for_read(path) as f:
-        chunks = []
-        while True:
-            chunk = f.read(8192)
-            if not chunk:
-                break
-            chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def _write_to_output(data: bytes, dest: Path) -> None:
-    """Write bytes to a local file, creating parent dirs as needed."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
-
-
-def _extract_username_from_path(path: str) -> str:
-    """Extract the username component from a Users/xxx/... path."""
-    parts = PurePosixPath(path).parts
-    for i, part in enumerate(parts):
-        if part.lower() == "users" and i + 1 < len(parts):
-            return parts[i + 1]
-    return "unknown"
-
-
-def _try_reuse_registry_hive(
-    output_dir: Path, hive_name: str
-) -> Optional[bytes]:
-    """Try to reuse a hive from the registry extractor output."""
-    registry_hives_dir = output_dir.parent / "registry" / "hives"
-    if not registry_hives_dir.exists():
-        return None
-    # Registry extractor saves as SYSTEM_0.hive, SAM_2.hive, etc.
-    for hive_file in registry_hives_dir.iterdir():
-        if hive_file.name.startswith(f"{hive_name}_") and hive_file.suffix == ".hive":
-            try:
-                data = hive_file.read_bytes()
-                LOGGER.info(
-                    "Reusing %s hive from registry extractor: %s",
-                    hive_name, hive_file,
-                )
-                return data
-            except OSError:
-                pass
-    return None
+    A manifest written before the files were collected per partition (#93)
+    has ``hives`` and ``users`` at the top and no partition number. It is
+    returned as one unit with ``partition_index`` None.
+    """
+    partitions = manifest.get("partitions")
+    if isinstance(partitions, list):
+        return partitions
+    return [{
+        "partition_index": None,
+        "hives": manifest.get("hives", {}),
+        "users": manifest.get("users", []),
+    }]
 
 
 def collect_dpapi_evidence(
     evidence_fs,
     output_dir: Path,
-    run_id: str,
+    manifest: Dict[str, Any],
+    config: Dict[str, Any],
     callbacks: ExtractorCallbacks,
-) -> CollectedEvidence:
-    """Collect DPAPI-related files from evidence.
+) -> Dict[str, int]:
+    """Collect the DPAPI-related files of every partition from evidence.
 
-    Returns a CollectedEvidence instance with all gathered data.
+    Fills ``manifest`` (``partitions``, ``files``, ``status``, ``notes``);
+    the caller writes it.
+
+    Returns:
+        Counts: partitions, users, master_keys, local_states, failed
+
+    Raises:
+        FileListMissingError: If the evidence has no file list.
+        FileListQueryError: If a file_list query fails.
     """
-    collected = CollectedEvidence(windows_root="Windows", run_id=run_id)
+    evidence_conn = config.get("evidence_conn")
+    evidence_id = config.get("evidence_id", 1)
 
-    # ------------------------------------------------------------------
-    # 1. Collect registry hives (try reuse from registry extractor first)
-    # ------------------------------------------------------------------
-    callbacks.on_step("Collecting registry hives")
-    hives_dir = output_dir / "hives"
-    hives_dir.mkdir(parents=True, exist_ok=True)
+    callbacks.on_step("Finding DPAPI files in the file list")
+    count = require_file_list(evidence_conn, evidence_id)
+    callbacks.on_log(f"Using file_list for discovery ({count} files indexed)", "info")
 
-    for hive_name, pattern in HIVE_PATTERNS.items():
-        if callbacks.is_cancelled():
-            return collected
-
-        # Try reuse first
-        reused = _try_reuse_registry_hive(output_dir, hive_name)
-        if reused is not None:
-            h = _sha256(reused)
-            _write_to_output(reused, hives_dir / hive_name)
-            setattr(collected, f"{hive_name.lower()}_hive", reused)
-            setattr(collected, f"{hive_name.lower()}_hive_hash", h)
-            callbacks.on_log(f"Reused {hive_name} hive from registry extractor", "info")
-            continue
-
-        # Read from evidence
-        try:
-            paths = list(evidence_fs.iter_paths(pattern))
-            if paths:
-                data = _read_evidence_file(evidence_fs, paths[0])
-                h = _sha256(data)
-                _write_to_output(data, hives_dir / hive_name)
-                setattr(collected, f"{hive_name.lower()}_hive", data)
-                setattr(collected, f"{hive_name.lower()}_hive_hash", h)
-                callbacks.on_log(f"Collected {hive_name} hive ({len(data):,} bytes)", "info")
-            else:
-                callbacks.on_log(f"{hive_name} hive not found in evidence", "warning")
-        except Exception as e:
-            callbacks.on_log(f"Error collecting {hive_name} hive: {e}", "error")
-            LOGGER.warning("Error collecting %s hive: %s", hive_name, e)
-
-    # ------------------------------------------------------------------
-    # 2. Collect DPAPI master key files per user
-    # ------------------------------------------------------------------
-    callbacks.on_step("Scanning for DPAPI master key files")
-
-    # Discover all files under Protect directories
-    user_map: Dict[str, CollectedUser] = {}  # keyed by SID
-
-    try:
-        protect_paths = list(evidence_fs.iter_paths(DPAPI_PROTECT_PATTERN))
-    except Exception as e:
-        callbacks.on_log(f"Error scanning for DPAPI master keys: {e}", "error")
-        LOGGER.warning("Error scanning for DPAPI master keys: %s", e)
-        protect_paths = []
-
-    # Group paths by SID directory
-    # Expected structure: Users/<user>/AppData/Roaming/Microsoft/Protect/<SID>/<file>
-    for ppath in protect_paths:
-        if callbacks.is_cancelled():
-            return collected
-
-        parts = PurePosixPath(ppath).parts
-        # Find the Protect directory and get the SID (next component)
-        protect_idx = None
-        for i, part in enumerate(parts):
-            if part.lower() == "protect" and i + 1 < len(parts):
-                protect_idx = i
-                break
-        if protect_idx is None:
-            continue
-
-        sid = parts[protect_idx + 1]
-        # SID must start with S-
-        if not sid.startswith("S-"):
-            continue
-
-        if sid not in user_map:
-            username = _extract_username_from_path(ppath)
-            # Build profile_path from the user component
-            users_idx = None
-            for i, part in enumerate(parts):
-                if part.lower() == "users" and i + 1 < len(parts):
-                    users_idx = i
-                    break
-            profile_path = f"{parts[users_idx]}/{parts[users_idx + 1]}" if users_idx is not None else f"Users/{username}"
-            user_map[sid] = CollectedUser(
-                sid=sid,
-                username=username,
-                profile_path=profile_path,
-            )
-
-        user = user_map[sid]
-        filename = parts[-1] if len(parts) > protect_idx + 2 else ""
-
-        # Check if this is a GUID-named master key file
-        if _GUID_RE.match(filename):
-            try:
-                data = _read_evidence_file(evidence_fs, ppath)
-                h = _sha256(data)
-                user.master_key_files[filename] = data
-                user.master_key_hashes[filename] = h
-                mk_dest = output_dir / "master_keys" / sid / filename
-                _write_to_output(data, mk_dest)
-                callbacks.on_log(
-                    f"Collected master key {filename} for {user.username} ({len(data):,} bytes)",
-                    "info",
-                )
-            except Exception as e:
-                callbacks.on_log(
-                    f"Error reading master key {filename}: {e}", "error"
-                )
-                LOGGER.warning("Error reading master key %s: %s", ppath, e)
-
-        elif filename.lower() == "preferred":
-            try:
-                data = _read_evidence_file(evidence_fs, ppath)
-                user.preferred_file = data
-                pref_dest = output_dir / "master_keys" / sid / "Preferred"
-                _write_to_output(data, pref_dest)
-            except Exception as e:
-                callbacks.on_log(f"Error reading Preferred file: {e}", "error")
-
-    callbacks.on_log(
-        f"Found {len(user_map)} user(s) with DPAPI master keys", "info"
+    browser_by_pattern = {pattern: browser for browser, pattern in CHROMIUM_LOCAL_STATE_PATTERNS}
+    hive_by_pattern = {pattern: name for name, pattern in HIVE_PATTERNS.items()}
+    found = discover_root_globs(
+        evidence_conn, evidence_id,
+        [*HIVE_PATTERNS.values(), DPAPI_PROTECT_PATTERN, *browser_by_pattern],
     )
 
-    # ------------------------------------------------------------------
-    # 3. Collect Chromium Local State files per user
-    # ------------------------------------------------------------------
-    callbacks.on_step("Scanning for Chromium Local State files")
+    files: List[Dict[str, Any]] = []
+    # (partition, hive name) already taken
+    seen_hives: set[Tuple[int, str]] = set()
 
-    for browser, pattern in CHROMIUM_LOCAL_STATE_PATTERNS:
-        if callbacks.is_cancelled():
-            return collected
+    for pattern, match in found:
+        partition = match.partition_index
+        parts = match.file_path.strip("/").split("/")
+        # Folder paths below are written like the paths of the file list
+        # (which fls writes with a leading "/")
+        root = "/" if match.file_path.startswith("/") else ""
+        base = {
+            "logical_path": match.file_path,
+            "partition_index": partition,
+            "inode": match.inode,
+        }
 
-        try:
-            ls_paths = list(evidence_fs.iter_paths(pattern))
-        except Exception as e:
-            callbacks.on_log(
-                f"Error scanning for {browser} Local State: {e}", "warning"
-            )
-            continue
+        if pattern in hive_by_pattern:
+            hive_name = hive_by_pattern[pattern]
+            if (partition, hive_name) in seen_hives:
+                # Two paths that differ only in case, on a case-sensitive
+                # filesystem: one partition has one hive of each kind
+                manifest["notes"].append(
+                    f"Second {hive_name} hive on partition {partition} not used: {match.file_path}"
+                )
+                if manifest["status"] == "ok":
+                    manifest["status"] = "partial"
+                continue
+            seen_hives.add((partition, hive_name))
+            files.append({
+                **base,
+                "kind": "hive",
+                "hive": hive_name,
+                "windows_root": root + parts[0],
+                "artifact_type": ARTIFACT_HIVE,
+                "local_filename": f"p{partition}/hives/{hive_name}",
+            })
 
-        for ls_path in ls_paths:
-            username = _extract_username_from_path(ls_path)
-
-            # Extract profile root (everything up to "User Data")
-            ls_parts = PurePosixPath(ls_path).parts
-            user_data_idx = None
-            for i, part in enumerate(ls_parts):
-                if part == "User Data":
-                    user_data_idx = i
-                    break
-            if user_data_idx is not None:
-                profile_root = "/".join(ls_parts[: user_data_idx + 1])
+        elif pattern == DPAPI_PROTECT_PATTERN:
+            # Users/<user>/AppData/Roaming/Microsoft/Protect/<SID>/<file>
+            username, sid, filename = parts[1], parts[6], parts[7]
+            if not sid.startswith("S-"):
+                continue
+            if _GUID_RE.match(filename):
+                kind, artifact = "master_key", ARTIFACT_MASTER_KEY
+                local_name = filename
+            elif filename.lower() == "preferred":
+                kind, artifact = "preferred", ARTIFACT_PREFERRED
+                local_name = "Preferred"
             else:
-                profile_root = str(PurePosixPath(ls_path).parent)
+                continue
+            files.append({
+                **base,
+                "kind": kind,
+                "sid": sid,
+                "username": username,
+                "profile_path": root + "/".join(parts[:2]),
+                "guid": filename if kind == "master_key" else None,
+                "artifact_type": artifact,
+                "local_filename": (
+                    f"p{partition}/master_keys/{safe_name(username)}/{safe_name(sid)}/{local_name}"
+                ),
+            })
 
-            try:
-                data = _read_evidence_file(evidence_fs, ls_path)
-                h = _sha256(data)
-                ls_dest = output_dir / "local_state" / f"{browser}_{username}" / "Local State"
-                _write_to_output(data, ls_dest)
+        else:
+            # Users/<user>/.../Local State
+            browser = browser_by_pattern[pattern]
+            username = parts[1]
+            # Profile root: everything up to "User Data", else the folder
+            profile_root = root + "/".join(parts[:-1])
+            for index, part in enumerate(parts):
+                if part.lower() == "user data":
+                    profile_root = root + "/".join(parts[: index + 1])
+                    break
+            files.append({
+                **base,
+                "kind": "local_state",
+                "browser": browser,
+                "username": username,
+                "profile_path": root + "/".join(parts[:2]),
+                "profile_root": profile_root,
+                "artifact_type": ARTIFACT_LOCAL_STATE,
+                "local_filename": (
+                    f"p{partition}/local_state/{browser}_{safe_name(username)}/Local State"
+                ),
+            })
 
-                profile = CollectedChromiumProfile(
-                    browser=browser,
-                    profile_name="Default",
-                    profile_root=profile_root,
-                    local_state_bytes=data,
-                    local_state_hash=h,
-                    local_state_path=ls_path,
-                )
+    cancelled = False
+    entries: List[Dict[str, Any]] = []
+    if not files:
+        if manifest["status"] == "ok":
+            manifest["status"] = "skipped"
+        manifest["notes"].append("No DPAPI files found in the file list")
+        callbacks.on_log("No DPAPI files found in the file list", "warning")
+    else:
+        partitions = sorted({file_info["partition_index"] for file_info in files})
+        callbacks.on_log(
+            f"Found {len(files)} DPAPI file(s) on partition(s) "
+            f"{', '.join(str(p) for p in partitions)}",
+            "info",
+        )
+        callbacks.on_step(f"Collecting {len(files)} DPAPI files")
+        entries, cancelled = copy_listed_files(
+            evidence_fs, files, output_dir, manifest, callbacks,
+            artifact="DPAPI file",
+        )
+        if cancelled:
+            manifest["status"] = "cancelled"
+            manifest["notes"].append("Extraction cancelled by user")
 
-                # Attach to the matching user (by username)
-                attached = False
-                for user in user_map.values():
-                    if user.username.lower() == username.lower():
-                        user.chromium_profiles.append(profile)
-                        attached = True
-                        break
+    manifest["files"] = [_file_entry(entry) for entry in entries]
+    manifest["partitions"] = _build_partitions(entries)
 
-                if not attached:
-                    # Create a user entry without SID if no match
-                    # This can happen if the user has no DPAPI master keys
-                    placeholder_sid = f"UNKNOWN-{username}"
-                    if placeholder_sid not in user_map:
-                        users_idx = None
-                        for i, part in enumerate(ls_parts):
-                            if part.lower() == "users" and i + 1 < len(ls_parts):
-                                users_idx = i
-                                break
-                        pp = f"{ls_parts[users_idx]}/{ls_parts[users_idx + 1]}" if users_idx is not None else f"Users/{username}"
-                        user_map[placeholder_sid] = CollectedUser(
-                            sid=placeholder_sid,
-                            username=username,
-                            profile_path=pp,
-                        )
-                    user_map[placeholder_sid].chromium_profiles.append(profile)
-
-                callbacks.on_log(
-                    f"Collected {browser} Local State for {username}", "info"
-                )
-            except Exception as e:
-                callbacks.on_log(
-                    f"Error reading {browser} Local State for {username}: {e}",
-                    "error",
-                )
-                LOGGER.warning("Error reading Local State %s: %s", ls_path, e)
-
-    collected.users = list(user_map.values())
-
-    total_mk = sum(len(u.master_key_files) for u in collected.users)
-    total_ls = sum(len(u.chromium_profiles) for u in collected.users)
+    users = sum(len(part["users"]) for part in manifest["partitions"])
+    master_keys = sum(
+        len(user["master_keys"])
+        for part in manifest["partitions"] for user in part["users"]
+    )
+    local_states = sum(
+        len(user["chromium_profiles"])
+        for part in manifest["partitions"] for user in part["users"]
+    )
+    failed = sum(1 for entry in entries if entry.get("copy_status") == "error")
     callbacks.on_log(
-        f"Collection complete: {len(collected.users)} users, "
-        f"{total_mk} master keys, {total_ls} Local State files",
+        f"Collection complete: {len(manifest['partitions'])} partition(s), {users} users, "
+        f"{master_keys} master keys, {local_states} Local State files",
         "info",
     )
+    return {
+        "partitions": len(manifest["partitions"]),
+        "users": users,
+        "master_keys": master_keys,
+        "local_states": local_states,
+        "failed": failed,
+    }
 
-    return collected
+
+def _file_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """``files`` entry of the manifest (read by the extracted_files audit)."""
+    result = {
+        "logical_path": entry["logical_path"],
+        "partition_index": entry.get("partition_index"),
+        "inode": entry.get("inode"),
+        "artifact_type": entry.get("artifact_type"),
+        "copy_status": entry.get("copy_status"),
+    }
+    if entry.get("copy_status") == "ok":
+        result.update({
+            "local_filename": entry["local_filename"],
+            "size_bytes": entry.get("size_bytes"),
+            "md5": entry.get("md5"),
+            "sha256": entry.get("sha256"),
+        })
+    else:
+        result["error_message"] = entry.get("error_message")
+        result["error"] = entry.get("error_message")
+    return result
+
+
+def _profile_key(profile_path: str) -> str:
+    """
+    A profile folder for comparing: without case, and without the leading
+    ``/`` that a file list path may or may not have.
+    """
+    return profile_path.strip("/").lower()
+
+
+def _build_partitions(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Group the copied files by partition: hives, and users with their master
+    keys and Local State files. Only files that were copied are listed.
+    """
+    by_partition: Dict[int, Dict[str, Any]] = {}
+
+    def partition_of(entry: Dict[str, Any]) -> Dict[str, Any]:
+        index = entry["partition_index"]
+        if index not in by_partition:
+            by_partition[index] = {
+                "partition_index": index,
+                "windows_root": None,
+                "hives": {},
+                # (profile path, SID) -> user
+                "_users": {},
+                # profile path -> its first user (owner of its Local State files)
+                "_by_profile": {},
+            }
+        return by_partition[index]
+
+    def user_of(part: Dict[str, Any], entry: Dict[str, Any], sid: str) -> Dict[str, Any]:
+        key = (_profile_key(entry["profile_path"]), sid)
+        if key not in part["_users"]:
+            part["_users"][key] = {
+                "sid": sid,
+                "username": entry["username"],
+                "profile_path": entry["profile_path"],
+                "master_keys": [],
+                "preferred": None,
+                "chromium_profiles": [],
+            }
+            part["_by_profile"].setdefault(key[0], part["_users"][key])
+        return part["_users"][key]
+
+    copied = [entry for entry in entries if entry.get("copy_status") == "ok"]
+
+    # Hives and master keys first, so that a Local State file finds its user
+    for entry in copied:
+        part = partition_of(entry)
+        if entry["kind"] == "hive":
+            part["hives"][entry["hive"]] = {
+                "local_path": entry["local_filename"],
+                "source_path": entry["logical_path"],
+                "hash": f"sha256:{entry['sha256']}",
+            }
+            if part["windows_root"] is None:
+                part["windows_root"] = entry["windows_root"]
+        elif entry["kind"] == "master_key":
+            user_of(part, entry, entry["sid"])["master_keys"].append({
+                "guid": entry["guid"],
+                "local_path": entry["local_filename"],
+                "source_path": entry["logical_path"],
+                "hash": f"sha256:{entry['sha256']}",
+            })
+        elif entry["kind"] == "preferred":
+            user_of(part, entry, entry["sid"])["preferred"] = {
+                "local_path": entry["local_filename"],
+                "source_path": entry["logical_path"],
+            }
+
+    for entry in copied:
+        if entry["kind"] != "local_state":
+            continue
+        part = partition_of(entry)
+        profile = {
+            "browser": entry["browser"],
+            "profile_root": entry["profile_root"],
+            "local_state_path": entry["local_filename"],
+            "local_state_source_path": entry["logical_path"],
+            "local_state_hash": f"sha256:{entry['sha256']}",
+        }
+        # Attach to the user of the same partition with the same profile
+        # folder (the first SID, if the profile has several)
+        owner: Optional[Dict[str, Any]] = part["_by_profile"].get(
+            _profile_key(entry["profile_path"])
+        )
+        if owner is None:
+            # No master key of this user was collected: a user without a SID
+            owner = user_of(part, entry, f"UNKNOWN-{entry['username']}")
+        owner["chromium_profiles"].append(profile)
+
+    result = []
+    for index in sorted(by_partition):
+        part = by_partition[index]
+        users = list(part.pop("_users").values())
+        part.pop("_by_profile")
+        part["users"] = users
+        result.append(part)
+    return result

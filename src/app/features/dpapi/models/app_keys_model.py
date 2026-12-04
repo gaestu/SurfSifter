@@ -19,6 +19,7 @@ class ChromiumAppKeysModel(QAbstractTableModel):
         "Local State Path",
         "Master Key GUID",
         "Status",
+        "Partition",
     ]
 
     COL_BROWSER = 0
@@ -27,6 +28,8 @@ class ChromiumAppKeysModel(QAbstractTableModel):
     COL_LOCAL_STATE = 3
     COL_MASTER_KEY_GUID = 4
     COL_STATUS = 5
+    # Partition the Local State file was read from (issue #93)
+    COL_PARTITION = 6
 
     _STATUS_ICONS = {
         "decrypted": "\U0001f513",    # 🔓
@@ -92,6 +95,10 @@ class ChromiumAppKeysModel(QAbstractTableModel):
                 status = row.get("status", "")
                 icon = self._STATUS_ICONS.get(status, "")
                 return f"{icon} {status}".strip() if status else ""
+            elif col == self.COL_PARTITION:
+                # NULL: row written before the partition was recorded
+                partition = row.get("partition_index")
+                return "" if partition is None else str(partition)
 
         elif role == Qt.ItemDataRole.ToolTipRole:
             if col == self.COL_PROFILE_ROOT:

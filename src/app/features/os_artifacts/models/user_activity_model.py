@@ -34,6 +34,7 @@ class UserActivityModel(QAbstractTableModel):
         "timestamp",
         "source_path",
         "os_source",
+        "partition_index",
         "tags",
     ]
 
@@ -44,6 +45,7 @@ class UserActivityModel(QAbstractTableModel):
         "Timestamp",
         "Source Path",
         "OS",
+        "Partition",
         "Tags",
     ]
 
@@ -53,7 +55,9 @@ class UserActivityModel(QAbstractTableModel):
     COL_TIMESTAMP = 3
     COL_SOURCE_PATH = 4
     COL_OS = 5
-    COL_TAGS = 6
+    # Partition the hive or plist was read from (issue #93)
+    COL_PARTITION = 6
+    COL_TAGS = 7
 
     ARTIFACT_TYPE = "user_activity"
 
@@ -105,7 +109,7 @@ class UserActivityModel(QAbstractTableModel):
 
             sql = """
                 SELECT id, type, name, value, path, hive, confidence,
-                       detected_at_utc, provenance, extra_json
+                       detected_at_utc, provenance, extra_json, partition_index
                 FROM os_indicators
                 WHERE type LIKE 'user_activity:%'
                 ORDER BY type, name COLLATE NOCASE
@@ -117,7 +121,8 @@ class UserActivityModel(QAbstractTableModel):
             parsed_rows = []
             for row in raw_rows:
                 (row_id, indicator_type, name, value, path,
-                 hive, confidence, detected_at_utc, provenance, extra_json_str) = row
+                 hive, confidence, detected_at_utc, provenance, extra_json_str,
+                 partition_index) = row
 
                 extra: Dict[str, Any] = {}
                 if extra_json_str:
@@ -143,6 +148,8 @@ class UserActivityModel(QAbstractTableModel):
                     "detected_at_utc": detected_at_utc or "",
                     "path": path or "",
                     "hive": hive or "",
+                    # None: written before the partition was recorded (#93)
+                    "partition_index": partition_index,
                     "confidence": confidence or "",
                     "provenance": provenance or "",
                     "os_source": os_source,
@@ -218,6 +225,9 @@ class UserActivityModel(QAbstractTableModel):
                 return row.get("path", "")
             elif col == self.COL_OS:
                 return row.get("os_source", "")
+            elif col == self.COL_PARTITION:
+                partition = row.get("partition_index")
+                return "" if partition is None else str(partition)
             elif col == self.COL_TAGS:
                 return self._tag_map.get(row.get("id"), "") or ""
 

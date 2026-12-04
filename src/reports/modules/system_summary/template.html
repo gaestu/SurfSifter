@@ -1,7 +1,15 @@
 {# System Summary Module Template #}
+{#- One block per partition. The whitespace control keeps the output of a
+   single block (rows of one partition) the same as without the loop. #}
 <div class="module-system-summary">
     
-    {# ===== SYSTEM INFORMATION SECTION ===== #}
+    {# ===== PARTITION BLOCK (heading only with more than one partition) ===== #}
+    {%- for block in partition_blocks %}
+    {%- set section_data = block.section_data %}
+    {%- if show_partition_headings %}
+    <h3 class="partition-title">{{ block.label }}</h3>
+    {%- endif %}
+    {#- ===== SYSTEM INFORMATION SECTION ===== #}
     {% if SECTION_SYSTEM_INFO in sections %}
     {% set sys_info = section_data[SECTION_SYSTEM_INFO] %}
     <div class="summary-section system-info">
@@ -239,6 +247,9 @@
         {# Network Profiles (as table with more details) #}
         {% if network_data.profiles %}
         <h5 class="subsection-title">{{ t.network_profiles | default('Network Profiles') }} ({{ network_data.profiles | length }})</h5>
+        {#- With registry paths, the path of a profile is in a row of its own
+           below the profile, over the full width: as a sixth column it is
+           left with about one character. #}
         <table class="system-table">
             <thead>
                 <tr>
@@ -247,11 +258,16 @@
                     <th class="col-category">{{ t.category | default('Category') }}</th>
                     <th class="col-last-connected">{{ t.last_connected | default('Last Connected') }}</th>
                     <th class="col-created">{{ t.created | default('Created') }}</th>
-                    {% if show_paths %}<th class="col-path">{{ t.registry_path | default('Registry Path') }}</th>{% endif %}
                 </tr>
+                {% if show_paths %}
+                <tr class="profile-path-row">
+                    <th class="col-path" colspan="5">{{ t.registry_path | default('Registry Path') }}</th>
+                </tr>
+                {% endif %}
             </thead>
-            <tbody>
+            {% if not show_paths %}<tbody>{% endif %}
                 {% for profile in network_data.profiles %}
+                {% if show_paths %}<tbody class="profile-entry">{% endif %}
                 <tr>
                     <td class="col-profile-name">{{ profile.name }}</td>
                     <td class="col-network-type">
@@ -278,10 +294,15 @@
                     </td>
                     <td class="col-last-connected">{{ profile.last_connected if profile.last_connected else '—' }}</td>
                     <td class="col-created">{{ profile.created if profile.created else '—' }}</td>
-                    {% if show_paths %}<td class="col-path">{{ profile.path if profile.path else '—' }}</td>{% endif %}
                 </tr>
+                {% if show_paths %}
+                <tr class="profile-path-row">
+                    <td class="col-path" colspan="5">{{ profile.path if profile.path else '—' }}</td>
+                </tr>
+                </tbody>
+                {% endif %}
                 {% endfor %}
-            </tbody>
+            {% if not show_paths %}</tbody>{% endif %}
         </table>
         {% endif %}
         
@@ -593,6 +614,7 @@
         {% endif %}
     </div>
     {% endif %}
+    {%- endfor %}
 
 </div>
 
@@ -621,6 +643,19 @@
     color: #555;
     margin: 1em 0 0.5em 0;
 }
+{%- if show_partition_headings %}
+
+/* Heading of a partition block (more than one partition) */
+.module-system-summary .partition-title {
+    font-size: 1.2em;
+    font-weight: 600;
+    color: #000000;
+    border-bottom: 1px solid #999;
+    padding-bottom: 0.3em;
+    margin: 1.5em 0 1em 0;
+    page-break-after: avoid;
+}
+{%- endif %}
 
 /* Unified table styling (matching URL module) */
 .module-system-summary .system-table {
@@ -649,6 +684,22 @@
     background-color: #f0f7ff;
 }
 
+/* A row is not split across two pages (a row taller than a page still is) */
+.module-system-summary .system-table tr {
+    page-break-inside: avoid;
+}
+
+/* Network profiles with registry paths: a profile and its path row are one
+   entry, kept on one page, with no line between them */
+.module-system-summary .system-table .profile-entry {
+    page-break-inside: avoid;
+}
+
+.module-system-summary .system-table .profile-path-row th,
+.module-system-summary .system-table .profile-path-row td {
+    border-top-style: hidden;
+}
+
 /* Info table columns */
 .module-system-summary .info-table .col-label {
     width: 180px;
@@ -657,7 +708,7 @@
 }
 
 .module-system-summary .info-table .col-value {
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 /* Path columns */
@@ -672,7 +723,7 @@
 /* Software table columns */
 .module-system-summary .software-table .col-software-name {
     max-width: 300px;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .module-system-summary .software-table .col-version {
@@ -687,7 +738,7 @@
 
 .module-system-summary .software-table .col-publisher {
     max-width: 200px;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .module-system-summary .forensic-highlight {
@@ -701,7 +752,7 @@
 /* Autostart table columns */
 .module-system-summary .autostart-table .col-entry-name {
     width: 180px;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .module-system-summary .autostart-table .col-command {
@@ -723,7 +774,7 @@
 /* Network profile table columns */
 .module-system-summary .col-profile-name {
     max-width: 200px;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .module-system-summary .col-network-type,
@@ -737,6 +788,8 @@
     width: 140px;
     font-size: 0.85em;
     white-space: nowrap;
+}
+
 /* Badges for various types */
 .module-system-summary .badge {
     display: inline-block;
@@ -801,12 +854,17 @@
 
 .module-system-summary .badge-public {
     background: #fff3e0;
-    color: #e65100;
+    color: #bf360c;
 }
 
 .module-system-summary .badge-domain {
     background: #e3f2fd;
     color: #1565c0;
+}
+
+/* A badge without text (no value recorded) is not drawn */
+.module-system-summary .badge:empty {
+    display: none;
 }
 
 .module-system-summary .account-type {
@@ -823,7 +881,7 @@
 }
 
 .module-system-summary .truncation-note {
-    color: #888;
+    color: #666;
     font-size: 0.9em;
     font-style: italic;
     margin-top: 0.5em;
@@ -848,35 +906,17 @@
 
 .module-system-summary .execution-table .col-run-count,
 .module-system-summary .execution-table .col-focus-count {
-    width: 80px;
     text-align: center;
     white-space: nowrap;
 }
 
 .module-system-summary .execution-table .col-focus-time {
-    width: 100px;
     text-align: center;
     white-space: nowrap;
 }
 
 .module-system-summary .execution-table .col-last-run {
-    width: 160px;
     font-size: 0.85em;
     white-space: nowrap;
-}
-
-/* Print styles */
-@media print {
-    .module-system-summary .summary-section {
-        page-break-inside: avoid;
-    }
-    
-    .module-system-summary .system-table {
-        font-size: 8pt;
-    }
-    
-    .module-system-summary .section-title {
-        font-size: 11pt;
-    }
 }
 </style>

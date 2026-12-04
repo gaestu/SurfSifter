@@ -496,6 +496,8 @@ def test_total_is_counted_after_data_changes_in_grouped_view(qtbot, make_tab, tr
     qtbot.waitUntil(lambda: total_shown(ROWS), timeout=10000)
 
     # Inline tag edit under a Tag filter: the total is recounted.
+    # The tag names arrive separately from the total; wait for them (#80).
+    qtbot.waitUntil(lambda: tab.tag_combo.findData("Relevant") >= 0, timeout=10000)
     tab.tag_combo.setCurrentIndex(tab.tag_combo.findData("Relevant"))
     tagged = data.count_urls(ev2, filters=UrlFilterSpec(tag_name="relevant"))
     model = tab.group_model
@@ -532,7 +534,11 @@ def test_unnotified_write_seen_by_flat_view_reloads_hidden_tree(qtbot, make_tab,
     assert tab._grouped_stale
 
     tab.group_checkbox.setChecked(True)
-    qtbot.waitUntil(lambda: len(calls.groups) == 2 and model.group_state(0) == LOADED, timeout=10000)
+    # The groups are empty while the tree reloads (group_state(0) would raise)
+    qtbot.waitUntil(
+        lambda: len(calls.groups) == 2 and model.group_count() > 0 and model.group_state(0) == LOADED,
+        timeout=10000,
+    )
     assert "Elsewhere" in model.data(model.index(0, 7, model.index(0, 0)))
 
 

@@ -11,6 +11,7 @@ from core.database import (
     delete_discoveries_by_run,
     delete_extraction_warnings_by_run,
     delete_urls_by_run,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_image_with_discovery,
     insert_urls,
@@ -81,7 +82,8 @@ class CacheIngestionHandler:
             stats["errors"].append("Manifest missing run_id")
             return stats
 
-        if manifest.get("status", "ok") != "ok":
+        # The copied files of a partial run are ingested (#79)
+        if manifest.get("status", "ok") not in ("ok", "partial"):
             stats["errors"].append(f"Extraction status is {manifest.get('status')!r}, cannot ingest")
             return stats
 
@@ -510,10 +512,7 @@ class CacheIngestionHandler:
             self.extractor_name,
             run_id,
         )
-        evidence_conn.execute(
-            "DELETE FROM browser_cache_inventory WHERE evidence_id = ? AND run_id = ?",
-            (evidence_id, run_id),
-        )
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
 
     def _collect_schema_warnings(
         self,

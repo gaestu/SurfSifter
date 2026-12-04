@@ -1,214 +1,105 @@
 """
-UI widgets for File List Importer configuration and status display.
+Status widget of the File List extractor.
 
-v2.0: Dual-path UI - Generate from E01 (primary) + Import CSV (fallback)
+The file list is generated with SleuthKit fls; there are no options to configure.
 """
 
+import sqlite3
+import threading
+from datetime import datetime
 from pathlib import Path
-from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QFileDialog, QGroupBox, QComboBox, QFormLayout
-)
-from PySide6.QtCore import Signal
+from typing import List, Optional
 
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
+
+from core.logging import get_logger
+
+from .run_status import coverage_text, last_run_text, read_manifest
 from .sleuthkit_utils import get_sleuthkit_bin
 
-class FileListConfigWidget(QWidget):
-    """
-    Configuration widget for file list importer.
+LOGGER = get_logger("extractors.system.file_list.ui")
 
-    Dual-path UI:
-    - Generate from E01 (primary) - uses SleuthKitFileListGenerator
-    - Import External CSV (fallback) - for FTK/EnCase exports
-    """
+# One row per source: an older case can hold rows of the removed CSV import
+# (ftk, encase, generic) next to rows generated with fls. On a file list of a
+# million entries this takes about a second, so it is read off the GUI thread.
+_COUNT_SQL = '''
+    SELECT
+        COALESCE(import_source, 'unknown') AS source,
+        COUNT(*) AS total,
+        MAX(import_timestamp) AS last_written
+    FROM file_list
+    WHERE evidence_id = ?
+    GROUP BY source
+    ORDER BY source
+'''
 
-    configChanged = Signal()
+LOADING_TEXT = "Database: loading..."
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._selected_csv_path = None
-        self._setup_ui()
 
-    def _setup_ui(self):
-        layout = QVBoxLayout(self)
+def _database_file(conn) -> Optional[str]:
+    """File of the main database of a connection, or None (in memory, unknown)."""
+    try:
+        for _seq, name, path in conn.execute("PRAGMA database_list").fetchall():
+            if name == "main":
+                return path or None
+    except Exception:
+        return None
+    return None
 
-        # --- Generate from E01 section (Primary) ---
-        generate_group = QGroupBox("⚡ Generate from E01 (Recommended)")
-        generate_layout = QVBoxLayout()
 
-        # fls status
-        self._fls_status = QLabel()
-        self._update_fls_status()
-        generate_layout.addWidget(self._fls_status)
+def _count_rows(db_file: str, evidence_id: int) -> List[tuple]:
+    """Run the count on a read-only connection of its own (any thread)."""
+    conn = sqlite3.connect(f"{Path(db_file).as_uri()}?mode=ro", uri=True, timeout=5)
+    try:
+        return [tuple(row) for row in conn.execute(_COUNT_SQL, (evidence_id,)).fetchall()]
+    finally:
+        conn.close()
 
-        # Description
-        desc_label = QLabel(
-            "Uses SleuthKit fls to enumerate all files in the evidence image.\n"
-            "This is the fastest method and preserves partition context."
-        )
-        desc_label.setWordWrap(True)
-        desc_label.setStyleSheet("color: gray; font-size: 9pt;")
-        generate_layout.addWidget(desc_label)
 
-        # Generate button (action happens on extraction)
-        self._generate_mode = False
-        self._generate_btn = QPushButton("⚡ Use fls Generation")
-        self._generate_btn.setCheckable(True)
-        self._generate_btn.clicked.connect(self._on_generate_toggled)
-        generate_layout.addWidget(self._generate_btn)
+def _database_lines(rows: List[tuple]) -> List[str]:
+    """Lines of the status for the counted rows."""
+    if not rows:
+        return ["Database: No entries"]
 
-        generate_group.setLayout(generate_layout)
-        layout.addWidget(generate_group)
+    lines = [f"Database: {sum(row[1] for row in rows):,} entries"]
+    if len(rows) == 1:
+        lines.append(f"Source: {rows[0][0]}")
+    else:
+        lines.append("Sources: " + ", ".join(f"{row[0]} ({row[1]:,})" for row in rows))
 
-        # --- Import External CSV section (Fallback) ---
-        import_group = QGroupBox("📂 Import External CSV (Fallback)")
-        import_layout = QVBoxLayout()
+    timestamp = max((row[2] for row in rows if row[2]), default=None)
+    if timestamp:
+        # Simplify timestamp display
+        try:
+            dt = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+            timestamp = dt.strftime("%Y-%m-%d %H:%M")
+        except (ValueError, AttributeError):
+            pass
+    lines.append(f"Last written: {timestamp or 'unknown'}")
+    return lines
 
-        # Description
-        import_desc = QLabel(
-            "For investigations with only FTK/EnCase exports (no original image)."
-        )
-        import_desc.setWordWrap(True)
-        import_desc.setStyleSheet("color: gray; font-size: 9pt;")
-        import_layout.addWidget(import_desc)
 
-        # Source type selector
-        source_form = QFormLayout()
-        self._source_combo = QComboBox()
-        self._source_combo.addItems([
-            "Auto-detect",
-            "FTK",
-            "EnCase",
-            "Generic CSV"
-        ])
-        self._source_combo.currentIndexChanged.connect(lambda: self.configChanged.emit())
-        source_form.addRow("Source Type:", self._source_combo)
-        import_layout.addLayout(source_form)
-
-        # File selection
-        file_layout = QHBoxLayout()
-        self._csv_path_label = QLabel("No file selected")
-        self._csv_path_label.setStyleSheet("color: gray;")
-        file_layout.addWidget(self._csv_path_label, stretch=1)
-
-        self._import_btn = QPushButton("📂 Select CSV...")
-        self._import_btn.clicked.connect(self._on_import_clicked)
-        file_layout.addWidget(self._import_btn)
-        import_layout.addLayout(file_layout)
-
-        import_group.setLayout(import_layout)
-        layout.addWidget(import_group)
-
-        layout.addStretch()
-
-    def _update_fls_status(self):
-        """Update fls availability status."""
-        fls_path = get_sleuthkit_bin("fls")
-        if fls_path:
-            self._fls_status.setText(f"✓ SleuthKit available: {fls_path}")
-            self._fls_status.setStyleSheet("color: green;")
-        else:
-            self._fls_status.setText("✗ SleuthKit not found (bundled or PATH)")
-            self._fls_status.setStyleSheet("color: red;")
-
-    def _on_generate_toggled(self, checked: bool):
-        """Handle generate button toggle."""
-        self._generate_mode = checked
-        if checked:
-            self._generate_btn.setText("✓ fls Generation Selected")
-            # Clear CSV selection when switching to generate mode
-            self._selected_csv_path = None
-            self._csv_path_label.setText("No file selected")
-            self._csv_path_label.setStyleSheet("color: gray;")
-        else:
-            self._generate_btn.setText("⚡ Use fls Generation")
-        self.configChanged.emit()
-
-    def _on_import_clicked(self):
-        """Handle import button click - open file dialog."""
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select File List CSV",
-            "",
-            "CSV Files (*.csv);;All Files (*)"
-        )
-        if file_path:
-            self._selected_csv_path = file_path
-            self._csv_path_label.setText(Path(file_path).name)
-            self._csv_path_label.setStyleSheet("color: green;")
-            # Uncheck generate mode when CSV is selected
-            self._generate_mode = False
-            self._generate_btn.setChecked(False)
-            self._generate_btn.setText("⚡ Use fls Generation")
-            self.configChanged.emit()
-
-    @property
-    def fls_available(self) -> bool:
-        """Check if fls is available."""
-        return get_sleuthkit_bin("fls") is not None
-
-    def get_config(self) -> dict:
-        """
-        Get current configuration.
-
-        Returns:
-            Dictionary with mode and settings
-        """
-        # Map combo box index to import source
-        source_map = {
-            0: "auto",
-            1: "ftk",
-            2: "encase",
-            3: "generic"
-        }
-
-        return {
-            "generate_from_e01": self._generate_mode,
-            "imported_csv_path": self._selected_csv_path,
-            "import_source": source_map.get(self._source_combo.currentIndex(), "auto")
-        }
-
-    def set_config(self, config: dict):
-        """
-        Set configuration from dictionary.
-
-        Args:
-            config: Dictionary with mode and settings
-        """
-        # Map import source to combo box index
-        source_map = {
-            "auto": 0,
-            "ftk": 1,
-            "encase": 2,
-            "generic": 3
-        }
-
-        import_source = config.get("import_source", "auto")
-        index = source_map.get(import_source, 0)
-        self._source_combo.setCurrentIndex(index)
-
-        # Set generate mode
-        self._generate_mode = config.get("generate_from_e01", False)
-        self._generate_btn.setChecked(self._generate_mode)
-        if self._generate_mode:
-            self._generate_btn.setText("✓ fls Generation Selected")
-
-        # Set CSV path
-        csv_path = config.get("imported_csv_path")
-        if csv_path:
-            self._selected_csv_path = csv_path
-            self._csv_path_label.setText(Path(csv_path).name)
-            self._csv_path_label.setStyleSheet("color: green;")
+class _CountSignals(QObject):
+    """Carries the result of a background count to the GUI thread."""
+    done = Signal(int, object)  # generation, list of lines
 
 
 class FileListStatusWidget(QWidget):
     """
-    Status widget showing file list import results.
+    Status widget showing the file list of the evidence.
 
     Displays:
-    - CSV file name (if found)
-    - Number of entries in database
-    - Import timestamp (if available)
+    - Whether SleuthKit fls was found (required to generate the file list)
+    - Number of entries in the database
+    - Source of the entries and the time they were written
+    - From manifest.json of the last run: how many partitions are in the
+      file list (naming the others), and the outcome when it was not ok
+
+    The entries are counted on a background thread with a read-only
+    connection of its own ("Database: loading..." until then); the other
+    lines are shown at once. The text is plain text: partition names and
+    fls error text come from the evidence.
     """
 
     def __init__(
@@ -222,6 +113,11 @@ class FileListStatusWidget(QWidget):
         self.output_dir = output_dir
         self.evidence_conn = evidence_conn
         self.evidence_id = evidence_id
+        self._generation = 0
+        self._database_lines: List[str] = [LOADING_TEXT]
+        self._other_lines: tuple = ([], [])
+        self._signals = _CountSignals(self)  # deleted with the widget
+        self._signals.done.connect(self._on_counted)
         self._setup_ui()
         self._load_status()
 
@@ -230,64 +126,80 @@ class FileListStatusWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self._status_label = QLabel("Loading...")
+        self._status_label.setTextFormat(Qt.PlainText)
         self._status_label.setWordWrap(True)
         layout.addWidget(self._status_label)
 
+    def is_loading(self) -> bool:
+        """True while the entries are being counted."""
+        return self._database_lines == [LOADING_TEXT]
+
     def _load_status(self):
-        """Load and display current import status."""
-        # Check for file_list.csv in output directory
-        csv_file = self.output_dir / "file_list.csv"
-        csv_exists = csv_file.exists()
+        """Show the status now and count the entries in the background."""
+        fls_path = get_sleuthkit_bin("fls")
+        if fls_path:
+            before = [f"SleuthKit: {fls_path}"]
+        else:
+            before = ["SleuthKit (fls) not found (bundled or PATH) - required to generate the file list"]
 
-        # Query database for file list entries
-        cursor = self.evidence_conn.cursor()
-        cursor.execute(
-            '''
-            SELECT
-                COUNT(*) as total,
-                import_source,
-                import_timestamp
-            FROM file_list
-            WHERE evidence_id = ?
-            ORDER BY import_timestamp DESC
-            LIMIT 1
-            ''',
-            (self.evidence_id,)
-        )
-        row = cursor.fetchone()
+        after = []
+        manifest = read_manifest(self.output_dir)
+        if manifest is not None:
+            coverage = coverage_text(manifest)
+            if coverage:
+                after.append(f"Partitions: {coverage}")
+            last_run = last_run_text(manifest)
+            if last_run:
+                after.append(last_run)
 
-        # Build status message
-        status_parts = []
+        self._other_lines = (before, after)
+        self._generation += 1
+        generation = self._generation
+        self._database_lines = [LOADING_TEXT]
+        self._show()
 
-        if csv_exists:
+        db_file = _database_file(self.evidence_conn)
+        if db_file is None:
+            # No file to open a second connection on: count here
+            self._on_counted(generation, self._count_on_this_thread())
+            return
+
+        signals, evidence_id = self._signals, self.evidence_id
+
+        def count() -> None:
             try:
-                size_kb = csv_file.stat().st_size / 1024
-                status_parts.append(f"CSV: file_list.csv ({size_kb:.1f} KB)")
-            except OSError:
-                status_parts.append("CSV: file_list.csv")
-        else:
-            status_parts.append("CSV: Not imported (click Import button)")
+                lines = _database_lines(_count_rows(db_file, evidence_id))
+            except Exception as exc:
+                LOGGER.warning("File list status: entries could not be counted: %s", exc)
+                lines = [f"Database: entries could not be counted ({type(exc).__name__})"]
+            try:
+                signals.done.emit(generation, lines)
+            except RuntimeError:
+                pass  # the widget is gone
 
-        if row and row[0] > 0:
-            count = row[0]
-            source = row[1] or "unknown"
-            timestamp = row[2] or "unknown"
+        threading.Thread(target=count, name="file-list-status", daemon=True).start()
 
-            status_parts.append(f"Database: {count:,} entries")
-            status_parts.append(f"Source: {source}")
-            if timestamp != "unknown":
-                # Simplify timestamp display
-                try:
-                    from datetime import datetime
-                    dt = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-                    timestamp = dt.strftime("%Y-%m-%d %H:%M")
-                except (ValueError, AttributeError):
-                    pass
-            status_parts.append(f"Last import: {timestamp}")
-        else:
-            status_parts.append("Database: No entries")
+    def _count_on_this_thread(self) -> List[str]:
+        try:
+            rows = self.evidence_conn.execute(_COUNT_SQL, (self.evidence_id,)).fetchall()
+            return _database_lines([tuple(row) for row in rows])
+        except Exception as exc:
+            LOGGER.warning("File list status: entries could not be counted: %s", exc)
+            return [f"Database: entries could not be counted ({type(exc).__name__})"]
 
-        self._status_label.setText("\n".join(status_parts))
+    def _on_counted(self, generation: int, lines: list) -> None:
+        """Show the counted entries, unless a newer refresh has started."""
+        if generation != self._generation:
+            return
+        self._database_lines = list(lines)
+        self._show()
+
+    def _show(self) -> None:
+        before, after = self._other_lines
+        try:
+            self._status_label.setText("\n".join([*before, *self._database_lines, *after]))
+        except RuntimeError:
+            pass  # the widget was deleted while the entries were counted
 
     def refresh(self):
         """Refresh status display."""

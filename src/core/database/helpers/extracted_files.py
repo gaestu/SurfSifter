@@ -478,22 +478,34 @@ def delete_extracted_files_by_run(
     conn: sqlite3.Connection,
     evidence_id: int,
     run_id: str,
+    *,
+    extractor_name: Optional[str] = None,
 ) -> int:
     """
     Delete records for a specific run (for re-extraction).
 
-    Note: run_id is per-extractor-invocation, so this deletes
-    only one extractor's output from one run.
+    A run ID can be shared by several extractors (the Run All batch run ID
+    that Firefox Cache and Bulk Extractor both use); pass ``extractor_name``
+    to delete only that extractor's records of the run (#132).
 
     Args:
         conn: SQLite connection to evidence database
         evidence_id: Evidence ID
         run_id: Run ID to delete
+        extractor_name: Only delete records of this extractor. ``None``
+            deletes the records of every extractor of the run.
 
     Returns:
         Number of records deleted
     """
-    return delete_by_run(conn, TABLE_SCHEMAS["extracted_files"], evidence_id, run_id)
+    if extractor_name is None:
+        return delete_by_run(conn, TABLE_SCHEMAS["extracted_files"], evidence_id, run_id)
+    with conn:
+        cursor = conn.execute(
+            "DELETE FROM extracted_files WHERE evidence_id = ? AND run_id = ? AND extractor_name = ?",
+            (evidence_id, run_id, extractor_name),
+        )
+    return cursor.rowcount
 
 
 def delete_extracted_files_by_extractor(

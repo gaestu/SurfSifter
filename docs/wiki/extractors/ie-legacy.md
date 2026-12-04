@@ -4,7 +4,7 @@ Source: `src/extractors/browser/ie_legacy/`
 
 ## Overview
 - Scope: Internet Explorer 10/11 and Legacy Edge (EdgeHTML/UWP) artifacts, including WebCache ESE, container.dat, favorites, cookies, typed URLs, DOMStore, recovery, and reading list.
-- Extraction: Uses ie_legacy/_patterns globs and targeted file_list discovery to copy WebCacheV01.dat plus ESE logs and file-based artifacts into per-extractor output dirs with manifests.
+- Extraction: Uses ie_legacy/_patterns globs and targeted file_list discovery to copy WebCacheV01.dat plus ESE logs and file-based artifacts into per-extractor output dirs with manifests. The filesystem is not searched: without a file list a run stops with "File list required" (see Workflow and Behavior → Partitions).
 - Ingestion: Parses ESE databases, registry hives, and file-based formats (INI, cookie text, XML/JSON, binary recovery) and inserts into browser_history, downloads, cookies, bookmarks, local_storage, and urls tables.
 
 ## Extractors
@@ -13,7 +13,7 @@ Source: `src/extractors/browser/ie_legacy/`
 - Extraction (source): WebCacheV01.dat matches from ie_legacy/_patterns ("webcache") plus same-directory logs (V01.log/chk/tmp, V01*.log, V01res*.jrs, WebCacheV01.jfm).
 - Ingestion (transform + store): None; artifact-specific WebCache ingestors handle parsing.
 - Outputs: Copied WebCache DBs and log files, manifest.json, and extracted_files audit records.
-- Special behavior: Multi-partition discovery via file_list (filename WebCacheV01.dat, path %WebCache%); per-user filenames and hashes.
+- Special behavior: Multi-partition discovery via file_list (filename WebCacheV01.dat, path %WebCache%). Output names carry partition, user and a hash of the database path: the database is `p<partition>_<user>_<hash>_WebCacheV01.dat`, and its log and journal files keep their own name behind the same prefix (`p<partition>_<user>_<hash>_V01.log`), so the files of two WebCache folders of one user name never replace each other.
 - Notes: ESE library checked for status/version only; can_extract=True, can_ingest=False.
 
 ### IEHistoryExtractor
@@ -93,7 +93,7 @@ Source: `src/extractors/browser/ie_legacy/`
 - Extraction (source): container.dat in Microsoft.MicrosoftEdge_* UWP paths (including Windows.old); skips zero-size files and copies readable files with hashes.
 - Ingestion (transform + store): ESEReader parses tables with URL/cookie/storage columns; inserts browser_history, urls, cookies (metadata only), and local_storage; cache containers are skipped.
 - Outputs: Copied container.dat files, manifest.json, extracted_files audit; database rows as above.
-- Special behavior: container_type inferred from path (history/cookies/cache/domstore); unreadable sparse files marked failed with notes.
+- Special behavior: container_type inferred from path (history/cookies/cache/domstore); unreadable sparse files marked failed with notes. Files that cannot be read make the run end `partial`, also when no file could be read (before, `error`).
 - Notes: Requires ESE parsing library; cookies stored with note "container_dat_metadata:url_reference_only".
 
 ### EdgeReadingListExtractor
@@ -101,7 +101,8 @@ Source: `src/extractors/browser/ie_legacy/`
 - Extraction (source): ReadingList and related feeds patterns under Edge UWP paths; copied per partition/user.
 - Ingestion (transform + store): Attempts JSON, XML, then plain-text URL extraction; inserts bookmarks (folder_path "Reading List") and cross-posts urls.
 - Outputs: Copied Reading List files, manifest.json, extracted_files audit; bookmarks and urls rows.
-- Special behavior: Timestamp parsing accepts ISO, Unix seconds, milliseconds, and WebKit-style microseconds; skips javascript/data URLs for urls table.
+- Special behavior: Dates are stored in UTC ISO 8601 (`+00:00`). ISO 8601 text is converted to UTC; text without a time zone is taken as UTC. Numbers (also as text) are read as Unix seconds, milliseconds or WebKit microseconds by size. A date that cannot be read is left empty, and its stored text goes to the bookmark's notes (`date_added (unparsed): …`). javascript/data URLs are skipped for the urls table.
+- Failures: an entry that cannot be written is named in the run log and counted as failed; the file's Browser Inventory row ends `partial` (or `error` when no entry was written), with the count in its notes. A file that cannot be read ends `error`. A failed write to the urls table is a warning. Each of these makes the run end `partial`.
 - Notes: Legacy Edge only; no external tools required.
 
 ## Patterns

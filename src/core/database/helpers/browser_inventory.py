@@ -8,11 +8,12 @@ Extracted from db.py during database refactor.
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 __all__ = [
     "insert_browser_inventory",
     "update_inventory_ingestion_status",
+    "delete_browser_inventory_by_run",
     "get_browser_inventory",
     "get_latest_browser_inventory",
 ]
@@ -28,6 +29,8 @@ def insert_browser_inventory(
     extraction_status: str,
     extraction_timestamp_utc: str,
     logical_path: str,
+    *,
+    commit: bool = True,
     **kwargs,
 ) -> int:
     """
@@ -45,6 +48,8 @@ def insert_browser_inventory(
         extraction_status: Extraction status ('ok', 'partial', 'error', 'skipped')
         extraction_timestamp_utc: ISO 8601 extraction timestamp
         logical_path: Windows path (C:\\Users\\...)
+        commit: Commit at once (default). ``False`` leaves the row in the
+            caller's open transaction (#134).
         **kwargs: Optional fields (profile, partition_index, fs_type, etc.)
 
     Returns:
@@ -94,7 +99,8 @@ def insert_browser_inventory(
             kwargs.get("file_sha256"),
         ),
     )
-    conn.commit()  # Persist inventory record immediately
+    if commit:
+        conn.commit()  # Persist inventory record immediately
     return cursor.lastrowid
 
 
@@ -105,6 +111,8 @@ def update_inventory_ingestion_status(
     urls_parsed: int = 0,
     records_parsed: int = 0,
     notes: Optional[str] = None,
+    *,
+    commit: bool = True,
 ) -> None:
     """
     Update ingestion status in browser_cache_inventory.
@@ -118,6 +126,8 @@ def update_inventory_ingestion_status(
         urls_parsed: Count of URLs extracted
         records_parsed: Total records (history rows, cache entries)
         notes: Ingestion warnings/errors
+        commit: Commit at once (default). ``False`` leaves the update in the
+            caller's open transaction (#134).
     """
     conn.execute(
         """
@@ -132,7 +142,54 @@ def update_inventory_ingestion_status(
         """,
         (status, urls_parsed, records_parsed, notes, inventory_id),
     )
-    conn.commit()  # Persist ingestion status update immediately
+    if commit:
+        conn.commit()  # Persist ingestion status update immediately
+
+
+def delete_browser_inventory_by_run(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    run_id: str,
+    *,
+    artifact_types: Optional[Iterable[str]] = None,
+    commit: bool = True,
+) -> int:
+    """
+    Delete the inventory rows of one extraction run of one evidence.
+
+    Extractors call this before they ingest a run again, so that each
+    extracted file has one inventory row per run (#95).
+
+    Args:
+        conn: SQLite connection to evidence database
+        evidence_id: Evidence ID
+        run_id: Extraction run ID whose rows are deleted
+        artifact_types: Only delete rows of these artifact types. Pass it
+            when the run ID is shared by several extractors (the IE/Edge
+            Legacy WebCache extractors ingest one manifest), so that one
+            extractor does not delete the rows of another. An empty
+            iterable deletes nothing.
+        commit: Commit at once (default). ``False`` deletes in the caller's
+            open transaction and neither commits nor rolls back (#134).
+
+    Returns:
+        Number of rows deleted
+    """
+    sql = "DELETE FROM browser_cache_inventory WHERE evidence_id = ? AND run_id = ?"
+    params: List[Any] = [evidence_id, run_id]
+    if artifact_types is not None:
+        types = list(dict.fromkeys(artifact_types))
+        if not types:
+            return 0
+        sql += f" AND artifact_type IN ({', '.join('?' for _ in types)})"
+        params.extend(types)
+
+    if commit:
+        with conn:
+            cursor = conn.execute(sql, params)
+    else:
+        cursor = conn.execute(sql, params)
+    return cursor.rowcount
 
 
 def get_browser_inventory(conn: sqlite3.Connection, evidence_id: int) -> List[Dict[str, Any]]:

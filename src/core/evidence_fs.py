@@ -87,6 +87,20 @@ def find_ewf_segments(first_segment: Path) -> List[Path]:
     return segments
 
 
+def pytsk3_sleuthkit_version() -> Optional[str]:
+    """
+    Version of The Sleuth Kit that pytsk3 was built with, or None if unknown.
+
+    list_ewf_partitions() and PyEwfTskFS use this library; an external fls
+    can be another version.
+    """
+    try:
+        import pytsk3  # type: ignore
+        return str(pytsk3.TSK_VERSION_STR)
+    except Exception:
+        return None
+
+
 def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
     """
     List all partitions in an E01 image with metadata.
@@ -1298,11 +1312,16 @@ class MountedFS(EvidenceFS):
         """
         Resolve a user-provided path and enforce mount root confinement.
 
+        A leading slash means the root of the mounted evidence, as in
+        ``PyEwfTskFS``: ``/Users/x`` and ``Users/x`` are the same file. File
+        list paths written by ``fls`` have this form.
+
         This prevents path traversal such as '../..' from escaping the mounted
         evidence root.
         """
         base = self.mount_point.resolve()
-        resolved = (self.mount_point / path).resolve()
+        # Joining an absolute path would replace the mount point
+        resolved = (self.mount_point / path.lstrip("/")).resolve()
         try:
             resolved.relative_to(base)
         except ValueError as exc:

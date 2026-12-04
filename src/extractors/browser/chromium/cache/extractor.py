@@ -46,6 +46,7 @@ import re
 import threading
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,11 +60,23 @@ from PySide6.QtWidgets import (
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from ...._shared.file_list_discovery import (
-    check_file_list_available,
+    FileListError,
+    discover_from_file_list,
+    file_list_error_message,
+    file_list_error_title,
+    get_ewf_paths_from_evidence_fs,
+    get_open_partition_index,
     glob_to_sql_like,
-    open_partition_for_extraction,
+    is_on_open_filesystem,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copies,
+    record_skipped_partition,
+    require_file_list,
 )
+from ....browser_patterns import get_browser_paths
 from .._patterns import (
     CHROMIUM_BROWSERS,
     get_patterns,
@@ -73,6 +86,7 @@ from .._patterns import (
     get_stable_browsers,
 )
 from .._embedded_discovery import (
+    EmbeddedRoot,
     discover_artifacts_with_embedded_roots,
     discover_embedded_roots,
     get_embedded_root_paths,
@@ -83,6 +97,9 @@ from ...._shared.extraction_warnings import (
 )
 from core.logging import get_logger
 from core.database import (
+    delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
     insert_image_with_discovery,
     insert_urls,
     insert_browser_inventory,
@@ -125,6 +142,7 @@ from ._workers import (
     CHUNK_SIZE,
 )
 from ._discovery import (
+    CACHE_STORAGE_FILE_LIST_NAMES,
     discover_cache_directories,
     scan_cache_pattern,
     discover_cache_storage_directories,
@@ -237,10 +255,17 @@ class CacheSimpleExtractor(BaseExtractor):
         return any(output_dir.glob("*/manifest.json"))
 
     def can_run_ingestion(self, output_dir: Path) -> tuple[bool, str]:
-        """Check if ingestion can run (manifest exists)."""
-        manifests = list(output_dir.glob("*/manifest.json"))
+        """Check if ingestion can run (latest manifest, from a run without an error)."""
+        manifests = sorted(output_dir.glob("*/manifest.json"))
         if not manifests:
             return False, "No manifest.json found - run extraction first"
+        try:
+            manifest_data = json.loads(manifests[-1].read_text())
+        except (OSError, ValueError):
+            return True, ""
+        if isinstance(manifest_data, dict) and manifest_data.get("status") == "error":
+            reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"
+            return False, f"The last extraction ended with an error, nothing to ingest: {reason}"
         return True, ""
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
@@ -248,7 +273,7 @@ class CacheSimpleExtractor(BaseExtractor):
         widget = QWidget(parent)
         layout = QVBoxLayout(widget)
 
-        # Browser selection with multi-partition support
+        # Browser selection
         browser_group = QGroupBox("Browser Selection")
         browser_layout = QVBoxLayout(browser_group)
         default_browsers = get_stable_browsers()
@@ -342,7 +367,8 @@ class CacheSimpleExtractor(BaseExtractor):
     def _get_config_from_widget(self) -> Dict[str, Any]:
         """Extract configuration values from widget controls."""
         config = {
-            "browsers": ["chrome", "edge", "opera", "brave"],
+            # The default of the dialog: stable channels (#142)
+            "browsers": get_stable_browsers(),
             "worker_count": DEFAULT_WORKERS,
             "hash_mode": "extraction",
             "resume_enabled": True,
@@ -547,6 +573,9 @@ class CacheSimpleExtractor(BaseExtractor):
             }
             manifest_files = incomplete["files"]
             extraction_stats = incomplete["stats"]
+            # Files that failed before are not in the partial manifest and
+            # are tried again; this run counts and records its own failures
+            extraction_stats["cache_files_failed"] = 0
             hash_mode = incomplete.get("hash_mode", hash_mode)
             LOGGER.info("Resuming extraction run_id=%s, %d files already copied", run_id, len(already_copied))
             callbacks.on_log(f"Resuming extraction: {len(already_copied)} files already copied")
@@ -574,87 +603,164 @@ class CacheSimpleExtractor(BaseExtractor):
         # Scan for cache directories using partition-aware discovery.
         callbacks.on_step("Scanning for cache directories")
         evidence_conn = merged_config.get("evidence_conn")
-        scan_all_partitions = merged_config.get("scan_all_partitions", True)
 
-        discovered_embedded_roots = []
-        if evidence_conn is not None:
-            try:
-                discovered_embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
-            except Exception as e:
-                LOGGER.debug("Embedded root discovery failed for cache extractor: %s", e)
-
-        partition_indices: List[Optional[int]] = [None]
-        if scan_all_partitions and evidence_conn is not None:
-            try:
-                partition_indices = self._discover_cache_partitions(
-                    evidence_conn=evidence_conn,
-                    evidence_id=evidence_id,
-                    browsers=browsers,
-                    include_disk_cache=include_disk_cache,
+        # The file list is the only source for the partitions to search (#91):
+        # without a file list the run ends with an error, and a partition
+        # without a file list row of a cache file is not searched.
+        # File list paths that select each partition, for the skip record
+        paths_by_partition: Dict[Optional[int], List[str]] = {}
+        # Discovered once for the run, by the call below (#100)
+        discovered_embedded_roots: List[EmbeddedRoot] = []
+        try:
+            # First the call that requires the file list
+            partition_indices = self._discover_cache_partitions(
+                evidence_conn=evidence_conn,
+                evidence_id=evidence_id,
+                browsers=browsers,
+                include_disk_cache=include_disk_cache,
+                include_cache_storage=include_cache_storage,
+                paths_by_partition=paths_by_partition,
+                embedded_roots_found=discovered_embedded_roots,
+                callbacks=callbacks,
+            )
+        except Exception as e:
+            # No file list, or which partitions hold cache data is unknown:
+            # no filesystem is searched in its place.
+            if isinstance(e, FileListError):
+                error_msg = file_list_error_message(e, "cache directories")
+            else:
+                error_msg = f"File list discovery for cache directories failed: {e}"
+            LOGGER.error(error_msg, exc_info=not isinstance(e, FileListError))
+            callbacks.on_error(file_list_error_title(e), error_msg)
+            if collector:
+                collector.finish_run(evidence_id, self.metadata.name, status="error")
+            # A resumed run keeps its partial manifest, so that it can
+            # still be continued; a final manifest would end it.
+            if not incomplete:
+                self._write_final_manifest(
+                    run_output, run_id, evidence_id, manifest_files, extraction_stats, hash_mode,
+                    status="error", notes=[error_msg],
+                    extraction_tool=self._get_extraction_tool_version(),
+                    e01_context=self._get_e01_context(evidence_fs),
+                    config={"browsers": browsers},
                 )
-            except Exception as e:
-                LOGGER.debug("Cache partition discovery failed, falling back to active partition: %s", e)
-                partition_indices = [None]
+            return False
 
-        if any(idx is not None for idx in partition_indices) and not (hasattr(evidence_fs, "ewf_paths") and evidence_fs.ewf_paths):
-            partition_indices = [None]
+        # Partitions that cannot be read and file list files that are not
+        # found are recorded here, and reach the final manifest (#90, #111)
+        run_record: Dict[str, Any] = {"status": "ok", "notes": [], "skipped_files": []}
+
+        def listed_paths(partition_index: Optional[int]) -> List[str]:
+            """File list paths of a partition; its embedded roots if it has none."""
+            return paths_by_partition.get(partition_index) or [
+                root.root_path for root in discovered_embedded_roots or []
+                if root.partition_index == partition_index
+            ]
+
+        # Partition recorded for what the search of the open filesystem finds
+        # (the partition None below)
+        open_filesystem_partition = get_open_partition_index(evidence_fs)
+        if get_ewf_paths_from_evidence_fs(evidence_fs) is None:
+            # Directory evidence is one filesystem: the rows of the open
+            # filesystem are searched once on it, so that a cache folder
+            # listed with both 0 and -1 is not copied twice. Numbered rows of
+            # another partition are skipped (#79).
+            on_open = [idx for idx in partition_indices if is_on_open_filesystem(evidence_fs, idx)]
+            if on_open:
+                paths_by_partition[None] = [
+                    path for idx in on_open for path in paths_by_partition.get(idx, [])
+                ]
+                partition_indices = [None] + [idx for idx in partition_indices if idx not in on_open]
+                # The files keep the number the file list gives for them
+                # (0 or -1, #79); if it gives both, the folder's own (#101)
+                if len(set(on_open)) == 1:
+                    open_filesystem_partition = on_open[0]
 
         discovered_by_partition: Dict[Optional[int], List[Dict[str, Any]]] = {}
         for partition_index in partition_indices:
-            with open_partition_for_extraction(
-                evidence_fs.ewf_paths if partition_index is not None and hasattr(evidence_fs, "ewf_paths") else evidence_fs,
-                partition_index,
-            ) as partition_fs:
-                if partition_fs is None:
-                    continue
+            # The partition is searched for the cache folders that the file
+            # list gives on it; a partition that cannot be read is skipped
+            # (#79, #90, #111)
+            try:
+                with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                    if partition_index is None:
+                        effective_partition = open_filesystem_partition
+                        # Every embedded root of the open filesystem, whatever
+                        # number its rows have (0 or -1 on directory evidence)
+                        embedded_roots = list(dict.fromkeys(
+                            root.root_path for root in discovered_embedded_roots or []
+                            if is_on_open_filesystem(evidence_fs, root.partition_index)
+                        ))
+                    else:
+                        effective_partition = partition_index
+                        embedded_roots = get_embedded_root_paths(
+                            discovered_embedded_roots,
+                            partition_index=effective_partition,
+                        )
 
-                effective_partition = partition_index
-                if effective_partition is None:
-                    effective_partition = getattr(partition_fs, "partition_index", 0)
-
-                embedded_roots = get_embedded_root_paths(
-                    discovered_embedded_roots,
-                    partition_index=effective_partition,
-                )
-
-                dirs = discover_cache_directories(
-                    partition_fs,
-                    browsers,
-                    callbacks,
-                    include_cache_storage=include_cache_storage,
-                    include_disk_cache=include_disk_cache,
-                    embedded_roots=embedded_roots,
-                )
-
-                dedup_seen: set[tuple] = set()
-                normalized_dirs: List[Dict[str, Any]] = []
-                for item in dirs:
-                    item["partition_index"] = effective_partition
-                    dedup_key = (
-                        item.get("partition_index"),
-                        item.get("path"),
-                        item.get("browser"),
-                        item.get("cache_type"),
+                    dirs = discover_cache_directories(
+                        partition_fs,
+                        browsers,
+                        callbacks,
+                        include_cache_storage=include_cache_storage,
+                        include_disk_cache=include_disk_cache,
+                        embedded_roots=embedded_roots,
                     )
-                    if dedup_key in dedup_seen:
-                        continue
-                    dedup_seen.add(dedup_key)
-                    normalized_dirs.append(item)
 
-                if normalized_dirs:
-                    discovered_by_partition[effective_partition] = normalized_dirs
+                    dedup_seen: set[tuple] = set()
+                    normalized_dirs: List[Dict[str, Any]] = []
+                    for item in dirs:
+                        item["partition_index"] = effective_partition
+                        dedup_key = (
+                            item.get("partition_index"),
+                            item.get("path"),
+                            item.get("browser"),
+                            item.get("cache_type"),
+                        )
+                        if dedup_key in dedup_seen:
+                            continue
+                        dedup_seen.add(dedup_key)
+                        normalized_dirs.append(item)
+
+                    if normalized_dirs:
+                        discovered_by_partition[effective_partition] = normalized_dirs
+                    else:
+                        # The file list gives cache files on the partition,
+                        # but no cache folder was found there (#90)
+                        missing = paths_by_partition.get(partition_index, [])
+                        record_failed_copies(
+                            run_record, callbacks, effective_partition, missing,
+                            "no cache folder with the file was found on the partition",
+                            "cache file",
+                        )
+                        if collector and missing:
+                            collector.report_failed(
+                                evidence_id, self.metadata.name, files=len(missing)
+                            )
+            except PartitionUnavailable as exc:
+                record_skipped_partition(
+                    run_record, callbacks, partition_index,
+                    listed_paths(partition_index), exc.reason, "cache file",
+                )
 
         if not discovered_by_partition:
             callbacks.on_log("No cache directories found")
+            # A run that skipped a partition or missed a listed file stays partial
+            status = "partial" if run_record["status"] == "partial" else "skipped"
             if collector:
                 collector.report_discovered(evidence_id, self.metadata.name, files=0)
-                collector.finish_run(evidence_id, self.metadata.name, status="success")
+                collector.finish_run(
+                    evidence_id, self.metadata.name,
+                    status="partial" if status == "partial" else "success",
+                )
             self._write_final_manifest(
                 run_output, run_id, evidence_id, manifest_files, extraction_stats, hash_mode,
-                status="skipped", notes=["No cache directories found"],
+                status=status, notes=run_record["notes"] + ["No cache directories found"],
                 extraction_tool=self._get_extraction_tool_version(),
                 e01_context=self._get_e01_context(evidence_fs),
                 config={"browsers": browsers},
+                skipped_files=run_record["skipped_files"],
+                failed_files=run_record.get("failed_files"),
             )
             return True
 
@@ -683,14 +789,20 @@ class CacheSimpleExtractor(BaseExtractor):
 
         if total_pending == 0:
             callbacks.on_log("All files already extracted")
+            status = run_record["status"]
             if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="success")
+                collector.finish_run(
+                    evidence_id, self.metadata.name,
+                    status="success" if status == "ok" else status,
+                )
             self._write_final_manifest(
                 run_output, run_id, evidence_id, manifest_files, extraction_stats, hash_mode,
-                status="ok", notes=[],
+                status=status, notes=list(run_record["notes"]),
                 extraction_tool=self._get_extraction_tool_version(),
                 e01_context=self._get_e01_context(evidence_fs),
                 config={"browsers": browsers},
+                skipped_files=run_record["skipped_files"],
+                failed_files=run_record.get("failed_files"),
             )
             return True
 
@@ -699,6 +811,8 @@ class CacheSimpleExtractor(BaseExtractor):
             if not partition_files:
                 continue
 
+            # (path, error) of each file that could not be copied (#111)
+            failed_copies: List[Tuple[str, str]] = []
             if partition_index is not None and hasattr(evidence_fs, "ewf_paths") and evidence_fs.ewf_paths:
                 callbacks.on_log(
                     f"Extracting partition {partition_index} with {worker_count} workers",
@@ -710,7 +824,7 @@ class CacheSimpleExtractor(BaseExtractor):
                     source_path=getattr(evidence_fs, "source_path", None),
                     fs_type=getattr(evidence_fs, "fs_type", "unknown"),
                 )
-                self._run_concurrent_extraction(
+                unavailable = self._run_concurrent_extraction(
                     partition_fs_context,
                     partition_files,
                     output_dir,
@@ -721,35 +835,56 @@ class CacheSimpleExtractor(BaseExtractor):
                     manifest_files,
                     extraction_stats,
                     callbacks,
+                    failed_copies=failed_copies,
                 )
+                if unavailable:
+                    # No worker could open the partition: the files that
+                    # were not copied were not read (#111)
+                    reason, not_read = unavailable
+                    if not_read:
+                        record_skipped_partition(
+                            run_record, callbacks, partition_index, not_read, reason, "cache file",
+                        )
             else:
                 callbacks.on_log(
                     f"Extracting partition {partition_index if partition_index is not None else 'current'} sequentially",
                     "info",
                 )
-                with open_partition_for_extraction(evidence_fs, partition_index) as partition_fs:
-                    if partition_fs is None:
-                        continue
-                    self._run_sequential_extraction(
-                        partition_fs,
-                        partition_files,
-                        run_output,
-                        run_id,
-                        evidence_id,
-                        hash_mode,
-                        manifest_files,
-                        extraction_stats,
-                        callbacks,
+                try:
+                    with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                        self._run_sequential_extraction(
+                            partition_fs,
+                            partition_files,
+                            run_output,
+                            run_id,
+                            evidence_id,
+                            hash_mode,
+                            manifest_files,
+                            extraction_stats,
+                            callbacks,
+                            failed_copies=failed_copies,
+                        )
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        run_record, callbacks, partition_index,
+                        [file_info["path"] for file_info, _cache_dir in partition_files],
+                        exc.reason, "cache file",
                     )
 
-        # Determine final status
-        status = "ok"
-        notes = []
-        if extraction_stats["cache_files_failed"] > 0:
-            status = "partial"
-            notes.append(f"{extraction_stats['cache_files_failed']} files failed to extract")
-            if collector:
-                collector.report_failed(evidence_id, self.metadata.name, files=extraction_stats["cache_files_failed"])
+            if failed_copies:
+                self._record_failed_cache_copies(run_record, callbacks, partition_index, failed_copies)
+                if collector:
+                    collector.report_failed(evidence_id, self.metadata.name, files=len(failed_copies))
+
+        # Determine final status: files that were not copied made it partial
+        status = run_record["status"]
+        notes = list(run_record["notes"])
+        if callbacks.is_cancelled():
+            # The copy is incomplete: not reused, not ingested (#96)
+            status = "cancelled"
+            notes.append(
+                f"Extraction cancelled: {extraction_stats['cache_files_copied']} file(s) copied before the cancel"
+            )
 
         # Write final manifest
         self._write_final_manifest(
@@ -758,6 +893,8 @@ class CacheSimpleExtractor(BaseExtractor):
             extraction_tool=self._get_extraction_tool_version(),
             e01_context=self._get_e01_context(evidence_fs),
             config={"browsers": browsers},
+            skipped_files=run_record["skipped_files"],
+            failed_files=run_record.get("failed_files"),
         )
 
         # Record extracted files to audit table
@@ -789,7 +926,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
         # FINISH: End statistics tracking
         if collector:
-            final_status = "success" if status == "ok" else ("partial" if status == "partial" else "error")
+            final_status = {"ok": "success", "partial": "partial", "cancelled": "cancelled"}.get(status, "error")
             collector.finish_run(evidence_id, self.metadata.name, status=final_status)
 
         return status != "error"
@@ -800,35 +937,94 @@ class CacheSimpleExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         include_disk_cache: bool,
+        include_cache_storage: bool = False,
+        paths_by_partition: Optional[Dict[Optional[int], List[str]]] = None,
+        embedded_roots_found: Optional[List[EmbeddedRoot]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
     ) -> List[Optional[int]]:
-        """Discover partitions that likely contain Chromium cache artifacts."""
-        available, _ = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            return [None]
+        """Discover partitions that likely contain Chromium cache artifacts.
 
-        path_patterns = set()
+        Searches the file list for the disk cache (with embedded Chromium
+        roots) if ``include_disk_cache`` and for Service Worker CacheStorage
+        if ``include_cache_storage``, and returns the partitions of both.
+
+        The file list is the only source. Without a match the list is empty,
+        and no partition is searched.
+
+        If ``paths_by_partition`` is given, the file list paths found on each
+        partition are added to it.
+
+        The embedded Chromium roots are discovered once, here, and added to
+        ``embedded_roots_found`` if it is given (#100); with ``callbacks``,
+        their number goes to the evidence log.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If the file_list query failed
+        """
+        require_file_list(evidence_conn, evidence_id)
+
+        embedded_roots = discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
+        if embedded_roots_found is not None:
+            embedded_roots_found.extend(embedded_roots)
+
+        chromium_browsers = [b for b in browsers if b in CHROMIUM_BROWSERS]
+        partitions: set = set()
+
+        def add_paths(result) -> None:
+            """Keep the file list paths of each partition, for a skipped partition (#111)."""
+            if paths_by_partition is None:
+                return
+            for partition, matches in result.matches_by_partition.items():
+                paths_by_partition.setdefault(partition, []).extend(
+                    match.file_path for match in matches
+                )
+
         if include_disk_cache:
-            for browser in browsers:
-                if browser not in CHROMIUM_BROWSERS:
-                    continue
+            path_patterns = set()
+            for browser in chromium_browsers:
                 for pattern in get_artifact_patterns(browser, "cache"):
                     path_patterns.add(glob_to_sql_like(pattern))
 
-        if not path_patterns:
-            return [None]
+            if path_patterns:
+                result, embedded_roots = discover_artifacts_with_embedded_roots(
+                    evidence_conn,
+                    evidence_id,
+                    artifact="cache",
+                    filename_patterns=["index", "the-real-index", "f_*", "data_*"],
+                    path_patterns=sorted(path_patterns),
+                    embedded_roots=embedded_roots,
+                )
 
-        result, embedded_roots = discover_artifacts_with_embedded_roots(
-            evidence_conn,
-            evidence_id,
-            artifact="cache",
-            filename_patterns=["index", "the-real-index", "f_*", "data_*"],
-            path_patterns=sorted(path_patterns) if path_patterns else None,
-        )
+                partitions.update(result.matches_by_partition.keys())
+                # The partition of every embedded root is searched, and the
+                # root on it. A root that this search left out (result.notes,
+                # path too long for a query) is therefore not missed, and the
+                # run is not partial for it (#109).
+                partitions.update(
+                    root.partition_index for root in embedded_roots if root.partition_index is not None
+                )
+                add_paths(result)
 
-        partitions = set(result.matches_by_partition.keys())
-        partitions.update(root.partition_index for root in embedded_roots if root.partition_index is not None)
-        if not partitions:
-            return [None]
+        if include_cache_storage:
+            # Same paths and files as the CacheStorage scan in discover_cache_directories()
+            storage_patterns = set()
+            for browser in chromium_browsers:
+                for pattern in get_browser_paths(browser, "cache_storage"):
+                    storage_patterns.add(glob_to_sql_like(pattern))
+
+            if storage_patterns:
+                result = discover_from_file_list(
+                    evidence_conn,
+                    evidence_id,
+                    filename_patterns=CACHE_STORAGE_FILE_LIST_NAMES,
+                    path_patterns=sorted(storage_patterns),
+                    exclude_deleted=True,
+                )
+
+                partitions.update(result.matches_by_partition.keys())
+                add_paths(result)
+
         return sorted(partitions)
 
     # -------------------------------------------------------------------------
@@ -881,6 +1077,27 @@ class CacheSimpleExtractor(BaseExtractor):
         """Write incremental partial manifest for crash recovery."""
         write_partial_manifest(run_dir, run_id, evidence_id, manifest_files, stats, hash_mode)
 
+    @staticmethod
+    def _record_failed_cache_copies(
+        run_record: Dict[str, Any],
+        callbacks: ExtractorCallbacks,
+        partition_index: Optional[int],
+        failed_copies: List[Tuple[str, str]],
+    ) -> None:
+        """
+        Record the cache files of a partition that could not be copied (#111).
+
+        One note for the partition (a cache can have thousands of files), and
+        one ``failed_files`` entry per file with its own error as ``reason``.
+        """
+        record_failed_copies(
+            run_record, callbacks, partition_index,
+            [path for path, _error in failed_copies],
+            "the error of each file is listed under failed_files",
+            "cache file",
+            reasons=[error for _path, error in failed_copies],
+        )
+
     def _can_use_concurrent_extraction(self, evidence_fs) -> bool:
         """Check if concurrent extraction is possible (E01 with ewf_paths)."""
         return hasattr(evidence_fs, 'ewf_paths') and evidence_fs.ewf_paths
@@ -897,8 +1114,21 @@ class CacheSimpleExtractor(BaseExtractor):
         manifest_files: List[Dict],
         stats: Dict[str, Any],
         callbacks: ExtractorCallbacks,
-    ) -> None:
-        """Run concurrent extraction with worker threads."""
+        failed_copies: Optional[List[Tuple[str, str]]] = None,
+    ) -> Optional[Tuple[str, List[str]]]:
+        """
+        Run concurrent extraction with worker threads.
+
+        Files that could not be copied are added to ``failed_copies`` as
+        (path, error) and counted in ``cache_files_failed``.
+
+        Returns:
+            (reason, paths) if no worker could open the partition: the paths
+            of the files that were not read, for ``record_skipped_partition``;
+            otherwise None
+        """
+        if failed_copies is None:
+            failed_copies = []
         compute_hash = hash_mode == "extraction"
         ewf_paths = evidence_fs.ewf_paths
         partition_index = evidence_fs.partition_index
@@ -933,6 +1163,10 @@ class CacheSimpleExtractor(BaseExtractor):
 
         start_time = time.time()
         processed = 0
+        # Paths of the results received, to know which files were not read
+        processed_paths: List[str] = []
+        unavailable: Optional[Tuple[str, List[str]]] = None
+        failed_workers = 0
         bytes_copied = stats.get("bytes_copied", 0)
         files_since_flush = 0
         bytes_since_flush = 0
@@ -949,12 +1183,28 @@ class CacheSimpleExtractor(BaseExtractor):
                 except queue.Empty:
                     continue
 
-                processed += 1
-
                 if result.source_path == "__WORKER_INIT_ERROR__":
-                    stats["cache_files_failed"] += 1
-                    LOGGER.error("Worker init error: %s", result.error)
+                    # Not a file: the other workers copy the files. Without
+                    # a worker, the files not copied were not read; the
+                    # caller records them as skipped (#111)
+                    failed_workers += 1
+                    # The error can hold a partition name from the disk
+                    LOGGER.error("Worker init error: %s", log_safe(result.error, EVIDENCE_TEXT_LIMIT))
+                    if failed_workers == len(workers):
+                        remaining = Counter(processed_paths)
+                        not_read: List[str] = []
+                        for file_info, _cache_dir in files_to_extract:
+                            path = file_info["path"]
+                            if remaining[path] > 0:
+                                remaining[path] -= 1
+                            else:
+                                not_read.append(path)
+                        unavailable = (result.error, not_read)
+                        break
                     continue
+
+                processed += 1
+                processed_paths.append(result.source_path)
 
                 if result.success:
                     e01_context = self._get_e01_context(evidence_fs)
@@ -986,7 +1236,7 @@ class CacheSimpleExtractor(BaseExtractor):
                     bytes_since_flush += result.size_bytes
                 else:
                     stats["cache_files_failed"] += 1
-                    LOGGER.warning("Failed to extract %s: %s", result.source_path, result.error)
+                    failed_copies.append((result.source_path, result.error or "unknown error"))
 
                 if processed % PROGRESS_LOG_INTERVAL == 0 or processed == total_files:
                     elapsed = time.time() - start_time
@@ -1011,6 +1261,13 @@ class CacheSimpleExtractor(BaseExtractor):
         finally:
             stop_event.set()
 
+            # Let a producer that waits for room in the queue see the stop
+            while True:
+                try:
+                    work_queue.get_nowait()
+                except queue.Empty:
+                    break
+
             for _ in workers:
                 try:
                     work_queue.put_nowait(None)
@@ -1021,6 +1278,8 @@ class CacheSimpleExtractor(BaseExtractor):
                 t.join(timeout=5.0)
 
             producer_thread.join(timeout=2.0)
+
+        return unavailable
 
     def _producer_thread(
         self,
@@ -1055,8 +1314,16 @@ class CacheSimpleExtractor(BaseExtractor):
         manifest_files: List[Dict],
         stats: Dict[str, Any],
         callbacks: ExtractorCallbacks,
+        failed_copies: Optional[List[Tuple[str, str]]] = None,
     ) -> None:
-        """Run sequential extraction for non-E01 evidence (MountedFS)."""
+        """
+        Run sequential extraction for non-E01 evidence (MountedFS).
+
+        Files that could not be copied are added to ``failed_copies`` as
+        (path, error) and counted in ``cache_files_failed``.
+        """
+        if failed_copies is None:
+            failed_copies = []
         compute_hash = hash_mode == "extraction"
         total_files = len(files_to_extract)
 
@@ -1119,10 +1386,13 @@ class CacheSimpleExtractor(BaseExtractor):
                 bytes_since_flush += size_bytes
 
             except Exception as e:
-                error_msg = f"Failed to extract {source_path}: {e}"
-                LOGGER.error(error_msg, exc_info=True)
+                # Recorded by the caller, with one note for the partition (#111)
+                LOGGER.warning(
+                    "Failed to extract %s: %s",
+                    log_safe(source_path, EVIDENCE_TEXT_LIMIT), log_safe(e, EVIDENCE_TEXT_LIMIT), exc_info=True,
+                )
                 stats["cache_files_failed"] += 1
-                callbacks.on_error(error_msg, "")
+                failed_copies.append((source_path, str(e) or type(e).__name__))
 
             processed = idx + 1
             if processed % PROGRESS_LOG_INTERVAL == 0 or processed == total_files:
@@ -1158,11 +1428,15 @@ class CacheSimpleExtractor(BaseExtractor):
         extraction_tool: str,
         e01_context: Dict[str, Any],
         config: Dict[str, Any],
+        skipped_files: Optional[List[Dict[str, Any]]] = None,
+        failed_files: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Write final manifest.json with all extraction metadata."""
         write_final_manifest(
             run_output, run_id, evidence_id, manifest_files, stats, hash_mode,
-            status, notes, extraction_tool, e01_context, config
+            status, notes, extraction_tool, e01_context, config,
+            skipped_files=skipped_files,
+            failed_files=failed_files,
         )
 
     def run_ingestion(
@@ -1187,6 +1461,17 @@ class CacheSimpleExtractor(BaseExtractor):
         manifest_path = manifests[-1]
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its URLs (Simple, Blockfile and
+        # AppCache) and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
+
+        if manifest_data.get("status") == "error":
+            # Nothing was extracted; keep the run's error status and reason
+            reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"
+            callbacks.on_error("Extraction ended with an error, nothing to ingest", reason)
+            return {"urls": 0, "images": 0, "records": 0}
 
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,

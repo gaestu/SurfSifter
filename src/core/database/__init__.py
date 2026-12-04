@@ -412,7 +412,9 @@ from .helpers import (
     delete_synced_devices_by_run,
     get_sync_stats,
     # Favicons
+    FaviconInsert,
     insert_favicon,
+    insert_favicon_with_status,
     insert_favicons,
     get_favicons,
     get_favicon_by_hash,
@@ -431,6 +433,7 @@ from .helpers import (
     # Browser Inventory
     insert_browser_inventory,
     update_inventory_ingestion_status,
+    delete_browser_inventory_by_run,
     get_browser_inventory,
     get_latest_browser_inventory,
     # Browser Config
@@ -913,7 +916,9 @@ __all__ = [
     "delete_synced_devices_by_run",
     "get_sync_stats",
     # Favicons
+    "FaviconInsert",
     "insert_favicon",
+    "insert_favicon_with_status",
     "insert_favicons",
     "get_favicons",
     "get_favicon_by_hash",
@@ -932,6 +937,7 @@ __all__ = [
     # Browser Inventory
     "insert_browser_inventory",
     "update_inventory_ingestion_status",
+    "delete_browser_inventory_by_run",
     "get_browser_inventory",
     "get_latest_browser_inventory",
     # Browser Config

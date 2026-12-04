@@ -20,18 +20,24 @@ from PySide6.QtWidgets import QWidget, QLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import MultiPartitionWidget
 from ...._shared.file_list_discovery import (
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    FileListError,
+    abort_on_file_list_error,
+    record_skipped_partition,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
 )
-from .._discovery import discover_safari_files, discover_safari_files_fallback
+from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path
 from .._parsers import parse_bookmarks, get_bookmark_stats
 
 from core.logging import get_logger
 from core.database import (
     insert_urls,
+    delete_browser_inventory_by_run,
+    delete_bookmarks_by_run,
+    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -81,8 +87,8 @@ class SafariBookmarksExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget for multi-partition support."""
-        return MultiPartitionWidget(parent)
+        """No configuration options."""
+        return None
 
     def get_status_widget(
         self,
@@ -162,18 +168,21 @@ class SafariBookmarksExtractor(BaseExtractor):
             "notes": ["Safari support is EXPERIMENTAL"],
         }
 
-        # Multi-partition discovery with fallback to filesystem iteration
+        # Discovery through the file list, on all partitions
         callbacks.on_step("Discovering Safari bookmarks files")
         evidence_conn = config.get("evidence_conn")
 
-        files_by_partition = discover_safari_files(
-            evidence_conn, evidence_id,
-            artifact_names=["bookmarks"],
-            callbacks=callbacks,
-        )
-        if not files_by_partition:
-            files_by_partition = discover_safari_files_fallback(
-                evidence_fs, artifact_names=["bookmarks"], callbacks=callbacks,
+        try:
+            files_by_partition = discover_safari_files(
+                evidence_conn, evidence_id,
+                artifact_names=["bookmarks"],
+                callbacks=callbacks,
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "Safari bookmarks files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
             )
 
         manifest_data["multi_partition"] = len(files_by_partition) > 1
@@ -189,42 +198,46 @@ class SafariBookmarksExtractor(BaseExtractor):
         else:
             callbacks.on_step(f"Extracting {total_discovered} Safari bookmarks files")
 
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-            current_partition = getattr(evidence_fs, "partition_index", 0)
             multi = len(files_by_partition) > 1
 
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
 
-                if ewf_paths is not None and partition_idx != current_partition:
-                    ctx = open_partition_for_extraction(ewf_paths, partition_idx)
-                else:
-                    ctx = open_partition_for_extraction(evidence_fs, None)
+                # Every file is read from the partition the file list gives
+                # for it. A partition that cannot be read is skipped (#79, #111).
+                try:
+                    with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
+                        for file_data in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                with ctx as fs_to_use:
-                    for file_data in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
-
-                        try:
-                            path_str = file_data["logical_path"]
-                            file_info = self._extract_file(
-                                fs_to_use, path_str, files_dir, run_id,
-                                partition_index=partition_idx if multi else None,
-                            )
-                            if file_info:
-                                file_info["partition_index"] = partition_idx
-                                if file_data.get("inode"):
-                                    file_info["inode"] = file_data["inode"]
-                                manifest_data["files"].append(file_info)
-                                callbacks.on_log(f"Copied: {path_str}", "info")
-                        except Exception as e:
-                            LOGGER.warning("Failed to extract %s: %s", file_data.get("logical_path", "?"), e)
-                            manifest_data["notes"].append(f"Failed: {file_data.get('logical_path', '?')}: {e}")
-                            if collector:
-                                collector.report_failed(evidence_id, self.metadata.name, files=1)
+                            try:
+                                path_str = file_data["logical_path"]
+                                file_info = self._extract_file(
+                                    fs_to_use, path_str, files_dir, run_id,
+                                    partition_index=partition_idx if multi else None,
+                                )
+                                if file_info:
+                                    file_info["partition_index"] = partition_idx
+                                    if file_data.get("inode"):
+                                        file_info["inode"] = file_data["inode"]
+                                    manifest_data["files"].append(file_info)
+                                    callbacks.on_log(f"Copied: {path_str}", "info")
+                            except Exception as e:
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_data["logical_path"],
+                                    partition_idx, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_idx,
+                        [file_data["logical_path"] for file_data in partition_files],
+                        exc.reason, "bookmarks file",
+                    )
 
         # Finish statistics tracking (exactly once)
         if collector:
@@ -272,6 +285,10 @@ class SafariBookmarksExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
+        # The run id falls back to "unknown": delete only this extractor's rows.
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("bookmarks",))
+        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         evidence_label = config.get("evidence_label", "")
 
         collector = StatisticsCollector.get_instance()
@@ -465,37 +482,32 @@ class SafariBookmarksExtractor(BaseExtractor):
         output_dir: Path,
         run_id: str,
         partition_index: Optional[int] = None,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Dict[str, Any]:
         """Extract a single file from evidence."""
-        try:
-            content = evidence_fs.read_file(path_str)
+        content = evidence_fs.read_file(path_str)
 
-            original_name = Path(path_str).name
-            user = extract_user_from_path(path_str) or "unknown"
-            # Path hash prevents collisions when same user exists in different locations
-            path_hash = hashlib.sha256(path_str.encode()).hexdigest()[:8]
-            if partition_index is not None:
-                safe_name = f"safari_{user}_p{partition_index}_{path_hash}_{original_name}"
-            else:
-                safe_name = f"safari_{user}_{path_hash}_{original_name}"
+        original_name = Path(path_str).name
+        user = extract_user_from_path(path_str) or "unknown"
+        # Path hash prevents collisions when same user exists in different locations
+        path_hash = hashlib.sha256(path_str.encode()).hexdigest()[:8]
+        if partition_index is not None:
+            safe_name = f"safari_{user}_p{partition_index}_{path_hash}_{original_name}"
+        else:
+            safe_name = f"safari_{user}_{path_hash}_{original_name}"
 
-            dest_path = output_dir / safe_name
-            dest_path.write_bytes(content)
+        dest_path = output_dir / safe_name
+        dest_path.write_bytes(content)
 
-            md5 = hashlib.md5(content).hexdigest()
-            sha256 = hashlib.sha256(content).hexdigest()
+        md5 = hashlib.md5(content).hexdigest()
+        sha256 = hashlib.sha256(content).hexdigest()
 
-            return {
-                "local_path": str(dest_path),
-                "source_path": path_str,
-                "artifact_type": "bookmarks",
-                "browser": "safari",
-                "user": user,
-                "md5": md5,
-                "sha256": sha256,
-                "size_bytes": len(content),
-            }
-
-        except Exception as e:
-            LOGGER.debug("Failed to extract %s: %s", path_str, e)
-            return None
+        return {
+            "local_path": str(dest_path),
+            "source_path": path_str,
+            "artifact_type": "bookmarks",
+            "browser": "safari",
+            "user": user,
+            "md5": md5,
+            "sha256": sha256,
+            "size_bytes": len(content),
+        }

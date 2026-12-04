@@ -47,11 +47,19 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    open_listed_partition,
+    PartitionUnavailable,
     glob_to_sql_like,
+    record_failed_copy,
+    record_skipped_partition,
+    require_file_list,
+    FileListError,
+    FILE_LIST_ERROR_TITLE,
+    abort_extraction,
+    abort_on_file_list_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._patterns import (
     FIREFOX_BROWSERS,
     get_artifact_patterns,
@@ -62,15 +70,19 @@ from ._parsers import parse_firefox_sync
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 from core.database import (
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from core.database.helpers.extraction_warnings import delete_extraction_warnings_by_run
+from core.database.helpers.sql_utils import bindable_record, bindable_value
 from core.database.helpers.sync_data import (
     insert_sync_datas,
     insert_synced_devices,
     delete_sync_data_by_run,
     delete_synced_devices_by_run,
 )
+from core.database.helpers.transactions import write_transaction
 
 LOGGER = get_logger("extractors.browser.firefox.sync_data")
 
@@ -118,11 +130,10 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection + multi-partition)."""
+        """Return configuration widget (browser selection)."""
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -198,18 +209,28 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Discover files using multi-partition discovery (always enabled)
-        if evidence_conn:
+        # Find the files through the file list (all partitions)
+        try:
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-        else:
-            # Fallback to single-partition filesystem walk
-            files_by_partition = {
-                None: self._discover_sync_files_filesystem(evidence_fs, browsers_to_search, callbacks)
-            }
-            ewf_paths = None
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "sync data files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        except Exception as exc:
+            # Which files exist is unknown: the run must not end with the
+            # files found before the error, as if complete (#134)
+            LOGGER.error("File list discovery failed: %s", exc, exc_info=True)
+            return abort_extraction(
+                manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                error=FILE_LIST_ERROR_TITLE,
+                message=f"File list discovery for sync data files failed: {exc}",
+                collector=stats,
+            )
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -235,48 +256,59 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                     manifest_data["notes"].append("Extraction cancelled by user")
                     break
 
-                # Get partition-specific filesystem
-                with open_partition_for_extraction(
-                    ewf_paths if ewf_paths else evidence_fs,
-                    partition_index
-                ) as partition_fs:
-                    if partition_fs is None:
-                        LOGGER.warning("Cannot open partition %s", partition_index)
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}")
-                        continue
+                if not files:
+                    continue
 
-                    for file_info in files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
+                # Every file is read from the partition the file list gives
+                # for it. A partition that cannot be read is skipped (#79, #90, #111).
+                try:
+                    with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                        for file_info in files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                        file_index += 1
-                        callbacks.on_progress(
-                            file_index, total_files,
-                            f"Copying {file_info['browser']} sync data"
-                        )
-
-                        try:
-                            extracted_file = self._extract_file(
-                                partition_fs,
-                                file_info,
-                                output_dir,
-                                callbacks,
-                                partition_index=partition_index,
+                            file_index += 1
+                            callbacks.on_progress(
+                                file_index, total_files,
+                                f"Copying {file_info['browser']} sync data"
                             )
-                            manifest_data["files"].append(extracted_file)
 
-                            total_accounts += extracted_file.get("accounts_preview", 0)
-                            total_devices += extracted_file.get("devices_preview", 0)
+                            try:
+                                extracted_file = self._extract_file(
+                                    partition_fs,
+                                    file_info,
+                                    output_dir,
+                                    callbacks,
+                                    partition_index=partition_index,
+                                )
+                                manifest_data["files"].append(extracted_file)
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
 
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            manifest_data["status"] = "partial"
-                            if stats:
-                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+                                total_accounts += extracted_file.get("accounts_preview", 0)
+                                total_devices += extracted_file.get("devices_preview", 0)
+
+                            except Exception as e:
+                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
+                                LOGGER.error(error_msg, exc_info=True)
+                                manifest_data["notes"].append(error_msg)
+                                manifest_data["status"] = "partial"
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [f["logical_path"] for f in files],
+                        exc.reason, "sync data file",
+                    )
+                    file_index += len(files)
 
             manifest_data["accounts_found"] = total_accounts
             manifest_data["devices_found"] = total_devices
@@ -321,7 +353,18 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks
     ) -> Dict[str, int]:
-        """Parse extracted signedInUser.json and ingest sync data into database."""
+        """Parse extracted signedInUser.json and ingest sync data into database.
+
+        Every file is parsed first; then the rows of an earlier ingestion of
+        the run are replaced in one transaction (#134). The counts returned
+        and reported to the statistics are the rows written.
+
+        A cancel writes nothing, keeps the rows of an earlier ingestion and
+        returns zero counts. A failed write is rolled back, so the earlier
+        rows stay; it is reported (``on_log`` and ``on_error``), the
+        statistics are finished with ``error`` and 0 records, and the error
+        is then raised again.
+        """
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
 
@@ -339,17 +382,9 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        # Clear previous run data using helpers (preserves extraction history)
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         if not files:
             callbacks.on_log("No files to ingest", "warning")
-            if stats:
-                stats.report_ingested(evidence_id, self.metadata.name, records=0, accounts=0)
-                stats.finish_run(evidence_id, self.metadata.name, status="success")
-            return {"accounts": 0, "devices": 0}
 
-        results = {"accounts": 0, "devices": 0}
         include_raw = config.get("include_raw", False)
 
         # Create warning collector for schema warnings
@@ -361,7 +396,9 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
         callbacks.on_progress(0, len(files), "Parsing Firefox sync data")
 
-        # Batch records for efficient insertion
+        # Every file is parsed before anything is written: the earlier rows of
+        # the run are replaced in one transaction at the end (#134)
+        inventory_entries: List[Dict[str, Any]] = []
         accounts_batch: List[Dict[str, Any]] = []
         devices_batch: List[Dict[str, Any]] = []
         ingestion_cancelled = False
@@ -377,8 +414,8 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} sync data")
 
-            # Reset inventory_id for each iteration to avoid stale reference
-            inventory_id = None
+            # Inventory row of this file; _replace_run_rows writes it
+            inventory_entry: Optional[Dict[str, Any]] = None
 
             try:
                 extracted_path = Path(file_entry["extracted_path"])
@@ -389,26 +426,33 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                     callbacks.on_log(f"Missing file: {extracted_path}", "warning")
                     continue
 
-                # Register inventory record for provenance tracking
-                inventory_id = insert_browser_inventory(
-                    evidence_conn,
-                    evidence_id=evidence_id,
-                    browser=file_entry["browser"],
-                    artifact_type="sync_data",
-                    run_id=run_id,
-                    extracted_path=str(extracted_path),
-                    extraction_status="ok" if file_entry.get("copy_status") == "ok" else "error",
-                    extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
-                    logical_path=file_entry.get("logical_path"),
-                    profile=file_entry.get("profile"),
-                    partition_index=file_entry.get("partition_index"),
-                    fs_type=file_entry.get("fs_type"),
-                    forensic_path=file_entry.get("forensic_path"),
-                    extraction_tool=manifest_data.get("extraction_tool"),
-                    file_size_bytes=file_entry.get("file_size_bytes"),
-                    file_md5=file_entry.get("md5"),
-                    file_sha256=file_entry.get("sha256"),
-                )
+                # Build the inventory row of this file
+                inventory_entry = {
+                    "values": dict(
+                        browser=file_entry["browser"],
+                        artifact_type="sync_data",
+                        run_id=run_id,
+                        extracted_path=str(extracted_path),
+                        extraction_status="ok" if file_entry.get("copy_status") == "ok" else "error",
+                        extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
+                        logical_path=file_entry.get("logical_path"),
+                        profile=file_entry.get("profile"),
+                        partition_index=file_entry.get("partition_index"),
+                        fs_type=file_entry.get("fs_type"),
+                        forensic_path=file_entry.get("forensic_path"),
+                        extraction_tool=manifest_data.get("extraction_tool"),
+                        file_size_bytes=file_entry.get("file_size_bytes"),
+                        file_md5=file_entry.get("md5"),
+                        file_sha256=file_entry.get("sha256"),
+                    ),
+                    "status": "pending",
+                    "records_parsed": 0,
+                    "notes": None,
+                }
+                # Values that come from the evidence are made storable now:
+                # all rows of the run are written in one transaction (#134)
+                inventory_entry["values"] = bindable_record(inventory_entry["values"])
+                inventory_entries.append(inventory_entry)
 
                 content = extracted_path.read_text(encoding="utf-8", errors="replace")
                 data = json.loads(content)
@@ -427,7 +471,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
                 # Prepare account records for batch insert
                 for account in parsed.get("accounts", []):
-                    accounts_batch.append({
+                    accounts_batch.append(bindable_record({
                         "browser": browser,
                         "profile": profile,
                         "account_id": account.get("account_id", ""),
@@ -445,12 +489,11 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                         "source_path": source_path,
                         "partition_index": partition_index,
                         "run_id": run_id,
-                    })
-                    results["accounts"] += 1
+                    }))
 
                 # Prepare device records for batch insert
                 for device in parsed.get("devices", []):
-                    devices_batch.append({
+                    devices_batch.append(bindable_record({
                         "browser": browser,
                         "profile": profile,
                         "device_id": device.get("device_id", ""),
@@ -464,16 +507,12 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                         "source_path": source_path,
                         "partition_index": partition_index,
                         "run_id": run_id,
-                    })
-                    results["devices"] += 1
+                    }))
 
-                # Update inventory with ingestion result
-                file_records = len(parsed.get("accounts", [])) + len(parsed.get("devices", []))
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=file_records,
+                # Inventory status with parsed counts
+                inventory_entry["status"] = "ok"
+                inventory_entry["records_parsed"] = (
+                    len(parsed.get("accounts", [])) + len(parsed.get("devices", []))
                 )
 
             except json.JSONDecodeError as e:
@@ -482,48 +521,65 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                     error=str(e),
                 )
                 callbacks.on_log(f"JSON parse error: {e}", "error")
-                if inventory_id is not None:
-                    update_inventory_ingestion_status(
-                        evidence_conn, inventory_id=inventory_id, status="error", notes=str(e)
-                    )
+                if inventory_entry is not None:
+                    inventory_entry["status"] = "error"
+                    inventory_entry["notes"] = bindable_value(str(e))
             except Exception as e:
                 error_msg = f"Failed to parse {file_entry['extracted_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_log(error_msg, "error")
+                if inventory_entry is not None:
+                    inventory_entry["status"] = "error"
+                    inventory_entry["notes"] = bindable_value(str(e))
 
-                if inventory_id is not None:
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="error",
-                        notes=str(e),
-                    )
+        if ingestion_cancelled:
+            # Nothing was written: the rows of an earlier ingestion stay (#134)
+            callbacks.on_log(
+                "Ingestion cancelled: nothing was written; the rows of an earlier "
+                "ingestion of this run, if there are any, are kept",
+                "warning",
+            )
+            if stats:
+                stats.report_ingested(evidence_id, self.metadata.name, records=0, accounts=0)
+                stats.finish_run(evidence_id, self.metadata.name, status="cancelled")
+            return {"accounts": 0, "devices": 0}
 
-        # Batch insert accounts and devices using helpers
+        # The texts of the schema warnings come from the evidence too (#134)
+        warning_collector.make_bindable()
+
+        callbacks.on_step("Writing sync data")
         try:
-            if accounts_batch:
-                insert_sync_datas(evidence_conn, evidence_id, accounts_batch)
-            if devices_batch:
-                insert_synced_devices(evidence_conn, evidence_id, devices_batch)
-            evidence_conn.commit()
-        except Exception as e:
-            LOGGER.error("Failed to insert sync data: %s", e, exc_info=True)
-            callbacks.on_log(f"Database insert error: {e}", "error")
+            results = self._replace_run_rows(
+                evidence_conn, evidence_id, run_id,
+                inventory_entries, accounts_batch, devices_batch, warning_collector,
+            )
+        except Exception as exc:
+            # Rolled back: the rows of an earlier ingestion of the run stay,
+            # and no row of this ingestion was written (#134)
+            LOGGER.error("Failed to write sync data of run %s: %s", run_id, exc, exc_info=True)
+            message = (
+                "Writing to the database failed; nothing was written, and the rows of an "
+                "earlier ingestion of this run, if there are any, are kept: "
+                f"{log_safe(exc, EVIDENCE_TEXT_LIMIT)}"
+            )
+            try:
+                # on_log also reaches the evidence log in Run All, where
+                # on_error is not recorded
+                callbacks.on_log(f"Sync data ingestion failed: {message}", "error")
+                callbacks.on_error("Sync data ingestion failed", message)
+            finally:
+                # Also when a callback fails: the run must not stay running
+                self._finish_failed_ingestion(stats, evidence_conn, evidence_id)
+            raise
 
-        # Flush warnings to database
-        try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
-            if warning_count > 0:
-                LOGGER.info("Recorded %d extraction warnings", warning_count)
-        except Exception as e:
-            LOGGER.warning("Failed to flush warnings: %s", e)
-
-        # Report ingestion statistics
-        total_records = results["accounts"] + results["devices"]
+        # Report the rows written and finish
         if stats:
-            stats.report_ingested(evidence_id, self.metadata.name, records=total_records, accounts=results["accounts"])
-            final_status = "cancelled" if ingestion_cancelled else "success"
-            stats.finish_run(evidence_id, self.metadata.name, status=final_status)
+            stats.report_ingested(
+                evidence_id, self.metadata.name,
+                records=results["accounts"] + results["devices"],
+                accounts=results["accounts"],
+            )
+            stats.finish_run(evidence_id, self.metadata.name, status="success")
 
         callbacks.on_step(f"Ingested {results['accounts']} accounts, {results['devices']} devices")
 
@@ -567,39 +623,95 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
         return f"pytsk3:{pytsk_version}"
 
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear data from previous run with same run_id using database helpers.
+    def _replace_run_rows(
+        self,
+        evidence_conn,
+        evidence_id: int,
+        run_id: str,
+        inventory_entries: List[Dict[str, Any]],
+        accounts_batch: List[Dict[str, Any]],
+        devices_batch: List[Dict[str, Any]],
+        warning_collector: ExtractionWarningCollector,
+    ) -> Dict[str, int]:
+        """Replace the rows of the run in one transaction (#134).
 
-        Uses run-based deletion to preserve extraction history across multiple runs.
+        Deletes the rows of an earlier ingestion of the run and writes the
+        inventory rows, accounts, devices and schema warnings of this one, in
+        one ``write_transaction``. On any error everything is rolled back, so
+        the earlier rows stay, and the error is passed on. No statistics are
+        written in the transaction: they share the connection and commit it.
+
+        Returns:
+            The number of account and device rows written
         """
-        try:
-            # Delete sync data from this specific run
-            sync_deleted = delete_sync_data_by_run(evidence_conn, evidence_id, run_id)
+        with write_transaction(evidence_conn):
+            self._clear_previous_run(evidence_conn, evidence_id, run_id)
 
-            # Delete synced devices from this specific run
-            devices_deleted = delete_synced_devices_by_run(evidence_conn, evidence_id, run_id)
-
-            # Delete warnings from this specific run
-            warnings_deleted = 0
-            try:
-                cursor = evidence_conn.execute(
-                    "DELETE FROM extraction_warnings WHERE evidence_id = ? AND run_id = ?",
-                    (evidence_id, run_id)
+            for entry in inventory_entries:
+                inventory_id = insert_browser_inventory(
+                    evidence_conn, evidence_id=evidence_id, commit=False, **entry["values"]
                 )
-                warnings_deleted = cursor.rowcount
-            except Exception:
-                # extraction_warnings table may not exist in older schemas
-                pass
-
-            evidence_conn.commit()
-
-            if sync_deleted > 0 or devices_deleted > 0 or warnings_deleted > 0:
-                LOGGER.info(
-                    "Cleared previous run data for evidence %d, run %s: %d sync, %d devices, %d warnings",
-                    evidence_id, run_id, sync_deleted, devices_deleted, warnings_deleted
+                update_inventory_ingestion_status(
+                    evidence_conn,
+                    inventory_id=inventory_id,
+                    status=entry["status"],
+                    records_parsed=entry["records_parsed"],
+                    notes=entry["notes"],
+                    commit=False,
                 )
-        except Exception as e:
-            LOGGER.warning("Failed to clear previous run data: %s", e)
+
+            accounts = insert_sync_datas(evidence_conn, evidence_id, accounts_batch, commit=False)
+            devices = insert_synced_devices(evidence_conn, evidence_id, devices_batch, commit=False)
+
+            warning_count = warning_collector.flush_to_database(evidence_conn, commit=False)
+
+        if warning_count > 0:
+            LOGGER.info("Recorded %d extraction warnings", warning_count)
+        return {"accounts": accounts, "devices": devices}
+
+    def _finish_failed_ingestion(self, stats, evidence_conn, evidence_id: int) -> None:
+        """Finish the statistics of a failed ingestion: 0 records, ``error``.
+
+        The statistics are written through the evidence connection of this
+        thread and committed. If the rollback failed and the transaction of
+        the ingestion is still open, that commit would store its rows: the
+        statistics are then left as they are (#134).
+        """
+        if not stats:
+            return
+        if evidence_conn.in_transaction:
+            LOGGER.error(
+                "%s: statistics of the failed ingestion not written, its transaction "
+                "is still open after the failed rollback",
+                self.metadata.name,
+            )
+            return
+        stats.report_ingested(evidence_id, self.metadata.name, records=0, accounts=0)
+        stats.finish_run(evidence_id, self.metadata.name, status="error")
+
+    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
+        """Delete the rows of an earlier ingestion of the run.
+
+        Run-based deletion keeps the rows of other runs. Called inside the
+        transaction of ``_replace_run_rows``: nothing is committed here, and
+        an error is passed on so that the transaction is rolled back (#134).
+        """
+        inventory_deleted = delete_browser_inventory_by_run(
+            evidence_conn, evidence_id, run_id, commit=False
+        )
+        sync_deleted = delete_sync_data_by_run(evidence_conn, evidence_id, run_id, commit=False)
+        devices_deleted = delete_synced_devices_by_run(evidence_conn, evidence_id, run_id, commit=False)
+        warnings_deleted = delete_extraction_warnings_by_run(
+            evidence_conn, evidence_id, self.metadata.name, run_id, commit=False
+        )
+
+        if inventory_deleted or sync_deleted or devices_deleted or warnings_deleted:
+            LOGGER.info(
+                "Deleting previous rows of evidence %d, run %s: %d inventory, %d sync, "
+                "%d devices, %d warnings",
+                evidence_id, run_id, inventory_deleted, sync_deleted, devices_deleted,
+                warnings_deleted,
+            )
 
     def _discover_files_multi_partition(
         self,
@@ -611,11 +723,21 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         """Discover signedInUser.json files across all partitions using discover_from_file_list.
 
         Uses the shared file_list_discovery utility for consistent multi-partition
-        artifact discovery across all extractors.
+        artifact discovery across all extractors. The file list is the only
+        source: no filesystem is searched.
 
         Returns:
-            Dictionary mapping partition_index -> list of file info dicts
+            Dictionary mapping partition_index -> list of file info dicts;
+            empty if the file list has no match
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file list query fails
+            Exception: Any other error is passed on as well: which files
+                exist is then unknown, and the run ends with an error (#134)
         """
+        require_file_list(evidence_conn, evidence_id)
+
         files_by_partition: Dict[Optional[int], List[Dict]] = {}
 
         # Build path patterns from browser definitions using get_artifact_patterns
@@ -626,11 +748,8 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             if browser_key not in FIREFOX_BROWSERS:
                 continue
 
-            # Skip firefox_esr (label-only entry with no patterns)
-            if not FIREFOX_BROWSERS[browser_key].get("profile_roots"):
-                continue
-
-            # Get patterns using the shared utility
+            # Get patterns using the shared utility (Firefox ESR, a label
+            # only, gets the patterns of Firefox, #136)
             patterns = get_artifact_patterns(browser_key, "sync_data")
             # Filter to only signedInUser.json
             patterns = [p for p in patterns if "signedInUser.json" in p]
@@ -645,109 +764,60 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                     browser_pattern_map[sql_pattern] = []
                 browser_pattern_map[sql_pattern].append(browser_key)
 
+        # Firefox and Firefox ESR give the same patterns
+        path_patterns = list(dict.fromkeys(path_patterns))
+
         if not path_patterns:
             LOGGER.warning("No path patterns built for browsers: %s", browsers)
             return files_by_partition
 
-        try:
-            # Use discover_from_file_list for consistent discovery
-            result = discover_from_file_list(
-                evidence_conn,
-                evidence_id,
-                filename_patterns=["signedInUser.json"],
-                path_patterns=path_patterns,
-            )
+        # Use discover_from_file_list for consistent discovery
+        result = discover_from_file_list(
+            evidence_conn,
+            evidence_id,
+            filename_patterns=["signedInUser.json"],
+            path_patterns=path_patterns,
+        )
 
-            if result.is_empty:
-                LOGGER.info("No signedInUser.json files found via file_list discovery")
-                return files_by_partition
+        if result.is_empty:
+            LOGGER.info("No signedInUser.json files found via file_list discovery")
+            return files_by_partition
 
-            LOGGER.info("discover_from_file_list: %s", result.get_partition_summary())
+        LOGGER.info("discover_from_file_list: %s", result.get_partition_summary())
 
-            # Convert FileListMatch objects to our file_info dicts
-            for partition_index, matches in result.matches_by_partition.items():
-                for match in matches:
-                    # Determine browser from path
-                    browser_key = detect_browser_from_path(match.file_path)
-                    if browser_key not in browsers:
-                        LOGGER.debug("Browser %s not in search list for: %s", browser_key, match.file_path)
-                        continue
+        # Convert FileListMatch objects to our file_info dicts
+        for partition_index, matches in result.matches_by_partition.items():
+            for match in matches:
+                # Determine browser from path
+                browser_key = detect_browser_from_path(match.file_path)
+                if browser_key not in browsers:
+                    LOGGER.debug("Browser %s not in search list for: %s", browser_key, match.file_path)
+                    continue
 
-                    display_name = FIREFOX_BROWSERS[browser_key]["display_name"]
-                    profile = extract_profile_from_path(match.file_path)
+                display_name = FIREFOX_BROWSERS[browser_key]["display_name"]
+                profile = extract_profile_from_path(match.file_path)
 
-                    file_info = {
-                        "logical_path": match.file_path,
-                        "browser": browser_key,
-                        "profile": profile,
-                        "artifact_type": "sync_data",
-                        "display_name": display_name,
-                        "partition_index": partition_index,
-                        "inode": match.inode,
-                        "size_bytes": match.size_bytes,
-                    }
+                file_info = {
+                    "logical_path": match.file_path,
+                    "browser": browser_key,
+                    "profile": profile,
+                    "artifact_type": "sync_data",
+                    "display_name": display_name,
+                    "partition_index": partition_index,
+                    "inode": match.inode,
+                    "size_bytes": match.size_bytes,
+                }
 
-                    if partition_index not in files_by_partition:
-                        files_by_partition[partition_index] = []
-                    files_by_partition[partition_index].append(file_info)
+                if partition_index not in files_by_partition:
+                    files_by_partition[partition_index] = []
+                files_by_partition[partition_index].append(file_info)
 
-                    callbacks.on_log(
-                        f"Found {browser_key} signedInUser.json (partition {partition_index}): {match.file_path}",
-                        "info"
-                    )
-
-        except Exception as e:
-            LOGGER.error("Multi-partition discovery failed: %s", e, exc_info=True)
-            callbacks.on_log(f"Multi-partition discovery failed: {e}", "warning")
+                callbacks.on_log(
+                    f"Found {browser_key} signedInUser.json (partition {partition_index}): {match.file_path}",
+                    "info"
+                )
 
         return files_by_partition
-
-    def _discover_sync_files_filesystem(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Fallback: Scan evidence for Firefox signedInUser.json files using filesystem.
-
-        Used when evidence_conn is not available (no file_list table).
-        """
-        sync_files = []
-
-        for browser_key in browsers:
-            if browser_key not in FIREFOX_BROWSERS:
-                continue
-
-            # Skip firefox_esr (label-only entry with no patterns)
-            if not FIREFOX_BROWSERS[browser_key].get("profile_roots"):
-                continue
-
-            # Use sync_data patterns which include signedInUser.json
-            patterns = get_artifact_patterns(browser_key, "sync_data")
-            # Filter to only signedInUser.json
-            patterns = [p for p in patterns if "signedInUser.json" in p]
-
-            display_name = FIREFOX_BROWSERS[browser_key]["display_name"]
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str)
-
-                        sync_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "artifact_type": "sync_data",
-                            "display_name": display_name,
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} signedInUser.json: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return sync_files
 
     def _extract_file(
         self,

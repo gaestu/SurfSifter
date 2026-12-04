@@ -43,14 +43,19 @@ from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.file_list_discovery import (
+    FileListError,
+    abort_on_file_list_error,
     discover_from_file_list,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
-    get_ewf_paths_from_evidence_fs,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from .._patterns import (
     CHROMIUM_BROWSERS,
-    get_patterns,
     get_artifact_patterns,
     get_browser_display_name,
     get_all_browsers,
@@ -61,7 +66,7 @@ from .._parsers import (
 )
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 # Use local parsers for cookie-specific handling with schema warnings
 from ._parsers import parse_cookies, get_cookie_stats
@@ -72,6 +77,7 @@ from extractors._shared.extraction_warnings import (
 )
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from core.database import delete_extraction_warnings_by_run
 from core.database.helpers.cookies import delete_cookies_by_run
 
 LOGGER = get_logger("extractors.browser.chromium.cookies")
@@ -85,7 +91,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
     Firefox and Safari are handled by separate family extractors.
 
     Dual-phase workflow:
-    - Extraction: Scans filesystem, copies Cookies files to workspace
+    - Extraction: Finds the files through the file list, copies Cookies files to workspace
     - Ingestion: Parses SQLite databases, inserts with forensic fields
 
     Features:
@@ -129,7 +135,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """
-        Return configuration widget (browser selection + partition config).
+        Return configuration widget (browser selection).
 
         Uses BrowserConfigWidget with Chromium browsers only.
         """
@@ -210,7 +216,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "extraction_tool": self._get_tool_version(),
             "e01_context": self._get_e01_context(evidence_fs),
-            "multi_partition": config.get("scan_all_partitions", True),
+            "multi_partition": True,
             "files": [],
             "status": "ok",
             "notes": [],
@@ -219,23 +225,25 @@ class ChromiumCookiesExtractor(BaseExtractor):
         # Determine which browsers to search
         browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
 
-        # Determine multi-partition mode
-        scan_all_partitions = config.get("scan_all_partitions", True)
         evidence_conn = config.get("evidence_conn")
 
-        # Scan for cookie files (multi-partition aware)
+        # Find the cookie files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium cookie databases")
 
-        if scan_all_partitions and evidence_conn is not None:
-            # Use file_list discovery for multi-partition support
+        discovery_notes: List[str] = []
+        try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers, callbacks
+                evidence_conn, evidence_id, browsers, callbacks,
+                discovery_notes=discovery_notes,
             )
-        else:
-            # Single partition fallback
-            files_by_partition = {
-                None: self._discover_files(evidence_fs, browsers, callbacks)
-            }
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "cookie databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Count total files
         total_files = sum(len(files) for files in files_by_partition.values())
@@ -246,59 +254,40 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
         callbacks.on_log(f"Found {total_files} cookie database(s)")
 
-        # Extract each file
-        # Get EWF paths for opening other partitions
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
-        current_partition = getattr(evidence_fs, 'partition_index', 0)
-
+        # Every file is read from the partition the file list gives for it;
+        # a partition that cannot be read is skipped (#79, #90, #111)
         file_index = 0
         for partition_index, files in files_by_partition.items():
-            # Determine which filesystem to use
-            if partition_index is None or partition_index == current_partition or ewf_paths is None:
-                # Use existing filesystem handle
-                fs_to_use = evidence_fs
-                need_close = False
-            else:
-                # Open partition-specific filesystem
-                try:
-                    from core.evidence_fs import open_ewf_partition
-                    fs_to_use = open_ewf_partition(ewf_paths, partition_index=partition_index)
-                    need_close = True
-                    callbacks.on_log(f"Opened partition {partition_index} for extraction", "info")
-                except Exception as e:
-                    LOGGER.warning("Cannot open partition %s: %s", partition_index, e)
-                    manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
-                    continue
-
             try:
-                for source_path, browser in files:
-                    if callbacks.is_cancelled():
-                        manifest_data["status"] = "cancelled"
-                        manifest_data["notes"].append("Extraction cancelled by user")
-                        break
+                with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
+                    for source_path, browser in files:
+                        if callbacks.is_cancelled():
+                            manifest_data["status"] = "cancelled"
+                            manifest_data["notes"].append("Extraction cancelled by user")
+                            break
 
-                    file_index += 1
-                    callbacks.on_progress(file_index, total_files, f"Extracting {source_path}")
+                        file_index += 1
+                        callbacks.on_progress(file_index, total_files, f"Extracting {source_path}")
 
-                    try:
-                        file_info = self._extract_file(
-                            fs_to_use, source_path, output_dir, browser, run_id,
-                            partition_index=partition_index
-                        )
-                        manifest_data["files"].append(file_info)
-                    except Exception as e:
-                        LOGGER.warning("Failed to extract %s: %s", source_path, e)
-                        manifest_data["notes"].append(f"Failed: {source_path}: {e}")
-                        if stats:
-                            stats.report_failed(evidence_id, self.metadata.name, files=1)
-            finally:
-                if need_close and fs_to_use is not None:
-                    try:
-                        close_method = getattr(fs_to_use, 'close', None)
-                        if close_method and callable(close_method):
-                            close_method()
-                    except Exception as e:
-                        LOGGER.debug("Error closing partition %s handle: %s", partition_index, e)
+                        try:
+                            file_info = self._extract_file(
+                                fs_to_use, source_path, output_dir, browser, run_id,
+                                partition_index=partition_index
+                            )
+                            manifest_data["files"].append(file_info)
+                        except Exception as e:
+                            record_failed_copy(
+                                manifest_data, callbacks, source_path, partition_index, e,
+                            )
+                            if stats:
+                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+            except PartitionUnavailable as exc:
+                record_skipped_partition(
+                    manifest_data, callbacks, partition_index,
+                    [source_path for source_path, _browser in files],
+                    exc.reason, "cookie database",
+                )
+                file_index += len(files)
 
             if callbacks.is_cancelled():
                 break
@@ -325,7 +314,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
         )
 
         callbacks.on_step("Extraction complete")
-        return manifest_data["status"] == "ok"
+        return manifest_data["status"] in ("ok", "partial")
 
     def run_ingestion(
         self,
@@ -366,11 +355,13 @@ class ChromiumCookiesExtractor(BaseExtractor):
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        # Delete previous run data before re-ingesting
+        # Delete previous run data before re-ingesting. The run id falls back
+        # to "unknown": delete only this extractor's rows (#132).
         try:
-            delete_cookies_by_run(evidence_conn, evidence_id, run_id)
+            delete_cookies_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         except Exception as e:
             LOGGER.debug("No previous run data to delete: %s", e)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         total_cookies = 0
         total_encrypted = 0
@@ -475,54 +466,27 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
         return context
 
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[tuple]:
-        """
-        Discover cookie files in evidence filesystem (single partition).
-
-        Returns:
-            List of (source_path, browser) tuples
-        """
-        found_files = []
-
-        for browser in browsers:
-            if browser not in CHROMIUM_BROWSERS:
-                continue
-
-            patterns = get_patterns(browser, "cookies")
-
-            for pattern in patterns:
-                try:
-                    matches = list(evidence_fs.iter_paths(pattern))
-                    for match in matches:
-                        found_files.append((match, browser))
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return found_files
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[Optional[int], List[tuple]]:
         """
         Discover cookie files across all partitions using file_list table.
 
+        The file list is the only source: no filesystem is searched.
+
         Returns:
             Dict mapping partition_index -> list of (source_path, browser) tuples.
-            partition_index=None means use default evidence_fs.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
         """
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log("file_list not available, using single-partition discovery", "warning")
-            return {}
+        count = require_file_list(evidence_conn, evidence_id)
 
         path_patterns = set()
 
@@ -542,9 +506,13 @@ class ChromiumCookiesExtractor(BaseExtractor):
             evidence_conn,
             evidence_id=evidence_id,
             artifact="cookies",
+            callbacks=callbacks,
             filename_patterns=["Cookies"],
             path_patterns=sorted(path_patterns),
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         callbacks.on_log(
             f"Multi-partition discovery: {result.total_matches} files across "
@@ -555,9 +523,11 @@ class ChromiumCookiesExtractor(BaseExtractor):
         # Group by partition with browser info
         files_by_partition: Dict[Optional[int], List[tuple]] = {}
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition, matches in result.matches_by_partition.items():
             files_by_partition.setdefault(partition, [])
-            embedded_paths = get_embedded_root_paths(embedded_roots, partition)
+            embedded_paths = root_paths.for_partition(partition)
 
             for match in matches:
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
@@ -705,6 +675,9 @@ class ChromiumCookiesExtractor(BaseExtractor):
                         source_path=source_path,
                         discovered_by=f"{self.metadata.name}:{self.metadata.version}:{run_id}",
                         run_id=run_id,
+                        # Partition the database was read from. DPAPI Decrypt
+                        # uses only the keys of this partition (#93).
+                        partition_index=file_info.get("partition_index"),
                     )
                     count += 1
                     if cookie.is_encrypted:

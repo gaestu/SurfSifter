@@ -436,12 +436,14 @@ class ExtractionWarningCollector:
             counts[w.severity] = counts.get(w.severity, 0) + 1
         return counts
 
-    def flush_to_database(self, conn: "sqlite3.Connection") -> int:
+    def flush_to_database(self, conn: "sqlite3.Connection", *, commit: bool = True) -> int:
         """
         Insert all collected warnings to database.
 
         Args:
             conn: Evidence database connection
+            commit: Commit at once (default). ``False`` leaves the rows in
+                the caller's open transaction (#134).
 
         Returns:
             Number of warnings inserted
@@ -457,12 +459,33 @@ class ExtractionWarningCollector:
             for w in self._warnings
         ]
 
-        count = insert_extraction_warnings(conn, self.evidence_id, warning_dicts)
+        count = insert_extraction_warnings(conn, self.evidence_id, warning_dicts, commit=commit)
 
         # Clear after flush
         self._warnings.clear()
 
         return count
+
+    def make_bindable(self) -> None:
+        """
+        Make every text field of the collected warnings safe to store.
+
+        Key names and values come from the evidence. Text SQLite cannot store
+        is written with escapes, other values that cannot be bound become
+        text (``core.database.helpers.sql_utils.bindable_value``). Call it
+        before the warnings are written in one transaction with other rows,
+        so that one such warning cannot make the whole transaction fail
+        (#134).
+        """
+        # Import here to avoid circular imports
+        from core.database.helpers.sql_utils import bindable_value
+
+        for warning in self._warnings:
+            for name in (
+                "warning_type", "item_name", "severity", "category",
+                "artifact_type", "source_file", "item_value",
+            ):
+                setattr(warning, name, bindable_value(getattr(warning, name)))
 
     def clear(self) -> None:
         """Clear all collected warnings without saving."""

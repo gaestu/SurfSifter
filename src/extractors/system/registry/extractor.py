@@ -96,7 +96,10 @@ class SystemRegistryExtractor(BaseExtractor):
         if manifest.exists():
             try:
                 data = json.loads(manifest.read_text())
-                extracted_count = len(data.get("extracted_hives", []))
+                extracted_count = sum(
+                    1 for hive in data.get("extracted_hives", [])
+                    if hive.get("copy_status", "ok") == "ok"
+                )
                 run_id = data.get("run_id", "N/A")
                 timestamp = data.get("timestamp", "")
 
@@ -144,11 +147,20 @@ class SystemRegistryExtractor(BaseExtractor):
 
         Workflow:
             1. Generate run_id
-            2. Scan for standard machine and user hives
-            3. Copy hive files to output directory
+            2. Find the standard machine and user hives of every partition
+               through the file list
+            3. Copy each hive from its partition to the output directory
             4. Write manifest.json with file metadata
+
+        Without a file list the run ends with an error and nothing is
+        searched (#91, #93).
         """
-        from .worker import run_registry_extraction
+        from .worker import new_manifest, run_registry_extraction
+        from extractors._shared.file_list_discovery import (
+            FileListError,
+            abort_extraction,
+            abort_on_file_list_error,
+        )
 
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
@@ -160,6 +172,8 @@ class SystemRegistryExtractor(BaseExtractor):
             stats.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
         callbacks.on_step("Starting registry extraction")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest_data = new_manifest(run_id, self.metadata.version)
 
         try:
             result = run_registry_extraction(
@@ -167,56 +181,75 @@ class SystemRegistryExtractor(BaseExtractor):
                 output_dir=output_dir,
                 config=config,
                 callbacks=callbacks,
+                manifest=manifest_data,
+            )
+        except FileListError as exc:
+            # No file list, or a file list query failed: no filesystem search
+            # in its place (#91, #97)
+            return abort_on_file_list_error(
+                exc, "registry hives", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        except Exception as e:
+            LOGGER.exception("Registry extraction failed")
+            return abort_extraction(
+                manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                error="Registry extraction failed",
+                message=f"Registry extraction failed: {e}",
+                collector=stats,
             )
 
-            hive_count = result.get('extracted_hives', 0)
+        hive_count = result.get('extracted_hives', 0)
+        failed_count = result.get('failed_hives', 0)
+        status = result.get("status", "ok")
 
-            # Record extracted files to audit table
-            manifest_path = output_dir / "manifest.json"
-            if manifest_path.exists():
-                import json
-                manifest_data = json.loads(manifest_path.read_text())
-                # Registry uses 'extracted_hives' instead of 'files'. Map the
-                # registry-specific manifest fields onto the shared extracted
-                # files audit contract so source provenance remains the
-                # evidence path, not the exported local hive copy.
-                if "extracted_hives" in manifest_data and "files" not in manifest_data:
-                    manifest_data["files"] = [
-                        {
-                            **hive_info,
-                            "source_path": hive_info.get("original_path"),
-                            "extracted_path": hive_info.get("local_path"),
-                            "local_filename": Path(str(hive_info.get("local_path") or "")).name,
-                            "file_size_bytes": hive_info.get("size"),
-                            "artifact_type": "registry_hive",
-                        }
-                        for hive_info in manifest_data["extracted_hives"]
-                    ]
-                from extractors._shared.extracted_files_audit import record_browser_files
-                record_browser_files(
-                    evidence_conn=config.get("evidence_conn"),
-                    evidence_id=evidence_id,
-                    run_id=result.get("run_id", run_id),
-                    extractor_name=self.metadata.name,
-                    extractor_version=self.metadata.version,
-                    manifest_data=manifest_data,
-                    callbacks=callbacks,
-                )
+        # Record extracted files to audit table. Registry uses
+        # 'extracted_hives' instead of 'files': map its fields onto the shared
+        # extracted files audit contract, so source provenance remains the
+        # evidence path and partition, not the exported local hive copy.
+        audit_manifest = dict(manifest_data)
+        audit_manifest["files"] = [
+            {
+                **hive_info,
+                "source_path": hive_info.get("original_path"),
+                # Path of the copy below the output folder (hives/...)
+                "local_filename": hive_info.get("local_path"),
+                "file_size_bytes": hive_info.get("size"),
+                "error": hive_info.get("error_message"),
+                "artifact_type": "registry_hive",
+            }
+            for hive_info in manifest_data["extracted_hives"]
+        ]
+        from extractors._shared.extracted_files_audit import record_browser_files
+        record_browser_files(
+            evidence_conn=config.get("evidence_conn"),
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            manifest_data=audit_manifest,
+            callbacks=callbacks,
+        )
 
-            if stats:
-                stats.report_discovered(evidence_id, self.metadata.name, hives=hive_count)
-                stats.finish_run(evidence_id, self.metadata.name, "ok")
-
-        except Exception as e:
-            if stats:
-                stats.finish_run(evidence_id, self.metadata.name, "error")
-            callbacks.on_error(f"Registry extraction failed: {e}")
-            LOGGER.exception("Registry extraction failed")
-            return False
+        if stats:
+            stats.report_discovered(evidence_id, self.metadata.name, hives=hive_count)
+            if failed_count:
+                stats.report_failed(evidence_id, self.metadata.name, hives=failed_count)
+            stats.finish_run(
+                evidence_id, self.metadata.name,
+                "success" if status in ("ok", "skipped") else status,
+            )
 
         callbacks.on_step(f"Registry extraction complete: {hive_count} hives extracted")
-        LOGGER.info("Registry extraction complete (run_id=%s, hives=%d)", result['run_id'], hive_count)
+        LOGGER.info(
+            "Registry extraction complete (run_id=%s, hives=%d, status=%s)",
+            run_id, hive_count, status,
+        )
 
+        # A cancelled run is recorded in the manifest; its output is not
+        # reused or ingested (#96)
         return True
 
     def run_ingestion(

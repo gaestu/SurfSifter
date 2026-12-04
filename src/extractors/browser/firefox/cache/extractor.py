@@ -29,6 +29,7 @@ Reference:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sqlite3
@@ -43,14 +44,26 @@ from PySide6.QtWidgets import (
 )
 
 from ....base import BaseExtractor, ExtractorMetadata
-from ....widgets import MultiPartitionWidget
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_list_discovery import (
+    FileListError,
+    FileListQueryError,
+    file_list_error_message,
+    file_list_error_title,
+    PartitionUnavailable,
+    get_ewf_paths_from_evidence_fs,
+    open_listed_partition,
+    require_file_list,
+    unreadable_partition_reason,
+    record_skipped_partition,
+)
 
 # New modular imports
 from .parser import parse_cache2_entry, Cache2ParseResult
 from .manifest import ManifestWriter, create_extraction_summary, load_manifest
 from .strategies import (
     CHUNK_SIZE,
+    UNKNOWN_OFFSET_REASON,
     ExtractionResult,
     DiscoveredFile,
     ExtractionContext,
@@ -60,6 +73,13 @@ from .strategies import (
     SequentialExtractionStrategy,
     icat_available,
     extract_profile_from_path,
+)
+from .icat_audit import IcatRunRecord
+from .deleted_files import (
+    DeletedFileCounts,
+    record_deleted_results,
+    record_skipped_deleted,
+    select_deleted,
 )
 from .ingestion import CacheIngestionHandler
 from .image_carver import carve_image_from_cache_entry
@@ -109,7 +129,11 @@ class CacheFirefoxExtractor(BaseExtractor):
         return True, ""
 
     def can_run_ingestion(self, output_dir: Path) -> tuple[bool, str]:
-        """Check if ingestion can run (manifest exists with ok status)."""
+        """Check if ingestion can run (manifest exists with ok or partial status).
+
+        ``partial`` is a finished run in which files of a partition that could
+        not be read were skipped; the copied files are complete.
+        """
         manifests = list(output_dir.glob("*/manifest.json"))
         if not manifests:
             return False, "No extraction manifests found. Run extraction first."
@@ -118,7 +142,7 @@ class CacheFirefoxExtractor(BaseExtractor):
         try:
             manifest_data = json.loads(latest_manifest.read_text())
             status = manifest_data.get("status", "ok")
-            if status != "ok":
+            if status not in ("ok", "partial"):
                 return False, f"Extraction status is '{status}', not 'ok'. Re-run extraction."
         except (json.JSONDecodeError, IOError) as e:
             return False, f"Cannot read manifest: {e}"
@@ -129,13 +153,6 @@ class CacheFirefoxExtractor(BaseExtractor):
         """Return configuration widget for extraction options."""
         widget = QWidget(parent)
         layout = QVBoxLayout(widget)
-
-        # Multi-partition discovery
-        self._partition_widget = MultiPartitionWidget(
-            parent=widget,
-            default_enabled=True,
-        )
-        layout.addWidget(self._partition_widget)
 
         # Performance options
         perf_group = QGroupBox("Performance Options")
@@ -188,11 +205,7 @@ class CacheFirefoxExtractor(BaseExtractor):
         config = {
             "worker_count": DEFAULT_WORKERS,
             "hash_mode": "extraction",
-            "scan_all_partitions": True,
         }
-
-        if hasattr(self, "_partition_widget"):
-            config.update(self._partition_widget.get_config())
 
         if hasattr(self, "_worker_spinbox"):
             config["worker_count"] = self._worker_spinbox.value()
@@ -255,7 +268,6 @@ class CacheFirefoxExtractor(BaseExtractor):
         evidence_id = merged_config.get("evidence_id", 0)
         evidence_label = merged_config.get("evidence_label", "")
         run_id = merged_config.get("run_id") or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        scan_all_partitions = merged_config.get("scan_all_partitions", True)
 
         compute_hash = hash_mode == "extraction"
 
@@ -280,9 +292,21 @@ class CacheFirefoxExtractor(BaseExtractor):
         manifest_writer.begin()
 
         # Discover files
-        discovered_files, discovery_cancelled = self._discover_cache_files(
-            evidence_fs, output_dir, merged_config, callbacks
-        )
+        try:
+            discovered_files, discovery_cancelled = self._discover_cache_files(
+                evidence_fs, output_dir, merged_config, callbacks
+            )
+        except FileListError as e:
+            # No file list, or a database error. Neither is "nothing found":
+            # which cache files exist is unknown, and no filesystem is
+            # searched in place of the file list.
+            error_msg = file_list_error_message(e, "cache files")
+            LOGGER.error(error_msg)
+            callbacks.on_error(file_list_error_title(e), error_msg)
+            manifest_writer.write_partial("error", notes=[error_msg])
+            if stats_collector:
+                stats_collector.finish_run(evidence_id, self.metadata.name, status="error")
+            return False
 
         if discovery_cancelled:
             callbacks.on_log("Discovery cancelled", level="warning")
@@ -329,35 +353,297 @@ class CacheFirefoxExtractor(BaseExtractor):
 
         # Select and run strategy
         start_time = time.time()
-        strategy = self._select_strategy(evidence_fs, discovered_files, worker_count)
+        # The strategy is chosen from the files that are not deleted, as
+        # before deleted files were read (#121); only when all are deleted
+        # from those
+        live_files = [f for f in discovered_files if not f.deleted]
+        deleted_files = [f for f in discovered_files if f.deleted]
+        strategy = self._select_strategy(
+            evidence_fs, live_files or deleted_files, worker_count
+        )
         callbacks.on_log(f"Using extraction strategy: {strategy.name}")
 
-        # For non-icat strategies, filter to only files from the current partition
-        # Sequential/concurrent use a single EvidenceFS handle bound to one partition
-        files_to_extract = discovered_files
-        if strategy.name != "icat":
-            current_partition = getattr(evidence_fs, '_partition_index', None)
-            if current_partition is not None:
-                files_to_extract = [
-                    f for f in discovered_files
-                    if f.partition_index is None or f.partition_index == current_partition
-                ]
-                if len(files_to_extract) < len(discovered_files):
-                    skipped = len(discovered_files) - len(files_to_extract)
+        # Files that are not read are collected here for the final manifest:
+        # a note per partition, the files under skipped_files, status partial.
+        skip_record: Dict[str, Any] = {"status": "ok"}
+
+        # Deleted cache files are read only with icat, which reads a file by
+        # its record (#121). The others are listed under skipped_deleted with
+        # the reason (deleted_files.record_skipped_deleted for the status).
+        deleted_to_read, skipped_deleted = select_deleted(
+            deleted_files, live_files, icat_usable=strategy.name == "icat",
+        )
+        record_skipped_deleted(
+            skip_record, callbacks, skipped_deleted, icat_used=strategy.name == "icat",
+        )
+
+        files_to_extract = live_files + deleted_to_read
+        # Deleted files that would have been read but are on a partition
+        # that is skipped: they are under skipped_files, like the other
+        # files of the partition (#121)
+        deleted_partition_skipped = 0
+
+        def skip_partitions(partitions, reason: str) -> None:
+            nonlocal files_to_extract, deleted_partition_skipped
+            for partition_index in partitions:
+                record_skipped_partition(
+                    skip_record, callbacks, partition_index,
+                    [f.path for f in files_to_extract if f.partition_index == partition_index],
+                    reason, "cache file",
+                )
+            deleted_partition_skipped += sum(
+                1 for f in files_to_extract
+                if f.deleted and f.partition_index in partitions
+            )
+            files_to_extract = [f for f in files_to_extract if f.partition_index not in partitions]
+
+        # The icat calls of the run: a process_log row and the icat block
+        # of the manifest (#120)
+        icat_record: Optional[IcatRunRecord] = None
+
+        def finish_icat_record(status: str, manifest_name: str) -> Dict[str, Any]:
+            """
+            Finish the process_log row of the icat calls; give the manifest
+            fields it adds: the icat block, and notes if the row could not
+            be written. Empty when the run did not use icat.
+            """
+            if icat_record is None:
+                return {}
+            icat_record.finish(status, manifest_name)
+            for note in icat_record.notes:
+                callbacks.on_log(note, level="warning")
+                skip_record.setdefault("notes", []).append(note)
+            return {"icat": icat_record.manifest_block()}
+
+        def write_partial_record(status: str, note: str) -> None:
+            """
+            Write manifest.partial.json of a run that ended during the copy
+            (cancelled #117, error #125): the entries so far, the notes,
+            skipped_files and failed_files recorded so far, the icat block
+            (#120), and ``note``.
+            """
+            icat_fields = finish_icat_record(status, "manifest.partial.json")
+            manifest_writer.write_partial(
+                status,
+                notes=[*skip_record.get("notes", []), note],
+                extra={
+                    **{
+                        key: skip_record[key]
+                        for key in (
+                            "skipped_files", "failed_files",
+                            "skipped_deleted", "deleted_files",
+                        )
+                        if key in skip_record
+                    },
+                    **icat_fields,
+                },
+            )
+
+        # Evidence without EWF paths is one filesystem: files that the file
+        # list gives for another partition are not read (#79).
+        listed_partitions = sorted(
+            {f.partition_index for f in files_to_extract if f.partition_index is not None}
+        )
+        for partition_index in listed_partitions:
+            skip_reason = unreadable_partition_reason(evidence_fs, partition_index)
+            if skip_reason:
+                skip_partitions([partition_index], skip_reason)
+
+        # Files without an inode, which icat cannot read: they are read by
+        # path from their own partition after the icat copy (#111, #92)
+        without_inode: List[DiscoveredFile] = []
+        if strategy.name == "icat":
+            without_inode = [f for f in files_to_extract if f.inode is None]
+            if without_inode:
+                files_to_extract = [f for f in files_to_extract if f.inode is not None]
+
+            # icat reads the image at the offset of the partition. Offset 0
+            # is the start of the disk: a partition whose offset is not known
+            # is skipped, not read there (#111).
+            skip_partitions(
+                strategy.unknown_offset_partitions(files_to_extract, evidence_fs),
+                UNKNOWN_OFFSET_REASON,
+            )
+
+        # Files of a partition that could not be opened when it was read
+        # (#92); they are under skipped_files, not among the files to copy
+        unavailable_count = 0
+
+        def record_partition_read(
+            listed_index: Optional[int], partition_fs, group: List[DiscoveredFile],
+        ) -> List[DiscoveredFile]:
+            """
+            Files that the file list gives without a partition number (-1, 0)
+            on an EWF image are read from the partition that
+            ``open_listed_partition`` opens for them, which is chosen
+            automatically. Their entries get that partition, so that every
+            entry has the partition it was read from; a note keeps the file
+            list's value (#92). Other groups are returned unchanged.
+            """
+            if partition_fs is evidence_fs or listed_index is None or listed_index >= 1:
+                return group
+            read_index = getattr(partition_fs, "partition_index", None)
+            if isinstance(read_index, bool) or not isinstance(read_index, int):
+                return group
+            if read_index == listed_index:
+                return group
+            note = (
+                f"{len(group)} cache file(s) that the file list gives without a "
+                f"partition number (partition {listed_index}) were read from "
+                f"partition {read_index}, the partition opened for them; their "
+                "entries have that partition"
+            )
+            callbacks.on_log(note, "warning")
+            LOGGER.warning(note)
+            skip_record.setdefault("notes", []).append(note)
+            return [dataclasses.replace(f, partition_index=read_index) for f in group]
+
+        def read_by_partition(
+            path_strategy: ExtractionStrategy, files: List[DiscoveredFile],
+        ) -> tuple[int, int]:
+            """
+            Copy ``files`` with a strategy that reads by path (sequential,
+            concurrent), one partition after the other (#92).
+
+            Each partition is read through ``open_listed_partition``: the
+            open partition's files from the open filesystem, another
+            partition's from a handle of that partition. A partition that
+            cannot be opened is skipped: a note, its files under
+            skipped_files, status partial. Before, these strategies read
+            only the open partition and skipped the others.
+
+            Each partition is a run of the strategy of its own. Every file
+            is copied, also one whose content is the same as that of
+            another file, on its partition or another one (#128).
+
+            Returns:
+                (extracted, errors) over all partitions
+            """
+            nonlocal unavailable_count, deleted_partition_skipped
+            groups: Dict[Optional[int], List[DiscoveredFile]] = {}
+            for f in files:
+                groups.setdefault(f.partition_index, []).append(f)
+            # Rows without a partition first, then in ascending order
+            order = sorted(groups, key=lambda p: (p is not None, p if p is not None else 0))
+
+            total_extracted = 0
+            total_errors = 0
+            for partition_index in order:
+                if context.is_cancelled():
+                    break
+                group = groups[partition_index]
+                if len(order) > 1:
                     callbacks.on_log(
-                        f"Filtered {skipped} files from other partitions "
-                        f"(current partition: {current_partition})",
-                        level="info"
+                        f"Reading {len(group)} cache file(s) of partition {partition_index}"
                     )
+                try:
+                    with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                        group = record_partition_read(partition_index, partition_fs, group)
+                        group_extracted, group_errors = path_strategy.run(
+                            group, dataclasses.replace(context, evidence_fs=partition_fs),
+                        )
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        skip_record, callbacks, partition_index,
+                        [f.path for f in group], exc.reason, "cache file",
+                    )
+                    unavailable_count += len(group)
+                    deleted_partition_skipped += sum(1 for f in group if f.deleted)
+                    continue
+                total_extracted += group_extracted
+                total_errors += group_errors
+            return total_extracted, total_errors
+
+        if strategy.name == "icat":
+            def open_icat_conn():
+                # The connection record_browser_files uses, if the run has one
+                conn = config.get("evidence_conn")
+                if conn is not None:
+                    return conn, False
+                _, conn, _, _ = self._open_evidence_conn(output_dir, merged_config, callbacks)
+                return conn, conn is not None
+
+            icat_record = IcatRunRecord(
+                strategy,
+                open_icat_conn,
+                evidence_id=evidence_id,
+                run_id=run_id,
+                run_dir=run_dir,
+                extractor_name=self.metadata.name,
+                extractor_version=self.metadata.version,
+            )
+            icat_record.start(evidence_fs)
 
         try:
-            extracted, errors = strategy.run(files_to_extract, context)
+            if strategy.name == "icat":
+                extracted, errors = strategy.run(files_to_extract, context)
+            else:
+                extracted, errors = read_by_partition(strategy, files_to_extract)
+            if without_inode and not callbacks.is_cancelled():
+                callbacks.on_log(
+                    f"Reading {len(without_inode)} cache file(s) without an inode by path"
+                )
+                more_extracted, more_errors = read_by_partition(
+                    SequentialExtractionStrategy(), without_inode
+                )
+                extracted += more_extracted
+                errors += more_errors
         except Exception as e:
             LOGGER.error("Extraction failed: %s", e, exc_info=True)
             callbacks.on_log(f"Extraction error: {e}", level="error")
-            manifest_writer.write_partial("error")
+            # As on a cancel (#117): only manifest.partial.json, with the
+            # record so far and the exception (#125)
+            write_partial_record("error", f"Extraction failed: {type(e).__name__}: {e}")
             if stats_collector:
                 stats_collector.finish_run(evidence_id, self.metadata.name, status="error")
+            return False
+
+        # Deleted cache files (#121): only icat reads them. A failed read of
+        # one is not a failed copy and does not make the run partial; its
+        # entry under files has the error and the icat record (#120).
+        deleted_counts = (
+            strategy.deleted_counts if strategy.name == "icat" else DeletedFileCounts()
+        )
+        copy_errors = errors - deleted_counts.failed
+        record_deleted_results(
+            skip_record, callbacks,
+            discovered=len(deleted_files),
+            skipped=len(skipped_deleted),
+            partition_skipped=deleted_partition_skipped,
+            counts=deleted_counts,
+        )
+
+        # A cache file that could not be copied leaves the run partial (#90,
+        # #111): one note with the count. Files the strategy tried have their
+        # manifest entry with the error.
+        if copy_errors:
+            note = f"Failed to copy {copy_errors} cache file(s); their entries under files give the error"
+            callbacks.on_log(note, "warning")
+            LOGGER.warning(note)
+            skip_record.setdefault("notes", []).append(note)
+            if skip_record["status"] == "ok":
+                skip_record["status"] = "partial"
+            if stats_collector:
+                stats_collector.report_failed(evidence_id, self.metadata.name, files=copy_errors)
+
+        # A cancel during the copy leaves the copy incomplete: the run ends
+        # cancelled and is neither reused nor ingested (#96, #117). As for a
+        # cancelled discovery, only manifest.partial.json is written, with an
+        # entry for every file copied before the cancel and the notes,
+        # skipped_files and failed_files recorded so far.
+        if callbacks.is_cancelled():
+            # Files of skipped partitions have their own notes; the count
+            # is of the files to copy
+            to_copy = len(files_to_extract) + len(without_inode) - unavailable_count
+            note = (
+                f"Extraction cancelled: {extracted} of {to_copy} "
+                "cache file(s) copied before the cancel"
+            )
+            callbacks.on_log(note, level="warning")
+            LOGGER.warning(note)
+            write_partial_record("cancelled", note)
+            if stats_collector:
+                stats_collector.finish_run(evidence_id, self.metadata.name, status="cancelled")
             return False
 
         duration = time.time() - start_time
@@ -372,6 +658,12 @@ class CacheFirefoxExtractor(BaseExtractor):
             hash_mode=hash_mode,
             status="ok",
         )
+        # The icat block (#120); a note if its process_log row could not be
+        # written. Before the update below, which takes the notes.
+        summary.update(finish_icat_record(skip_record["status"], "manifest.json"))
+        # Adds notes, skipped_files, failed_files and status "partial" if a
+        # partition was skipped or a file could not be copied
+        summary.update(skip_record)
         manifest_path = manifest_writer.finalize(summary)
 
         # Record extracted files to audit table
@@ -388,16 +680,21 @@ class CacheFirefoxExtractor(BaseExtractor):
                 callbacks=callbacks,
             )
 
+        # No rate when no time was measured (e.g. every file was skipped)
+        rate = extracted / duration if duration > 0 else 0.0
         callbacks.on_log(
             f"Extraction complete: {extracted} files in {duration:.1f}s "
-            f"({extracted/duration:.1f} files/sec)"
+            f"({rate:.1f} files/sec)"
         )
 
         # Report stats
         if stats_collector:
-            stats_collector.finish_run(evidence_id, self.metadata.name, status="success")
+            stats_collector.finish_run(
+                evidence_id, self.metadata.name,
+                status="success" if skip_record["status"] == "ok" else "partial",
+            )
 
-        return extracted > 0 or errors == 0
+        return extracted > 0 or copy_errors == 0
 
     def _discover_cache_files(
         self,
@@ -409,9 +706,14 @@ class CacheFirefoxExtractor(BaseExtractor):
         """
         Discover Firefox cache files from evidence via file_list database.
 
-        Requires file_list to be populated (via SleuthKit file list generation).
-        This is much faster than filesystem walk and provides inode information
-        needed for parallel icat extraction.
+        The file list is the only source: no filesystem is searched. It also
+        provides the inode information needed for parallel icat extraction.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list, or there
+                is no case or evidence database to open.
+            FileListQueryError: If the case or evidence database cannot be
+                read, or the file_list query fails.
         """
         evidence_id = config.get("evidence_id")
 
@@ -422,12 +724,10 @@ class CacheFirefoxExtractor(BaseExtractor):
             output_dir, config, callbacks
         )
 
-        if not evidence_conn or not evidence_id:
-            callbacks.on_log(
-                "file_list not available - run 'Generate File List' first for fast discovery",
-                level="error"
-            )
-            return [], False
+        # Without a case or evidence database to open there is no file list
+        if not evidence_id:
+            evidence_conn = None
+        require_file_list(evidence_conn, evidence_id)
 
         files, cancelled = self._discover_from_file_list(
             evidence_conn, evidence_id, callbacks
@@ -472,7 +772,9 @@ class CacheFirefoxExtractor(BaseExtractor):
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             path_patterns=path_patterns,
-            exclude_deleted=True,
+            # Deleted cache files are recovered with icat when their record
+            # can still be read (#121); run_extraction decides which
+            exclude_deleted=False,
         )
 
         if result.is_empty:
@@ -486,7 +788,9 @@ class CacheFirefoxExtractor(BaseExtractor):
                 return files, True
 
             # Extra safety filters not covered by the shared module:
-            # TSK-annotated deleted files and NTFS alternate data streams
+            # TSK-annotated deleted files and NTFS alternate data streams.
+            # The File List strips the marker and sets the deleted flag; a
+            # path that still has it comes from an old import.
             if match.file_path.endswith(" (deleted)") or "($FILE_NAME)" in match.file_path:
                 continue
 
@@ -495,6 +799,9 @@ class CacheFirefoxExtractor(BaseExtractor):
                 partition_index=match.partition_index,
                 inode=match.inode,
                 artifact_type=classify_cache_path(match.file_path),
+                deleted=match.deleted,
+                realloc=match.realloc,
+                size_bytes=match.size_bytes,
             ))
 
         # Log breakdown by type
@@ -502,7 +809,11 @@ class CacheFirefoxExtractor(BaseExtractor):
         for f in files:
             type_counts[f.artifact_type] = type_counts.get(f.artifact_type, 0) + 1
         breakdown = ", ".join(f"{k}: {v}" for k, v in sorted(type_counts.items()))
-        callbacks.on_log(f"Discovered {len(files)} cache files")
+        deleted_count = sum(1 for f in files if f.deleted)
+        callbacks.on_log(
+            f"Discovered {len(files)} cache files ({deleted_count} deleted)"
+            if deleted_count else f"Discovered {len(files)} cache files"
+        )
         if breakdown:
             callbacks.on_log(f"Cache file breakdown: {breakdown}")
 
@@ -533,10 +844,9 @@ class CacheFirefoxExtractor(BaseExtractor):
             if icat_strategy.can_run(temp_context):
                 return icat_strategy
 
-        # Check for E01 with concurrent capability (ewf_paths or source_path)
-        ewf_paths = getattr(evidence_fs, 'ewf_paths', None)
-        source_path = getattr(evidence_fs, 'source_path', None)
-        if ewf_paths or (source_path and str(source_path).lower().endswith('.e01')):
+        # An EWF image is read with one handle per worker. Directory evidence
+        # is never an image, whatever its folder is named (#118).
+        if get_ewf_paths_from_evidence_fs(evidence_fs) is not None:
             return ConcurrentExtractionStrategy(max_workers=worker_count)
 
         # Fallback to sequential
@@ -548,7 +858,14 @@ class CacheFirefoxExtractor(BaseExtractor):
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks,
     ) -> tuple[Optional[DatabaseManager], Optional[sqlite3.Connection], Optional[int], Optional[str]]:
-        """Open evidence database connection for file_list queries."""
+        """Open evidence database connection for file_list queries.
+
+        Returns four Nones if there is no case or evidence to open.
+
+        Raises:
+            FileListQueryError: If reading the case database fails with a
+                database error, or the evidence database cannot be opened.
+        """
         evidence_id = config.get("evidence_id")
         evidence_label = config.get("evidence_label")
         case_root = config.get("case_root")
@@ -586,7 +903,8 @@ class CacheFirefoxExtractor(BaseExtractor):
                         evidence_label = label
                         break
             except sqlite3.Error as exc:
-                callbacks.on_log(f"File list lookup failed: {exc}", level="warning")
+                LOGGER.error("Reading the evidences of the case database failed: %s", exc)
+                raise FileListQueryError(str(exc)) from exc
 
         if case_root is None or case_db_path is None:
             return None, None, None, None
@@ -598,8 +916,10 @@ class CacheFirefoxExtractor(BaseExtractor):
             evidence_conn = db_manager.get_evidence_conn(evidence_id, evidence_label)
             return db_manager, evidence_conn, evidence_id, evidence_label
         except Exception as exc:
-            callbacks.on_log(f"File list lookup skipped: {exc}", level="warning")
-            return None, None, None, None
+            # Not "no file list": the database that holds it could not be
+            # opened (SQLite error, failed schema check, unusable label)
+            LOGGER.error("Opening the evidence database failed: %s", exc)
+            raise FileListQueryError(str(exc)) from exc
 
     def run_ingestion(
         self,

@@ -124,6 +124,7 @@ def test_ingestion_inserts_top_sites_urls_and_inventory(case_context, tmp_path: 
             "SELECT COUNT(*) FROM browser_cache_inventory WHERE evidence_id = ? AND run_id = ? AND artifact_type = 'top_sites'",
             (case_context.evidence_id, run_id),
         ).fetchone()[0]
-        assert inventory_count == 2
+        # One row per file and run: the second ingestion replaces the first one's (#95)
+        assert inventory_count == 1
     finally:
         conn.close()

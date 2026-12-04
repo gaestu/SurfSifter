@@ -78,8 +78,11 @@ def record_browser_files(
         return 0
 
     try:
-        # Clean up previous run records if re-extracting
-        deleted = delete_extracted_files_by_run(evidence_conn, evidence_id, run_id)
+        # Clean up previous run records if re-extracting. Only this
+        # extractor's: the run ID can be shared (Run All batch run ID, #132)
+        deleted = delete_extracted_files_by_run(
+            evidence_conn, evidence_id, run_id, extractor_name=extractor_name
+        )
         if deleted > 0:
             callbacks.on_log(
                 f"Cleaned up {deleted} previous extracted_files records",
@@ -110,9 +113,11 @@ def record_browser_files(
             else:
                 rel_path = local_filename
 
+            # local_filename can be a path below the output folder; the
+            # file name column holds only its last part (#115)
             record = {
                 "dest_rel_path": rel_path,
-                "dest_filename": local_filename or Path(source_path).name,
+                "dest_filename": Path(local_filename).name if local_filename else Path(source_path).name,
                 "source_path": normalize_evidence_path(source_path),
                 "source_inode": str(file_info.get("inode")) if file_info.get("inode") else None,
                 "partition_index": file_info.get("partition_index"),
@@ -128,11 +133,16 @@ def record_browser_files(
             }
             extracted_records.append(record)
 
-        # Deduplicate by (source_path, dest_filename) within the same run
+        # Deduplicate by (source_path, dest_filename, partition) within the
+        # same run: the same path on two partitions is two files (#115)
         seen_audit = set()
         unique_audit = []
         for rec in extracted_records:
-            key = (rec.get("source_path") or "", rec.get("dest_filename") or "")
+            key = (
+                rec.get("source_path") or "",
+                rec.get("dest_filename") or "",
+                rec.get("partition_index"),
+            )
             if key not in seen_audit:
                 seen_audit.add(key)
                 unique_audit.append(rec)
@@ -217,8 +227,11 @@ def record_carved_files(
         return 0
 
     try:
-        # Clean up previous run records if re-extracting
-        deleted = delete_extracted_files_by_run(evidence_conn, evidence_id, run_id)
+        # Clean up previous run records if re-extracting. Only this
+        # extractor's: the run ID can be shared (Run All batch run ID, #132)
+        deleted = delete_extracted_files_by_run(
+            evidence_conn, evidence_id, run_id, extractor_name=extractor_name
+        )
         if deleted > 0:
             callbacks.on_log(
                 f"Cleaned up {deleted} previous extracted_files records",
@@ -295,5 +308,22 @@ def _build_browser_metadata_json(file_info: Dict[str, Any]) -> Optional[str]:
     # Companion files
     if file_info.get("companion_files"):
         metadata["companion_files"] = file_info["companion_files"]
+
+    # The external call that read the file: command, offset, exit code and
+    # stderr (Firefox Cache with SleuthKit icat, #120)
+    if file_info.get("icat"):
+        metadata["icat"] = file_info["icat"]
+
+    # A file recovered from a deleted file list row, whether its record was
+    # allocated again, the check of its content against its name, and that
+    # its body is not verified (Firefox Cache, #121)
+    if file_info.get("deleted"):
+        metadata["deleted"] = True
+    if file_info.get("realloc"):
+        metadata["realloc"] = True
+    if file_info.get("content_check"):
+        metadata["content_check"] = file_info["content_check"]
+    if file_info.get("body_verified") is not None:
+        metadata["body_verified"] = file_info["body_verified"]
 
     return json.dumps(metadata) if metadata else None

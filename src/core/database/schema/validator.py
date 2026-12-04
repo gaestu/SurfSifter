@@ -58,6 +58,11 @@ def _apply_ensure_column_functions(conn: sqlite3.Connection) -> None:
         _ensure_browser_history_forensic_columns,
         _ensure_autofill_enhancement_columns,
         _ensure_dpapi_decrypt_columns,
+        _ensure_extractor_statistics_phase_columns,
+        _ensure_extractor_statistics_extraction_counts_columns,
+        _ensure_hsts_entries_key,
+        _ensure_os_indicators_partition_column,
+        _ensure_image_discoveries_partition_key,
     )
 
     _ensure_file_list_partition_columns(conn)
@@ -67,6 +72,11 @@ def _apply_ensure_column_functions(conn: sqlite3.Connection) -> None:
     _ensure_browser_history_forensic_columns(conn)
     _ensure_autofill_enhancement_columns(conn)
     _ensure_dpapi_decrypt_columns(conn)
+    _ensure_extractor_statistics_phase_columns(conn)
+    _ensure_extractor_statistics_extraction_counts_columns(conn)
+    _ensure_hsts_entries_key(conn)
+    _ensure_os_indicators_partition_column(conn)
+    _ensure_image_discoveries_partition_key(conn)
 
 
 def _baseline_connection() -> sqlite3.Connection:

@@ -24,6 +24,7 @@ from extractors.browser.chromium._patterns import (
     get_artifact_patterns,
 )
 from extractors._shared.timestamps import webkit_to_datetime
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 # ===========================================================================
@@ -471,10 +472,13 @@ class TestChromiumAutofillIngestion:
 class TestChromiumAutofillStatistics:
     """Test StatisticsCollector integration."""
 
-    def test_statistics_collector_used_on_extract(self, extractor, mock_callbacks, tmp_path):
+    def test_statistics_collector_used_on_extract(
+        self, extractor, mock_callbacks, tmp_path, evidence_db, case_context
+    ):
         """Test that extraction triggers statistics collection."""
         mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
+        # A file list without an autofill database: the run finds nothing
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
 
         output_dir = tmp_path / "chromium_autofill"
         output_dir.mkdir(parents=True)
@@ -483,7 +487,11 @@ class TestChromiumAutofillStatistics:
             mock_instance = MagicMock()
             mock_stats.instance.return_value = mock_instance
 
-            config = {"evidence_id": 1, "selected_browsers": ["chrome"]}
+            config = {
+                "evidence_id": case_context.evidence_id,
+                "evidence_conn": evidence_db,
+                "selected_browsers": ["chrome"],
+            }
 
             # Run extraction (will find nothing but should still track)
             try:
@@ -493,6 +501,13 @@ class TestChromiumAutofillStatistics:
 
             # Verify statistics were recorded
             assert mock_stats.instance.called
+            mock_instance.start_run.assert_called_once()
+            mock_instance.report_discovered.assert_called_once_with(
+                case_context.evidence_id, "chromium_autofill", files=0
+            )
+            mock_instance.finish_run.assert_called_once_with(
+                case_context.evidence_id, "chromium_autofill", status="success"
+            )
 
     def test_extractor_has_statistics_imports(self):
         """Test that extractor module imports StatisticsCollector."""

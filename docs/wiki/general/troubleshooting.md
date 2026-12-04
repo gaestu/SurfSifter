@@ -27,9 +27,54 @@
 - Ensure the tool is installed and available on your system `PATH`.
 - Use the **Tools** tab to verify detection status.
 
+**Symptom:** "SleuthKit (fls) is required" when adding an E01 image or running **File List**.
+- The file list is generated with SleuthKit `fls`. Install SleuthKit (`sudo apt-get install sleuthkit`, Fedora: `sudo dnf install sleuthkit`) and check with `command -v fls`.
+- Then run **File List** in the Extraction tab. Extractors that stopped with "File list required" must be run again; **Run All** does both.
+
+**Symptom:** "File list generation failed" after adding an E01 image.
+- The dialog gives the error. "No partition of the image could be listed" means that the file list has no entries and `fls` ended with an error; the text names the partitions and the reason for each. "The evidence could not be opened" means that SurfSifter could not open a file system in the image.
+- The run log of the evidence and `manifest.json` in the File List output folder have the details. Run **File List** in the Extraction tab to try again.
+
+**Symptom:** "File list incomplete" after adding an E01 image, or `Last generation: partial` in the File List row of the Extraction tab.
+- `fls` failed on the partitions named there, so entries of those partitions can be missing from the file list, and extractors that use the file list do not find them. **Audit → Statistics** shows the File List run as `PARTIAL`.
+- The run log of the evidence and `manifest.json` in the File List output folder (`incomplete_partitions`, `fls_errors`) have the error text of `fls`. Run **File List** again; if it stays `partial`, treat the files of that partition as not listed.
+- A partition named as not listed (`Partitions: ... not listed: ...`) without a `partial` run is usually one without a file system, such as the Microsoft reserved partition. A BitLocker or damaged partition looks the same, so check such a partition yourself.
+
+**Symptom:** An extractor stops with "File list required": "No file list for this evidence. The extractor finds files through the file list and does not search the filesystem. Run the File List extractor first."
+- The evidence has no file list. The Chromium, Firefox, Tor State, Safari and IE / Edge Legacy extractors, Jump Lists, Registry Reader, DPAPI Decrypt, macOS Plist Reader and Filesystem Images find their files only through the file list and do not search the image themselves, so nothing was extracted. **Audit → Statistics** shows the run as `ERROR`, and `manifest.json` of the run has the same text as a note.
+- On an E01 image the file list is generated when the image is added. It is missing when `fls` was not found, when the generation failed or was cancelled, or when `extraction.auto_generate_file_list` is off. Run **File List** in the Extraction tab (the File List row there shows whether the file list has entries), then run the extractor again with **Run Extraction** or **Run All**. Both extract again: the output of a run that ended with an error is not reused. **Run All** runs File List before the other extractors.
+- On directory evidence there is no file list, and **File List** cannot run (see below). These extractors cannot be used on directory evidence.
+- A file list that exists but has no file for the extractor is not an error: the extractor finds nothing and does not search the image instead.
+
+**Symptom:** An extractor stops with "File list discovery failed" and a text such as `File list discovery for history databases failed (database error): database is locked`.
+- The extractor could not read the file list in the evidence database. The text after "(database error)" is the error of SQLite. The file list itself can be complete; the extractor did not search for files, also not on the automatically selected partition.
+- `database is locked`: the evidence database was in use by another task or program and did not become free in time. Wait until other runs on this evidence have finished, then run the extractor again.
+- `no such table: file_list`: the evidence database has no file list table. It is damaged or was not created by SurfSifter; running the extractor again does not help.
+- To repeat the run, use **Run Extraction** or **Run All**. Both extract again: the output of a run that ended with an error is not reused (Extraction tab → When output is reused).
+- **Audit → Statistics** shows the run as `ERROR`. `processing.log` has an entry for the failed query (`file_list query failed` or `file_list availability check failed`) and one for the run that ended. The reason is also a note in `manifest.json` of the run; Firefox Cache writes it to `manifest.partial.json` and writes no `manifest.json`.
+- Firefox Cache and Filesystem Images open the evidence database themselves. They report a database that they cannot open, or a case database that they cannot read, in the same way, with the reason after "(database error)".
+
+**Symptom:** **File List** cannot run: "No file list is available for directory evidence".
+- `fls` reads a disk image, not a folder, so directory evidence has no file list. Extractors that need the file list stop there with "File list required" and extract nothing; extractors that do not use it, such as the carvers, still run. See Workflow and Behavior → Partitions.
+
 ## Evidence access problems
 **Symptom:** E01 image fails to open or partitions are missing.
 - Re-check that the image is not corrupted and all segments are present.
 - Confirm libewf/libtsk are installed correctly on Linux.
+
+**Symptom:** "Evidence Tab Failed" after adding an image.
+- The image was added to the case, but its tab could not be set up. The message names the step that failed and the error.
+- Close and open the case again: the evidence then has its tab. Do not add the image a second time, because a second evidence with the same name would use the same evidence folder.
+- If the message says that the file list was not generated, run **File List** in the Extractors tab of the evidence.
+
+**Symptom:** The same image appears twice in a case, as two evidence tabs with the same name after the case is opened again.
+- Versions before this fix could add an image twice when building its tab failed: they showed "Partition Detection Failed" although the partitions had been detected, and then added the image a second time without partitions. The case audit log has two "evidence added" entries for the image.
+- Both rows use the same evidence folder (`evidences/<label>/`) and the same evidence database. **Remove Evidence** deletes that folder, so removing either row also deletes the results of the other one. The two rows look the same in the Remove Evidence dialog.
+- To fix it, first copy the whole case folder and keep the copy: **Remove Evidence** deletes the evidence folder of both rows, including their run records (the process log in the evidence database), and the evidence log of each removed row (`logs/evidence_<id>.log`). Then use **Remove Evidence** on both rows, add the image again and run the extractions again.
+
+**Symptom:** An extractor ends with `PARTIAL` (Audit → Statistics), and `manifest.json` has a note `Skipped N … on partition P: …` or `Failed to copy …`.
+- `Skipped`: the partition that the file list gives for these files could not be opened, or opened as another partition. The files are listed under `skipped_files` in `manifest.json`, with the reason; nothing was read from another partition in their place. The files of the other partitions were extracted.
+- `Failed to copy`: the file is in the file list but could not be read on its partition. Where many files fail on one partition (Chromium Cache, Chromium Extensions, Firefox Cache, Filesystem Images), there is one note with the count and the files are under `failed_files`.
+- Check the partition (File List row in the Extraction tab, `partitions` in the `manifest.json` of File List). See Workflow and Behavior → Partitions.
 
 If you still get errors, capture the logs from your case directory and open an issue with the steps to reproduce.

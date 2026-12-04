@@ -80,8 +80,15 @@ def insert_rows(
     schema: TableSchema,
     evidence_id: int,
     records: Iterable[Dict[str, Any]],
+    *,
+    commit: bool = True,
 ) -> int:
-    """Generic batch insert for any artifact table."""
+    """Generic batch insert for any artifact table.
+
+    With ``commit=False`` the rows are written in the caller's open
+    transaction and neither committed nor rolled back here, so that the
+    caller can write several tables in one transaction (#134).
+    """
     columns = [c.name for c in schema.columns if c.name != "id"]
     placeholders = ", ".join("?" * len(columns))
     column_names = ", ".join(columns)
@@ -110,7 +117,13 @@ def insert_rows(
         return 0
 
     before = conn.total_changes
-    with conn:
+    if commit:
+        with conn:
+            conn.executemany(
+                f"{insert_sql} ({column_names}) VALUES ({placeholders})",
+                rows,
+            )
+    else:
         conn.executemany(
             f"{insert_sql} ({column_names}) VALUES ({placeholders})",
             rows,
@@ -216,22 +229,83 @@ def get_rows(
     return rows
 
 
+def discovered_by_condition(names: Iterable[str]) -> Tuple[str, List[str]]:
+    """SQL condition that limits a delete to the rows of some extractors (#132).
+
+    A row matches when its ``discovered_by`` equals one of ``names`` or starts
+    with ``<name>:`` (extractors write ``<name>:<version>:<run id>`` or just
+    ``<name>``). The comparison is exact and case-sensitive: no LIKE pattern
+    is built, so ``%`` and ``_`` in a name are plain characters, and
+    ``safari_storage`` does not match ``safari_storage_indexeddb``.
+
+    Args:
+        names: Extractor names (``discovered_by`` prefixes). Must not be empty.
+
+    Returns:
+        ``(sql, params)``; ``sql`` starts with `` AND (``.
+
+    Raises:
+        ValueError: If ``names`` is empty.
+    """
+    unique = list(dict.fromkeys(names))
+    if not unique:
+        raise ValueError("discovered_by needs at least one name")
+    parts = []
+    params: List[str] = []
+    for name in unique:
+        prefix = f"{name}:"
+        parts.append("discovered_by = ? OR substr(discovered_by, 1, length(?)) = ?")
+        params.extend([name, prefix, prefix])
+    return f" AND ({' OR '.join(parts)})", params
+
+
 def delete_by_run(
     conn: sqlite3.Connection,
     schema: TableSchema,
     evidence_id: int,
     run_id: str,
+    *,
+    commit: bool = True,
+    discovered_by: Optional[Iterable[str]] = None,
 ) -> int:
-    """Delete rows by run_id for re-ingestion support."""
+    """Delete rows by run_id for re-ingestion support.
+
+    Args:
+        conn: SQLite connection to evidence database
+        schema: Table schema
+        evidence_id: Evidence ID
+        run_id: Extraction run ID whose rows are deleted
+        commit: With ``False`` the rows are deleted in the caller's open
+            transaction and neither committed nor rolled back here (#134).
+        discovered_by: Only delete rows written by these extractors (see
+            ``discovered_by_condition``). Pass it when the run ID can be
+            shared by several extractors (#132). An empty iterable deletes
+            nothing.
+
+    Returns:
+        Number of rows deleted
+    """
     if not schema.supports_run_delete:
         raise ValueError(f"Table {schema.name} does not support run-based deletion")
 
+    sql = f"DELETE FROM {schema.name} WHERE evidence_id = ? AND run_id = ?"
+    params: List[Any] = [evidence_id, run_id]
+    if discovered_by is not None:
+        if "discovered_by" not in {column.name for column in schema.columns}:
+            raise ValueError(f"Table {schema.name} has no discovered_by column")
+        names = list(discovered_by)
+        if not names:
+            return 0
+        condition, condition_params = discovered_by_condition(names)
+        sql += condition
+        params.extend(condition_params)
+
     # rowcount excludes rows changed by triggers (e.g. URL search index, #62).
-    with conn:
-        cursor = conn.execute(
-            f"DELETE FROM {schema.name} WHERE evidence_id = ? AND run_id = ?",
-            (evidence_id, run_id),
-        )
+    if commit:
+        with conn:
+            cursor = conn.execute(sql, params)
+    else:
+        cursor = conn.execute(sql, params)
     return cursor.rowcount
 
 

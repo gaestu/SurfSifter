@@ -22,13 +22,15 @@ from .base import (
     sanitize_filename,
     generate_output_filename,
 )
-from .icat import IcatExtractionStrategy, icat_available
+from .icat import NO_INODE_REASON, UNKNOWN_OFFSET_REASON, IcatExtractionStrategy, icat_available
 from .concurrent import ConcurrentExtractionStrategy
 from .sequential import SequentialExtractionStrategy
 
 __all__ = [
     # Constants
     "CHUNK_SIZE",
+    "NO_INODE_REASON",
+    "UNKNOWN_OFFSET_REASON",
     "WORK_QUEUE_SIZE",
     # Data classes
     "ExtractionResult",

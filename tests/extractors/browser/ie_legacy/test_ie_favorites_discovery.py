@@ -30,6 +30,7 @@ def evidence_db(tmp_path):
             accessed_ts TEXT,
             inode INTEGER,
             deleted INTEGER DEFAULT 0,
+            metadata TEXT,
             partition_index INTEGER
         )
     """)

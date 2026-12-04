@@ -42,7 +42,6 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from .._patterns import (
     CHROMIUM_BROWSERS,
-    get_patterns,
     get_artifact_patterns,
     get_all_browsers,
     get_browser_display_name,
@@ -53,14 +52,20 @@ from .._parsers import (
 )
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
+    FileListError,
+    abort_on_file_list_error,
     discover_from_file_list,
-    check_file_list_available,
-    get_ewf_paths_from_evidence_fs,
+    require_file_list,
     glob_to_sql_like,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -76,12 +81,15 @@ from core.logging import get_logger
 from core.database import (
     insert_media_playbacks,
     insert_media_sessions,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_media_by_run,
     insert_urls,
     insert_image_with_discovery,
     delete_discoveries_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
 )
 from core.statistics_collector import StatisticsCollector
 
@@ -93,7 +101,7 @@ class MediaHistoryExtractor(BaseExtractor):
     Extract browser media playback history from evidence images.
 
     Dual-helper strategy:
-    - Extraction: Scans filesystem, copies Media History SQLite files
+    - Extraction: Finds the files through the file list, copies Media History SQLite files
     - Ingestion: Parses media databases, inserts with forensic fields
 
     Supports all Chromium-based browsers including beta/dev/canary channels:
@@ -140,11 +148,10 @@ class MediaHistoryExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection + multi-partition)."""
+        """Return configuration widget (browser selection)."""
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -196,7 +203,6 @@ class MediaHistoryExtractor(BaseExtractor):
 
         # Get configuration
         evidence_conn = config.get("evidence_conn")
-        scan_all_partitions = config.get("scan_all_partitions", True)
 
         manifest_data = {
             "extractor": self.metadata.name,
@@ -207,7 +213,7 @@ class MediaHistoryExtractor(BaseExtractor):
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "extraction_tool": self._get_extraction_tool_version(),
             "e01_context": self._get_e01_context(evidence_fs),
-            "multi_partition_extraction": scan_all_partitions,
+            "multi_partition_extraction": True,
             "partitions_scanned": [],
             "partitions_with_artifacts": [],
             "files": [],
@@ -219,25 +225,21 @@ class MediaHistoryExtractor(BaseExtractor):
 
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
 
-        # Discover files - use multi-partition if enabled and evidence_conn available
-        files_by_partition: Dict[int, List[Dict]] = {}
-
-        if scan_all_partitions and evidence_conn is not None:
-            # Multi-partition discovery via file_list
+        # Find the files through the file list, the only source (#91)
+        discovery_notes: List[str] = []
+        try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks,
+                discovery_notes=discovery_notes,
             )
-        else:
-            # Single partition fallback
-            if scan_all_partitions and evidence_conn is None:
-                callbacks.on_log(
-                    "Multi-partition scan requested but no evidence_conn provided, using single partition",
-                    "warning"
-                )
-            media_files = self._discover_media_files(evidence_fs, browsers_to_search, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if media_files:
-                files_by_partition[partition_index] = media_files
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "media history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Flatten for counting
         all_media_files = []
@@ -263,79 +265,64 @@ class MediaHistoryExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_media_files), "Copying media history files")
 
-            # Get EWF paths for opening other partitions
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
             file_index = 0
 
-            # Process each partition
+            # Every file is read from the partition the file list gives for
+            # it; a partition that cannot be read is skipped (#79, #90, #111)
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
 
-                # Determine which filesystem to use
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-
-                if partition_index == current_partition or ewf_paths is None:
-                    # Use existing filesystem handle
-                    fs_to_use = evidence_fs
-                    need_close = False
-                else:
-                    # Open partition-specific filesystem
-                    try:
-                        from core.evidence_fs import open_ewf_partition
-                        fs_to_use = open_ewf_partition(ewf_paths, partition_index=partition_index)
-                        need_close = True
-                        callbacks.on_log(f"Opened partition {partition_index} for extraction", "info")
-                    except Exception as e:
-                        callbacks.on_log(
-                            f"Failed to open partition {partition_index}: {e}",
-                            "error"
-                        )
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
-                        continue
-
                 try:
-                    for file_info in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
+                        for file_info in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                        try:
-                            callbacks.on_progress(
-                                file_index + 1, len(all_media_files),
-                                f"Copying {file_info['browser']} media history (partition {partition_index})"
-                            )
+                            try:
+                                callbacks.on_progress(
+                                    file_index + 1, len(all_media_files),
+                                    f"Copying {file_info['browser']} media history (partition {partition_index})"
+                                )
 
-                            extracted_file = self._extract_file(
-                                fs_to_use,
-                                file_info,
-                                output_dir,
-                                partition_index,
-                                callbacks,
-                            )
-                            manifest_data["files"].append(extracted_file)
-                            file_index += 1
+                                extracted_file = self._extract_file(
+                                    fs_to_use,
+                                    file_info,
+                                    output_dir,
+                                    partition_index,
+                                    callbacks,
+                                )
+                                manifest_data["files"].append(extracted_file)
+                                file_index += 1
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
 
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            if stats:
-                                stats.report_failed(evidence_id, self.metadata.name, files=1)
-                            file_index += 1
+                            except Exception as e:
+                                LOGGER.error("Failed to extract %s: %s", file_info["logical_path"], e, exc_info=True)
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                                file_index += 1
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        exc.reason, "media history file",
+                    )
+                    file_index += len(partition_files)
+                    continue
 
-                    if callbacks.is_cancelled():
-                        break
-
-                finally:
-                    # Close partition handle if we opened it
-                    if need_close and fs_to_use is not None:
-                        try:
-                            close_method = getattr(fs_to_use, 'close', None)
-                            if close_method and callable(close_method):
-                                close_method()
-                        except Exception as e:
-                            LOGGER.debug("Error closing partition %d handle: %s", partition_index, e)
+                if callbacks.is_cancelled():
+                    break
 
         # Finish statistics (once, at the end)
         if stats:
@@ -663,90 +650,36 @@ class MediaHistoryExtractor(BaseExtractor):
 
         return f"pytsk3:{pytsk_version}"
 
-    def _discover_media_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for browser media history files.
-
-        Uses chromium/_patterns for comprehensive browser coverage including
-        beta/dev/canary channels and open-source Chromium.
-        """
-        media_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                callbacks.on_log(f"Unknown browser: {browser_key}", "warning")
-                continue
-
-            # Get patterns from chromium/_patterns module
-            media_patterns = get_patterns(browser_key, "media_history")
-            display_name = get_browser_display_name(browser_key)
-
-            if not media_patterns:
-                continue
-
-            for pattern in media_patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str) or "Default"
-
-                        media_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": "media_history",
-                            "artifact_type": "media_history",
-                            "display_name": display_name,
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} media history: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return media_files
-
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[int, List[Dict]]:
         """
         Discover Media History files across ALL partitions using file_list.
 
         This method queries the pre-populated file_list table to find Media History
         files across all partitions, not just the auto-selected main partition.
-
-        Falls back to single-partition iter_paths() if file_list is empty.
+        The file list is the only source: no filesystem is searched.
 
         Args:
-            evidence_fs: Evidence filesystem
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            # Fallback: use traditional iter_paths on main partition
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_media_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
@@ -761,18 +694,17 @@ class MediaHistoryExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="media_history",
+            callbacks=callbacks,
             filename_patterns=["Media History"],
             path_patterns=sorted(path_patterns) if path_patterns else None,
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         if result.is_empty:
-            callbacks.on_log(
-                "No Media History files found in file_list, falling back to filesystem scan",
-                "warning"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_media_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+            callbacks.on_log("No Media History files found in file_list", "info")
+            return {}
 
         if result.is_multi_partition:
             callbacks.on_log(
@@ -783,11 +715,13 @@ class MediaHistoryExtractor(BaseExtractor):
         # Convert FileListMatch objects to extractor's expected format
         files_by_partition: Dict[int, List[Dict]] = {}
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_index, matches in result.matches_by_partition.items():
             files_list = []
+            embedded_paths = root_paths.for_partition(partition_index)
             for match in matches:
                 # Detect browser from path
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue  # Skip if browser not in selection
@@ -918,9 +852,13 @@ class MediaHistoryExtractor(BaseExtractor):
 
     def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
         """Clear media history data from a previous run."""
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = delete_media_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d media records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _parse_media_history(
         self,

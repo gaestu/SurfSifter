@@ -19,6 +19,7 @@ from extractors.browser.firefox._parsers import (
     FirefoxBookmark,
     FirefoxBookmarkStats,
 )
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 # =============================================================================
@@ -210,22 +211,16 @@ class TestFirefoxBookmarksExtractor:
 
         assert output_dir == tmp_path / "evidences" / "evidence_001" / "firefox_bookmarks"
 
-    def test_run_extraction_creates_manifest(self, tmp_path):
-        """Test extraction creates manifest.json."""
+    def test_run_extraction_creates_manifest(self, tmp_path, evidence_db, case_context):
+        """Test extraction creates manifest.json (file list without a bookmarks file)."""
         extractor = FirefoxBookmarksExtractor()
         output_dir = tmp_path / "output"
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
 
         mock_fs = MagicMock()
         mock_fs.source_path = "/test/image.e01"
         mock_fs.fs_type = "NTFS"
         mock_fs.partition_index = 0
-
-        # Mock evidence_conn for file_list check - uses execute() not cursor()
-        mock_evidence_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_cursor.fetchone.return_value = (0,)  # Empty file_list
-        mock_cursor.fetchall.return_value = []    # No files found
-        mock_evidence_conn.execute.return_value = mock_cursor
 
         callbacks = MagicMock()
         callbacks.is_cancelled.return_value = False
@@ -234,7 +229,7 @@ class TestFirefoxBookmarksExtractor:
             result = extractor.run_extraction(
                 mock_fs,
                 output_dir,
-                {"evidence_id": 1, "evidence_conn": mock_evidence_conn},
+                {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db},
                 callbacks
             )
 
@@ -243,6 +238,8 @@ class TestFirefoxBookmarksExtractor:
 
         manifest = json.loads((output_dir / "manifest.json").read_text())
         assert manifest["extractor"] == "firefox_bookmarks"
+        assert manifest["files"] == []
+        mock_fs.iter_paths.assert_not_called()
 
 
 # =============================================================================

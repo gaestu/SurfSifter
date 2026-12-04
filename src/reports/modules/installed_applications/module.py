@@ -1,6 +1,10 @@
 """Installed Applications Report Module.
 
 Displays installed applications extracted from OS artifacts with tag filtering.
+
+An image can hold more than one installation. Rows of different partitions are
+never merged: when the listed rows come from more than one partition, they are
+listed partition by partition and a "Partition" column says which one.
 """
 
 from __future__ import annotations
@@ -12,6 +16,13 @@ from typing import Any, Dict, List
 from jinja2 import Environment, FileSystemLoader
 
 from ...dates import format_date
+from ...partitions import (
+    count_partitions,
+    has_partition_column,
+    partition_column_sql,
+    partition_cell,
+    partition_sort_key,
+)
 from ...paths import get_module_template_dir
 from ..base import (
     BaseReportModule,
@@ -173,9 +184,11 @@ class InstalledApplicationsModule(BaseReportModule):
         show_size = bool(config.get("show_size", True))
         show_filter_info = bool(config.get("show_filter_info", False))
 
-        query, params = self._build_query(evidence_id, tag_filter)
+        query, params = self._build_query(
+            evidence_id, tag_filter, has_partition_column(db_conn)
+        )
 
-        applications: List[Dict[str, str]] = []
+        applications: List[Dict[str, Any]] = []
         total_count = 0
         try:
             db_conn.row_factory = sqlite3.Row
@@ -207,6 +220,10 @@ class InstalledApplicationsModule(BaseReportModule):
                             extra.get("install_location", "") or ""
                         ),
                         "size": self._format_size_kb(extra.get("size_kb")),
+                        "partition": row["partition_index"],
+                        "partition_label": partition_cell(
+                            row["partition_index"], translations
+                        ),
                     }
                 )
         except Exception as exc:
@@ -215,6 +232,13 @@ class InstalledApplicationsModule(BaseReportModule):
                 f"Error loading installed applications: {exc}"
                 "</div>"
             )
+
+        # The partition is shown only when the listed rows come from more than
+        # one. They are then listed partition by partition ("not recorded"
+        # last); the sort is stable, so the order inside a partition is kept.
+        show_partition = count_partitions(app["partition"] for app in applications) > 1
+        if show_partition:
+            applications.sort(key=lambda app: partition_sort_key(app["partition"]))
 
         shown_count = len(applications)
         is_truncated = shown_count < total_count
@@ -231,6 +255,7 @@ class InstalledApplicationsModule(BaseReportModule):
             show_version=show_version,
             show_install_date=show_install_date,
             show_size=show_size,
+            show_partition=show_partition,
             show_filter_info=show_filter_info,
             filter_description=filter_desc,
             total_count=total_count,
@@ -240,14 +265,24 @@ class InstalledApplicationsModule(BaseReportModule):
             locale=locale,
         )
 
-    def _build_query(self, evidence_id: int, tag_filter: str) -> tuple[str, list[Any]]:
-        """Build SQL query based on selected tag filter."""
+    def _build_query(
+        self,
+        evidence_id: int,
+        tag_filter: str,
+        has_partition: bool = True,
+    ) -> tuple[str, list[Any]]:
+        """Build SQL query based on selected tag filter.
+
+        ``has_partition`` is False for a database whose os_indicators table
+        has no partition_index column: the partition is then not recorded.
+        """
         params: list[Any] = [evidence_id]
         joins: list[str] = []
         conditions: list[str] = [
             "oi.evidence_id = ?",
             "oi.type = 'system:installed_software'",
         ]
+        partition_column = partition_column_sql(has_partition, "oi")
 
         if tag_filter == self.ANY_TAG:
             joins.append(
@@ -277,7 +312,8 @@ class InstalledApplicationsModule(BaseReportModule):
                 oi.id,
                 oi.name,
                 oi.value,
-                oi.extra_json
+                oi.extra_json,
+                {partition_column}
             FROM os_indicators oi
             {join_clause}
             WHERE {where_clause}

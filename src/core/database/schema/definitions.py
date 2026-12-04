@@ -106,6 +106,7 @@ def _images_pre_insert(record: Dict[str, Any]) -> Dict[str, Any]:
     from datetime import datetime, timezone
 
     updated = dict(record)
+    # Still written; Find Similar no longer reads the column (#137)
     updated["phash_prefix"] = compute_phash_prefix(updated.get("phash"))
 
     # Map discovered_by to first_discovered_by for backward compat
@@ -427,6 +428,8 @@ IMAGE_DISCOVERIES_SCHEMA = TableSchema(
         Column("fs_ctime_epoch", "REAL"),
         Column("fs_ctime", "TEXT"),
         Column("fs_inode", "INTEGER"),
+        # Partition of the source file (marker migration 0012, #122)
+        Column("partition_index", "INTEGER"),
         # Carving context
         Column("carved_offset_bytes", "INTEGER"),
         Column("carved_block_size", "INTEGER"),
@@ -1397,6 +1400,7 @@ HSTS_ENTRIES_SCHEMA = TableSchema(
         Column("expiry", "REAL"),
         Column("include_subdomains", "INTEGER", default=0),
         Column("mode", "TEXT"),
+        Column("entry_type", "TEXT"),
         Column("source_path", "TEXT", nullable=False),
         Column("run_id", "TEXT", nullable=False),
         Column("discovered_by", "TEXT", default="transport_security"),
@@ -1408,7 +1412,9 @@ HSTS_ENTRIES_SCHEMA = TableSchema(
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
     ],
-    conflict_action=ConflictAction.REPLACE,  # UNIQUE on (evidence_id, hashed_host, source_path); REPLACE for re-runs
+    # UNIQUE on (evidence_id, hashed_host, source_path, partition, entry type)
+    # since evidence migration 0008 (#94); REPLACE for re-runs
+    conflict_action=ConflictAction.REPLACE,
     sortable_columns=["created_at_utc"],
     default_order=[OrderColumn("created_at_utc", "DESC")],
     filterable_columns=[
@@ -1729,6 +1735,8 @@ OS_INDICATORS_SCHEMA = TableSchema(
         Column("provenance", "TEXT"),
         Column("extra_json", "TEXT"),
         Column("run_id", "TEXT"),
+        # Partition the hive or plist was read from (migration 0011, #93)
+        Column("partition_index", "INTEGER"),
     ],
     conflict_action=ConflictAction.FAIL,
     supports_run_delete=True,

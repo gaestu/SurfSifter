@@ -44,17 +44,27 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
+    FileListError,
+    abort_on_file_list_error,
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    check_file_list_available,
+    require_file_list,
+    open_listed_partition,
+    PartitionUnavailable,
+    FileListDiscoveryResult,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
+from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._embedded_discovery import (
     discover_embedded_roots,
     EmbeddedRoot,
+    is_pattern_too_long,
+    skipped_root_note,
 )
 from ._debuglog import parse_debuglog, extract_urls
 from core.logging import get_logger
+from core.database.helpers.sql_utils import escape_like
 from core.database import (
     insert_urls,
     delete_urls_by_run,
@@ -184,28 +194,28 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         # --- Discover embedded roots ---
         callbacks.on_step("Discovering embedded Chromium roots")
 
-        if evidence_conn is None:
-            callbacks.on_log(
-                "No evidence_conn — cannot discover embedded roots", "error"
+        # The file list is the only source (#91): without one the run ends
+        # with an error
+        try:
+            count = require_file_list(evidence_conn, evidence_id)
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "embedded Chromium roots", manifest, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
             )
-            manifest["status"] = "error"
-            manifest["notes"].append("No evidence_conn provided")
-            self._write_manifest(output_dir, manifest)
-            return False
-
-        available, count = check_file_list_available(evidence_conn, evidence_id)
-        if not available:
-            callbacks.on_log(
-                "file_list is empty — run File List extractor first", "warning"
-            )
-            manifest["status"] = "no_data"
-            manifest["notes"].append("file_list empty")
-            self._write_manifest(output_dir, manifest)
-            return True  # not a hard failure
 
         callbacks.on_log(f"file_list contains {count:,} records", "info")
 
-        embedded_roots = discover_embedded_roots(evidence_conn, evidence_id)
+        try:
+            # Logs the number of roots, with a warning above the limit (#100)
+            embedded_roots = discover_embedded_roots(
+                evidence_conn, evidence_id, callbacks=callbacks
+            )
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "embedded Chromium roots", manifest, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+            )
         if not embedded_roots:
             callbacks.on_log("No embedded Chromium roots detected", "info")
             manifest["notes"].append("No embedded Chromium roots found")
@@ -221,9 +231,10 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             }
             for r in embedded_roots
         ]
+        # Root paths come from the evidence and can be very long (#109, #111)
         callbacks.on_log(
-            f"Found {len(embedded_roots)} embedded root(s): "
-            + ", ".join(r.root_path for r in embedded_roots),
+            "Embedded root paths: "
+            + log_safe(", ".join(r.root_path for r in embedded_roots), EVIDENCE_TEXT_LIMIT),
             "info",
         )
 
@@ -232,33 +243,55 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
 
         root_path_patterns = []
         seen_patterns: set[str] = set()
+        skipped_notes: List[str] = []
         for root in embedded_roots:
             norm = root.root_path.replace("\\", "/").rstrip("/")
-            # Search inside and one level below the root
-            for pat in (
-                f"{norm}/debug.log",
-                f"{norm}/%/debug.log",
-            ):
-                if pat not in seen_patterns:
-                    seen_patterns.add(pat)
-                    root_path_patterns.append(pat)
             # CefSharp/CEF writes debug.log to the application working
             # directory which is often the *parent* of the browser data
             # root (e.g. /Application/debug.log when root is /Application/cache).
             parent = norm.rsplit("/", 1)[0] if "/" in norm else ""
+            # The paths are matched literally: a % or _ in a folder name is
+            # no wildcard (#109)
+            root_patterns = [
+                # Inside and one level below the root
+                f"{escape_like(norm)}/debug.log",
+                f"{escape_like(norm)}/%/debug.log",
+            ]
             if parent:
-                pat = f"{parent}/debug.log"
+                root_patterns.append(f"{escape_like(parent)}/debug.log")
+            if any(is_pattern_too_long(pat) for pat in root_patterns):
+                # A path too long for a query would fail the query for every
+                # root; this root is left out and the run is partial (#109)
+                note = skipped_root_note(root)
+                LOGGER.warning(note)
+                skipped_notes.append(note)
+                continue
+            for pat in root_patterns:
                 if pat not in seen_patterns:
                     seen_patterns.add(pat)
                     root_path_patterns.append(pat)
+        record_discovery_notes(manifest, callbacks, skipped_notes)
 
-        result = discover_from_file_list(
-            evidence_conn,
-            evidence_id,
-            filename_patterns=["debug.log"],
-            path_patterns=root_path_patterns,
-            exclude_deleted=True,
-        )
+        if root_path_patterns:
+            try:
+                result = discover_from_file_list(
+                    evidence_conn,
+                    evidence_id,
+                    filename_patterns=["debug.log"],
+                    path_patterns=root_path_patterns,
+                    exclude_deleted=True,
+                    # Escaped literal paths: a * in a folder name is no glob
+                    path_patterns_are_like=True,
+                )
+            except FileListError as exc:
+                return abort_on_file_list_error(
+                    exc, "debug.log files", manifest, output_dir, callbacks,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                )
+        else:
+            # Every root was left out. Without path patterns the query would
+            # match every debug.log of the evidence.
+            result = FileListDiscoveryResult()
 
         if result.is_empty:
             callbacks.on_log("No debug.log found near embedded roots", "info")
@@ -271,8 +304,13 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         callbacks.on_log(f"Found {len(all_matches)} debug.log file(s)", "info")
         callbacks.on_progress(0, len(all_matches), "Copying files")
 
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
         copied = 0
+
+        # Every file is read from the partition the file list gives for it;
+        # the files of a partition that cannot be read are skipped, with one
+        # record per partition (#79, #90, #111)
+        skipped_by_partition: Dict[Optional[int], List[str]] = {}
+        skip_reasons: Dict[Optional[int], str] = {}
 
         for idx, match in enumerate(all_matches):
             if callbacks.is_cancelled():
@@ -283,59 +321,59 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             callbacks.on_progress(idx + 1, len(all_matches), f"Copying {match.file_path}")
 
             partition_index = match.partition_index
+            if partition_index in skip_reasons:
+                skipped_by_partition[partition_index].append(match.file_path)
+                continue
+
             try:
-                with open_partition_for_extraction(
-                    ewf_paths if ewf_paths else evidence_fs,
-                    partition_index if ewf_paths else None,
-                ) as fs:
-                    file_content = fs.read_file(match.file_path)
+                with open_listed_partition(evidence_fs, partition_index) as fs:
+                    try:
+                        file_content = fs.read_file(match.file_path)
+                        if file_content is None:
+                            raise OSError("read_file returned None")
 
-                if file_content is None:
-                    callbacks.on_log(
-                        f"Cannot read {match.file_path} (partition {partition_index})",
-                        "warning",
-                    )
-                    manifest["files"].append({
-                        "logical_path": match.file_path,
-                        "partition_index": partition_index,
-                        "copy_status": "error",
-                        "error_message": "read_file returned None",
-                    })
-                    continue
+                        md5 = hashlib.md5(file_content).hexdigest()
+                        sha256 = hashlib.sha256(file_content).hexdigest()
 
-                md5 = hashlib.md5(file_content).hexdigest()
-                sha256 = hashlib.sha256(file_content).hexdigest()
+                        safe_name = f"debug_p{partition_index}_{md5[:8]}.log"
+                        dest = output_dir / safe_name
+                        dest.write_bytes(file_content)
+                    except Exception as exc:
+                        LOGGER.warning("Failed to extract %s: %s", match.file_path, exc, exc_info=True)
+                        manifest["files"].append({
+                            "logical_path": match.file_path,
+                            "partition_index": partition_index,
+                            "copy_status": "error",
+                            "error_message": str(exc),
+                        })
+                        record_failed_copy(manifest, callbacks, match.file_path, partition_index, exc)
+                        continue
+            except PartitionUnavailable as exc:
+                skip_reasons[partition_index] = exc.reason
+                skipped_by_partition[partition_index] = [match.file_path]
+                continue
 
-                safe_name = f"debug_p{partition_index}_{md5[:8]}.log"
-                dest = output_dir / safe_name
-                dest.write_bytes(file_content)
+            manifest["files"].append({
+                "logical_path": match.file_path,
+                "extracted_path": str(dest),
+                "filename": safe_name,
+                "artifact_type": "debug_log",
+                "partition_index": partition_index,
+                "file_size_bytes": len(file_content),
+                "md5": md5,
+                "sha256": sha256,
+                "copy_status": "ok",
+            })
+            copied += 1
+            callbacks.on_log(
+                f"Copied {match.file_path} ({len(file_content):,} bytes)", "info"
+            )
 
-                manifest["files"].append({
-                    "logical_path": match.file_path,
-                    "extracted_path": str(dest),
-                    "filename": safe_name,
-                    "artifact_type": "debug_log",
-                    "partition_index": partition_index,
-                    "file_size_bytes": len(file_content),
-                    "md5": md5,
-                    "sha256": sha256,
-                    "copy_status": "ok",
-                })
-                copied += 1
-                callbacks.on_log(
-                    f"Copied {match.file_path} ({len(file_content):,} bytes)", "info"
-                )
-
-            except Exception as exc:
-                error_msg = f"Failed to extract {match.file_path}: {exc}"
-                LOGGER.warning(error_msg, exc_info=True)
-                callbacks.on_log(error_msg, "error")
-                manifest["files"].append({
-                    "logical_path": match.file_path,
-                    "partition_index": partition_index,
-                    "copy_status": "error",
-                    "error_message": str(exc),
-                })
+        for skipped_partition, skipped_paths in skipped_by_partition.items():
+            record_skipped_partition(
+                manifest, callbacks, skipped_partition, skipped_paths,
+                skip_reasons[skipped_partition], "debug.log file",
+            )
 
         callbacks.on_log(f"Extraction complete: {copied} file(s) copied", "info")
         self._write_manifest(output_dir, manifest)

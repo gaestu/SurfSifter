@@ -1,8 +1,8 @@
-"""Tests for pHash optimization with prefix filtering.
+"""Tests for the pHash prefix (``images.phash_prefix``).
 
-Verifies the two-phase similarity search algorithm:
-1. SQL prefix filter reduces candidates
-2. Python Hamming distance on reduced set
+The prefix (first 16 bits of the hash as an integer) is still computed and
+written on every insert. Find Similar no longer reads it (#137): it compares
+every hash; see tests/app/test_find_similar_images.py.
 """
 
 import importlib
@@ -128,105 +128,35 @@ class TestPhashPrefixInsertion:
 
         conn.close()
 
-
-class TestTwoPhaseSearch:
-    """Test two-phase similarity search using prefix filtering."""
-
-    def test_prefix_range_filters_candidates(self, tmp_path: Path):
-        """SQL prefix filter should reduce candidate set."""
+    def test_insert_images_computes_prefix_per_image(self, tmp_path: Path):
+        """Each image gets the prefix of its own hash, also in one batch."""
         conn = create_test_db(tmp_path)
 
-        # Insert images with varying prefixes spread across the range
-        # Using steps of 1000 to spread prefixes across 0-65535 range
+        hashes = [
+            "a1b2c3d4e5f60718",
+            "a1b2c3d4e5f60719",
+            "A1B3C3D4E5F6071C",
+            "ffffffffffffffff",
+            "0000000000000000",
+        ] + [f"{i * 1000:04x}{'0' * 12}" for i in range(60)]
         records = [
-            {"rel_path": f"img{i}.jpg", "filename": f"img{i}.jpg",
-             "phash": f"{i * 1000:04x}{'0' * 12}", "discovered_by": "test"}
-            for i in range(60)  # Prefixes: 0, 1000, 2000, ..., 59000
+            {"rel_path": f"img{i}.jpg", "filename": f"img{i}.jpg", "phash": phash, "discovered_by": "test"}
+            for i, phash in enumerate(hashes)
         ]
-        insert_images(conn, evidence_id=1, records=records)
+        assert insert_images(conn, evidence_id=1, records=records) == len(hashes)
 
-        # Query with prefix range centered on 30000
-        target_prefix = 30000
-        prefix_range = 5000  # Should cover prefixes 25000-35000
-
-        cursor = conn.execute(
-            """SELECT COUNT(*) FROM images
-               WHERE evidence_id = 1
-               AND phash_prefix BETWEEN ? AND ?""",
-            (target_prefix - prefix_range, target_prefix + prefix_range)
-        )
-
-        filtered_count = cursor.fetchone()[0]
-        total_count = conn.execute("SELECT COUNT(*) FROM images").fetchone()[0]
-
-        # Filtered should be less than total (only ~10 images in range)
-        assert filtered_count < total_count, f"Filtered {filtered_count} should be less than total {total_count}"
-        # But should include some images
-        assert filtered_count > 0, "Should find some images in range"
-        # Approximately 10 images: prefixes 25000, 26000, ..., 35000
-        assert filtered_count <= 15, f"Expected ~10 images, got {filtered_count}"
+        rows = conn.execute("SELECT phash, phash_prefix FROM images ORDER BY id").fetchall()
+        assert [(row["phash"], row["phash_prefix"]) for row in rows] == [
+            (phash, int(phash[:4], 16)) for phash in hashes
+        ]
 
         conn.close()
 
-    def test_prefix_index_used(self, tmp_path: Path):
-        """Verify the phash_prefix index is used in query plan."""
+    def test_prefix_column_index_kept(self, tmp_path: Path):
+        """The column and its index stay, although the search no longer reads them (#137)."""
         conn = create_test_db(tmp_path)
 
-        # Insert some test data
-        records = [
-            {"rel_path": "img1.jpg", "filename": "img1.jpg",
-             "phash": "a1b2c3d4e5f60718", "discovered_by": "test"}
-        ]
-        insert_images(conn, evidence_id=1, records=records)
-
-        # Check query plan
-        plan = conn.execute(
-            """EXPLAIN QUERY PLAN
-               SELECT * FROM images
-               WHERE evidence_id = 1
-               AND phash IS NOT NULL
-               AND phash_prefix IS NOT NULL
-               AND phash_prefix BETWEEN 40000 AND 42000"""
-        ).fetchall()
-
-        plan_text = " ".join(str(row) for row in plan)
-
-        # Should use an index (either the composite phash_prefix index or evidence index)
-        assert "SCAN" not in plan_text or "INDEX" in plan_text
-
-        conn.close()
-
-
-class TestSimilarImagesIntegration:
-    """Integration tests for the full similarity search flow."""
-
-    def test_similar_images_found_with_prefix(self, tmp_path: Path):
-        """Similar images should be found using prefix-optimized search."""
-        conn = create_test_db(tmp_path)
-
-        # Insert target and similar images
-        # Similar hashes differ by a few bits
-        records = [
-            {"rel_path": "target.jpg", "filename": "target.jpg",
-             "phash": "a1b2c3d4e5f60718", "discovered_by": "test"},  # Target
-            {"rel_path": "similar1.jpg", "filename": "similar1.jpg",
-             "phash": "a1b2c3d4e5f60719", "discovered_by": "test"},  # 1 bit diff
-            {"rel_path": "similar2.jpg", "filename": "similar2.jpg",
-             "phash": "a1b2c3d4e5f6071c", "discovered_by": "test"},  # 2 bits diff
-            {"rel_path": "different.jpg", "filename": "different.jpg",
-             "phash": "ffffffffffffffff", "discovered_by": "test"},  # Very different
-        ]
-        insert_images(conn, evidence_id=1, records=records)
-
-        # Verify data inserted with prefixes
-        rows = conn.execute(
-            "SELECT filename, phash_prefix FROM images ORDER BY id"
-        ).fetchall()
-
-        assert len(rows) == 4
-        assert rows[0]["phash_prefix"] == 0xa1b2  # All similar have same prefix
-        assert rows[1]["phash_prefix"] == 0xa1b2
-        assert rows[2]["phash_prefix"] == 0xa1b2
-        assert rows[3]["phash_prefix"] == 0xffff  # Different prefix
+        columns = [row["name"] for row in conn.execute("PRAGMA index_info(idx_images_evidence_phash_prefix)")]
+        assert columns == ["evidence_id", "phash_prefix"]
 
         conn.close()

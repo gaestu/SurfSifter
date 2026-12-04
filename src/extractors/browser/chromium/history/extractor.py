@@ -33,12 +33,17 @@ from ....widgets import BrowserConfigWidget
 from ...._shared.timestamps import webkit_to_iso
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.file_list_discovery import (
+    FileListError,
+    abort_on_file_list_error,
     discover_from_file_list,
-    check_file_list_available,
-    get_ewf_paths_from_evidence_fs,
-    open_partition_for_extraction,
+    require_file_list,
     FileListDiscoveryResult,
     glob_to_sql_like,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -48,14 +53,13 @@ from ...._shared.extraction_warnings import (
 )
 from .._patterns import (
     CHROMIUM_BROWSERS,
-    get_patterns,
     get_artifact_patterns,
     get_browser_display_name,
     get_all_browsers,
 )
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from .._parsers import (
     parse_history_visits,
@@ -76,11 +80,15 @@ from core.logging import get_logger
 from core.database import (
     insert_browser_history_row,
     insert_browser_history_rows,
+    delete_browser_history_by_run,
+    delete_browser_inventory_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_search_terms import insert_search_terms
+from core.database.helpers.browser_search_terms import delete_search_terms_by_run, insert_search_terms
 
 
 LOGGER = get_logger("extractors.browser.chromium.history")
@@ -93,7 +101,7 @@ class ChromiumHistoryExtractor(BaseExtractor):
     Supports: Chrome, Edge, Brave, Opera
 
     Dual-phase workflow:
-    - Extraction: Scans filesystem, copies History files to workspace
+    - Extraction: Finds the files through the file list, copies History files to workspace
     - Ingestion: Parses SQLite databases, inserts with forensic fields
 
     Features:
@@ -139,14 +147,13 @@ class ChromiumHistoryExtractor(BaseExtractor):
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """
-        Return configuration widget (browser selection + multi-partition).
+        Return configuration widget (browser selection).
 
-        Uses BrowserConfigWidget with Chromium browsers and multi-partition option.
+        Uses BrowserConfigWidget with Chromium browsers.
         """
         return BrowserConfigWidget(
             parent,
             supported_browsers=get_all_browsers(),
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -188,13 +195,13 @@ class ChromiumHistoryExtractor(BaseExtractor):
 
         Workflow:
             1. Generate run_id
-            2. Scan evidence for Chromium history files (multi-partition if enabled)
+            2. Scan evidence for Chromium history files (all partitions via file_list)
             3. Copy matching files to output_dir/
             4. Calculate hashes, collect E01 context
             5. Write manifest.json
 
         Multi-partition support:
-            When scan_all_partitions=True (default), uses file_list discovery to
+            Uses file_list discovery to
             find History files across ALL partitions, not just the main partition.
             This captures browser artifacts from dual-boot systems, portable apps,
             and old OS installations.
@@ -212,7 +219,6 @@ class ChromiumHistoryExtractor(BaseExtractor):
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
-        scan_all_partitions = config.get("scan_all_partitions", True)
 
         # Start statistics tracking
         collector = self._get_statistics_collector()
@@ -229,7 +235,7 @@ class ChromiumHistoryExtractor(BaseExtractor):
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "extraction_tool": self._get_tool_version(),
             "e01_context": self._get_e01_context(evidence_fs),
-            "multi_partition_extraction": scan_all_partitions,
+            "multi_partition_extraction": True,
             "partitions_scanned": [],
             "partitions_with_artifacts": [],
             "files": [],
@@ -240,27 +246,23 @@ class ChromiumHistoryExtractor(BaseExtractor):
         # Determine which browsers to search
         browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
 
-        # Scan for history files - use multi-partition if enabled and evidence_conn available
+        # Find the history files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium history databases")
 
-        files_by_partition: Dict[int, List[Dict]] = {}
-
-        if scan_all_partitions and evidence_conn is not None:
-            # Multi-partition discovery via file_list
+        discovery_notes: List[str] = []
+        try:
             files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers, callbacks
+                evidence_conn, evidence_id, browsers, callbacks,
+                discovery_notes=discovery_notes,
             )
-        else:
-            # Single partition fallback
-            if scan_all_partitions and evidence_conn is None:
-                callbacks.on_log(
-                    "Multi-partition scan requested but no evidence_conn provided, using single partition",
-                    "warning"
-                )
-            history_files = self._discover_files(evidence_fs, browsers, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if history_files:
-                files_by_partition[partition_index] = history_files
+        except FileListError as exc:
+            return abort_on_file_list_error(
+                exc, "history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
+        # Embedded roots the search left out make the run partial (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Flatten for counting
         all_history_files = []
@@ -284,74 +286,52 @@ class ChromiumHistoryExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_history_files), "Extracting history databases")
 
-            # Get EWF paths for opening other partitions
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
             file_index = 0
 
-            # Process each partition
+            # Every file is read from the partition the file list gives for
+            # it; a partition that cannot be read is skipped (#79, #90, #111)
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
 
-                # Determine which filesystem to use
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-
-                if partition_index == current_partition or ewf_paths is None:
-                    # Use existing filesystem handle
-                    fs_to_use = evidence_fs
-                    need_close = False
-                else:
-                    # Open partition-specific filesystem
-                    try:
-                        from core.evidence_fs import open_ewf_partition
-                        fs_to_use = open_ewf_partition(ewf_paths, partition_index=partition_index)
-                        need_close = True
-                        callbacks.on_log(f"Opened partition {partition_index} for extraction", "info")
-                    except Exception as e:
-                        callbacks.on_log(
-                            f"Failed to open partition {partition_index}: {e}",
-                            "error"
-                        )
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
-                        continue
-
                 try:
-                    for file_info in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
+                        for file_info in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                        try:
-                            callbacks.on_progress(
-                                file_index + 1, len(all_history_files),
-                                f"Copying {file_info['browser']} history (partition {partition_index})"
-                            )
+                            try:
+                                callbacks.on_progress(
+                                    file_index + 1, len(all_history_files),
+                                    f"Copying {file_info['browser']} history (partition {partition_index})"
+                                )
 
-                            extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
-                            extracted["partition_index"] = partition_index
-                            manifest_data["files"].append(extracted)
-                            file_index += 1
+                                extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
+                                extracted["partition_index"] = partition_index
+                                manifest_data["files"].append(extracted)
+                                file_index += 1
 
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            if collector:
-                                collector.report_failed(evidence_id, self.metadata.name, files=1)
-                            file_index += 1
+                            except Exception as e:
+                                LOGGER.error("Failed to extract %s: %s", file_info["logical_path"], e, exc_info=True)
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if collector:
+                                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                                file_index += 1
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        exc.reason, "history database",
+                    )
+                    file_index += len(partition_files)
+                    continue
 
-                    if callbacks.is_cancelled():
-                        break
-
-                finally:
-                    # Close partition handle if we opened it
-                    if need_close and fs_to_use is not None:
-                        try:
-                            close_method = getattr(fs_to_use, 'close', None)
-                            if close_method and callable(close_method):
-                                close_method()
-                        except Exception as e:
-                            LOGGER.debug("Error closing partition %d handle: %s", partition_index, e)
+                if callbacks.is_cancelled():
+                    break
 
         # Finish statistics
         if collector:
@@ -416,6 +396,12 @@ class ChromiumHistoryExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its rows (#132).
+        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
+        delete_search_terms_by_run(evidence_conn, evidence_id, run_id)
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
@@ -595,92 +581,36 @@ class ChromiumHistoryExtractor(BaseExtractor):
 
         return ";".join(versions)
 
-    def _discover_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """
-        Scan evidence for Chromium history files (single partition fallback).
-
-        Args:
-            evidence_fs: Mounted filesystem
-            browsers: List of browser keys to search
-            callbacks: Progress/log interface
-
-        Returns:
-            List of dicts with browser, profile, logical_path, etc.
-        """
-        history_files = []
-
-        for browser in browsers:
-            if browser not in CHROMIUM_BROWSERS:
-                callbacks.on_log(f"Unknown browser: {browser}", "warning")
-                continue
-
-            patterns = get_patterns(browser, "history")
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str)
-                        partition_index = getattr(evidence_fs, 'partition_index', 0)
-
-                        history_files.append({
-                            "logical_path": path_str,
-                            "browser": browser,
-                            "profile": profile,
-                            "artifact_type": "history",
-                            "display_name": get_browser_display_name(browser),
-                            "partition_index": partition_index,
-                        })
-
-                        callbacks.on_log(f"Found {browser} history: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return history_files
-
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[int, List[Dict]]:
         """
         Discover Chromium history files across ALL partitions using file_list.
 
         This method queries the pre-populated file_list table to find History
         files across all partitions, not just the auto-selected main partition.
-
-        Falls back to single-partition iter_paths() if file_list is empty.
+        The file list is the only source: no filesystem is searched.
 
         Args:
-            evidence_fs: Evidence filesystem
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Dict mapping partition_index -> list of file info dicts; empty if
+            the file list has no match
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            # Fallback: use traditional iter_paths on main partition
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
@@ -697,18 +627,17 @@ class ChromiumHistoryExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="history",
+            callbacks=callbacks,
             filename_patterns=["History"],
             path_patterns=sorted(path_patterns) if path_patterns else None,
         )
+        if discovery_notes is not None:
+            # Embedded roots left out of the search (#109)
+            discovery_notes.extend(result.notes)
 
         if result.is_empty:
-            callbacks.on_log(
-                "No History files found in file_list, falling back to filesystem scan",
-                "warning"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+            callbacks.on_log("No History files found in file_list", "info")
+            return {}
 
         if result.is_multi_partition:
             callbacks.on_log(
@@ -719,11 +648,13 @@ class ChromiumHistoryExtractor(BaseExtractor):
         # Convert FileListMatch objects to extractor's expected format
         files_by_partition: Dict[int, List[Dict]] = {}
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_index, matches in result.matches_by_partition.items():
             files_list = []
+            embedded_paths = root_paths.for_partition(partition_index)
             for match in matches:
                 # Detect browser from path
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue  # Skip if browser not in selection

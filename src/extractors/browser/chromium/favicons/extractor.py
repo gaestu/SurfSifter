@@ -36,10 +36,15 @@ from PySide6.QtWidgets import QWidget, QLabel
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
-    check_file_list_available,
+    FileListError,
+    abort_on_file_list_error,
+    require_file_list,
     glob_to_sql_like,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from .._patterns import (
     CHROMIUM_BROWSERS,
@@ -47,8 +52,10 @@ from .._patterns import (
 )
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
+    EmbeddedRoot,
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    discover_embedded_roots,
+    EmbeddedRootPathIndex,
 )
 from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
@@ -104,11 +111,10 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection + multi-partition)."""
+        """Return configuration widget (browser selection)."""
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -181,47 +187,77 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         }
 
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        scan_all_partitions = config.get("scan_all_partitions", True)
         evidence_conn = config.get("evidence_conn")
-        ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs) if scan_all_partitions else None
 
         favicon_db_count = 0
         top_sites_db_count = 0
 
         callbacks.on_step("Scanning for favicon databases")
 
-        # Discover and copy favicon databases
-        favicon_dbs = self._discover_and_copy_databases(
-            evidence_fs,
-            output_dir,
-            browsers_to_search,
-            "favicons",
-            callbacks,
-            evidence_conn=evidence_conn if scan_all_partitions else None,
-            evidence_id=evidence_id if scan_all_partitions else None,
-            ewf_paths=ewf_paths,
-        )
-        manifest_data["files"].extend(favicon_dbs)
-        favicon_db_count = len(favicon_dbs)
+        try:
+            # Once per run for favicons and top sites (#100); without a file
+            # list, the first search below ends the run as before
+            embedded_roots = (
+                discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
+                if evidence_conn is not None
+                else None
+            )
 
-        callbacks.on_step("Scanning for top sites databases")
+            # Discover and copy favicon databases
+            favicon_dbs = self._discover_and_copy_databases(
+                evidence_fs,
+                output_dir,
+                browsers_to_search,
+                "favicons",
+                callbacks,
+                evidence_conn=evidence_conn,
+                evidence_id=evidence_id,
+                manifest_data=manifest_data,
+                embedded_roots=embedded_roots,
+            )
+            manifest_data["files"].extend(favicon_dbs)
+            favicon_db_count = len(favicon_dbs)
 
-        # Discover and copy top sites databases
-        top_sites_dbs = self._discover_and_copy_databases(
-            evidence_fs,
-            output_dir,
-            browsers_to_search,
-            "top_sites",
-            callbacks,
-            evidence_conn=evidence_conn if scan_all_partitions else None,
-            evidence_id=evidence_id if scan_all_partitions else None,
-            ewf_paths=ewf_paths,
-        )
-        manifest_data["files"].extend(top_sites_dbs)
-        top_sites_db_count = len(top_sites_dbs)
+            callbacks.on_step("Scanning for top sites databases")
+
+            # Discover and copy top sites databases
+            top_sites_dbs = self._discover_and_copy_databases(
+                evidence_fs,
+                output_dir,
+                browsers_to_search,
+                "top_sites",
+                callbacks,
+                evidence_conn=evidence_conn,
+                evidence_id=evidence_id,
+                manifest_data=manifest_data,
+                embedded_roots=embedded_roots,
+            )
+            manifest_data["files"].extend(top_sites_dbs)
+            top_sites_db_count = len(top_sites_dbs)
+        except FileListError as exc:
+            # Databases copied before the error stay in the manifest, and
+            # they get their audit rows like the files of a complete run
+            if manifest_data["files"]:
+                from extractors._shared.extracted_files_audit import record_browser_files
+                record_browser_files(
+                    evidence_conn=config.get("evidence_conn"),
+                    evidence_id=evidence_id,
+                    run_id=run_id,
+                    extractor_name=self.metadata.name,
+                    extractor_version=self.metadata.version,
+                    manifest_data=manifest_data,
+                    callbacks=callbacks,
+                )
+            return abort_on_file_list_error(
+                exc, "favicon and top sites databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
 
         if not favicon_dbs and not top_sites_dbs:
-            manifest_data["status"] = "skipped"
+            # A run that skipped databases of a partition stays partial (#79)
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Chromium favicon or top sites databases found")
             LOGGER.info("No Chromium favicon or top sites databases found")
 
@@ -267,7 +303,14 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         """
         Parse extracted databases and ingest into evidence database.
         """
-        from core.database import delete_favicons_by_run, delete_top_sites_by_run, insert_urls
+        from core.database import (
+            delete_extraction_warnings_by_run,
+            delete_favicon_mappings_by_run,
+            delete_favicons_by_run,
+            delete_top_sites_by_run,
+            delete_urls_by_run,
+            insert_urls,
+        )
         from extractors._shared.extraction_warnings import ExtractionWarningCollector
         from ._parsers import parse_favicons_database, parse_top_sites_database
 
@@ -302,9 +345,14 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "favicons": 0, "favicon_mappings": 0, "top_sites": 0}
 
-        # Clear previous data for this run
+        # Clear previous data for this run: its mappings first, then its
+        # favicons (whose cascade removes only mappings of this run, #131)
+        delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
         delete_favicons_by_run(evidence_conn, evidence_id, run_id)
         delete_top_sites_by_run(evidence_conn, evidence_id, run_id)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         favicon_count = 0
         mapping_count = 0
@@ -475,113 +523,117 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         evidence_conn=None,
         evidence_id: Optional[int] = None,
-        ewf_paths=None,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        embedded_roots: Optional[List[EmbeddedRoot]] = None,
     ) -> List[Dict]:
-        """Discover and copy databases for a given artifact type."""
+        """
+        Discover and copy databases for a given artifact type.
+
+        ``embedded_roots`` are the roots discovered once for the run; if
+        None, they are discovered here (#100).
+
+        The databases are found through the file list, the only source: no
+        filesystem is searched. Databases of a partition that cannot be
+        opened are not copied; they are recorded in ``manifest_data``.
+
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If a file_list query failed
+        """
         copied_files = []
-        copied_paths: set[str] = set()
+        # Keyed by partition and path: the same path on two partitions is
+        # two databases, and each is copied (#112)
+        copied_paths: set[tuple[int, str]] = set()
 
         filename_patterns = ["Favicons"] if artifact_type == "favicons" else ["Top Sites"]
 
-        if evidence_conn is not None and evidence_id is not None:
-            available, count = check_file_list_available(evidence_conn, evidence_id)
-            if available:
-                callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
-                path_patterns = set()
-                for browser in browsers:
-                    if browser not in CHROMIUM_BROWSERS:
-                        continue
-                    try:
-                        for pattern in get_artifact_patterns(browser, artifact_type):
-                            path_patterns.add(glob_to_sql_like(pattern))
-                    except ValueError:
-                        continue
-
-                result, embedded_roots = discover_artifacts_with_embedded_roots(
-                    evidence_conn,
-                    evidence_id,
-                    artifact=artifact_type,
-                    filename_patterns=filename_patterns,
-                    path_patterns=sorted(path_patterns) if path_patterns else None,
-                )
-
-                for partition_index, matches in result.matches_by_partition.items():
-                    with open_partition_for_extraction(
-                        ewf_paths if ewf_paths else evidence_fs, partition_index
-                    ) as partition_fs:
-                        if partition_fs is None:
-                            continue
-
-                        embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
-                        for match in matches:
-                            path_str = match.file_path
-                            if path_str in copied_paths:
-                                continue
-                            if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
-                                continue
-
-                            browser = detect_browser_from_path(path_str, embedded_roots=embedded_paths)
-                            if browser and browser not in browsers and browser != "chromium_embedded":
-                                continue
-
-                            file_info = self._copy_database(
-                                partition_fs,
-                                path_str,
-                                output_dir,
-                                browser or "chromium",
-                                artifact_type,
-                                callbacks,
-                                partition_index=partition_index,
-                            )
-                            if file_info:
-                                copied_paths.add(path_str)
-                                copied_files.append(file_info)
-                                callbacks.on_log(
-                                    f"Copied {file_info['browser']} {artifact_type} (partition {partition_index}): {path_str}",
-                                    "info",
-                                )
-
-                if copied_files:
-                    return copied_files
-
+        count = require_file_list(evidence_conn, evidence_id)
+        callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
+        path_patterns = set()
         for browser in browsers:
             if browser not in CHROMIUM_BROWSERS:
                 continue
-
             try:
-                patterns = get_artifact_patterns(browser, artifact_type)
+                for pattern in get_artifact_patterns(browser, artifact_type):
+                    path_patterns.add(glob_to_sql_like(pattern))
             except ValueError:
                 continue
 
-            if not patterns:
-                continue
+        result, embedded_roots = discover_artifacts_with_embedded_roots(
+            evidence_conn,
+            evidence_id,
+            artifact=artifact_type,
+            filename_patterns=filename_patterns,
+            path_patterns=sorted(path_patterns) if path_patterns else None,
+            embedded_roots=embedded_roots,
+        )
+        if manifest_data is not None:
+            # Embedded roots left out of the search make the run partial;
+            # the search for top sites gives the same note again, which is
+            # recorded once (#109)
+            record_discovery_notes(manifest_data, callbacks, result.notes)
 
-            for pattern in patterns:
-                # Skip journal files for separate handling
-                if "-journal" in pattern:
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
+        # Lowest partition first: the order of the manifest and of ingestion
+        # does not depend on the order of the file list query (#112)
+        for partition_index, matches in sorted(result.matches_by_partition.items()):
+            # The databases to copy: no journal files, selected browsers only
+            embedded_paths = root_paths.for_partition(partition_index)
+            databases: List[tuple] = []
+            for match in matches:
+                path_str = match.file_path
+                if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
                     continue
 
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        # Skip journal/wal files for separate tracking
-                        if "-journal" in path_str or "-wal" in path_str or "-shm" in path_str:
+                browser = detect_browser_from_path(path_str, embedded_roots=embedded_paths)
+                if browser and browser not in browsers and browser != "chromium_embedded":
+                    continue
+                databases.append((path_str, browser))
+            if not databases:
+                continue
+
+            # Every database is read from the partition the file list gives
+            # for it; a partition that cannot be read is skipped (#79, #90, #111)
+            try:
+                with open_listed_partition(evidence_fs, partition_index) as partition_fs:
+                    for path_str, browser in databases:
+                        if (partition_index, path_str) in copied_paths:
                             continue
 
-                        try:
-                            file_info = self._copy_database(
-                                evidence_fs, path_str, output_dir,
-                                browser, artifact_type, callbacks
+                        file_info = self._copy_database(
+                            partition_fs,
+                            path_str,
+                            output_dir,
+                            browser or "chromium",
+                            artifact_type,
+                            callbacks,
+                            partition_index=partition_index,
+                        )
+                        if file_info:
+                            copied_paths.add((partition_index, path_str))
+                            copied_files.append(file_info)
+                            callbacks.on_log(
+                                f"Copied {file_info['browser']} {artifact_type} (partition {partition_index}): {path_str}",
+                                "info",
                             )
-                            if file_info:
-                                copied_files.append(file_info)
-                                callbacks.on_log(
-                                    f"Copied {browser} {artifact_type}: {path_str}", "info"
-                                )
-                        except Exception as e:
-                            LOGGER.debug("Failed to copy %s: %s", path_str, e)
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
+                        elif manifest_data is not None:
+                            # The file list gives the database, so it must be copied (#90)
+                            record_failed_copy(
+                                manifest_data, callbacks, path_str, partition_index,
+                                "the database could not be read",
+                            )
+                            stats = StatisticsCollector.get_instance()
+                            if stats:
+                                stats.report_failed(evidence_id, self.metadata.name, files=1)
+            except PartitionUnavailable as exc:
+                if manifest_data is not None:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [path_str for path_str, _ in databases],
+                        exc.reason,
+                        "favicon database" if artifact_type == "favicons" else "top sites database",
+                    )
 
         return copied_files
 

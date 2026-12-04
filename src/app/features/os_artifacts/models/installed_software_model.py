@@ -41,6 +41,7 @@ class InstalledSoftwareModel(QAbstractTableModel):
         "size_kb",
         "forensic_interest",
         "os_source",
+        "partition_index",
         "tags",
     ]
 
@@ -53,6 +54,7 @@ class InstalledSoftwareModel(QAbstractTableModel):
         "Size (KB)",
         "Forensic",
         "OS",
+        "Partition",
         "Tags",
     ]
 
@@ -65,7 +67,9 @@ class InstalledSoftwareModel(QAbstractTableModel):
     COL_SIZE = 5
     COL_FORENSIC = 6
     COL_OS = 7
-    COL_TAGS = 8
+    # Partition the hive or plist was read from (issue #93)
+    COL_PARTITION = 8
+    COL_TAGS = 9
 
     ARTIFACT_TYPE = "installed_software"
 
@@ -124,7 +128,8 @@ class InstalledSoftwareModel(QAbstractTableModel):
 
             # Query installed software indicators (cross-platform)
             sql = """
-                SELECT id, type, value, path, hive, provenance, extra_json
+                SELECT id, type, value, path, hive, provenance, extra_json,
+                       partition_index
                 FROM os_indicators
                 WHERE type IN (
                     'system:installed_software',
@@ -140,7 +145,8 @@ class InstalledSoftwareModel(QAbstractTableModel):
             # Parse extra_json and build row data
             parsed_rows = []
             for row in raw_rows:
-                row_id, indicator_type, value, path, hive, provenance, extra_json_str = row
+                (row_id, indicator_type, value, path, hive, provenance,
+                 extra_json_str, partition_index) = row
 
                 # Parse extra_json
                 extra = {}
@@ -175,6 +181,8 @@ class InstalledSoftwareModel(QAbstractTableModel):
                     "os_source": os_source,
                     "path": path,
                     "hive": hive,
+                    # None: written before the partition was recorded (#93)
+                    "partition_index": partition_index,
                     "provenance": provenance or "",
                     "extra": extra,
                 }
@@ -266,6 +274,9 @@ class InstalledSoftwareModel(QAbstractTableModel):
                 return ""
             elif col == self.COL_OS:
                 return row.get("os_source", "")
+            elif col == self.COL_PARTITION:
+                partition = row.get("partition_index")
+                return "" if partition is None else str(partition)
             elif col == self.COL_TAGS:
                 return self._tag_map.get(row.get("id"), "") or ""
 

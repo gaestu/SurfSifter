@@ -25,11 +25,6 @@ ALIASES = [
         "ChromiumMediaHistoryExtractor",
         "MediaHistoryExtractor",
     ),
-    (
-        "extractors.system.file_list",
-        "FileListImporterExtractor",
-        "SystemFileListExtractor",
-    ),
 ]
 
 

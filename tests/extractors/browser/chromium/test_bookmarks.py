@@ -6,7 +6,7 @@ Tests cover:
 - Registry: discovery
 - Patterns: bookmarks file patterns for all Chromium browsers
 - Parsers: ChromiumBookmark dataclass, JSON parsing, folder hierarchy
-- Extraction: filesystem discovery, manifest creation
+- Extraction: file list discovery, manifest creation
 - Ingestion: database inserts
 - Error handling: cancellation, empty config, malformed JSON
 """
@@ -30,6 +30,38 @@ from extractors.browser.chromium._patterns import (
     CHROMIUM_ARTIFACTS,
     get_patterns,
 )
+from tests.fixtures.file_list_discovery import (
+    EWF_PATHS,
+    PartitionFS,
+    add_to_file_list,
+    make_partition_roots,
+    mock_callbacks,
+    patch_open_ewf_partition,
+    write_file,
+)
+
+CHROME_FILE = "Users/alice/AppData/Local/Google/Chrome/User Data/Default/Bookmarks"
+EDGE_FILE = "Users/alice/AppData/Local/Microsoft/Edge/User Data/Default/Bookmarks"
+
+
+@pytest.fixture
+def partition(tmp_path, monkeypatch):
+    """Folder of partition 1, the open partition of an image."""
+    roots = make_partition_roots(tmp_path, count=1)
+    patch_open_ewf_partition(monkeypatch, roots)
+    return roots[1]
+
+
+def add_listed_file(conn, evidence_id, root, path, content=b""):
+    """Create a bookmark file on partition 1 and list it in the file list."""
+    write_file(root, path, content)
+    add_to_file_list(conn, evidence_id, f"/{path}", 1)
+
+
+def run_config(evidence_db, case_context, **extra):
+    """Run config with the evidence database; discovery uses its file list only."""
+    return {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id, **extra}
+
 
 
 # =============================================================================
@@ -282,22 +314,23 @@ class TestExtraction:
         can_run, msg = ext.can_run_extraction(mock_fs)
         assert can_run is True
 
-    def test_extraction_creates_manifest(self, tmp_path):
-        """Extraction creates manifest.json."""
+    def test_extraction_creates_manifest(self, tmp_path, partition, evidence_db, case_context):
+        """Extraction creates manifest.json, also when the file list has no bookmark file."""
         ext = ChromiumBookmarksExtractor()
 
-        mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
+        # A file list without a bookmark file
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
+        fs = PartitionFS(partition, 1, EWF_PATHS)
 
-        callbacks = MagicMock()
+        callbacks = mock_callbacks()
 
         output_dir = tmp_path / "output"
         output_dir.mkdir()
 
-        config = {"browsers": ["chrome"]}
+        config = run_config(evidence_db, case_context, browsers=["chrome"])
 
         ext.run_extraction(
-            evidence_fs=mock_fs,
+            evidence_fs=fs,
             output_dir=output_dir,
             callbacks=callbacks,
             config=config,
@@ -310,6 +343,9 @@ class TestExtraction:
             manifest = json.load(f)
 
         assert manifest["extractor"] == "chromium_bookmarks"
+        assert manifest["status"] == "ok"
+        assert manifest["files"] == []  # No files found
+        callbacks.on_error.assert_not_called()
 
 
 # =============================================================================
@@ -344,48 +380,54 @@ class TestIngestion:
 class TestErrorHandling:
     """Test error handling."""
 
-    def test_handles_cancelled_extraction(self, tmp_path):
+    def test_handles_cancelled_extraction(self, tmp_path, partition, evidence_db, case_context):
         """Extraction handles cancellation gracefully."""
         ext = ChromiumBookmarksExtractor()
 
-        mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
+        add_listed_file(evidence_db, case_context.evidence_id, partition, CHROME_FILE)
+        fs = PartitionFS(partition, 1, EWF_PATHS)
 
-        callbacks = MagicMock()
-        callbacks.is_cancelled.return_value = True
+        callbacks = mock_callbacks()
+        callbacks.is_cancelled.return_value = True  # Cancelled immediately
 
         output_dir = tmp_path / "output"
         output_dir.mkdir()
 
+        # Should not raise
         ext.run_extraction(
-            evidence_fs=mock_fs,
+            evidence_fs=fs,
             output_dir=output_dir,
             callbacks=callbacks,
-            config={"browsers": ["chrome"]},
+            config=run_config(evidence_db, case_context, browsers=["chrome"]),
         )
 
-        assert (output_dir / "manifest.json").exists()
+        # Should have created manifest even if cancelled
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        assert manifest["status"] == "cancelled"
+        assert manifest["files"] == []
 
-    def test_handles_empty_config(self, tmp_path):
-        """Empty config uses default browsers."""
+    def test_handles_empty_config(self, tmp_path, partition, evidence_db, case_context):
+        """A config without a browser selection uses the default browsers."""
         ext = ChromiumBookmarksExtractor()
 
-        mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
-
-        callbacks = MagicMock()
+        for path in (CHROME_FILE, EDGE_FILE):
+            add_listed_file(evidence_db, case_context.evidence_id, partition, path)
+        fs = PartitionFS(partition, 1, EWF_PATHS)
 
         output_dir = tmp_path / "output"
         output_dir.mkdir()
 
+        # No "browsers" in the config: defaults to all browsers
         ext.run_extraction(
-            evidence_fs=mock_fs,
+            evidence_fs=fs,
             output_dir=output_dir,
-            callbacks=callbacks,
-            config={},
+            callbacks=mock_callbacks(),
+            config=run_config(evidence_db, case_context),
         )
 
-        assert mock_fs.iter_paths.call_count > 0
+        # The files of more than one browser were found
+        manifest = json.loads((output_dir / "manifest.json").read_text())
+        assert sorted(f["browser"] for f in manifest["files"]) == ["chrome", "edge"]
 
     def test_handles_malformed_json(self, tmp_path):
         """Ingestion handles malformed bookmark JSON."""

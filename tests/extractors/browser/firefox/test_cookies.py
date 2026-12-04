@@ -16,6 +16,7 @@ from extractors.browser.firefox._parsers import (
     FirefoxCookieStats,
     _parse_origin_attributes,
 )
+from tests.fixtures.file_list_discovery import add_to_file_list
 
 
 # =============================================================================
@@ -486,13 +487,13 @@ class TestFirefoxCookiesExtractor:
 
         assert output_dir == tmp_path / "evidences" / "evidence_001" / "firefox_cookies"
 
-    def test_run_extraction_creates_manifest(self, tmp_path):
-        """Test extraction creates manifest.json."""
+    def test_run_extraction_creates_manifest(self, tmp_path, evidence_db, case_context):
+        """Test extraction creates manifest.json (file list without a cookies file)."""
         extractor = FirefoxCookiesExtractor()
         output_dir = tmp_path / "output"
+        add_to_file_list(evidence_db, case_context.evidence_id, "/Windows/notepad.exe", 1)
 
         mock_fs = MagicMock()
-        mock_fs.iter_paths.return_value = []
         mock_fs.source_path = "/test/image.e01"
         mock_fs.fs_type = "NTFS"
 
@@ -503,7 +504,7 @@ class TestFirefoxCookiesExtractor:
             result = extractor.run_extraction(
                 mock_fs,
                 output_dir,
-                {"evidence_id": 1},
+                {"evidence_id": case_context.evidence_id, "evidence_conn": evidence_db},
                 callbacks
             )
 
@@ -513,3 +514,5 @@ class TestFirefoxCookiesExtractor:
         manifest = json.loads((output_dir / "manifest.json").read_text())
         assert manifest["extractor"] == "firefox_cookies"
         assert "run_id" in manifest
+        assert manifest["files"] == []
+        mock_fs.iter_paths.assert_not_called()

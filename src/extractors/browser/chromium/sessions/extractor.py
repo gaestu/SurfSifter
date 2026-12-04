@@ -50,7 +50,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 from PySide6.QtWidgets import QWidget, QLabel
 
@@ -59,11 +59,16 @@ from .snss_parser import parse_snss_data, SNSSParseResult
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
+    FileListError,
+    abort_on_file_list_error,
     discover_from_file_list,
-    open_partition_for_extraction,
-    get_ewf_paths_from_evidence_fs,
-    check_file_list_available,
+    require_file_list,
     glob_to_sql_like,
+    open_listed_partition,
+    PartitionUnavailable,
+    record_failed_copy,
+    record_discovery_notes,
+    record_skipped_partition,
 )
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -78,7 +83,7 @@ from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_browser_di
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
-    get_embedded_root_paths,
+    EmbeddedRootPathIndex,
 )
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
@@ -86,9 +91,12 @@ from core.database import (
     insert_session_windows,
     insert_session_tabs,
     insert_session_tab_histories,
+    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     delete_sessions_by_run,
+    delete_extraction_warnings_by_run,
+    delete_urls_by_run,
     insert_urls,
 )
 from ...._shared.path_utils import normalize_evidence_path
@@ -129,22 +137,32 @@ class ChromiumSessionsExtractor(BaseExtractor):
         return True, ""
 
     def can_run_ingestion(self, output_dir: Path) -> tuple[bool, str]:
-        """Check if ingestion can run (manifest exists)."""
+        """Check if ingestion can run (manifest of a run that did not end with an error)."""
         manifest = output_dir / "manifest.json"
         if not manifest.exists():
             return False, "No manifest.json found - run extraction first"
+        try:
+            manifest_data = json.loads(manifest.read_text())
+        except (OSError, ValueError):
+            return True, ""
+        if isinstance(manifest_data, dict) and manifest_data.get("status") == "error":
+            reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"
+            return False, f"The last extraction ended with an error, nothing to ingest: {reason}"
         return True, ""
 
     def has_existing_output(self, output_dir: Path) -> bool:
-        """Check if output directory has existing extraction output."""
+        """Check if output directory has existing extraction output.
+
+        Whether that output is reused (not after a run that ended with error
+        or cancelled) is decided by the callers (extractors._shared.output_reuse).
+        """
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection + multi-partition)."""
+        """Return configuration widget (browser selection)."""
         return BrowserConfigWidget(
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
-            default_scan_all_partitions=True,
         )
 
     def get_status_widget(
@@ -178,8 +196,8 @@ class ChromiumSessionsExtractor(BaseExtractor):
     ) -> bool:
         """Extract Chromium session files from evidence.
 
-        Supports multi-partition extraction via file_list discovery when available.
-        Falls back to single-partition iter_paths() when file_list is empty.
+        The session files of all partitions are found through the file list,
+        the only source: without a file list the run ends with an error.
         """
         callbacks.on_step("Initializing Chromium sessions extraction")
 
@@ -187,7 +205,6 @@ class ChromiumSessionsExtractor(BaseExtractor):
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
-        scan_all_partitions = config.get("scan_all_partitions", True)
 
         # Start statistics tracking
         stats = StatisticsCollector.instance()
@@ -207,7 +224,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "extraction_tool": self._get_extraction_tool_version(),
             "e01_context": self._get_e01_context(evidence_fs),
-            "multi_partition_extraction": scan_all_partitions,
+            "multi_partition_extraction": True,
             "partitions_scanned": [],
             "partitions_with_artifacts": [],
             "files": [],
@@ -220,25 +237,22 @@ class ChromiumSessionsExtractor(BaseExtractor):
         browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
         browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
 
-        # Discover files - use multi-partition if enabled and evidence_conn available
-        files_by_partition: Dict[int, List[Dict]] = {}
-
-        if scan_all_partitions and evidence_conn is not None:
-            # Multi-partition discovery via file_list
-            files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+        # Find the files through the file list, the only source (#91)
+        try:
+            files_by_partition, discovery_notes = self._discover_files_multi_partition(
+                evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        else:
-            # Single partition fallback
-            if scan_all_partitions and evidence_conn is None:
-                callbacks.on_log(
-                    "Multi-partition scan requested but no evidence_conn provided, using single partition",
-                    "warning"
-                )
-            session_files = self._discover_session_files(evidence_fs, browsers_to_search, callbacks)
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            if session_files:
-                files_by_partition[partition_index] = session_files
+        except FileListError as exc:
+            # No file list, or which session files exist is unknown: no
+            # filesystem is searched in its place.
+            return abort_on_file_list_error(
+                exc, "session files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=stats,
+            )
+        # Session files below an embedded root the search left out may be
+        # missing (#109)
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Flatten for counting
         all_session_files = []
@@ -264,79 +278,68 @@ class ChromiumSessionsExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(all_session_files), "Copying session files")
 
-            # Get EWF paths for opening other partitions
-            ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
             file_index = 0
 
-            # Process each partition
+            # Every file is read from the partition the file list gives for
+            # it; a partition that cannot be read is skipped (#79, #90, #111)
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
 
-                # Determine which filesystem to use
-                current_partition = getattr(evidence_fs, 'partition_index', 0)
-
-                if partition_index == current_partition or ewf_paths is None:
-                    # Use existing filesystem handle
-                    fs_to_use = evidence_fs
-                    need_close = False
-                else:
-                    # Open partition-specific filesystem
-                    try:
-                        from core.evidence_fs import open_ewf_partition
-                        fs_to_use = open_ewf_partition(ewf_paths, partition_index=partition_index)
-                        need_close = True
-                        callbacks.on_log(f"Opened partition {partition_index} for extraction", "info")
-                    except Exception as e:
-                        callbacks.on_log(
-                            f"Failed to open partition {partition_index}: {e}",
-                            "error"
-                        )
-                        manifest_data["notes"].append(f"Failed to open partition {partition_index}: {e}")
-                        continue
-
                 try:
-                    for file_info in partition_files:
-                        if callbacks.is_cancelled():
-                            manifest_data["status"] = "cancelled"
-                            manifest_data["notes"].append("Extraction cancelled by user")
-                            break
+                    with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
+                        for file_info in partition_files:
+                            if callbacks.is_cancelled():
+                                manifest_data["status"] = "cancelled"
+                                manifest_data["notes"].append("Extraction cancelled by user")
+                                break
 
-                        try:
-                            callbacks.on_progress(
-                                file_index + 1, len(all_session_files),
-                                f"Copying {file_info['browser']} session (partition {partition_index})"
-                            )
+                            try:
+                                callbacks.on_progress(
+                                    file_index + 1, len(all_session_files),
+                                    f"Copying {file_info['browser']} session (partition {partition_index})"
+                                )
 
-                            extracted_file = self._extract_file(
-                                fs_to_use,
-                                file_info,
-                                output_dir,
-                                partition_index,
-                                callbacks,
-                            )
-                            manifest_data["files"].append(extracted_file)
-                            file_index += 1
+                                extracted_file = self._extract_file(
+                                    fs_to_use,
+                                    file_info,
+                                    output_dir,
+                                    partition_index,
+                                    callbacks,
+                                )
+                                manifest_data["files"].append(extracted_file)
+                                file_index += 1
 
-                        except Exception as e:
-                            error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                            LOGGER.error(error_msg, exc_info=True)
-                            manifest_data["notes"].append(error_msg)
-                            if stats:
-                                stats.report_failed(evidence_id, self.metadata.name, files=1)
-                            file_index += 1
+                                if extracted_file.get("copy_status") == "error":
+                                    record_failed_copy(
+                                        manifest_data, callbacks, file_info["logical_path"],
+                                        partition_index, extracted_file.get("error_message"),
+                                    )
+                                    if stats:
+                                        stats.report_failed(evidence_id, self.metadata.name, files=1)
 
-                    if callbacks.is_cancelled():
-                        break
+                            except Exception as e:
+                                LOGGER.error("Failed to extract %s: %s", file_info["logical_path"], e, exc_info=True)
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"],
+                                    partition_index, e,
+                                )
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                                file_index += 1
+                except PartitionUnavailable as exc:
+                    record_skipped_partition(
+                        manifest_data, callbacks, partition_index,
+                        [file_info["logical_path"] for file_info in partition_files],
+                        exc.reason, "session file",
+                    )
+                    file_index += len(partition_files)
+                    continue
 
-                finally:
-                    # Close partition handle if we opened it
-                    if need_close and fs_to_use is not None:
-                        try:
-                            close_method = getattr(fs_to_use, 'close', None)
-                            if close_method and callable(close_method):
-                                close_method()
-                        except Exception as e:
-                            LOGGER.debug("Error closing partition %d handle: %s", partition_index, e)
+                if callbacks.is_cancelled():
+                    if manifest_data["status"] != "cancelled":
+                        manifest_data["status"] = "cancelled"
+                        manifest_data["notes"].append("Extraction cancelled by user")
+                    break
 
         # Deduplicate manifest entries by (logical_path, partition_index)
         seen_files = set()
@@ -410,6 +413,12 @@ class ChromiumSessionsExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
 
+        if manifest_data.get("status") == "error":
+            # Nothing was extracted; keep the run's error status and reason
+            reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"
+            callbacks.on_error("Extraction ended with an error, nothing to ingest", reason)
+            return {"windows": 0, "tabs": 0}
+
         # Continue statistics tracking (same run_id from manifest)
         evidence_label = config.get("evidence_label", "")
         stats = StatisticsCollector.instance()
@@ -441,9 +450,13 @@ class ChromiumSessionsExtractor(BaseExtractor):
         all_url_data: List[Dict] = []
 
         # Clear previous data for this run
+        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
             LOGGER.info("Cleared %d session records from previous run %s", deleted, run_id)
+        # Ingesting the run again replaces its URLs and warnings too (#132).
+        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         callbacks.on_progress(0, len(files), "Parsing session files")
 
@@ -589,82 +602,36 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
         return f"pytsk3:{pytsk_version}"
 
-    def _discover_session_files(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> List[Dict]:
-        """Scan evidence for Chromium session files (single partition)."""
-        session_files = []
-
-        for browser_key in browsers:
-            if browser_key not in CHROMIUM_BROWSERS:
-                continue
-
-            patterns = get_artifact_patterns(browser_key, "sessions")
-            display_name = CHROMIUM_BROWSERS[browser_key]["display_name"]
-
-            for pattern in patterns:
-                try:
-                    for path_str in evidence_fs.iter_paths(pattern):
-                        profile = extract_profile_from_path(path_str) or "Default"
-                        file_type = self._classify_session_file(path_str)
-
-                        session_files.append({
-                            "logical_path": path_str,
-                            "browser": browser_key,
-                            "profile": profile,
-                            "file_type": file_type,
-                            "artifact_type": "sessions",
-                            "display_name": display_name,
-                        })
-
-                        callbacks.on_log(f"Found {browser_key} session: {path_str}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Pattern %s failed: %s", pattern, e)
-
-        return session_files
-
     def _discover_files_multi_partition(
         self,
-        evidence_fs,
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
-    ) -> Dict[int, List[Dict]]:
+        callbacks: ExtractorCallbacks,
+    ) -> Tuple[Dict[int, List[Dict]], List[str]]:
         """
         Discover session files across ALL partitions using file_list.
 
         This method queries the pre-populated file_list table to find session
         files across all partitions, not just the auto-selected main partition.
-
-        Falls back to single-partition iter_paths() if file_list is empty.
+        The file list is the only source: no filesystem is searched.
 
         Args:
-            evidence_fs: Evidence filesystem
-            evidence_conn: Evidence database connection
+            evidence_conn: Evidence database connection, or None
             evidence_id: Evidence ID for file_list lookup
             browsers: List of browser keys to search
             callbacks: Progress/log callbacks
 
         Returns:
-            Dict mapping partition_index -> list of file info dicts
-        """
-        # Check if file_list is available
-        available, count = check_file_list_available(evidence_conn, evidence_id)
+            Tuple of (dict mapping partition_index -> list of file info dicts,
+            notes on parts of the search that were left out, see
+            FileListDiscoveryResult.notes)
 
-        if not available:
-            callbacks.on_log(
-                "file_list empty, falling back to single-partition discovery",
-                "info"
-            )
-            # Fallback: use traditional iter_paths on main partition
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_session_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+        Raises:
+            FileListMissingError: If the evidence has no file list
+            FileListQueryError: If the file_list query failed
+        """
+        count = require_file_list(evidence_conn, evidence_id)
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
@@ -679,6 +646,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
             evidence_conn,
             evidence_id,
             artifact="sessions",
+            callbacks=callbacks,
             filename_patterns=[
                 "Current Session",
                 "Last Session",
@@ -690,14 +658,11 @@ class ChromiumSessionsExtractor(BaseExtractor):
             path_patterns=sorted(path_patterns) if path_patterns else None,
         )
 
+        result_notes = list(result.notes)
+
         if result.is_empty:
-            callbacks.on_log(
-                "No session files found in file_list, falling back to filesystem scan",
-                "warning"
-            )
-            partition_index = getattr(evidence_fs, 'partition_index', 0)
-            files = self._discover_session_files(evidence_fs, browsers, callbacks)
-            return {partition_index: files} if files else {}
+            callbacks.on_log("No session files found in file_list", "info")
+            return {}, result_notes
 
         if result.is_multi_partition:
             callbacks.on_log(
@@ -708,11 +673,13 @@ class ChromiumSessionsExtractor(BaseExtractor):
         # Convert FileListMatch objects to extractor's expected format
         files_by_partition: Dict[int, List[Dict]] = {}
 
+        # Root paths per partition, normalised once (#130)
+        root_paths = EmbeddedRootPathIndex(embedded_roots)
         for partition_index, matches in result.matches_by_partition.items():
             files_list = []
+            embedded_paths = root_paths.for_partition(partition_index)
             for match in matches:
                 # Detect browser from path
-                embedded_paths = get_embedded_root_paths(embedded_roots, partition_index)
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue  # Skip if browser not in selection
@@ -746,7 +713,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
             if files_list:
                 files_by_partition[partition_index] = files_list
 
-        return files_by_partition
+        return files_by_partition, result_notes
 
     def _classify_session_file(self, path: str) -> str:
         """Classify session file type based on filename.
