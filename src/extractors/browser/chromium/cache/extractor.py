@@ -367,7 +367,8 @@ class CacheSimpleExtractor(BaseExtractor):
     def _get_config_from_widget(self) -> Dict[str, Any]:
         """Extract configuration values from widget controls."""
         config = {
-            "browsers": ["chrome", "edge", "opera", "brave"],
+            # The default of the dialog: stable channels (#142)
+            "browsers": get_stable_browsers(),
             "worker_count": DEFAULT_WORKERS,
             "hash_mode": "extraction",
             "resume_enabled": True,

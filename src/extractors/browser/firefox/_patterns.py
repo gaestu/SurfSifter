@@ -17,6 +17,8 @@ It has no roots of its own: the search for it uses the roots of 'firefox'
 path:
 - Profile names ending with ".default-esr"
 - Installation paths containing "Firefox ESR" (enterprise deployments)
+The Configure dialog has no checkbox for it: the Firefox checkbox selects
+'firefox' and 'firefox_esr' together (LABEL_ONLY_BROWSERS; #142).
 
 Future Consideration (Firefox Forks):
 Other Gecko-based browsers could be added if forensic need arises:
@@ -310,10 +312,14 @@ FIREFOX_ARTIFACTS: Dict[str, List[str]] = {
 # Artifacts that use cache_roots instead of profile_roots
 CACHE_ARTIFACTS = {"cache", "cache_index", "cache_journal", "cache_doomed", "cache_trash"}
 
-# Label-only entries: the browser whose roots a search for them uses (#136).
-# Firefox ESR has the profile folders of Firefox; its files are told apart
-# afterwards, by detect_browser_from_path().
-_ROOTS_OF: Dict[str, str] = {"firefox_esr": "firefox"}
+# Label-only entries -> the browser they belong to. Firefox ESR has the
+# profile folders of Firefox; its files are told apart afterwards, by
+# detect_browser_from_path(), and the label is a best guess from the profile
+# name. A search for a label-only entry uses the roots of that browser (#136),
+# and the browser selection of the Configure dialog has no checkbox for it:
+# the checkbox of that browser selects it too (#142).
+LABEL_ONLY_BROWSERS: Dict[str, str] = {"firefox_esr": "firefox"}
+_ROOTS_OF: Dict[str, str] = LABEL_ONLY_BROWSERS
 
 
 def _profile_roots(browser: str, cache: bool = False) -> List[str]:

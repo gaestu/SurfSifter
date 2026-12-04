@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
@@ -47,9 +47,11 @@ def run_extractor(
     tmp_path: Path,
     monkeypatch,
     paths: Sequence[str],
+    extra_config: Optional[dict] = None,
 ) -> dict:
     """Run one extractor on partition 1 holding ``paths`` (relative, listed
-    with a leading ``/``) and return its manifest."""
+    with a leading ``/``) and return its manifest. ``extra_config`` (such as
+    the result of the Configure dialog) is added to the run's config."""
     root = tmp_path / "partition1"
     root.mkdir()
     patch_open_ewf_partition(monkeypatch, {1: root})
@@ -58,6 +60,7 @@ def run_extractor(
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", 1)
     output_dir = tmp_path / "output"
     config = {
+        **(extra_config or {}),
         "evidence_conn": evidence_db,
         "evidence_id": case_context.evidence_id,
         "evidence_label": case_context.evidence_label,
