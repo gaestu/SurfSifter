@@ -190,8 +190,6 @@ Don't duplicate global rules in task prompts — reference this file.
 ## Run the App
 
 ```bash
-poetry run python -m app.main
-# or
 poetry run surfsifter
 ```
 

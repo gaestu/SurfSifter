@@ -17,6 +17,7 @@ Some features rely on optional external tools that are discovered on your system
 ## Notes
 - The tools in the table are **optional**. The app runs without them. SleuthKit is not optional, see below.
 - After installation, restart the app so it can detect the tools on `PATH`.
+- A tool is looked up in the folders of `PATH` that are absolute paths; an empty, `.` or relative entry of `PATH` is not searched. SleuthKit is looked up first in the bundled binaries (`vendor/sleuthkit` inside a release build, or of the source checkout). On Windows only `.exe` and `.com` files are found, not a `.bat` or `.cmd` wrapper. Every tool is started with the full path it was found at. A tool that is not found this way is shown as missing: install it in a folder on `PATH`. For bulk_extractor, SwiftBeaver, foremost and scalpel a path can be set in **Preferences → Tools** instead.
 - Each tool's version is checked once per session and then reused; opening a case or another evidence does not check it again. It is checked again when the tool's path or executable changes, or after **Refresh All**, **Set Custom Path** or **Reset to Auto** in **Preferences → Tools**. Runs of the Foremost and Scalpel image carvers (Media extractors) always check the version again just before they start, so the version recorded in the run manifest is the one that ran.
 - `bulk_extractor` is not available in default Ubuntu 24.04 and Fedora 42 repositories. Install manually from upstream/source if needed.
 - SleuthKit (`fls`) is **required** for the file list: the file list is generated with `fls`, and there is no other source for it. The path and version of the `fls` that ran are recorded in the run log and in the `manifest.json` of File List. `icat` is used by some extractors to read files from other partitions. SleuthKit is resolved via bundled binaries (release builds) or `PATH` (source checkout, see Install) and is not currently listed in the Tools tab. When `fls` is missing, adding an E01 image shows a warning, and the **File List** extractor fails with "SleuthKit (fls) is required"; its row in the Extraction tab shows whether `fls` was found.
@@ -56,4 +57,4 @@ cd bulk_extractor
 ```
 
 ### Custom tool paths
-If a tool is installed to a non-standard location, open **Preferences → Tools** and set a custom path. The path is saved in `~/.config/surfsifter/tool_paths.json` and persists across sessions. See the **Settings and Preferences** page for details.
+If a tool is installed to a non-standard location, open **Preferences → Tools** and set a custom path. The path is saved in `~/.config/surfsifter/tool_paths.json` and persists across sessions. A path in that file that is not an absolute path is not used. See the **Settings and Preferences** page for details.

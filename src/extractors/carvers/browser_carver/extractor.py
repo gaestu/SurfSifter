@@ -630,18 +630,26 @@ class BrowserCarverExtractor(BaseExtractor):
         # Get config file
         config_path = self._get_carving_config()
 
+        if tool not in ("foremost", "scalpel"):
+            callbacks.on_error(f"Unknown carving tool: {tool}", "")
+            return False, [], [f"Unknown carving tool: {tool}"]
+
+        # The tool is started with the path it was found at, not by its name
+        tool_info = discover_tools().get(tool)
+        if not tool_info or not tool_info.available:
+            callbacks.on_error(f"{tool} not available", "Tool not found in PATH")
+            return False, [], [f"{tool} not available"]
+        tool_path = str(tool_info.path)
+
         if tool == "foremost":
-            cmd = ["foremost", "-i", str(image_path), "-o", str(output_dir)]
+            cmd = [tool_path, "-i", str(image_path), "-o", str(output_dir)]
             if config_path:
                 cmd.extend(["-c", str(config_path)])
-        elif tool == "scalpel":
-            cmd = ["scalpel", "-c", str(config_path), "-o", str(output_dir), str(image_path)]
+        else:
+            cmd = [tool_path, "-c", str(config_path), "-o", str(output_dir), str(image_path)]
             if not config_path:
                 callbacks.on_error("scalpel requires config file", "")
                 return False, [], ["scalpel requires config file"]
-        else:
-            callbacks.on_error(f"Unknown carving tool: {tool}", "")
-            return False, [], [f"Unknown carving tool: {tool}"]
 
         callbacks.on_log(f"Running: {' '.join(cmd)}", "info")
         callbacks.on_log(f"Limits: {max_size_mb} MB, {max_files} files", "info")

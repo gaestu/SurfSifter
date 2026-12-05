@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from core import executable_lookup
 from core.subprocess_env import clean_subprocess_env
 
 from PySide6.QtCore import Qt
@@ -229,13 +230,22 @@ class InventorySubtab(QWidget):
             QMessageBox.warning(self, "File Not Found", f"Extracted file not found:\n\n{full_path}")
             return
 
+        if sys.platform == "win32":
+            program, arguments = "explorer", ["/select,", str(full_path)]
+        elif sys.platform == "darwin":
+            program, arguments = "open", ["-R", str(full_path)]
+        else:
+            program, arguments = "xdg-open", [str(full_path.parent)]
+
+        # Started with its full path: a bare name is also looked up in the
+        # folder the application was started from (Windows)
+        program_path = executable_lookup.find_executable(program)
+        if not program_path:
+            QMessageBox.warning(self, "Error", f"Failed to open file browser:\n\n{program} was not found.")
+            return
+
         try:
-            if sys.platform == "win32":
-                subprocess.run(["explorer", "/select,", str(full_path)], env=clean_subprocess_env())
-            elif sys.platform == "darwin":
-                subprocess.run(["open", "-R", str(full_path)], env=clean_subprocess_env())
-            else:
-                subprocess.run(["xdg-open", str(full_path.parent)], env=clean_subprocess_env())
+            subprocess.run([program_path, *arguments], env=clean_subprocess_env())
         except Exception as e:
             logger.error(f"Failed to open file browser: {e}", exc_info=True)
             QMessageBox.warning(self, "Error", f"Failed to open file browser:\n\n{e}")

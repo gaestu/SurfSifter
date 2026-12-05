@@ -9,10 +9,10 @@ from dataclasses import dataclass
 from typing import Optional, List, Dict
 from pathlib import Path
 import subprocess
-import shutil
 import json
 import logging
 
+from . import executable_lookup
 from .subprocess_env import clean_subprocess_env
 
 LOGGER = logging.getLogger(__name__)
@@ -233,14 +233,16 @@ class ToolRegistry:
         # Check for custom path first
         if tool_name in self._custom_paths:
             tool_path = self._custom_paths[tool_name]
-            if tool_path.exists():
+            # A path that is not absolute would be read below the folder
+            # the application was started from: it is not used
+            if tool_path.is_absolute() and tool_path.exists():
                 return self._check_tool_version(tool_name, tool_path, tool_spec)
             else:
-                LOGGER.warning(f"Custom path for {tool_name} does not exist: {tool_path}")
+                LOGGER.warning(f"Custom path for {tool_name} is not an absolute path or does not exist: {tool_path}")
 
         # Try to find executable on PATH
         executable = tool_spec["executable"]
-        tool_path = shutil.which(executable)
+        tool_path = executable_lookup.find_executable(executable)
 
         if tool_path is None:
             return ToolInfo(

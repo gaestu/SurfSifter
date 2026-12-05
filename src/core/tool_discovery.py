@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from . import executable_lookup
 from .logging import get_logger
 from .subprocess_env import clean_subprocess_env
 
@@ -63,7 +63,9 @@ def discover_tools(
     tools: Dict[str, ToolInfo] = {}
     for name, candidates in TOOL_CANDIDATES.items():
         path: Optional[Path] = resolved_overrides.get(name)
-        if path and path.exists():
+        # An override that is not an absolute path would be read below the
+        # folder the application was started from: it is not used
+        if path and path.is_absolute() and path.exists():
             LOGGER.debug("Using override for tool %s: %s", name, path)
         else:
             path = _which(candidates)
@@ -131,7 +133,7 @@ def get_tool_version(cmd: List[str]) -> Optional[str]:
 
 def _which(candidates: Iterable[str]) -> Optional[Path]:
     for candidate in candidates:
-        found = shutil.which(candidate)
+        found = executable_lookup.find_executable(candidate)
         if found:
             return Path(found)
     return None

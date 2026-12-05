@@ -30,7 +30,6 @@ import logging
 import os
 import re
 import shlex
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -42,6 +41,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from jinja2 import Environment, FileSystemLoader
+
+from core import executable_lookup
 
 from .modules import ModuleRegistry
 from .appendix import AppendixRegistry
@@ -844,7 +845,7 @@ class ReportGenerator:
             "microsoft-edge",
             "msedge",
         ):
-            resolved = shutil.which(name)
+            resolved = executable_lookup.find_executable(name)
             if resolved:
                 _add_candidate(resolved)
 
@@ -869,6 +870,9 @@ class ReportGenerator:
                 "Microsoft/Edge/Application/msedge.exe",
             )
             for base_dir in program_files:
+                # A variable that is not set would give a path below the start folder
+                if not base_dir or not os.path.isabs(base_dir):
+                    continue
                 for suffix in suffixes:
                     _add_candidate(str(Path(base_dir) / suffix))
 

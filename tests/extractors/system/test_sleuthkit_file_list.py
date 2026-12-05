@@ -441,7 +441,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_fls_availability_check_not_found(self, evidence_db):
         """Check fls availability when not installed."""
-        with patch("shutil.which", return_value=None):
+        with patch("core.executable_lookup.find_executable", return_value=None):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -451,7 +451,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_fls_availability_check_found(self, evidence_db):
         """Check fls availability when installed."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -461,7 +461,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_generate_returns_error_when_fls_missing(self, evidence_db):
         """Generate returns error result when fls not available."""
-        with patch("shutil.which", return_value=None):
+        with patch("core.executable_lookup.find_executable", return_value=None):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -475,7 +475,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_batch_insert(self, evidence_db):
         """Test batch insert of entries."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -534,7 +534,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_batch_insert_marks_realloc_rows_in_metadata(self, evidence_db):
         """Only a "(deleted-realloc)" row gets the realloc metadata (#121)."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -576,7 +576,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_clear_existing(self, evidence_db):
         """Test clearing existing entries."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             # Insert some data first
             evidence_db.execute("""
                 INSERT INTO file_list (evidence_id, file_path, file_name, import_timestamp)
@@ -614,7 +614,7 @@ class TestSleuthKitFileListGenerator:
         """)
         evidence_db.commit()
 
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -625,7 +625,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_drop_and_create_indexes(self, evidence_db):
         """Test index drop/create for bulk insert optimization."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -653,7 +653,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_duplicate_path_ignored(self, evidence_db):
         """Test that duplicate paths are ignored (INSERT OR IGNORE)."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -686,7 +686,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_same_path_different_partitions(self, evidence_db):
         """Test that same path on different partitions is allowed."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,

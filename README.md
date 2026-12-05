@@ -78,7 +78,7 @@ poetry run surfsifter
 
 # Or with pip
 pip install -e .
-python -m app.main
+surfsifter
 ```
 
 ### Getting Started

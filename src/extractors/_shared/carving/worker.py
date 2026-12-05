@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any, Generator, Tuple
 
 from extractors.callbacks import ExtractorCallbacks
+from core import executable_lookup
 from core.logging import get_logger
 from core.subprocess_env import clean_subprocess_env
 
@@ -62,9 +63,10 @@ def _resolve_input_source(evidence_fs) -> Generator[Tuple[str, str], None, None]
     ewf_paths = getattr(evidence_fs, "ewf_paths", None)
     if ewf_paths and isinstance(ewf_paths, (list, tuple)) and ewf_paths:
         # Check for ewfmount
-        ewfmount_path = shutil.which("ewfmount")
+        ewfmount_path = executable_lookup.find_executable("ewfmount")
         if ewfmount_path:
             temp_mount = Path(tempfile.mkdtemp(prefix="waba_ewf_"))
+            mounted = False
             try:
                 LOGGER.info("Mounting E01 for carving: %s -> %s", ewf_paths[0], temp_mount)
                 subprocess.run(
@@ -73,6 +75,7 @@ def _resolve_input_source(evidence_fs) -> Generator[Tuple[str, str], None, None]
                     capture_output=True,
                     env=clean_subprocess_env(),
                 )
+                mounted = True
 
                 # Find raw image (usually 'ewf1')
                 raw_files = list(temp_mount.iterdir())
@@ -90,8 +93,12 @@ def _resolve_input_source(evidence_fs) -> Generator[Tuple[str, str], None, None]
                 yield str(ewf_paths[0]), "ewf"
             finally:
                 # Unmount
-                subprocess.run(["fusermount", "-u", str(temp_mount)], check=False,
-                               env=clean_subprocess_env())
+                fusermount_path = executable_lookup.find_executable("fusermount")
+                if fusermount_path:
+                    subprocess.run([fusermount_path, "-u", str(temp_mount)], check=False,
+                                   env=clean_subprocess_env())
+                elif mounted:
+                    LOGGER.warning("fusermount not found; %s stays mounted", temp_mount)
                 try:
                     temp_mount.rmdir()
                 except OSError:

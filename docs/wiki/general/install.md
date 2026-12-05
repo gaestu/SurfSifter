@@ -51,7 +51,7 @@ poetry run surfsifter
 ### Install with pip
 ```bash
 pip install -e .
-python -m app.main
+surfsifter
 ```
 
 ## System Requirements

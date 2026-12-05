@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import logging
 import platform
-import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -29,6 +28,7 @@ from pathlib import Path
 from typing import Optional, List
 
 from app.common.screen_fit import limit_to_screen
+from core import executable_lookup
 from core.subprocess_env import clean_subprocess_env
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtWidgets import (
@@ -159,7 +159,7 @@ def detect_browser(for_firejail: bool = False) -> Optional[str]:
         ]
 
     for browser in candidates:
-        browser_path = shutil.which(browser)
+        browser_path = executable_lookup.find_executable(browser)
         if browser_path:
             # For firejail, skip snap wrappers
             if for_firejail and _is_snap_wrapper(browser_path):
@@ -172,7 +172,7 @@ def detect_browser(for_firejail: bool = False) -> Optional[str]:
 
 def has_firejail() -> bool:
     """Check if firejail is available (Linux only)."""
-    return platform.system() == "Linux" and shutil.which("firejail") is not None
+    return platform.system() == "Linux" and executable_lookup.find_executable("firejail") is not None
 
 
 def has_firejail_compatible_browser() -> bool:
@@ -219,6 +219,18 @@ def open_url_external_sandboxed(
             logger.error("No browser found for external sandbox")
         return False
 
+    # Programs are started with their full path. A bare name, or a relative
+    # path from the settings, would also be looked up in the folder the
+    # application was started from.
+    browser_path = executable_lookup.find_executable(browser)
+    if not browser_path:
+        logger.error("Browser for external sandbox not found: %s", browser)
+        return False
+    firejail_path = executable_lookup.find_executable("firejail") if use_firejail else None
+    if use_firejail and not firejail_path:
+        logger.error("firejail not found")
+        return False
+
     try:
         if use_firejail:
             # Build firejail command with temporary profile for browser isolation
@@ -230,7 +242,7 @@ def open_url_external_sandboxed(
 
             # Use --noprofile to avoid system firejail profiles that may block networking
             # This still provides namespace isolation but without restrictive defaults
-            cmd: List[str] = ["firejail", "--noprofile"]
+            cmd: List[str] = [firejail_path, "--noprofile"]
 
             if settings.firejail_net_none:
                 cmd.append("--net=none")
@@ -238,7 +250,7 @@ def open_url_external_sandboxed(
             # Add browser with temporary profile
             if "firefox" in browser.lower():
                 cmd.extend([
-                    browser,
+                    browser_path,
                     "--private-window",
                     "--profile", temp_profile,
                     "--no-remote",
@@ -247,7 +259,7 @@ def open_url_external_sandboxed(
             else:
                 # Chromium-based browsers
                 cmd.extend([
-                    browser,
+                    browser_path,
                     "--incognito",
                     f"--user-data-dir={temp_profile}",
                     "--no-first-run",
@@ -261,7 +273,7 @@ def open_url_external_sandboxed(
 
             if "firefox" in browser.lower():
                 cmd = [
-                    browser,
+                    browser_path,
                     "--private-window",
                     "--profile", temp_profile,
                     "--no-remote",
@@ -270,7 +282,7 @@ def open_url_external_sandboxed(
             else:
                 # Chromium-based browsers
                 cmd = [
-                    browser,
+                    browser_path,
                     "--incognito",
                     f"--user-data-dir={temp_profile}",
                     "--no-first-run",
@@ -279,7 +291,7 @@ def open_url_external_sandboxed(
                 ]
             method = "disposable-profile"
 
-        logger.info("Opening URL in sandbox: %s (method=%s, browser=%s)", url[:100], method, browser)
+        logger.info("Opening URL in sandbox: %s (method=%s, browser=%s)", url[:100], method, browser_path)
         subprocess.Popen(cmd, start_new_session=True, env=clean_subprocess_env())
 
         if audit_callback and settings.log_opens:

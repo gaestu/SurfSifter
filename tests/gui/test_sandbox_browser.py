@@ -21,7 +21,7 @@ class TestSandboxAvailability:
         """Test browser detection with Firefox available."""
         from app.common.dialogs.sandbox_browser import detect_browser
 
-        with patch("shutil.which") as mock_which:
+        with patch("core.executable_lookup.find_executable") as mock_which:
             mock_which.side_effect = lambda x: "/usr/bin/firefox" if x == "firefox" else None
             result = detect_browser()
             assert result == "firefox"
@@ -35,7 +35,7 @@ class TestSandboxAvailability:
                 return "/usr/bin/google-chrome"
             return None
 
-        with patch("shutil.which", side_effect=which_side_effect):
+        with patch("core.executable_lookup.find_executable", side_effect=which_side_effect):
             result = detect_browser()
             assert result == "google-chrome"
 
@@ -43,7 +43,7 @@ class TestSandboxAvailability:
         """Test browser detection returns None when no browser found."""
         from app.common.dialogs.sandbox_browser import detect_browser
 
-        with patch("shutil.which", return_value=None):
+        with patch("core.executable_lookup.find_executable", return_value=None):
             result = detect_browser()
             assert result is None
 
@@ -52,7 +52,7 @@ class TestSandboxAvailability:
         from app.common.dialogs.sandbox_browser import has_firejail
 
         with patch("platform.system", return_value="Linux"):
-            with patch("shutil.which", return_value="/usr/bin/firejail"):
+            with patch("core.executable_lookup.find_executable", return_value="/usr/bin/firejail"):
                 assert has_firejail() is True
 
     def test_has_firejail_linux_without_firejail(self):
@@ -60,7 +60,7 @@ class TestSandboxAvailability:
         from app.common.dialogs.sandbox_browser import has_firejail
 
         with patch("platform.system", return_value="Linux"):
-            with patch("shutil.which", return_value=None):
+            with patch("core.executable_lookup.find_executable", return_value=None):
                 assert has_firejail() is False
 
     def test_has_firejail_windows(self):
@@ -69,7 +69,7 @@ class TestSandboxAvailability:
 
         with patch("platform.system", return_value="Windows"):
             # Even if firejail is somehow in PATH, should be False on Windows
-            with patch("shutil.which", return_value="/some/path/firejail"):
+            with patch("core.executable_lookup.find_executable", return_value="/some/path/firejail"):
                 assert has_firejail() is False
 
     def test_is_snap_wrapper_detects_snap_script(self, tmp_path):
@@ -117,7 +117,7 @@ class TestSandboxAvailability:
         def mock_is_snap(path):
             return "firefox" in path
 
-        with patch("shutil.which", side_effect=mock_which):
+        with patch("core.executable_lookup.find_executable", side_effect=mock_which):
             with patch.object(sandbox_browser, "_is_snap_wrapper", side_effect=mock_is_snap):
                 # Without firejail flag, should return firefox (first in list)
                 assert detect_browser(for_firejail=False) == "firefox"
@@ -131,7 +131,7 @@ class TestSandboxAvailability:
 
         with patch.object(sandbox_browser, "HAS_WEBENGINE", True):
             with patch("platform.system", return_value="Linux"):
-                with patch("shutil.which") as mock_which:
+                with patch("core.executable_lookup.find_executable") as mock_which:
                     mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "firefox") else None
                     # Mock snap wrapper detection to return False (not a snap)
                     with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
@@ -151,7 +151,7 @@ class TestSandboxAvailability:
 
         with patch.object(sandbox_browser, "HAS_WEBENGINE", False):
             with patch("platform.system", return_value="Linux"):
-                with patch("shutil.which") as mock_which:
+                with patch("core.executable_lookup.find_executable") as mock_which:
                     mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "firefox") else None
                     # Mock snap wrapper detection to return False (not a snap)
                     with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
@@ -169,7 +169,7 @@ class TestSandboxAvailability:
 
         with patch.object(sandbox_browser, "HAS_WEBENGINE", False):
             with patch("platform.system", return_value="Linux"):
-                with patch("shutil.which") as mock_which:
+                with patch("core.executable_lookup.find_executable") as mock_which:
                     mock_which.side_effect = lambda x: "/usr/bin/firefox" if x == "firefox" else None
 
                     result = get_sandbox_availability()
@@ -185,13 +185,69 @@ class TestSandboxAvailability:
         from app.common.dialogs.sandbox_browser import get_sandbox_availability
 
         with patch.object(sandbox_browser, "HAS_WEBENGINE", False):
-            with patch("shutil.which", return_value=None):
+            with patch("core.executable_lookup.find_executable", return_value=None):
                 result = get_sandbox_availability()
 
                 assert result["webengine"] is False
                 assert result["firejail"] is False
                 assert result["external_browser"] is None
                 assert result["recommended"] == "none"
+
+
+class TestProgramsStartedByFullPath:
+    """A program is started with the path it was found at, or not at all."""
+
+    def _open(self, settings, programs):
+        from app.common.dialogs import sandbox_browser
+        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed
+
+        with patch("platform.system", return_value="Linux"), \
+                patch("core.executable_lookup.find_executable", side_effect=programs.get), \
+                patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False), \
+                patch("subprocess.Popen") as mock_popen, \
+                patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
+            result = open_url_external_sandboxed("https://example.com", settings=settings)
+        return result, mock_popen
+
+    def test_a_browser_name_from_the_settings_is_looked_up(self):
+        from app.common.dialogs.sandbox_browser import SandboxSettings
+
+        result, mock_popen = self._open(
+            SandboxSettings(external_browser="my-browser"), {"my-browser": "/opt/browser/my-browser"}
+        )
+
+        assert result is True
+        assert mock_popen.call_args[0][0][0] == "/opt/browser/my-browser"
+
+    def test_a_browser_from_the_settings_that_is_not_found_is_not_started(self):
+        from app.common.dialogs.sandbox_browser import SandboxSettings
+
+        result, mock_popen = self._open(SandboxSettings(external_browser="my-browser"), {})
+
+        assert result is False
+        mock_popen.assert_not_called()
+
+    def test_a_relative_browser_path_from_the_settings_is_not_started(self, tmp_path, monkeypatch):
+        """It would be read below the folder the application was started from."""
+        from app.common.dialogs.sandbox_browser import SandboxSettings, open_url_external_sandboxed
+
+        planted = tmp_path / "browser"
+        planted.write_text("#!/bin/sh\nexit 0\n")
+        planted.chmod(0o755)
+        monkeypatch.chdir(tmp_path)
+
+        with patch("platform.system", return_value="Windows"), patch("subprocess.Popen") as mock_popen:
+            relative = open_url_external_sandboxed(
+                "https://example.com", settings=SandboxSettings(external_browser="./browser")
+            )
+            absolute = open_url_external_sandboxed(
+                "https://example.com", settings=SandboxSettings(external_browser=str(planted))
+            )
+
+        assert relative is False
+        assert absolute is True
+        mock_popen.assert_called_once()
+        assert mock_popen.call_args[0][0][0] == str(planted)
 
 
 class TestSandboxSettings:
@@ -233,7 +289,7 @@ class TestExternalSandboxLauncher:
         from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
 
         with patch("platform.system", return_value="Linux"):
-            with patch("shutil.which") as mock_which:
+            with patch("core.executable_lookup.find_executable") as mock_which:
                 mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "google-chrome") else None
                 # Mock snap wrapper detection to return False (not a snap)
                 with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
@@ -248,9 +304,11 @@ class TestExternalSandboxLauncher:
                             assert result is True
                             mock_popen.assert_called_once()
                             cmd = mock_popen.call_args[0][0]
-                            assert cmd[0] == "firejail"
+                            # Both programs are started with their full path
+                            assert cmd[0] == "/usr/bin/firejail"
                             assert "--noprofile" in cmd  # Uses noprofile to avoid restrictive defaults
-                            assert "google-chrome" in cmd
+                            assert "/usr/bin/google-chrome" in cmd
+                            assert "google-chrome" not in cmd and "firejail" not in cmd
                             assert "--incognito" in cmd  # Chrome uses incognito
                             assert "--user-data-dir=/tmp/forensic-sandbox-12345" in cmd
                             assert "https://example.com" in cmd
@@ -261,7 +319,7 @@ class TestExternalSandboxLauncher:
         from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
 
         with patch("platform.system", return_value="Linux"):
-            with patch("shutil.which") as mock_which:
+            with patch("core.executable_lookup.find_executable") as mock_which:
                 mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "google-chrome") else None
                 # Mock snap wrapper detection to return False (not a snap)
                 with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
@@ -282,7 +340,7 @@ class TestExternalSandboxLauncher:
         from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
 
         with patch("platform.system", return_value="Windows"):  # No firejail on Windows
-            with patch("shutil.which") as mock_which:
+            with patch("core.executable_lookup.find_executable") as mock_which:
                 mock_which.side_effect = lambda x: "/usr/bin/firefox" if x == "firefox" else None
 
                 with patch("subprocess.Popen") as mock_popen:
@@ -301,7 +359,7 @@ class TestExternalSandboxLauncher:
         from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
 
         with patch("platform.system", return_value="Windows"):
-            with patch("shutil.which") as mock_which:
+            with patch("core.executable_lookup.find_executable") as mock_which:
                 mock_which.side_effect = lambda x: "/usr/bin/google-chrome" if x == "google-chrome" else None
 
                 with patch("subprocess.Popen") as mock_popen:
@@ -318,7 +376,7 @@ class TestExternalSandboxLauncher:
         """Test external launch fails gracefully when no browser available."""
         from app.common.dialogs.sandbox_browser import open_url_external_sandboxed
 
-        with patch("shutil.which", return_value=None):
+        with patch("core.executable_lookup.find_executable", return_value=None):
             result = open_url_external_sandboxed("https://example.com")
             assert result is False
 
@@ -333,7 +391,7 @@ class TestExternalSandboxLauncher:
             audit_calls.append((url, method, browser))
 
         with patch("platform.system", return_value="Linux"):
-            with patch("shutil.which") as mock_which:
+            with patch("core.executable_lookup.find_executable") as mock_which:
                 mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "google-chrome") else None
                 # Mock snap wrapper detection to return False (not a snap)
                 with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
@@ -362,7 +420,7 @@ class TestExternalSandboxLauncher:
             audit_calls.append((url, method, browser))
 
         with patch("platform.system", return_value="Linux"):
-            with patch("shutil.which") as mock_which:
+            with patch("core.executable_lookup.find_executable") as mock_which:
                 mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "google-chrome") else None
                 # Mock snap wrapper detection to return False (not a snap)
                 with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
