@@ -46,11 +46,11 @@ class BaseExtractor(ABC):
     2. Providing configuration UI (get_config_widget)
     3. Running extraction phase - write files (run_extraction)
     4. Running ingestion phase - load database (run_ingestion)
-    5. Reporting status (get_status_widget)
+    5. Optionally a status row on its card (get_status_widget, default: none)
 
     Lifecycle:
         1. Registry discovers module
-        2. UI requests status widget → display current state
+        2. UI builds the extractor's card (configuration widget, state of the last run)
         3. User clicks "Run Extraction" → run_extraction() → write files
         4. User clicks "Ingest Results" → run_ingestion() → load database
 
@@ -175,23 +175,22 @@ class BaseExtractor(ABC):
         """
         pass
 
-    @abstractmethod
     def get_status_widget(
         self,
         parent: QWidget,
         output_dir: Path,
         evidence_conn,
         evidence_id: int
-    ) -> QWidget:
+    ) -> Optional[QWidget]:
         """
-        Return widget showing current status.
+        Return a status row for the extractor's card, or None.
 
-        Widget should display:
-        - Extraction status (not run | running | complete | failed)
-        - Output file counts and sizes
-        - Database record counts
-        - Last run timestamp
-        - Any warnings or errors
+        The default is None: the card shows the state of the last run by
+        itself, and the results of every run are in Audit → Statistics.
+        Override this only for an extractor that has more to show on its
+        card than the last run, and add its name to STATUS_ROW_EXTRACTORS
+        in app/features/extraction/tab.py; the Extraction tab asks no other
+        extractor. File List is the only one today.
 
         Args:
             parent: Parent widget for Qt hierarchy
@@ -200,12 +199,9 @@ class BaseExtractor(ABC):
             evidence_id: Evidence ID in database
 
         Returns:
-            Status widget
-
-        Example:
-            return BulkExtractorStatusWidget(parent, output_dir, evidence_conn, evidence_id)
+            Status widget, or None for no status row
         """
-        pass
+        return None
 
     @abstractmethod
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:

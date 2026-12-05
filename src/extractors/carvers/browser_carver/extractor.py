@@ -259,30 +259,6 @@ class BrowserCarverExtractor(BaseExtractor):
         }
         return BrowserCarverConfigWidget(parent, available_tools=available)
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            carved_count = data.get("carved_count", 0)
-            browser_count = len(data.get("browser_files", []))
-            status_text = (
-                f"Browser Carver (Deep Scan)\n"
-                f"Files carved: {carved_count}\n"
-                f"Browser DBs found: {browser_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Browser Carver (Deep Scan)\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
         return case_root / "evidences" / evidence_label / "browser_carver"

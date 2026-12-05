@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
@@ -228,33 +228,6 @@ class SystemJumpListsExtractor(BaseExtractor):
     def get_config_widget(self, parent: Optional[QWidget] = None) -> QWidget:
         """No configuration needed."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                jl_count = len(data.get("files", []))
-                browser_count = sum(1 for f in data.get("files", []) if f.get("is_browser"))
-                status_text = (
-                    f"Windows Jump Lists\n"
-                    f"Jump Lists found: {jl_count}\n"
-                    f"Browser Jump Lists: {browser_count}\n"
-                    f"Run ID: {data.get('run_id', 'N/A')}"
-                )
-            except (json.JSONDecodeError, IOError):
-                status_text = "Windows Jump Lists\nError reading manifest"
-        else:
-            status_text = "Windows Jump Lists\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

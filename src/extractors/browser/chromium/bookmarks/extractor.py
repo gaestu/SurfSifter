@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -135,24 +135,6 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             parent,
             supported_browsers=get_all_browsers(),
         )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Chromium Bookmarks\nFiles: {file_count}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Chromium Bookmarks\nNo extraction yet"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -89,37 +89,6 @@ class SafariCookiesExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """No configuration options."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction results."""
-        manifest_path = output_dir / "manifest.json"
-
-        if manifest_path.exists():
-            try:
-                data = json.loads(manifest_path.read_text())
-                file_count = len(data.get("files", []))
-                parsed = data.get("parsed_counts", {})
-                cookies = parsed.get("cookies", 0)
-                domains = parsed.get("domains", 0)
-                status_text = (
-                    f"Safari Cookies (EXPERIMENTAL)\n"
-                    f"Files: {file_count}\n"
-                    f"Cookies: {cookies}\n"
-                    f"Domains: {domains}\n"
-                    f"Run ID: {data.get('run_id', 'N/A')}"
-                )
-            except Exception:
-                status_text = "Safari Cookies - Error reading manifest"
-        else:
-            status_text = "Safari Cookies (EXPERIMENTAL)\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

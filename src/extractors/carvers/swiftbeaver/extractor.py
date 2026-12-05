@@ -40,7 +40,6 @@ METADATA_DIR = "metadata"
 CARVED_DIR = "carved"
 CARVED_FILES_JSONL = "carved_files.jsonl"
 STRING_ARTEFACTS_JSONL = "string_artefacts.jsonl"
-RUN_SUMMARY_JSONL = "run_summary.jsonl"
 
 
 def find_latest_run_dir(output_dir: Path) -> Optional[Path]:
@@ -155,22 +154,6 @@ class SwiftbeaverExtractor(BaseExtractor):
         """Return config widget for SwiftBeaver configuration."""
         from .config_widget import SwiftbeaverConfigWidget
         return SwiftbeaverConfigWidget(parent)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction status and ingestion options."""
-        from .status_widget import SwiftbeaverStatusWidget
-        return SwiftbeaverStatusWidget(
-            parent,
-            output_dir,
-            evidence_conn,
-            evidence_id
-        )
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """

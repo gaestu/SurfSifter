@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.file_list_discovery import (
@@ -80,27 +80,6 @@ class FirefoxConfigExtractor(BaseExtractor):
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
         )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = (
-                f"Firefox Browser Config\n"
-                f"Files extracted: {file_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Firefox Browser Config\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

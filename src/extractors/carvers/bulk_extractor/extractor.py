@@ -146,22 +146,6 @@ class BulkExtractorExtractor(BaseExtractor):
         from .config_widget import BulkExtractorConfigWidget
         return BulkExtractorConfigWidget(parent)
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction status and ingestion options."""
-        from .status_widget import BulkExtractorStatusWidget
-        return BulkExtractorStatusWidget(
-            parent,
-            output_dir,
-            evidence_conn,
-            evidence_id
-        )
-
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """
         Return output directory for bulk_extractor files.

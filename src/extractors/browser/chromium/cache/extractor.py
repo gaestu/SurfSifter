@@ -487,33 +487,6 @@ class CacheSimpleExtractor(BaseExtractor):
         """Wrapper for extract_profile_from_path module function."""
         return extract_profile_from_path(file_path, browser)
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifests = sorted(output_dir.glob("*/manifest.json"))
-        if manifests:
-            manifest = manifests[-1]
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status = data.get("status", "ok")
-            hash_mode = data.get("hash_mode", "extraction")
-            status_text = (
-                f"Chrome Cache\n"
-                f"Files extracted: {file_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}\n"
-                f"Status: {status}\n"
-                f"Hash Mode: {hash_mode}"
-            )
-        else:
-            status_text = "Chrome Cache\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
         return case_root / "evidences" / evidence_label / "cache_simple"

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from PIL import Image
 
@@ -159,27 +159,6 @@ class ImageCarvingExtractor(BaseExtractor):
         # TODO(post-beta): Create ImageCarvingConfigWidget in future version
         # See docs/developer/DEFERRED_FEATURES.md
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        # MVP: Simple label
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("carved_files", data.get("files", [])))
-            tool_obj = data.get("tool") or {}
-            tool = tool_obj.get("name") or data.get("carving_tool", "unknown")
-            status_text = f"Image Carving\\nFiles carved: {file_count}\\nTool: {tool}\\nRun ID: {data.get('run_id', 'N/A')}"
-        else:
-            status_text = "Image Carving\\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor.

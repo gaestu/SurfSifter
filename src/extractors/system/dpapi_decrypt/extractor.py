@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
@@ -66,62 +66,6 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> QWidget:
         from .ui import DPAPIDecryptConfigWidget
         return DPAPIDecryptConfigWidget(parent)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        status_text = "DPAPI Decrypt\n"
-
-        if manifest.exists():
-            try:
-                from ._collector import manifest_partitions
-                data = json.loads(manifest.read_text())
-                users = [
-                    user
-                    for part in manifest_partitions(data)
-                    for user in part.get("users", [])
-                ]
-                user_count = len(users)
-                mk_count = sum(len(u.get("master_keys", [])) for u in users)
-                run_id = data.get("run_id", "N/A")
-                timestamp = data.get("timestamp", "")
-                try:
-                    ts = datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M")
-                except ValueError:
-                    ts = timestamp
-
-                status_text += (
-                    f"Users Found: {user_count}\n"
-                    f"Master Keys: {mk_count}\n"
-                    f"Last Run: {ts}\n"
-                    f"Run ID: {run_id}"
-                )
-            except Exception:
-                status_text += "Error reading manifest"
-        else:
-            status_text += "No extraction run yet"
-
-        # Check for ingestion summary
-        summary_path = output_dir / "ingestion_dpapi.json"
-        if summary_path.exists():
-            try:
-                summary = json.loads(summary_path.read_text())
-                decrypted = summary.get("decrypted", 0)
-                failed = summary.get("failed", 0)
-                status_text += (
-                    f"\n\nDecryption:\n"
-                    f"Decrypted: {decrypted}\n"
-                    f"Failed: {failed}"
-                )
-            except Exception:
-                pass
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

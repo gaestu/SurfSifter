@@ -47,9 +47,6 @@ class StubExtractor(BaseExtractor):
     def get_config_widget(self, parent):
         return None
 
-    def get_status_widget(self, parent, output_dir, evidence_conn, evidence_id):
-        return None
-
     def get_output_dir(self, case_root, evidence_label, config=None):
         return case_root / "evidences" / evidence_label / "stub"
 
@@ -88,9 +85,6 @@ class ExtractOnlyExtractor(BaseExtractor):
     def get_config_widget(self, parent):
         return None
 
-    def get_status_widget(self, parent, output_dir, evidence_conn, evidence_id):
-        return None
-
     def get_output_dir(self, case_root, evidence_label, config=None):
         return case_root / "evidences" / evidence_label / "parent_ext"
 
@@ -126,9 +120,6 @@ class IngestOnlyExtractor(BaseExtractor):
         return True, ""
 
     def get_config_widget(self, parent):
-        return None
-
-    def get_status_widget(self, parent, output_dir, evidence_conn, evidence_id):
         return None
 
     def get_output_dir(self, case_root, evidence_label, config=None):

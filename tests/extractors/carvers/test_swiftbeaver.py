@@ -14,7 +14,6 @@ from extractors.carvers.swiftbeaver.extractor import (
     CARVED_DIR,
     CARVED_FILES_JSONL,
     STRING_ARTEFACTS_JSONL,
-    RUN_SUMMARY_JSONL,
 )
 
 

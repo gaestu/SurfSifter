@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -127,24 +127,6 @@ class FirefoxTorStateExtractor(BaseExtractor):
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
         )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            partitions = data.get("partitions_with_artifacts", [])
-            partition_info = f", {len(partitions)} partitions" if len(partitions) > 1 else ""
-            status_text = f"Tor State\nFiles: {file_count}{partition_info}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Tor State\nNo extraction yet"
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

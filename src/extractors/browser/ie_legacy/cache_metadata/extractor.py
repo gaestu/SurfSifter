@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -100,33 +100,6 @@ class IECacheMetadataExtractor(BaseExtractor):
         """Return ESE status widget."""
         from ....widgets import ESEStatusWidget
         return ESEStatusWidget(parent, show_install_hint=True)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        widget = QWidget(parent)
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len([f for f in data.get("files", []) if f.get("file_type") != "log"])
-            status_text = f"IE/Edge Cache Metadata\nWebCache files: {file_count}"
-        else:
-            status_text = "IE/Edge Cache Metadata\nNo WebCache extracted"
-
-        ese_ok, _ = check_ese_available()
-        if not ese_ok:
-            status_text += "\n⚠️ ESE library not installed"
-
-        layout.addWidget(QLabel(status_text, widget))
-        return widget
 
     def get_output_dir(
         self,

@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -88,48 +88,6 @@ class SafariDownloadsExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """No configuration options."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction results."""
-        manifest_path = output_dir / "manifest.json"
-
-        if manifest_path.exists():
-            try:
-                data = json.loads(manifest_path.read_text())
-                file_count = len(data.get("files", []))
-                parsed = data.get("parsed_counts", {})
-                downloads = parsed.get("downloads", 0)
-                total_bytes = parsed.get("total_bytes", 0)
-
-                # Format bytes
-                if total_bytes > 1024 * 1024 * 1024:
-                    size_str = f"{total_bytes / (1024**3):.1f} GB"
-                elif total_bytes > 1024 * 1024:
-                    size_str = f"{total_bytes / (1024**2):.1f} MB"
-                elif total_bytes > 1024:
-                    size_str = f"{total_bytes / 1024:.1f} KB"
-                else:
-                    size_str = f"{total_bytes} B"
-
-                status_text = (
-                    f"Safari Downloads (EXPERIMENTAL)\n"
-                    f"Files: {file_count}\n"
-                    f"Downloads: {downloads}\n"
-                    f"Total Size: {size_str}\n"
-                    f"Run ID: {data.get('run_id', 'N/A')}"
-                )
-            except Exception:
-                status_text = "Safari Downloads - Error reading manifest"
-        else:
-            status_text = "Safari Downloads (EXPERIMENTAL)\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

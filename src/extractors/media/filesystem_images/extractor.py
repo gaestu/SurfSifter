@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterator, List, Optional, Set, TYPE_CHECKING
 from uuid import uuid4
 
-from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout
+from PySide6.QtWidgets import QWidget
 
 import csv
 
@@ -684,60 +684,6 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Return configuration widget
         from .config_widget import FilesystemImagesConfigWidget
         return FilesystemImagesConfigWidget(parent)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        """Return widget showing current extraction status."""
-        manifest = output_dir / "manifest.json"
-
-        widget = QWidget(parent)
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                file_count = len(data.get("files", []))
-                total_bytes = data.get("total_bytes", 0)
-                run_id = data.get("run_id", "unknown")
-                extraction_time = data.get("extraction_time", "")
-
-                # Format size
-                if total_bytes >= 1024 * 1024 * 1024:
-                    size_str = f"{total_bytes / (1024 * 1024 * 1024):.2f} GB"
-                elif total_bytes >= 1024 * 1024:
-                    size_str = f"{total_bytes / (1024 * 1024):.2f} MB"
-                else:
-                    size_str = f"{total_bytes / 1024:.2f} KB"
-
-                # Ingestion stats if available
-                ingestion = data.get("ingestion", {})
-                if ingestion:
-                    inserted = ingestion.get("inserted", 0)
-                    enriched = ingestion.get("enriched", 0)
-                    errors = ingestion.get("errors", 0)
-                    ingestion_text = f"Ingested: {inserted} new, {enriched} enriched, {errors} errors"
-                else:
-                    ingestion_text = "Not ingested yet"
-
-                label = QLabel(
-                    f"✓ Extracted {file_count} images ({size_str})\n"
-                    f"Run ID: {run_id}\n"
-                    f"Time: {extraction_time}\n"
-                    f"{ingestion_text}"
-                )
-            except Exception as e:
-                label = QLabel(f"⚠ Error reading manifest: {e}")
-        else:
-            label = QLabel("No extraction output found")
-
-        layout.addWidget(label)
-        return widget
 
     def get_output_dir(
         self,

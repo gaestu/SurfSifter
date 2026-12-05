@@ -171,51 +171,6 @@ class SystemMacosPlistExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> QWidget:
         return QLabel("No configuration required — all known plist paths will be scanned.", parent)
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        status_text = "macOS Plist Reader\n"
-
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                file_count = sum(
-                    1 for f in data.get("files", []) if f.get("copy_status", "ok") == "ok"
-                )
-                run_id = data.get("run_id", "N/A")
-                timestamp = data.get("timestamp", "")
-                try:
-                    ts = datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M")
-                except ValueError:
-                    ts = timestamp
-                status_text += (
-                    f"Files Copied: {file_count}\n"
-                    f"Last Run: {ts}\n"
-                    f"Run ID: {run_id}"
-                )
-            except Exception:
-                status_text += "Error reading manifest"
-        else:
-            status_text += "No extraction run yet"
-
-        # Ingestion summary
-        summary_path = output_dir / "ingestion_macos_plist.json"
-        if summary_path.exists():
-            try:
-                summary = json.loads(summary_path.read_text())
-                indicators = summary.get("indicators_inserted", 0)
-                errors_count = summary.get("errors", 0)
-                status_text += f"\n\nIngestion:\nIndicators: {indicators}\nErrors: {errors_count}"
-            except Exception:
-                pass
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         return case_root / "evidences" / evidence_label / "macos_plist"
 

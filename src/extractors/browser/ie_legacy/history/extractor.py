@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -124,29 +124,6 @@ class IEHistoryExtractor(BaseExtractor):
         """Return ESE status widget for configuration display."""
         from ....widgets import ESEStatusWidget
         return ESEStatusWidget(parent, show_install_hint=True)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len([f for f in data.get("files", []) if f.get("file_type") != "log"])
-            status_text = f"IE/Edge History\nWebCache files: {file_count}"
-        else:
-            status_text = "IE/Edge History\nNo WebCache extracted"
-
-        # Add ESE library status
-        ese_ok, ese_info = check_ese_available()
-        if not ese_ok:
-            status_text += "\n⚠️ ESE library not installed"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

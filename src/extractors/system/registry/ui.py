@@ -4,7 +4,6 @@ Registry extractor UI components.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Optional
 
 from PySide6.QtWidgets import (
@@ -79,66 +78,3 @@ class RegistryConfigWidget(QWidget):
             config["purge_existing"] = True
 
         return config
-
-
-class RegistryStatusWidget(QWidget):
-    """
-    Status widget showing registry extraction results.
-    """
-
-    def __init__(
-        self,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-        parent: Optional[QWidget] = None
-    ):
-        super().__init__(parent)
-        self.output_dir = output_dir
-        self.evidence_conn = evidence_conn
-        self.evidence_id = evidence_id
-        self._setup_ui()
-
-    def _setup_ui(self):
-        """Build status display."""
-        layout = QVBoxLayout(self)
-
-        # Check for manifest
-        manifest = self.output_dir / "manifest.json"
-        if manifest.exists():
-            import json
-            try:
-                data = json.loads(manifest.read_text())
-
-                extracted_count = sum(
-                    1 for hive in data.get("extracted_hives", [])
-                    if hive.get("copy_status", "ok") == "ok"
-                )
-                run_id = data.get("run_id", "N/A")
-                timestamp = data.get("timestamp", "")
-
-                # Format timestamp nicely if possible
-                try:
-                    from datetime import datetime
-                    ts = datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M")
-                except (ValueError, ImportError):
-                    ts = timestamp
-
-                status_label = QLabel(
-                    f"<b>Registry Extraction Complete</b><br>"
-                    f"Hives Exported: {extracted_count}<br>"
-                    f"Last Run: {ts}<br>"
-                    f"Run ID: {run_id}"
-                )
-            except Exception:
-                status_label = QLabel("<b>Registry Extraction</b><br>Error reading manifest")
-        else:
-            status_label = QLabel(
-                "<b>Registry Extraction</b><br>"
-                "No extraction run yet.<br>"
-                "Click 'Run Extraction' to scan registry hives."
-            )
-            status_label.setStyleSheet("color: gray;")
-
-        layout.addWidget(status_label)
-        layout.addStretch()

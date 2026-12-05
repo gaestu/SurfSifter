@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, TYPE_CHECKING
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -118,33 +118,6 @@ class FirefoxStorageExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """Return configuration widget."""
         return FirefoxStorageWidget(parent, supported_browsers=self.SUPPORTED_BROWSERS)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            storage_count = len(data.get("storage_locations", []))
-            partitions = set(
-                loc.get("partition_index", 0)
-                for loc in data.get("storage_locations", [])
-            )
-            partition_info = f" across {len(partitions)} partition(s)" if len(partitions) > 1 else ""
-            status_text = (
-                f"Firefox Storage\n"
-                f"Locations found: {storage_count}{partition_info}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Firefox Storage\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""

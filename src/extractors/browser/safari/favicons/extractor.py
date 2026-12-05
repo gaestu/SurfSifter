@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from core.logging import get_logger
 from extractors._shared.extracted_files_audit import record_browser_files
@@ -71,33 +71,6 @@ class SafariFaviconsExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """No configuration options."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest_path = self._find_latest_manifest(output_dir)
-        if not manifest_path:
-            return QLabel("Safari Favicons\nNo extraction run yet", parent)
-        try:
-            manifest = json.loads(manifest_path.read_text())
-            files = manifest.get("files", [])
-            db_count = sum(1 for f in files if f.get("artifact_type") == "favicons_db")
-            touch_count = sum(1 for f in files if f.get("artifact_type") == "touch_icon_file")
-            template_count = sum(1 for f in files if f.get("artifact_type") == "template_icon_file")
-            text = (
-                "Safari Favicons\n"
-                f"Run ID: {manifest.get('run_id', 'N/A')}\n"
-                f"Favicons.db Files: {db_count}\n"
-                f"Touch Icon Files: {touch_count}\n"
-                f"Template Icon Files: {template_count}"
-            )
-        except Exception:
-            text = "Safari Favicons\nFailed to read manifest"
-        return QLabel(text, parent)
 
     def get_output_dir(
         self,

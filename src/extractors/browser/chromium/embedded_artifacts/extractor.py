@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -126,30 +126,6 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         # No configuration needed — auto-discovers embedded roots.
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                file_count = len(data.get("files", []))
-                run_id = data.get("run_id", "N/A")
-                status_text = (
-                    f"Embedded Chromium Artifacts\n"
-                    f"Files extracted: {file_count}\n"
-                    f"Run ID: {run_id}"
-                )
-            except Exception:
-                status_text = "Embedded Chromium Artifacts\nManifest unreadable"
-        else:
-            status_text = "Embedded Chromium Artifacts\nNo extraction run yet"
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

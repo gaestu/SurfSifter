@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -116,32 +116,6 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             parent,
             supported_browsers=self.SUPPORTED_BROWSERS,
         )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction summary."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            files = data.get("files", [])
-            # Count by artifact type
-            favicon_db_count = sum(1 for f in files if f.get("artifact_type") == "favicons")
-            top_sites_db_count = sum(1 for f in files if f.get("artifact_type") == "top_sites")
-            status_text = (
-                f"Chromium Favicons & Top Sites\n"
-                f"Favicon DBs: {favicon_db_count}\n"
-                f"Top Sites DBs: {top_sites_db_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Chromium Favicons & Top Sites\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""

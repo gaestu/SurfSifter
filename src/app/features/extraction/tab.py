@@ -75,8 +75,8 @@ if TYPE_CHECKING:
 LOGGER = get_logger(__name__)
 
 # Extractors whose status widget (get_status_widget) is shown in their card.
-# The other extractors' widgets have never been shown in this tab; they are
-# added once each has been checked (follow-up of issue #105).
+# No other extractor has one (issue #147): the state of the last run is on
+# every card, and the results of every run are in Audit → Statistics.
 STATUS_ROW_EXTRACTORS = frozenset({"file_list"})
 
 

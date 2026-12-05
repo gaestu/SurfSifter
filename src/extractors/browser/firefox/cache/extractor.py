@@ -216,26 +216,6 @@ class CacheFirefoxExtractor(BaseExtractor):
 
         return config
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing last extraction run."""
-        manifests = sorted(output_dir.glob("*/manifest.json"))
-        if not manifests:
-            return QLabel("No extraction runs found.", parent)
-
-        latest = manifests[-1]
-        manifest_data = json.loads(latest.read_text())
-        run_id = manifest_data.get("run_id", "unknown")
-        file_count = len(manifest_data.get("files", []))
-
-        status_text = f"Last run: {run_id[:16]}... ({file_count} files)"
-        return QLabel(status_text, parent)
-
     def has_existing_output(self, output_dir: Path) -> bool:
         """Check if output directory has existing extraction output."""
         return any(output_dir.glob("*/manifest.json"))

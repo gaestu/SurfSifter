@@ -5,7 +5,7 @@
 ## Purpose
 
 - Modular extractor architecture with registry-based UI generation.
-- Each extractor is a self-contained module with its own configuration UI, execution logic, ingestion logic, and status reporting.
+- Each extractor is a self-contained module with its own configuration UI, execution logic and ingestion logic. The state of its last run is shown on its card.
 - Documentation of each extractor you find in the section extractors.
 
 ## When to use
@@ -22,7 +22,7 @@
 
 - Run All (batch extract + ingest) and Purge Data.
 - Per-extractor Configure, Run Extraction, and Ingest Results actions.
-- Status widgets showing run state and last results.
+- On every card, the state of the extractor's last run. **File List** also has a status row with the state of the file list; no other extractor has one. The results of every run are in **Audit → Statistics**.
 
 ## When output is reused
 

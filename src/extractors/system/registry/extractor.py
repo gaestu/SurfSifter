@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
@@ -81,55 +81,6 @@ class SystemRegistryExtractor(BaseExtractor):
         """Return configuration widget for hive selection and rules."""
         from .ui import RegistryConfigWidget
         return RegistryConfigWidget(parent)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction state."""
-        manifest = output_dir / "manifest.json"
-        status_text = "Registry Reader\n"
-
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                extracted_count = sum(
-                    1 for hive in data.get("extracted_hives", [])
-                    if hive.get("copy_status", "ok") == "ok"
-                )
-                run_id = data.get("run_id", "N/A")
-                timestamp = data.get("timestamp", "")
-
-                try:
-                    ts = datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M")
-                except ValueError:
-                    ts = timestamp
-
-                status_text += (
-                    f"Hives Exported: {extracted_count}\n"
-                    f"Last Run: {ts}\n"
-                    f"Run ID: {run_id}"
-                )
-            except Exception:
-                status_text += "Error reading manifest"
-        else:
-            status_text += "No extraction run yet"
-
-        # Check for ingestion summary
-        summary_path = output_dir / "ingestion_registry.json"
-        if summary_path.exists():
-            try:
-                summary = json.loads(summary_path.read_text())
-                findings = summary.get("findings_count", 0)
-                rules = summary.get("rules_matched", 0)
-                status_text += f"\n\nIngestion:\nFindings: {findings}\nRules Matched: {rules}"
-            except Exception:
-                pass
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""

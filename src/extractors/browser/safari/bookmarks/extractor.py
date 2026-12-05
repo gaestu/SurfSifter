@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -89,37 +89,6 @@ class SafariBookmarksExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """No configuration options."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction results."""
-        manifest_path = output_dir / "manifest.json"
-
-        if manifest_path.exists():
-            try:
-                data = json.loads(manifest_path.read_text())
-                file_count = len(data.get("files", []))
-                parsed = data.get("parsed_counts", {})
-                bookmarks = parsed.get("bookmarks", 0)
-                folders = parsed.get("folders", 0)
-                status_text = (
-                    f"Safari Bookmarks (EXPERIMENTAL)\n"
-                    f"Files: {file_count}\n"
-                    f"Bookmarks: {bookmarks}\n"
-                    f"Folders: {folders}\n"
-                    f"Run ID: {data.get('run_id', 'N/A')}"
-                )
-            except Exception:
-                status_text = "Safari Bookmarks - Error reading manifest"
-        else:
-            status_text = "Safari Bookmarks (EXPERIMENTAL)\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
 
     def get_output_dir(
         self,

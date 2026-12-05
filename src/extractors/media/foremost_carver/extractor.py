@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 from PIL import Image
 
 from ...base import BaseExtractor, ExtractorMetadata
@@ -150,38 +150,6 @@ class ForemostCarverExtractor(BaseExtractor):
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("carved_files", data.get("files", [])))
-            tool_obj = data.get("tool") or {}
-            tool = tool_obj.get("name") or "foremost"
-            ingested = data.get("ingestion", {})
-            skipped = ingested.get("skipped_duplicates", 0) if isinstance(ingested, dict) else 0
-
-            # Get command for verbosity
-            command_list = data.get("command", [])
-            command_str = " ".join(command_list) if isinstance(command_list, list) else str(command_list)
-
-            status_text = (
-                "Foremost (Image Carving)\n"
-                f"Files carved: {file_count}\n"
-                f"Tool: {tool}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}\n"
-                f"Duplicates skipped: {skipped}\n"
-                f"Command: {command_str}"
-            )
-        else:
-            status_text = "Foremost (Image Carving)\nNo extraction run yet"
-        return QLabel(status_text, parent)
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         extractor_name = self.metadata.name

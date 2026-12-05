@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from core.database import (
     delete_top_sites_by_run,
@@ -81,31 +81,6 @@ class SafariTopSitesExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """No configuration options."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest_path = self._find_latest_manifest(output_dir)
-        if not manifest_path:
-            return QLabel("Safari Top Sites\nNo extraction run yet", parent)
-        try:
-            manifest = json.loads(manifest_path.read_text())
-            file_count = len(manifest.get("files", []))
-            parsed = manifest.get("parsed_counts", {})
-            text = (
-                "Safari Top Sites\n"
-                f"Run ID: {manifest.get('run_id', 'N/A')}\n"
-                f"TopSites.plist Files: {file_count}\n"
-                f"Top Sites Parsed: {parsed.get('total_sites', 0)}\n"
-                f"Unique URLs: {parsed.get('unique_urls', 0)}"
-            )
-        except Exception:
-            text = "Safari Top Sites\nFailed to read manifest"
-        return QLabel(text, parent)
 
     def get_output_dir(
         self,
