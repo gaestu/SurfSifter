@@ -907,7 +907,7 @@ verify_tools() {
   fi
 
   local sk
-  for sk in fls mmls icat; do
+  for sk in fls icat; do
     if have_cmd "${sk}"; then
       printf '  sleuthkit:%s: found (%s)\n' "${sk}" "$(command -v "${sk}")"
     elif [[ -x "${PROJECT_ROOT}/vendor/sleuthkit/$(arch_token)/${sk}" ]]; then
@@ -1081,7 +1081,7 @@ print_summary() {
   if [[ -n "${BIN_TARGET}" ]]; then
     printf '  %q --version\n' "${BIN_TARGET}"
   fi
-  printf '  command -v fls mmls icat\n'
+  printf '  command -v fls icat\n'
 }
 
 main() {

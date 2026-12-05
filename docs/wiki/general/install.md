@@ -69,7 +69,7 @@ sudo apt-get install libewf-dev libtsk-dev build-essential python3-dev \
 
 ### SleuthKit (required for the file list)
 - The file list is generated with SleuthKit `fls`. There is no other source for it, and most browser extractors need the file list. `mmls` is no longer used: the partitions are detected with pytsk3.
-- Release builds bundle the binaries. The installer script installs the `sleuthkit` package and reports `sleuthkit:fls`, `sleuthkit:mmls` and `sleuthkit:icat` in its summary (it still checks `mmls`, which SurfSifter no longer calls).
+- Release builds bundle the binaries. The installer script installs the `sleuthkit` package and reports `sleuthkit:fls` and `sleuthkit:icat` in its summary.
 - A source checkout has no bundled binaries (`vendor/sleuthkit/<platform>/` is empty in the repository) and takes them from the system `PATH`:
   ```bash
   sudo apt-get install sleuthkit   # Debian/Ubuntu

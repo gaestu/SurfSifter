@@ -57,10 +57,10 @@ jobs:
             (./configure --disable-java --disable-cppunit LDFLAGS="-static" || \
              ./configure --disable-java --disable-cppunit) && \
             make -j"$(nproc)" && \
-            cp tools/fstools/fls tools/fstools/mmls tools/fstools/icat "$GITHUB_WORKSPACE/vendor/sleuthkit/linux-x86_64/" \
+            cp tools/fstools/fls tools/fstools/icat "$GITHUB_WORKSPACE/vendor/sleuthkit/linux-x86_64/" \
           ); then \
             echo "SleuthKit build failed; falling back to system binaries"; \
-            cp /usr/bin/fls /usr/bin/mmls /usr/bin/icat "$GITHUB_WORKSPACE/vendor/sleuthkit/linux-x86_64/"; \
+            cp /usr/bin/fls /usr/bin/icat "$GITHUB_WORKSPACE/vendor/sleuthkit/linux-x86_64/"; \
           fi
           strip "$GITHUB_WORKSPACE/vendor/sleuthkit/linux-x86_64/"* || true
 
@@ -167,7 +167,6 @@ jobs:
           if (-not $fls) { throw "fls.exe not found in SleuthKit archive" }
           $binDir = Split-Path $fls.FullName -Parent
           Copy-Item "$binDir\\fls.exe" $dest -Force
-          Copy-Item "$binDir\\mmls.exe" $dest -Force
           Copy-Item "$binDir\\icat.exe" $dest -Force -ErrorAction SilentlyContinue
           Copy-Item "$binDir\\*.dll" $dest -Force -ErrorAction SilentlyContinue
 

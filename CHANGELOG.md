@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- SleuthKit `mmls` is no longer bundled or checked. SurfSifter has not called it since #104 (the partitions of an image are detected with pytsk3), but the release builds still copied it into `vendor/sleuthkit`, and the installer script counted it as a missing tool when it was not installed. The release builds now bundle `fls` and `icat` only, and the installer summary reports `sleuthkit:fls` and `sleuthkit:icat`.
+
 ## v0.5.0-beta - 2026-12-04
 
 - Fixed the **Network Profiles** table of the **System Summary** report module being unreadable with **Show Registry Paths** on. The registry path was a sixth column that was left with about one character of width, so each path was printed one character per line and each row was taller than a page: a test report with 8 profiles had 23 pages instead of 3. The path of a profile is now in a row of its own below the profile, over the full width of the table, under a second header row **Registry Path**; a profile and its path are kept on one page. The same report now has 5 pages. With **Show Registry Paths** off the table is unchanged. Also fixed: a value without a break point (for example a long profile or software name) was cut off with "…" in the PDF, because WeasyPrint ignored the wrap rule of those columns; it now wraps inside its column. In the **Installed Software** table such a name had also left the Registry Path column about one character wide (a test report had 16 pages instead of 3). Rows, their order and all cell texts of the report are the same as before (#143).
