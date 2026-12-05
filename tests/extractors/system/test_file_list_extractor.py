@@ -5,7 +5,9 @@ else: there is no CSV import, no configuration and no ingestion phase.
 
 - no configuration widget, no parser/worker modules, extract-only metadata;
 - without ``fls``: the run fails with the "SleuthKit is required" error;
-- directory evidence: refused, with a reason that offers no CSV import;
+- evidence that is neither an image nor a folder: refused, with a reason that
+  offers no CSV import (a folder is listed by a walk, see
+  ``test_file_list_folder.py``, issue #146);
 - what an older version left behind (``file_list.csv`` in the output folder,
   CSV keys in a saved configuration) is ignored;
 - with ``fls``: the generator runs for the EWF paths and its result reaches
@@ -46,7 +48,7 @@ import extractors.system.file_list as file_list_pkg
 import extractors.system.file_list.extractor as extractor_module
 import extractors.system.file_list.sleuthkit_generator as generator_module
 import extractors.system.file_list.ui as ui_module
-from core.evidence_fs import MountedFS, PyEwfTskFS
+from core.evidence_fs import PyEwfTskFS
 from extractors.system.file_list import GenerationResult, SystemFileListExtractor
 from extractors.system.file_list.sleuthkit_utils import (
     SLEUTHKIT_REQUIRED_DETAILS,
@@ -282,41 +284,43 @@ def test_run_without_evidence_reports_that_none_is_mounted(
 
 
 # ---------------------------------------------------------------------------
-# Directory evidence has no file list
+# Evidence that is neither an image nor a folder has no file list
 # ---------------------------------------------------------------------------
 
+class OtherEvidence:
+    """Evidence of a kind the File List extractor does not know."""
+
+
 @pytest.fixture
-def directory_evidence(tmp_path):
-    root = tmp_path / "evidence"
-    root.mkdir()
-    return MountedFS(root)
+def other_evidence():
+    return OtherEvidence()
 
 
-def test_directory_evidence_cannot_run(extractor, directory_evidence, fls_present):
-    can_run, reason = extractor.can_run_extraction(directory_evidence)
+def test_other_evidence_cannot_run(extractor, other_evidence, fls_present):
+    can_run, reason = extractor.can_run_extraction(other_evidence)
 
     assert can_run is False
-    assert "No file list is available for directory evidence" in reason
+    assert "No file list is available for this evidence" in reason
     assert "csv" not in reason.lower()
 
 
 @pytest.mark.parametrize("fls_path", [FLS_PATH, None], ids=["fls_present", "fls_missing"])
-def test_run_on_directory_evidence_fails_without_generating(
-    fls_path, extractor, collector, generator_stub, directory_evidence, context_config,
+def test_run_on_other_evidence_fails_without_generating(
+    fls_path, extractor, collector, generator_stub, other_evidence, context_config,
     tmp_path, monkeypatch,
 ):
     """Called in spite of ``can_run_extraction``: same error, with or without fls."""
     monkeypatch.setattr(extractor_module, "get_sleuthkit_bin", lambda name: fls_path)
     callbacks = RecordingCallbacks()
     output_dir = tmp_path / "file_list"
-    _, reason = extractor.can_run_extraction(directory_evidence)
+    _, reason = extractor.can_run_extraction(other_evidence)
 
-    returned = extractor.run_extraction(directory_evidence, output_dir, context_config, callbacks)
+    returned = extractor.run_extraction(other_evidence, output_dir, context_config, callbacks)
 
     assert returned is False
     assert len(callbacks.errors) == 1
     title, details = callbacks.errors[0]
-    assert title == extractor_module.DIRECTORY_EVIDENCE_TITLE
+    assert title == extractor_module.UNSUPPORTED_EVIDENCE_TITLE
     assert reason == f"{title}. {details}"
     assert "csv" not in f"{title} {details}".lower()
     assert generator_stub.instances == []

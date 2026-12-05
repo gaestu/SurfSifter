@@ -43,7 +43,7 @@
 **Symptom:** An extractor stops with "File list required": "No file list for this evidence. The extractor finds files through the file list and does not search the filesystem. Run the File List extractor first."
 - The evidence has no file list. The Chromium, Firefox, Tor State, Safari and IE / Edge Legacy extractors, Jump Lists, Registry Reader, DPAPI Decrypt, macOS Plist Reader and Filesystem Images find their files only through the file list and do not search the image themselves, so nothing was extracted. **Audit → Statistics** shows the run as `ERROR`, and `manifest.json` of the run has the same text as a note.
 - On an E01 image the file list is generated when the image is added. It is missing when `fls` was not found, when the generation failed or was cancelled, or when `extraction.auto_generate_file_list` is off. Run **File List** in the Extraction tab (the File List row there shows whether the file list has entries), then run the extractor again with **Run Extraction** or **Run All**. Both extract again: the output of a run that ended with an error is not reused. **Run All** runs File List before the other extractors.
-- On directory evidence there is no file list, and **File List** cannot run (see below). These extractors cannot be used on directory evidence.
+- On directory evidence (a folder) the file list is made by a walk of the folder when the folder is added with **Add Folder**. It is missing for the same reasons except `fls`, which a folder does not need, and for a folder that is in the case from an earlier version. Run **File List** in the Extraction tab.
 - A file list that exists but has no file for the extractor is not an error: the extractor finds nothing and does not search the image instead.
 
 **Symptom:** An extractor stops with "File list discovery failed" and a text such as `File list discovery for history databases failed (database error): database is locked`.
@@ -54,16 +54,27 @@
 - **Audit → Statistics** shows the run as `ERROR`. `processing.log` has an entry for the failed query (`file_list query failed` or `file_list availability check failed`) and one for the run that ended. The reason is also a note in `manifest.json` of the run; Firefox Cache writes it to `manifest.partial.json` and writes no `manifest.json`.
 - Firefox Cache and Filesystem Images open the evidence database themselves. They report a database that they cannot open, or a case database that they cannot read, in the same way, with the reason after "(database error)".
 
-**Symptom:** **File List** cannot run: "No file list is available for directory evidence".
-- `fls` reads a disk image, not a folder, so directory evidence has no file list. Extractors that need the file list stop there with "File list required" and extract nothing; extractors that do not use it, such as the carvers, still run. See Workflow and Behavior → Partitions.
+**Symptom:** After adding a folder, "File list incomplete": "... folders or entries could not be read (...)", or the File List row shows `Last generation: partial - ...`.
+- The walk of the folder could not read a folder or an entry (usually missing permissions on a mounted image), or found a name that is not valid UTF-8 and cannot be stored. The files below such a folder are not in the file list, and the extractors do not find them. The run log of the evidence and `manifest.json` in the File List output folder (`left_out`) name the entries with the error.
+- Make the folder readable for the user that runs SurfSifter (for example mount the image with read permission for that user), then run **File List** again: it adds the files that are missing.
+- Links that were not followed and special files are named too (`Last walk: ...`); they do not make the list incomplete. A link is not followed because it can point outside the evidence folder.
+
+**Symptom:** The run log of **File List** warns: "The folder of this evidence is not the folder that was added".
+- The path of the evidence has a link, and the link points to another folder than when the folder was added. The run listed the folder the link points to now; `manifest.json` has both (`folder_resolved`, `folder_resolved_when_added`). Rows of the folder that was added stay in the file list. If the change was not intended, point the link back; if another folder is to be examined, add it as an evidence of its own.
+
+**Symptom:** The file list of a folder has no file times.
+- The folder was added without **The file times of this folder are the original times**, or it is in the case from a version without the Add Folder form. The times are left empty on purpose: on a copied folder they can be the times of the copy. The File List row says `File times: not stored`. To store them, remove the evidence and add the folder again with the box checked. Do that only for a folder that is mounted read-only: elsewhere the access times can have been updated by the reading in the meantime.
+
+**Symptom:** **File List** cannot run: "No file list is available for this evidence".
+- The evidence is neither an E01 image nor a folder. Its file list cannot be made, and the extractors that need the file list stop with "File list required".
 
 ## Evidence access problems
 **Symptom:** E01 image fails to open or partitions are missing.
 - Re-check that the image is not corrupted and all segments are present.
 - Confirm libewf/libtsk are installed correctly on Linux.
 
-**Symptom:** "Evidence Tab Failed" after adding an image.
-- The image was added to the case, but its tab could not be set up. The message names the step that failed and the error.
+**Symptom:** "Evidence Tab Failed" after adding an image or a folder.
+- The image or folder was added to the case, but its tab could not be set up. The message names the step that failed and the error.
 - Close and open the case again: the evidence then has its tab. Do not add the image a second time, because a second evidence with the same name would use the same evidence folder.
 - If the message says that the file list was not generated, run **File List** in the Extractors tab of the evidence.
 

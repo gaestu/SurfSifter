@@ -14,7 +14,7 @@ Opens the **Export Case** dialog. A case must be open first. The export always i
 
 | Option | Description |
 |--------|-------------|
-| **Source evidence files** | Original image files (E01 segments, DD, etc.). May be very large. |
+| **Source evidence files** | Original image files (E01 segments, DD, etc.). May be very large. A folder that was added as evidence is not included; keep or copy the folder yourself. |
 | **Cached artifacts** | Extracted files from `carved/`, `cache/`, and `thumbnails/` folders. |
 | **Reports** | Generated PDF reports from `reports/`. Included by default. |
 | **Audit logs** | Case audit log and evidence processing logs. |

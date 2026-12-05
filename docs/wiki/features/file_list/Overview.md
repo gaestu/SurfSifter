@@ -14,7 +14,7 @@ File List Tab - UI for viewing and managing file list entries.
 
 ## Data sources
 - Evidence database file_list table plus tag and match tables.
-- The file list is generated from an E01 image with SleuthKit `fls` (automatically when the image is added, or with the **File List** extractor). It covers every partition that `fls` can read. A run in which `fls` failed on a partition ends `partial`; the File List row in the Extraction tab shows how many partitions are in the file list (see Extractors → System → File List). Directory evidence has no file list.
+- The file list is generated from an E01 image with SleuthKit `fls` (automatically when the image is added, or with the **File List** extractor). It covers every partition that `fls` can read. A run in which `fls` failed on a partition ends `partial`; the File List row in the Extraction tab shows how many partitions are in the file list (see Extractors → System → File List). The file list of directory evidence (a folder) is made by a walk of the folder: it has no deleted files, no partition numbers and no inodes, and file times only when the folder was added with the statement that its times are the original times (see Evidence and Cases → Adding a folder).
 - Cases created with an earlier version can contain a file list imported from a CSV (FTK, EnCase). These rows are still shown; a CSV can no longer be imported.
 
 ## Key controls

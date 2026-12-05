@@ -5,7 +5,7 @@ Use this checklist to get a case running end-to-end.
 1. **Create a case**
    - File menu -> **Open/Create Case** -> choose an empty directory
 2. **Add evidence**
-   - Evidence tab -> **Add E01 image** (segments auto-detected)
+   - **Add Evidence** -> choose the E01 image (segments auto-detected), or **Add Folder** for a mounted image or a logical copy
 3. **Run extractors**
    - Extraction tab -> select desired extractors -> **Start**
 4. **Review results**

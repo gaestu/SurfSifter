@@ -1,12 +1,32 @@
 # Evidence and Cases
 
 ## Supported evidence formats
-- **E01/EWF disk images** (including multi-part images)
+- **E01/EWF disk images** (including multi-part images), added with **Add Evidence**
 - **Multi-partition** evidence is supported with automatic segment detection
+- **Folders** (directory evidence), for example a mounted image or a logical copy, added with **Add Folder**
 
 ## Evidence handling
 - Evidence is accessed via a read-only filesystem abstraction.
-- Source images are never modified.
+- Source images are never modified. A folder is only read: SurfSifter writes nothing to it. On a folder that is not mounted read-only, the operating system can update the access times of the folders and files that are read (when the file list is made and when an extractor copies a file). A read-only mount prevents that.
+
+## Adding a folder
+**Add Folder** (beside **Add Evidence**, with a case open) opens a form:
+
+- **Folder**: the folder to add. Refused are the case folder, a folder that holds the case folder, and the case's `evidences` and `logs` folders, because the application writes to them; they are recognised also when they are reached by another path (a link, a second mount, other upper and lower case). A folder that cannot be read is refused too.
+- **Evidence name**: the folder name, until you change it. The name is also the name of the evidence's folder in the case (`evidences/<name>/`, in lower case with dashes), so a name that gives the folder name of an evidence the case already has is refused. Also refused: a name Windows reserves as a device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`) and a name with a character that cannot be shown. At most 64 characters.
+- **The file times of this folder are the original times**: unchecked by default. Check it only when the times are those of the examined system, for example for an image mounted read-only. Then the modified and accessed times of the files, and the created time where the operating system reports one (Windows and macOS; not Linux), are stored in the file list. Unchecked, the times stay empty: on a copied folder they can be the times of the copy. The choice is kept with the evidence and applies to every later **File List** run on it; it cannot be changed afterwards. To change it, remove the evidence and add the folder again. Do that only for a folder that is mounted read-only: on another folder the access times can have been updated by the reading in the meantime, and would then be stored as original.
+- Writable folder: the form asks the operating system, and writes nothing to test it. A folder on a file system that is mounted read-only gets no warning (recorded as `no`). A folder that the current user may write to gets the warning "This folder can be written to" (recorded as `yes`). Where neither is known, the warning says so (recorded as `unknown`): on Windows for every folder that is not on a read-only volume, and elsewhere for a folder that the user may not write to on a file system that is not read-only, where another user or program still can. The answer is about the folder itself; a file system mounted below it can differ. The folder can be added in every case. Prefer a read-only mount or a write-protected copy.
+
+What is recorded: the evidence with its name and the folder as it was given (no size); in the evidence database (`folder_evidence_options`) and in the case audit log the two choices and the folder that the given path resolves to, which differs when the path has a link (`Folder evidence options: <name> (id=N, folder=<path>, resolves to <path>): file times stored / not stored in the file list, folder writable when added: yes / no / unknown`; the entry has the level `WARNING` when the folder could be written to). A link in the path can be pointed elsewhere later: every **File List** run records the folder it reads in `manifest.json`, and warns in the run log when that is not the folder that was added.
+
+Then the file list is made by a walk of the folder (see Extractors → System → File List → Directory evidence), as it is made with SleuthKit for an image. All extractors that find their files through the file list work on a folder as on an image.
+
+What a folder cannot give:
+
+- no deleted files, no unallocated space and no slack: only the files that are in the folder can be found;
+- no partitions: the folder is one file system. A folder with several mounted partitions below it is listed as one tree, and nothing records where one file system ends;
+- no copy in a case export: **Include source evidence files** exports image files only, not a folder (see Exports);
+- no inode numbers, and no protection against change: a file is read from the folder as it is when an extractor runs. If the folder changed after the file list was made, run **File List** again; it adds new files and keeps the rows that are there, also of files that are gone.
 
 ## Case directories
 - When you create a case, you select a directory to store all outputs.

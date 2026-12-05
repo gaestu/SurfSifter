@@ -5,10 +5,11 @@ import io
 import os
 import re
 import stat as stat_module
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Iterator, List, Optional
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple
 
 from .logging import get_logger
 
@@ -1207,6 +1208,57 @@ class PyEwfTskFS(EvidenceFS):
         self.close()
 
 
+# Reparse tag of a Windows junction and of a volume mount point
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+
+def resolved_folder_path(folder: "os.PathLike[str] | str") -> str:
+    """
+    A folder with every link in its path resolved.
+
+    Only the path is resolved; nothing is read, and a folder that does not
+    exist gives no error. Used when a folder is added as evidence and for
+    every later run on it, so that the two can be compared.
+    """
+    return str(Path(os.path.realpath(folder)))
+
+
+def _is_link_entry(entry: "os.DirEntry[str]") -> bool:
+    """
+    True for a directory entry that is a link: a symbolic link or a Windows
+    junction (also a volume mount point, which is a junction).
+
+    ``DirEntry.is_junction`` exists from Python 3.12. Before that, a junction
+    looks like a folder; there the reparse tag of the entry is compared, as
+    ``is_junction`` does it. Other reparse points (for example a folder of a
+    cloud drive) are folders in both cases.
+    """
+    if entry.is_symlink():
+        return True
+    is_junction = getattr(entry, "is_junction", None)
+    if is_junction is not None:
+        return bool(is_junction())
+    if not entry.is_dir(follow_symlinks=False):
+        return False
+    # Only Windows reports a reparse tag
+    tag = getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0)
+    return tag == _IO_REPARSE_TAG_MOUNT_POINT
+
+
+def _entry_stat(entry: "os.DirEntry[str]") -> os.stat_result:
+    """
+    Metadata of the file itself (no link is followed, no file is opened for
+    reading).
+
+    On Windows the size and times of a directory entry come from the
+    directory listing, which can be out of date for a file with several
+    names or an open file; there the file is asked itself.
+    """
+    if sys.platform == "win32":
+        return os.stat(entry.path, follow_symlinks=False)
+    return entry.stat(follow_symlinks=False)
+
+
 class MountedFS(EvidenceFS):
     """Evidence filesystem wrapper for a locally mounted read-only path."""
 
@@ -1342,6 +1394,110 @@ class MountedFS(EvidenceFS):
                 rel_path = os.path.relpath(full_path, self.mount_point)
                 # Normalize separators to forward slashes
                 yield rel_path.replace(os.sep, "/")
+
+    def resolved_mount_point(self) -> str:
+        """
+        The evidence folder with every link in its path resolved.
+
+        A link in the path can be pointed elsewhere; this names the folder
+        that is read now. Only the path is resolved, nothing is read.
+        """
+        return resolved_folder_path(self.mount_point)
+
+    def walk_files(
+        self,
+        on_left_out: Optional[Callable[[str, str, str], None]] = None,
+        on_folder: Optional[Callable[[str], None]] = None,
+    ) -> Iterator[Tuple[str, EvidenceFileStat]]:
+        """
+        Walk the whole folder and yield every regular file with its metadata.
+
+        This is what the file list of directory evidence is made from. The
+        walk only reads directory entries and file metadata; no file is
+        opened.
+
+        - No link is followed, neither a symbolic link nor a Windows
+          junction, to a file or to a folder: a link can point outside the
+          evidence folder, and a link to a folder can make a loop.
+        - A file system that is mounted below the folder is walked as a part
+          of it.
+        - Only regular files are yielded. FIFOs, sockets and device nodes
+          are left out.
+        - The order is fixed: the files of a folder in name order, then its
+          folders in name order, each walked completely before the next.
+
+        Args:
+            on_left_out: Called as ``on_left_out(path, kind, detail)`` for
+                everything the walk leaves out. ``path`` is relative to the
+                evidence folder with ``/`` between the parts; ``kind`` is
+                one of ``link``, ``special``, ``unreadable`` (a folder or an
+                entry that could not be read; ``detail`` has the error) and
+                ``name`` (a name that is not valid text and cannot be stored;
+                ``path`` then has the invalid bytes escaped).
+            on_folder: Called as ``on_folder(path)`` before a folder is
+                read (``""`` for the evidence folder itself). It can raise
+                to stop the walk, for example on cancel.
+
+        Yields:
+            ``(path, stat)``: the path relative to the evidence folder with
+            ``/`` between the parts and no leading ``/``, and the metadata of
+            the file itself. ``crtime_epoch`` is None where the platform
+            reports no creation time.
+        """
+        def left_out(path: str, kind: str, detail: str = "") -> None:
+            if on_left_out is not None:
+                on_left_out(path, kind, detail)
+
+        # (path relative to the evidence folder, folder on the host)
+        pending: List[Tuple[str, str]] = [("", os.fspath(self.mount_point))]
+        while pending:
+            rel_dir, host_dir = pending.pop()
+            if on_folder is not None:
+                on_folder(rel_dir)
+            try:
+                with os.scandir(host_dir) as scan:
+                    entries = sorted(scan, key=lambda item: item.name)
+            except OSError as exc:
+                left_out(rel_dir or "/", "unreadable", f"{type(exc).__name__}: {exc.strerror or exc}")
+                continue
+
+            folders: List[Tuple[str, str]] = []
+            for entry in entries:
+                rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+                try:
+                    rel.encode("utf-8")
+                except UnicodeEncodeError:
+                    shown = rel.encode("utf-8", "backslashreplace").decode("utf-8")
+                    left_out(shown, "name", "the name is not valid UTF-8")
+                    continue
+                try:
+                    if _is_link_entry(entry):
+                        left_out(rel, "link")
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append((rel, entry.path))
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        left_out(rel, "special")
+                        continue
+                    st = _entry_stat(entry)
+                except OSError as exc:
+                    left_out(rel, "unreadable", f"{type(exc).__name__}: {exc.strerror or exc}")
+                    continue
+
+                yield rel, EvidenceFileStat(
+                    size_bytes=st.st_size,
+                    mtime_epoch=st.st_mtime,
+                    atime_epoch=st.st_atime,
+                    ctime_epoch=st.st_ctime,
+                    crtime_epoch=getattr(st, "st_birthtime", None),
+                    inode=st.st_ino,
+                    is_file=True,
+                    is_dir=False,
+                )
+
+            # Last in, first out: push in reverse so the first folder is next
+            pending.extend(reversed(folders))
 
     def walk_directory(self, dir_path: str) -> Iterator[str]:
         """

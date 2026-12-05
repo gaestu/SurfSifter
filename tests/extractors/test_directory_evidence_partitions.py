@@ -16,6 +16,10 @@ a real evidence database:
 - control with stand-ins for the partitions of an EWF image: the other
   partition is opened and read, as before.
 
+Issue #146: the file list of a folder is made by the File List extractor
+(a walk of the folder). With that list, and nothing written to it by hand,
+every extractor above finds and copies its files from the folder.
+
 The tests at the end (issue #90) cover the extractors that read another
 partition's files from the open partition of an EWF image: every file is read
 from the partition the file list gives for it, and a partition that cannot be
@@ -410,6 +414,98 @@ def test_other_partition_of_an_ewf_image_is_still_opened(
     assert open_partition.read_paths == []
     assert run.skipped == []
     assert run.manifest["status"] == "ok"
+
+
+JUMP_LISTS = Case("system_jump_lists", [
+    # Jump Lists match the file list only for this literal file name (its
+    # patterns are compared as exact names)
+    "Users/alice/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/"
+    "%.automaticDestinations-ms",
+])
+
+
+def folder_snapshot(root: Path) -> dict:
+    return {
+        path.relative_to(root).as_posix(): (path.is_dir(), path.stat().st_size, path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+    }
+
+
+@pytest.fixture
+def walk_folder(extractor_registry, case_context, evidence_conn, tmp_path):
+    """Generate the file list of directory evidence with the File List extractor (#146)."""
+
+    def _walk(evidence_fs) -> dict:
+        output_dir = tmp_path / "output" / "file_list"
+        callbacks = RecordingCallbacks()
+        returned = extractor_registry.get("file_list").run_extraction(
+            evidence_fs,
+            output_dir,
+            {
+                "evidence_id": case_context.evidence_id,
+                "evidence_label": case_context.evidence_label,
+                "evidence_conn": evidence_conn,
+            },
+            callbacks,
+        )
+        assert returned is True, callbacks.logs
+        return json.loads((output_dir / "manifest.json").read_text())
+
+    return _walk
+
+
+@pytest.mark.parametrize("case", CASES + [JUMP_LISTS], ids=CASE_IDS + [JUMP_LISTS.name])
+def test_extractors_read_the_file_list_made_by_the_folder_walk(
+    case, case_context, evidence_conn, directory, walk_folder, run_extractor
+):
+    """Issue #146: File List walks the folder, then the extractor runs as on an image."""
+    write_case_files(directory.root, case, "the directory")
+    write_file(directory.root, "Users/alice/Documents/unrelated.txt", b"not an artifact")
+    before = folder_snapshot(directory.root)
+
+    manifest = walk_folder(directory)
+
+    assert manifest["status"] == "ok"
+    assert manifest["source"] == "folder_walk"
+    assert manifest["entries"] == len(case.paths) + 1
+    # The walk reads directory entries only
+    assert directory.read_paths == []
+    listed = {
+        (row[0], row[1]) for row in evidence_conn.execute(
+            "SELECT file_path, partition_index FROM file_list WHERE evidence_id = ?",
+            (case_context.evidence_id,),
+        )
+    }
+    assert listed == {(f"/{path}", -1) for path in case.paths + ["Users/alice/Documents/unrelated.txt"]}
+
+    run = run_extractor(case, directory)
+
+    assert_copied_from(run, case, "the directory", -1)
+    assert run.skipped == []
+    assert run.manifest["status"] == "ok"
+    assert run.returned is True
+    assert "Users/alice/Documents/unrelated.txt" not in {path.lstrip("/") for path in directory.read_paths}
+    assert folder_snapshot(directory.root) == before
+
+
+def test_one_folder_walk_serves_every_extractor(
+    case_context, evidence_conn, directory, walk_folder, run_extractor
+):
+    """One folder with the files of all extractors, one File List run, then each extractor."""
+    cases = CASES + [JUMP_LISTS]
+    for case in cases:
+        write_case_files(directory.root, case, "the directory")
+    paths = {path for case in cases for path in case.paths}
+
+    manifest = walk_folder(directory)
+
+    assert manifest["entries"] == len(paths)
+    not_ok = []
+    for case in cases:
+        run = run_extractor(case, directory)
+        if not run.copied or run.failed or run.skipped or run.returned is not True:
+            not_ok.append(case.name)
+    assert not_ok == []
 
 
 def test_jump_lists_skip_a_numbered_row_on_directory_evidence(

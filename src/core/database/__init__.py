@@ -347,6 +347,9 @@ from .helpers import (
     get_jump_list_entries,
     get_jump_list_stats,
     delete_jump_list_by_run,
+    # Folder evidence
+    set_folder_evidence_options,
+    get_folder_evidence_options,
     # Extensions
     insert_extension,
     insert_extensions,
@@ -846,6 +849,9 @@ __all__ = [
     "get_jump_list_stats",
     "delete_jump_list_by_run",
     "delete_jump_lists_by_run",
+    # Folder evidence
+    "set_folder_evidence_options",
+    "get_folder_evidence_options",
     # Extensions
     "insert_extension",
     "insert_extensions",

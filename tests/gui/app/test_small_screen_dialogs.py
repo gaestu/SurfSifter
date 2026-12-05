@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import importlib
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List
@@ -331,6 +332,16 @@ def _import():
     return dialog
 
 
+def _add_folder():
+    from app.common.dialogs.add_folder_evidence import AddFolderEvidenceDialog
+
+    # A folder that can be written to: the warning is shown too
+    dialog = AddFolderEvidenceDialog(SRC / "no_case", [f"ev{index}" for index in range(30)])
+    dialog.folder_edit.setText(tempfile.gettempdir())
+    dialog.label_edit.setText("ev1")  # a name the case has: the error text is shown
+    return dialog
+
+
 def _remove_evidence():
     from app.common.dialogs.remove_evidence import RemoveEvidenceDialog
 
@@ -432,6 +443,7 @@ def _module_picker():
 
 
 DIALOGS: Dict[str, Callable[[], QDialog]] = {
+    "AddFolderEvidenceDialog": _add_folder,
     "AddFileListDialog": lambda: _add_list("app.common.dialogs.add_filelist", "AddFileListDialog"),
     "AddUrlListDialog": lambda: _add_list("app.common.dialogs.add_urllist", "AddUrlListDialog"),
     "BatchHashListImportDialog": lambda: _batch("BatchHashListImportDialog"),
@@ -686,6 +698,7 @@ def test_configuration_dialogs_open_without_scrolling(qtbot, large_screen, monke
     "name,width,height",
     [
         ("AddFileListDialog", 600, 500),
+        ("AddFolderEvidenceDialog", 640, 430),
         ("AddUrlListDialog", 600, 500),
         ("BatchHashListImportDialog", 600, 500),
         ("CaseWideExtractIngestDialog", 700, 600),

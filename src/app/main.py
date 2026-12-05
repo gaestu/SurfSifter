@@ -55,7 +55,7 @@ from .features.os_artifacts import OSArtifactsTab
 from .features.timeline import TimelineTab
 from .features.tags import TagsTab
 from .features.settings import PreferencesDialog
-from .common.dialogs import show_error_dialog, CreateCaseDialog, ValidationDialog, ExportDialog, ImportDialog, RemoveEvidenceDialog
+from .common.dialogs import show_error_dialog, CreateCaseDialog, ValidationDialog, ExportDialog, ImportDialog, RemoveEvidenceDialog, AddFolderEvidenceDialog
 from .services.workers import (
     ExecutorTask,
     ExecutorTaskConfig,
@@ -318,6 +318,14 @@ class MainWindow(QMainWindow):
         self.add_evidence_button.setEnabled(False)
         self.add_evidence_button.clicked.connect(self._add_evidence_dialog)
 
+        # A folder (mounted image, logical copy) has its own form (issue #146)
+        self.add_folder_button = QPushButton("Add Folder")
+        self.add_folder_button.setToolTip(
+            "Add a folder as evidence, for example a mounted image or a logical copy"
+        )
+        self.add_folder_button.setEnabled(False)
+        self.add_folder_button.clicked.connect(self._add_folder_evidence_dialog)
+
         self.remove_evidence_button = QPushButton("Remove Evidence")
         self.remove_evidence_button.setEnabled(False)
         self.remove_evidence_button.clicked.connect(self._remove_evidence_dialog)
@@ -325,6 +333,7 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(self.open_case_button)
         header_layout.addWidget(self.create_case_button)
         header_layout.addWidget(self.add_evidence_button)
+        header_layout.addWidget(self.add_folder_button)
         header_layout.addWidget(self.remove_evidence_button)
         header_layout.addStretch()
         header_layout.addWidget(self.case_label)
@@ -1195,6 +1204,7 @@ class MainWindow(QMainWindow):
 
         self._update_case_label(result.case_path)
         self.add_evidence_button.setEnabled(True)
+        self.add_folder_button.setEnabled(True)
         self.remove_evidence_button.setEnabled(True)
         self.validate_case_action.setEnabled(True)
         self.export_case_action.setEnabled(True)
@@ -1378,21 +1388,34 @@ class MainWindow(QMainWindow):
             self._refresh_counts()
 
     def _record_evidence(self, source_path: Path, partition_index: Optional[int] = None,
-                        partition_info: Optional[str] = None) -> int:
+                        partition_info: Optional[str] = None, *,
+                        label: Optional[str] = None) -> int:
+        """
+        Record an evidence in the case database and in the case audit log.
+
+        Args:
+            source_path: The image file, or the folder of directory evidence
+            partition_index: Partition the evidence is limited to (not used
+                for new evidence)
+            partition_info: Partitions of the image as JSON
+            label: Evidence name. Default: derived from the file name of the
+                image. A folder is recorded with the name given in its form.
+        """
         assert self.conn is not None
         assert self.case_db_id is not None
         utc_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        size = source_path.stat().st_size if source_path.exists() else None
+        # A folder has no size of its own (st_size is that of the directory entry)
+        size = source_path.stat().st_size if source_path.is_file() else None
 
-        # Auto-derive label from E01 filename
-        # Extract base name (strip .E01, .E02, etc. extensions)
-        from core.evidence_fs import find_ewf_segments
-        base_name = source_path.stem
-        # For multi-segment E01s, all segments use same base name
-        # Example: "4Dell Latitude CPi.E01" -> "4Dell Latitude CPi"
-        label = base_name
-        if partition_index is not None:
-            label = f"{base_name} [Partition {partition_index}]"
+        if label is None:
+            # Auto-derive label from E01 filename
+            # Extract base name (strip .E01, .E02, etc. extensions)
+            base_name = source_path.stem
+            # For multi-segment E01s, all segments use same base name
+            # Example: "4Dell Latitude CPi.E01" -> "4Dell Latitude CPi"
+            label = base_name
+            if partition_index is not None:
+                label = f"{base_name} [Partition {partition_index}]"
 
         with self.conn:
             cur = self.conn.execute(
@@ -1429,9 +1452,9 @@ class MainWindow(QMainWindow):
 
         return evidence_id
 
-    def _auto_generate_file_list(self, extraction_tab) -> bool:
+    def _auto_generate_file_list(self, extraction_tab, *, folder: bool = False) -> bool:
         """
-        Generate the file list of an E01 image that was just added.
+        Generate the file list of an E01 image or a folder that was just added.
 
         Called after evidence addition if the auto_generate_file_list config
         is enabled. Runs the File List extractor through the evidence's
@@ -1445,15 +1468,19 @@ class MainWindow(QMainWindow):
         partition, entries can be missing; issue #105) is generated, and a
         dialog names the partitions.
 
+        A folder is listed by a walk of the folder (issue #146): SleuthKit is
+        not needed, and a partial list names what could not be read.
+
         Args:
             extraction_tab: Extraction tab of the evidence (context already
                 set with set_current_case)
+            folder: True for directory evidence
 
         Returns:
             True if generation succeeded, False otherwise
         """
         from extractors.system.file_list.run_status import (
-            manifest_incomplete_text,
+            incomplete_cause_text,
             read_manifest,
         )
         from extractors.system.file_list.sleuthkit_utils import (
@@ -1462,9 +1489,8 @@ class MainWindow(QMainWindow):
             get_sleuthkit_bin,
         )
 
-        # fls is required: without it the evidence has no file list
-        fls_path = get_sleuthkit_bin("fls")
-        if not fls_path:
+        # fls is required for an image: without it the evidence has no file list
+        if not folder and not get_sleuthkit_bin("fls"):
             self.logger.warning(
                 "SleuthKit (fls) not found (bundled or PATH) - no file list generated "
                 "for the evidence that was just added. SleuthKit is required for the file list."
@@ -1496,8 +1522,12 @@ class MainWindow(QMainWindow):
                 "file_list",
                 progress_title="Auto File List Generation",
                 progress_text=(
-                    "Generating file list from E01...\n"
-                    "This enables fast file discovery for all extractors."
+                    (
+                        "Listing the files of the folder...\n"
+                        if folder else
+                        "Generating file list from E01...\n"
+                    )
+                    + "This enables fast file discovery for all extractors."
                 ),
             )
             success, cancelled, error = outcome.success, outcome.cancelled, outcome.error
@@ -1517,19 +1547,24 @@ class MainWindow(QMainWindow):
                 self.logger.exception("Could not write to the evidence log")
 
         if success and partial:
-            details = manifest_incomplete_text(
-                read_manifest(output_dir) if output_dir is not None else None
-            )
-            self.logger.warning("Auto-generated file list is incomplete: %s", details or "see the evidence log")
+            manifest = read_manifest(output_dir) if output_dir is not None else None
+            if folder and manifest is None:
+                cause = "a part of the folder could not be listed"
+            else:
+                cause = incomplete_cause_text(manifest)
+            self.logger.warning("Auto-generated file list is incomplete: %s", cause)
             _show_plain_warning(
                 self,
                 FILE_LIST_INCOMPLETE_TITLE,
                 "The file list of the evidence that was just added is incomplete: "
-                "fls failed on "
-                + (details or "a partition")
+                + cause
                 + ".\n\n"
-                "Entries of that partition can be missing from the file list, and "
-                "extractors that use the file list do not find them. "
+                + (
+                    "Files of the folder can be missing from the file list, and "
+                    if folder else
+                    "Entries of that partition can be missing from the file list, and "
+                )
+                + "extractors that use the file list do not find them. "
                 "The log of the evidence has the details of this run; "
                 "Audit → Statistics shows the run as partial.",
             )
@@ -1549,9 +1584,14 @@ class MainWindow(QMainWindow):
             FILE_LIST_GENERATION_FAILED_TITLE,
             "The file list of the evidence that was just added is missing or incomplete.\n\n"
             f"{error}\n\n"
-            "Without a file list, extractors do not find files on other "
-            "partitions, and some find nothing or stop with an error. "
-            "Run File List in the Extraction tab to generate it again; "
+            + (
+                "Without a file list, extractors find nothing in the folder or "
+                "stop with an error. "
+                if folder else
+                "Without a file list, extractors do not find files on other "
+                "partitions, and some find nothing or stop with an error. "
+            )
+            + "Run File List in the Extraction tab to generate it again; "
             "the log of the evidence has the details of this run.",
         )
         return False
@@ -1768,9 +1808,153 @@ class MainWindow(QMainWindow):
             # Load its Overview even if the index did not change (issue #63).
             self._refresh_counts()
 
-    def _record_new_evidence(self, source_path: Path, partition_info: Optional[str]) -> Optional[int]:
+    def _add_folder_evidence_dialog(self) -> None:
         """
-        Record a selected image as a new evidence of the case.
+        Add a folder (directory evidence) to the case (issue #146).
+
+        The form gives the folder, the evidence name and whether the file
+        times of the folder are the original times. The choice about the
+        times and whether the folder could be written to are kept with the
+        evidence (its database) and in the case audit log. Then the file
+        list is made by a walk of the folder, as it is made with fls for an
+        image; the extractors read a folder through that list.
+        """
+        if not self.case_path:
+            QMessageBox.warning(
+                self,
+                "No case",
+                "Open or create a case before adding evidence.",
+            )
+            return
+
+        existing = self.case_data.list_evidences() if self.case_data else []
+        dialog = AddFolderEvidenceDialog(
+            self.case_path,
+            [evidence.get("label") or "" for evidence in existing],
+            parent=self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        folder = dialog.folder_path()
+        resolved_folder = dialog.resolved_folder()
+        label = dialog.evidence_label()
+        store_file_times = dialog.store_file_times()
+        writable = dialog.writable()
+
+        evidence_id = self._record_new_evidence(folder, None, label=label)
+        if evidence_id is None:
+            return
+
+        options_stored = self._store_folder_evidence_options(
+            evidence_id, label, folder, resolved_folder, store_file_times, writable
+        )
+        if not options_stored:
+            _show_plain_warning(
+                self,
+                "Folder Options Not Stored",
+                "The folder was added, but the choice about its file times could "
+                "not be stored with the evidence. The file list is made without "
+                "file times.\n\n"
+                "The application log has the error.",
+            )
+
+        auto_file_list = self.app_config.extraction.auto_generate_file_list
+        extraction_tab = self._open_new_evidence_tab(
+            evidence_id,
+            folder,
+            failure_note=(
+                "Its file list was not generated: run File List from its "
+                "Extractors tab after opening the case again."
+                if auto_file_list else ""
+            ),
+            tab_title=label,
+        )
+        if extraction_tab is not None:
+            self.logger.info("Added folder evidence id=%s", evidence_id)
+            if auto_file_list:
+                self._auto_generate_file_list(extraction_tab, folder=True)
+
+        # Refresh Case Info tab evidence list
+        if self.case_data:
+            self.case_info_tab.load_evidences(self.case_data.list_evidences())
+
+        if extraction_tab is not None and self.main_tabs.count() > 1:
+            self.main_tabs.setCurrentIndex(self.main_tabs.count() - 1)
+            # Load its Overview even if the index did not change (issue #63).
+            self._refresh_counts()
+
+    def _store_folder_evidence_options(
+        self,
+        evidence_id: int,
+        label: str,
+        folder: Path,
+        resolved_folder: Path,
+        store_file_times: bool,
+        writable: Optional[bool],
+    ) -> bool:
+        """
+        Keep the choices of the Add Folder form with the evidence.
+
+        They go to the evidence database, where the File List extractor
+        reads them at every run, and to the case audit log, together with
+        the folder that the given path resolves to (a link in the path can
+        be pointed elsewhere later). When the
+        database cannot be written, the audit log says that the file times
+        are not stored: without the record the extractor leaves them empty.
+
+        Returns:
+            True if the options are in the evidence database.
+        """
+        from core.database import set_folder_evidence_options
+
+        stored = False
+        try:
+            assert self.db_manager is not None
+            conn = self.db_manager.get_evidence_conn(evidence_id, label)
+            set_folder_evidence_options(
+                conn,
+                evidence_id,
+                store_file_times=store_file_times,
+                writable_when_added=writable,
+                recorded_at_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                resolved_folder=str(resolved_folder),
+            )
+            stored = True
+        except Exception:
+            self.logger.exception(
+                "Could not store the folder options of evidence id=%s", evidence_id
+            )
+
+        if hasattr(self, 'audit_logger') and self.audit_logger.case_logger:
+            try:
+                self.audit_logger.case_logger.log_folder_evidence_options(
+                    evidence_id=evidence_id,
+                    label=label,
+                    folder=str(folder),
+                    store_file_times=store_file_times and stored,
+                    writable_when_added=writable,
+                    options_stored=stored,
+                    resolved_folder=str(resolved_folder),
+                )
+            except Exception as e:
+                self.logger.warning(f"Failed to log folder options to case audit: {e}")
+        return stored
+
+    def _record_new_evidence(
+        self,
+        source_path: Path,
+        partition_info: Optional[str],
+        *,
+        label: Optional[str] = None,
+    ) -> Optional[int]:
+        """
+        Record a selected image or folder as a new evidence of the case.
+
+        Args:
+            source_path: The image file or the folder
+            partition_info: Partitions of the image as JSON
+            label: Evidence name of a folder (an image is named after its file)
 
         Returns:
             The evidence id, or None if recording failed (the user is told).
@@ -1780,6 +1964,7 @@ class MainWindow(QMainWindow):
                 source_path,
                 partition_index=None,
                 partition_info=partition_info,
+                label=label,
             )
         except Exception as exc:
             self.logger.exception("Failed to add evidence %s", source_path)
@@ -1796,6 +1981,7 @@ class MainWindow(QMainWindow):
         source_path: Path,
         *,
         failure_note: str = "",
+        tab_title: Optional[str] = None,
     ) -> Optional[QWidget]:
         """
         Build and show the tab of an evidence that was just recorded.
@@ -1807,8 +1993,11 @@ class MainWindow(QMainWindow):
 
         Args:
             evidence_id: Id of the recorded evidence
-            source_path: Selected image (its file name is the tab title)
+            source_path: Selected image (its file name is the tab title) or
+                folder
             failure_note: Extra sentence for the failure message
+            tab_title: Tab title when it is not the file name (a folder: the
+                evidence name)
 
         Returns:
             The evidence's Extraction tab, with its context set; None if a
@@ -1825,7 +2014,7 @@ class MainWindow(QMainWindow):
             step = "building the evidence tab"
             evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
             step = "showing the evidence tab"
-            tab_index = self.main_tabs.addTab(evidence_tab_widget, source_path.name)
+            tab_index = self.main_tabs.addTab(evidence_tab_widget, tab_title or source_path.name)
             self._evidence_tabs[evidence_id] = tab_index
 
             # Initialize extraction tab context (modular extractors)
@@ -1865,9 +2054,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 self.logger.exception("Could not discard the tab of evidence id=%s", evidence_id)
             text = (
-                f"{source_path.name} was added to the case, but {step} failed:\n{exc}\n\n"
+                f"{tab_title or source_path.name} was added to the case, but {step} failed:\n{exc}\n\n"
                 "The evidence stays in the case. Its tab appears when the case is "
-                "opened again; do not add the image a second time."
+                f"opened again; do not add the {'folder' if tab_title else 'image'} a second time."
             )
             if failure_note:
                 text += f"\n\n{failure_note}"

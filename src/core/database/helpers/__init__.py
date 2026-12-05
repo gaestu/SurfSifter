@@ -24,6 +24,7 @@ Exports:
 - Media: insert_media_*, get_media_*
 - HSTS: insert_hsts_*, get_hsts_*
 - Jump Lists: insert_jump_list_*, get_jump_list_*
+- Folder evidence: set_folder_evidence_options, get_folder_evidence_options
 - Extensions: insert_extension*, get_extensions
 - Storage: local_storage, session_storage, indexeddb, tokens, identifiers
 - Sync Data: insert_sync_data*, get_sync_data*
@@ -414,6 +415,12 @@ from .jump_lists import (
     get_jump_list_stats,
     delete_jump_list_by_run,
     delete_jump_lists_by_run,
+)
+
+# Folder evidence
+from .folder_evidence import (
+    set_folder_evidence_options,
+    get_folder_evidence_options,
 )
 
 # Extensions
@@ -984,6 +991,9 @@ __all__ = [
     "get_jump_list_stats",
     "delete_jump_list_by_run",
     "delete_jump_lists_by_run",
+    # Folder evidence
+    "set_folder_evidence_options",
+    "get_folder_evidence_options",
     # Extensions
     "insert_extension",
     "insert_extensions",

@@ -83,7 +83,7 @@ python -m app.main
 
 ### Getting Started
 1. **Create a case** → File menu → "Open/Create Case" → Choose empty directory
-2. **Add evidence** → Evidence tab → Add E01 image (segments auto-detected)
+2. **Add evidence** → Add Evidence → choose the E01 image (segments auto-detected), or Add Folder for a mounted image or a logical copy
 3. **Run extractors** → Extraction tab → Select desired extractors → Start
 4. **Review results** → Browse tabs (URLs, Images, Browser Inventory, Timeline)
 5. **Tag & report** → Tag findings → Generate PDF report

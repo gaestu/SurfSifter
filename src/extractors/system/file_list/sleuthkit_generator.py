@@ -30,6 +30,14 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from .bodyfile_parser import BodyfileEntry, BodyfileParser
+from .table_writer import (
+    FILE_LIST_INDEXES,
+    GenerationCancelled,  # raised here; defined with the code both generators share
+    create_indexes,
+    drop_indexes,
+    ensure_unique_index,
+    insert_rows,
+)
 from .sleuthkit_utils import (
     NO_STDERR,
     first_error_line,
@@ -59,34 +67,6 @@ NO_PARTITION_LISTED = "No partition of the image could be listed"
 
 # Partitions named in that error; the others are in the result
 _MAX_PARTITIONS_IN_ERROR = 5
-
-
-class GenerationCancelled(InterruptedError):
-    """
-    The generation was cancelled; ``result`` says how far it got.
-
-    Raised by SleuthKitFileListGenerator.generate(). The rows written before
-    the cancellation stay in the file list, so the result names every
-    detected partition, also the ones that were not listed completely.
-    """
-
-    def __init__(self, message: str, result: "GenerationResult"):
-        super().__init__(message)
-        self.result = result
-
-
-# Indexes to drop before bulk insert and recreate after
-# NOTE: idx_file_list_unique_path is NOT included because it's required for
-# INSERT OR IGNORE to work correctly. Without the unique constraint,
-# INSERT OR IGNORE won't detect duplicates and will insert them anyway.
-FILE_LIST_INDEXES = [
-    "idx_file_list_extension",
-    "idx_file_list_evidence_extension",
-    "idx_file_list_partition",
-    "idx_file_list_name",
-    "idx_file_list_path",
-    # "idx_file_list_unique_path",  # Keep this! Required for INSERT OR IGNORE
-]
 
 
 @dataclass
@@ -895,67 +875,20 @@ class SleuthKitFileListGenerator:
             for e in entries
         ]
 
-        try:
-            self.evidence_conn.executemany(
-                """
-                INSERT OR IGNORE INTO file_list (
-                    evidence_id, file_path, file_name, extension,
-                    size_bytes, created_ts, modified_ts, accessed_ts,
-                    md5_hash, sha1_hash, sha256_hash, file_type,
-                    deleted, metadata, import_source, import_timestamp,
-                    partition_index, inode
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
-            self.evidence_conn.commit()
-        except sqlite3.Error as e:
-            logger.error("Batch insert failed: %s", e)
-            raise
+        # The values are in the order of table_writer.ROW_COLUMNS
+        insert_rows(self.evidence_conn, rows)
 
     def _drop_indexes(self) -> None:
         """Drop indexes for faster bulk insert (except unique constraint)."""
-        for index_name in FILE_LIST_INDEXES:
-            try:
-                self.evidence_conn.execute(f"DROP INDEX IF EXISTS {index_name}")
-            except sqlite3.Error:
-                pass  # Index may not exist
-        self.evidence_conn.commit()
-        logger.debug("Dropped file_list indexes for bulk insert (kept unique constraint)")
+        drop_indexes(self.evidence_conn)
 
     def _ensure_unique_index(self) -> None:
-        """Ensure the unique index exists before bulk insert.
-
-        This is critical for INSERT OR IGNORE to work correctly.
-        Without this index, duplicates will be inserted instead of ignored.
-        """
-        try:
-            self.evidence_conn.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_file_list_unique_path
-                ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-            """)
-            self.evidence_conn.commit()
-        except sqlite3.Error as e:
-            logger.warning("Could not ensure unique index (may need deduplication): %s", e)
+        """Ensure the unique index exists before bulk insert (INSERT OR IGNORE needs it)."""
+        ensure_unique_index(self.evidence_conn)
 
     def _create_indexes(self) -> None:
         """Recreate indexes after bulk insert."""
-        index_definitions = [
-            "CREATE INDEX IF NOT EXISTS idx_file_list_extension ON file_list(extension)",
-            "CREATE INDEX IF NOT EXISTS idx_file_list_evidence_extension ON file_list(evidence_id, extension)",
-            "CREATE INDEX IF NOT EXISTS idx_file_list_partition ON file_list(evidence_id, partition_index)",
-            "CREATE INDEX IF NOT EXISTS idx_file_list_name ON file_list(file_name)",
-            "CREATE INDEX IF NOT EXISTS idx_file_list_path ON file_list(file_path)",
-            # Use COALESCE to match schema definition - handles NULL partition_index correctly
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_file_list_unique_path ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)",
-        ]
-        for sql in index_definitions:
-            try:
-                self.evidence_conn.execute(sql)
-            except sqlite3.Error as e:
-                logger.warning("Failed to create index: %s - %s", sql, e)
-        self.evidence_conn.commit()
-        logger.debug("Recreated file_list indexes")
+        create_indexes(self.evidence_conn)
 
     def clear_existing(self) -> int:
         """

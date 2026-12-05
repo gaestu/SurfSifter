@@ -33,6 +33,20 @@ from .logging import get_logger
 LOGGER = get_logger("core.audit_logging")
 
 
+def _one_line(text: object) -> str:
+    """
+    Text for one line of a log file: every character that is not printable
+    (a line break, a control character) is written as an escape.
+
+    A name or path chosen for an evidence can hold such characters; written
+    as they are, they would start a new line in the log.
+    """
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+        for ch in str(text)
+    )
+
+
 class ExtractorLoggerAdapter(logging.LoggerAdapter):
     """
     LoggerAdapter that provides default 'extractor' field.
@@ -233,13 +247,65 @@ class CaseLogger:
 
     def log_evidence_added(self, evidence_id: int, label: str, source_path: str, size_bytes: Optional[int] = None):
         size_str = self._format_size(size_bytes) if size_bytes else "unknown"
-        msg = f"Evidence added: {label} (id={evidence_id}, size={size_str}, path={source_path})"
+        msg = (
+            f"Evidence added: {_one_line(label)} "
+            f"(id={evidence_id}, size={size_str}, path={_one_line(source_path)})"
+        )
         self._logger.info(msg)
         self._write_to_db("INFO", "evidence", "added", "evidence", evidence_id,
                           {"label": label, "source_path": source_path, "size_bytes": size_bytes})
 
+    def log_folder_evidence_options(
+        self,
+        evidence_id: int,
+        label: str,
+        folder: str,
+        store_file_times: bool,
+        writable_when_added: Optional[bool],
+        options_stored: bool = True,
+        resolved_folder: Optional[str] = None,
+    ):
+        """
+        Log what was chosen and found when a folder was added as evidence.
+
+        Args:
+            evidence_id: Id of the evidence
+            label: Evidence name
+            folder: The folder
+            store_file_times: True if the file times of the folder are
+                stored in the file list (the user stated that they are the
+                original times)
+            writable_when_added: True if the folder could be written to,
+                False if it is on a read-only file system, None if that is
+                not known
+            options_stored: False if the options could not be written to
+                the evidence database (the file times are then not stored)
+            resolved_folder: The folder with every link in its path
+                resolved, when that differs from ``folder``
+        """
+        writable = {True: "yes", False: "no"}.get(writable_when_added, "unknown")
+        resolved = ""
+        if resolved_folder and resolved_folder != folder:
+            resolved = f", resolves to {_one_line(resolved_folder)}"
+        msg = (
+            f"Folder evidence options: {_one_line(label)} "
+            f"(id={evidence_id}, folder={_one_line(folder)}{resolved}): "
+            f"file times {'stored' if store_file_times else 'not stored'} in the file list, "
+            f"folder writable when added: {writable}"
+        )
+        if not options_stored:
+            msg += "; the options could not be stored with the evidence"
+        level = "WARNING" if writable_when_added or not options_stored else "INFO"
+        self._logger.log(logging.WARNING if level == "WARNING" else logging.INFO, msg)
+        self._write_to_db(level, "evidence", "folder_options", "evidence", evidence_id,
+                          {"label": label, "folder": folder,
+                           "resolved_folder": resolved_folder,
+                           "store_file_times": bool(store_file_times),
+                           "writable_when_added": writable_when_added,
+                           "options_stored": bool(options_stored)})
+
     def log_evidence_removed(self, evidence_id: int, label: str):
-        msg = f"Evidence removed: {label} (id={evidence_id})"
+        msg = f"Evidence removed: {_one_line(label)} (id={evidence_id})"
         self._logger.info(msg)
         self._write_to_db("INFO", "evidence", "removed", "evidence", evidence_id, {"label": label})
 

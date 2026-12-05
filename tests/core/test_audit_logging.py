@@ -360,6 +360,118 @@ class TestCaseLogger:
         finally:
             logger.close()
 
+    def test_logs_folder_evidence_options(self, temp_case_db):
+        """What was chosen for a folder evidence, in the file and the database (#146)."""
+        from core.audit_logging import CaseLogger
+
+        case_path, case_db_path = temp_case_db
+        logger = CaseLogger(case_path, "TEST-001", case_db_path)
+
+        try:
+            logger.log_folder_evidence_options(
+                evidence_id=6,
+                label="Mounted Image",
+                folder="/home/u/link",
+                store_file_times=True,
+                writable_when_added=True,
+                resolved_folder="/mnt/image",
+            )
+            logger.log_folder_evidence_options(
+                evidence_id=7,
+                label="Copy",
+                folder="/mnt/copy",
+                store_file_times=False,
+                writable_when_added=None,
+                resolved_folder="/mnt/copy",
+            )
+            logger.log_folder_evidence_options(
+                evidence_id=8,
+                label="Read only",
+                folder="/mnt/ro",
+                store_file_times=False,
+                writable_when_added=False,
+                options_stored=False,
+            )
+            logger._logger.handlers[0].flush()
+
+            lines = logger.log_path.read_text().splitlines()
+            assert (
+                "Folder evidence options: Mounted Image (id=6, folder=/home/u/link, resolves to /mnt/image): "
+                "file times stored in the file list, folder writable when added: yes"
+            ) in lines[0]
+            assert " WARNING " in lines[0] or "WARNING" in lines[0]
+            assert (
+                "Folder evidence options: Copy (id=7, folder=/mnt/copy): "
+                "file times not stored in the file list, folder writable when added: unknown"
+            ) in lines[1]
+            assert "INFO" in lines[1]
+            assert "folder writable when added: no; the options could not be stored with the evidence" in lines[2]
+            assert "WARNING" in lines[2]
+
+            conn = sqlite3.connect(case_db_path)
+            rows = conn.execute(
+                "SELECT level, category, action, target_type, target_id, details_json "
+                "FROM case_audit_log ORDER BY id"
+            ).fetchall()
+            conn.close()
+            assert [row[:5] for row in rows] == [
+                ("WARNING", "evidence", "folder_options", "evidence", 6),
+                ("INFO", "evidence", "folder_options", "evidence", 7),
+                ("WARNING", "evidence", "folder_options", "evidence", 8),
+            ]
+            assert json.loads(rows[0][5]) == {
+                "label": "Mounted Image",
+                "folder": "/home/u/link",
+                "resolved_folder": "/mnt/image",
+                "store_file_times": True,
+                "writable_when_added": True,
+                "options_stored": True,
+            }
+            assert json.loads(rows[2][5])["options_stored"] is False
+        finally:
+            logger.close()
+
+    def test_names_and_paths_stay_on_one_line(self, temp_case_db):
+        """A line break in a name or path does not start a new line in the audit log (#146)."""
+        from core.audit_logging import CaseLogger
+
+        case_path, case_db_path = temp_case_db
+        logger = CaseLogger(case_path, "TEST-001", case_db_path)
+        forged = "x\n2026-12-05T10:00:00Z INFO  [case.TEST-001] Evidence removed: other (id=1)"
+
+        try:
+            logger.log_evidence_added(evidence_id=5, label=forged, source_path=f"/media/usb/{forged}")
+            logger.log_folder_evidence_options(
+                evidence_id=5, label=forged, folder=f"/media/usb/{forged}",
+                store_file_times=False, writable_when_added=None,
+                resolved_folder=f"/mnt/{forged}\x1b[0m",
+            )
+            logger.log_evidence_removed(evidence_id=5, label=forged)
+            logger._logger.handlers[0].flush()
+
+            lines = logger.log_path.read_text().splitlines()
+            assert len(lines) == 3
+            assert all("x\\n2026-12-05T10:00:00Z INFO" in line for line in lines)
+            assert "\\x1b[0m" in lines[1]
+            assert lines[0].count("Evidence added") == 1
+
+            # The database keeps the text as it is (JSON)
+            conn = sqlite3.connect(case_db_path)
+            details = json.loads(
+                conn.execute("SELECT details_json FROM case_audit_log ORDER BY id").fetchone()[0]
+            )
+            conn.close()
+            assert details["label"] == forged
+        finally:
+            logger.close()
+
+    def test_one_line_keeps_printable_text(self):
+        from core.audit_logging import _one_line
+
+        assert _one_line("Müller & Söhne – Laptop 日本") == "Müller & Söhne – Laptop 日本"
+        assert _one_line("a\tb\r\nc\u2028d") == "a\\tb\\r\\nc\\u2028d"
+        assert _one_line(Path("/mnt/x")) == str(Path("/mnt/x"))
+
     def test_logs_case_opened_closed(self, temp_case_db):
         """Test that case open/close events are logged."""
         from core.audit_logging import CaseLogger

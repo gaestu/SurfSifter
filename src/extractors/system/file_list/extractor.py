@@ -1,8 +1,10 @@
 """
 File List extractor module.
 
-Generates the file list of an E01 image with SleuthKit (fls) and writes it
-to the evidence database. SleuthKit is required; there is no other source.
+Generates the file list of the evidence and writes it to the evidence
+database: with SleuthKit (fls) for an E01 image, and by walking the folder
+for directory evidence. There is no other source; for an image SleuthKit is
+required.
 """
 
 import json
@@ -21,14 +23,23 @@ from .sleuthkit_utils import (
     get_sleuthkit_bin,
 )
 from ..._shared.log_text import log_safe
-from .run_status import incomplete_text, partitions_with_missing_entries
+from .run_status import (
+    FOLDER_SOURCE,
+    incomplete_text,
+    left_out_text,
+    partitions_with_missing_entries,
+)
 from .ui import FileListStatusWidget
 
-DIRECTORY_EVIDENCE_TITLE = "No file list is available for directory evidence"
-DIRECTORY_EVIDENCE_DETAILS = (
-    "The file list is generated with SleuthKit fls from an E01 image. "
-    "fls reads a disk image, not a folder."
+UNSUPPORTED_EVIDENCE_TITLE = "No file list is available for this evidence"
+UNSUPPORTED_EVIDENCE_DETAILS = (
+    "The file list is generated with SleuthKit fls from an E01 image, "
+    "or by walking a folder. This evidence is neither."
 )
+
+# Entries of a kind named in the run log; manifest.json names up to
+# folder_generator.MAX_LEFT_OUT_EXAMPLES, and counts all
+_MAX_LEFT_OUT_IN_LOG = 20
 
 
 def _is_ewf_evidence(evidence_fs) -> bool:
@@ -37,11 +48,19 @@ def _is_ewf_evidence(evidence_fs) -> bool:
     return isinstance(evidence_fs, PyEwfTskFS)
 
 
+def _is_folder_evidence(evidence_fs) -> bool:
+    """True when the evidence is a folder (directory evidence)."""
+    from core.evidence_fs import MountedFS
+    return isinstance(evidence_fs, MountedFS)
+
+
 class SystemFileListExtractor(BaseExtractor):
     """
-    File List - generate the file list of an E01 image with SleuthKit fls.
+    File List - generate the file list of the evidence.
 
-    - Requires EWF evidence and SleuthKit fls
+    E01 image:
+
+    - Requires SleuthKit fls
     - Uses SleuthKitFileListGenerator (writes directly to the database)
     - Runs fls on every partition of the image and keeps partition_index/inode
       per row, which the other extractors use to read a file
@@ -51,7 +70,19 @@ class SystemFileListExtractor(BaseExtractor):
       pytsk3 could not open and that has no entries (run_status)
     - The automatic generation when an image is added runs this extractor,
       so both leave the same records (process_log, run log, manifest.json)
-    - Directory evidence has no file list: fls reads a disk image, not a folder
+
+    Directory evidence (a folder; issue #146):
+
+    - fls reads a disk image, not a folder: the folder is walked instead
+      (FolderFileListGenerator), and every regular file becomes a row
+      without a partition number (-1), which the other extractors read from
+      the folder itself
+    - No link is followed, special files are not listed, and there are no
+      deleted files and no inodes
+    - The file times are stored only when the folder was added with the
+      statement that they are the original times (folder_evidence_options)
+    - A folder or entry that cannot be read, or a name that cannot be
+      stored, ends the run as partial
     """
 
     @property
@@ -59,10 +90,10 @@ class SystemFileListExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="file_list",
             display_name="File List",
-            description="Generate the file list of an E01 image with SleuthKit (fls)",
+            description="Generate the file list: with SleuthKit (fls) for an E01 image, by a folder walk for a folder",
             category="system",
             requires_tools=[],  # fls is resolved by sleuthkit_utils (bundled or PATH)
-            can_extract=True,   # fls generation, written directly to the database
+            can_extract=True,   # written directly to the database
             can_ingest=False    # nothing to ingest after the extraction
         )
 
@@ -82,18 +113,23 @@ class SystemFileListExtractor(BaseExtractor):
 
     def can_run_extraction(self, evidence_fs) -> tuple[bool, str]:
         """
-        The file list is generated from an E01 image with fls.
+        The file list is generated from an E01 image with fls, or from a
+        folder by walking it.
 
-        Directory evidence is refused here, so a batch run lists File List
-        as skipped with the reason. Evidence that is not mounted yet and a
-        missing fls are reported by run_extraction as errors.
+        Evidence of another kind is refused here, so a batch run lists File
+        List as skipped with the reason. Evidence that is not mounted yet
+        and a missing fls are reported by run_extraction as errors.
         """
-        if evidence_fs is not None and not _is_ewf_evidence(evidence_fs):
-            return False, f"{DIRECTORY_EVIDENCE_TITLE}. {DIRECTORY_EVIDENCE_DETAILS}"
+        if (
+            evidence_fs is not None
+            and not _is_ewf_evidence(evidence_fs)
+            and not _is_folder_evidence(evidence_fs)
+        ):
+            return False, f"{UNSUPPORTED_EVIDENCE_TITLE}. {UNSUPPORTED_EVIDENCE_DETAILS}"
         return True, ""
 
     def can_run_ingestion(self, output_dir: Path) -> tuple[bool, str]:
-        """There is no ingestion phase: fls generation writes to the database."""
+        """There is no ingestion phase: the generation writes to the database."""
         return False, "File List writes to the database during extraction"
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
@@ -130,7 +166,7 @@ class SystemFileListExtractor(BaseExtractor):
         Always False because:
         1. The file list is written to the database, not to output files
         2. The UI must not prompt for overwrite (which deletes the directory)
-        3. The generator ignores rows that are already in the database
+        3. The generators ignore rows that are already in the database
         """
         return False
 
@@ -142,11 +178,12 @@ class SystemFileListExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks
     ) -> bool:
         """
-        Generate the file list with SleuthKit fls.
+        Generate the file list: with SleuthKit fls for an E01 image, by a
+        folder walk for directory evidence (_run_folder_walk).
 
-        Uses SleuthKitFileListGenerator to enumerate the files of every
-        partition and writes them directly to the file_list table.
-        Requires PyEwfTskFS evidence and fls (bundled or PATH).
+        For an image, uses SleuthKitFileListGenerator to enumerate the files
+        of every partition and writes them directly to the file_list table.
+        Requires fls (bundled or PATH).
 
         manifest.json is written for every generation that got as far as
         the generator: status "ok", "partial", "error" or "cancelled". After
@@ -160,7 +197,7 @@ class SystemFileListExtractor(BaseExtractor):
         entries (e.g. Microsoft reserved) does not count; it stays a warning.
 
         Args:
-            evidence_fs: Evidence filesystem (PyEwfTskFS)
+            evidence_fs: Evidence filesystem (PyEwfTskFS or MountedFS)
             output_dir: Output directory for manifest.json
             config: Configuration dict (evidence context from the application)
             callbacks: Progress/log callbacks
@@ -183,19 +220,20 @@ class SystemFileListExtractor(BaseExtractor):
             )
             return False
 
-        callbacks.on_step("Checking fls availability")
+        is_folder = _is_folder_evidence(evidence_fs)
+        callbacks.on_step("Preparing the folder walk" if is_folder else "Checking fls availability")
 
         # Start statistics tracking
         if collector and evidence_id:
             collector.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        if not _is_ewf_evidence(evidence_fs):
-            callbacks.on_error(DIRECTORY_EVIDENCE_TITLE, DIRECTORY_EVIDENCE_DETAILS)
+        if not is_folder and not _is_ewf_evidence(evidence_fs):
+            callbacks.on_error(UNSUPPORTED_EVIDENCE_TITLE, UNSUPPORTED_EVIDENCE_DETAILS)
             if collector and evidence_id:
                 collector.complete_run(self.metadata.name, evidence_id, "failed")
             return False
 
-        if not get_sleuthkit_bin("fls"):
+        if not is_folder and not get_sleuthkit_bin("fls"):
             callbacks.on_error(SLEUTHKIT_REQUIRED_TITLE, SLEUTHKIT_REQUIRED_DETAILS)
             if collector and evidence_id:
                 collector.complete_run(self.metadata.name, evidence_id, "failed")
@@ -212,7 +250,7 @@ class SystemFileListExtractor(BaseExtractor):
                 try:
                     evidence_conn = db_manager.get_evidence_conn(evidence_id, evidence_label)
                     own_conn = True
-                    callbacks.on_log("Created database connection for fls generation", "debug")
+                    callbacks.on_log("Created database connection for the file list generation", "debug")
                 except Exception as e:
                     callbacks.on_error(
                         "Database connection failed",
@@ -231,6 +269,16 @@ class SystemFileListExtractor(BaseExtractor):
             if collector and evidence_id:
                 collector.complete_run(self.metadata.name, evidence_id, "failed")
             return False
+
+        if is_folder:
+            try:
+                return self._run_folder_walk(
+                    evidence_fs, output_dir, run_id, evidence_conn, evidence_id,
+                    collector, callbacks,
+                )
+            finally:
+                if own_conn and evidence_conn:
+                    evidence_conn.close()
 
         # Create generator
         callbacks.on_log(f"Creating SleuthKit generator with {len(evidence_fs.ewf_paths)} EWF paths", "info")
@@ -311,6 +359,231 @@ class SystemFileListExtractor(BaseExtractor):
 
         return True
 
+    def _run_folder_walk(
+        self,
+        evidence_fs,
+        output_dir: Path,
+        run_id: str,
+        evidence_conn,
+        evidence_id: int,
+        collector,
+        callbacks: ExtractorCallbacks,
+    ) -> bool:
+        """
+        Generate the file list of directory evidence by walking the folder.
+
+        The outcomes are those of the fls generation: manifest.json with
+        status "ok", "partial", "error" or "cancelled", and the same statistics
+        status. A run is partial when a folder or entry could not be read or
+        a name could not be stored: files can then be missing from the list.
+        Links that were not followed and special files are named, and do not
+        change the status.
+
+        Returns:
+            True if the file list was generated (also partial), False otherwise
+        """
+        from .folder_generator import FolderFileListGenerator
+
+        options = self._folder_options(evidence_conn, evidence_id, callbacks)
+        store_file_times = bool(options and options.get("store_file_times"))
+        folder = str(getattr(evidence_fs, "mount_point", ""))
+        folder_info = self._folder_info(evidence_fs, folder, options, callbacks)
+        generator = FolderFileListGenerator(
+            evidence_conn=evidence_conn,
+            evidence_id=evidence_id,
+            evidence_fs=evidence_fs,
+            store_file_times=store_file_times,
+        )
+
+        callbacks.on_log("Starting file list generation...", "info")
+        callbacks.on_step("Generating file list from the folder")
+
+        def progress_cb(files: int, msg: str):
+            if callbacks.is_cancelled():
+                raise InterruptedError("Generation cancelled by user")
+            callbacks.on_step(f"Folder: {files:,} files")
+
+        try:
+            result = generator.generate(
+                progress_callback=progress_cb,
+                log_callback=callbacks.on_log,
+            )
+        except InterruptedError as exc:
+            callbacks.on_log("Generation cancelled by user", "warning")
+            partial = getattr(exc, "result", None)
+            if partial is not None:
+                self._log_left_out(partial, callbacks)
+                self._write_folder_manifest(output_dir, run_id, folder_info, partial, "cancelled")
+            if collector and evidence_id:
+                collector.complete_run(self.metadata.name, evidence_id, "cancelled")
+            return False
+
+        self._log_left_out(result, callbacks)
+
+        if not result.success:
+            self._write_folder_manifest(output_dir, run_id, folder_info, result, "error")
+            callbacks.on_error("Generation failed", result.error_message or "Unknown error")
+            if collector and evidence_id:
+                collector.complete_run(self.metadata.name, evidence_id, "failed")
+            return False
+
+        callbacks.on_log(
+            f"Added {result.total_files:,} entries in {result.duration_seconds:.1f}s; "
+            f"the file list has {result.entries:,} entries of the folder",
+            "info"
+        )
+
+        incomplete = result.incomplete_kinds
+        self._write_folder_manifest(
+            output_dir, run_id, folder_info, result, "partial" if incomplete else "ok"
+        )
+        if incomplete:
+            callbacks.on_log(
+                "The file list is incomplete, entries can be missing: "
+                + left_out_text(result.left_out, incomplete),
+                "warning"
+            )
+
+        if collector and evidence_id:
+            collector.complete_run(
+                self.metadata.name, evidence_id, "partial" if incomplete else "success",
+                discovered={"files": result.total_files},
+                ingested={"records": result.total_files}
+            )
+        return True
+
+    def _folder_options(
+        self, evidence_conn, evidence_id: int, callbacks: ExtractorCallbacks
+    ) -> Optional[dict]:
+        """
+        The record of how the folder was added (folder_evidence_options).
+
+        It says whether the file times of the folder go into the file list.
+        A folder without that record is listed without times: the times of
+        a copied folder can be those of the copy.
+        """
+        from core.database.helpers.folder_evidence import get_folder_evidence_options
+
+        try:
+            options = get_folder_evidence_options(evidence_conn, evidence_id)
+        except Exception as exc:
+            callbacks.on_log(
+                f"The options of the folder could not be read ({type(exc).__name__}); "
+                "file times are not stored",
+                "warning"
+            )
+            return None
+        if options is None:
+            callbacks.on_log(
+                "The folder has no record of how it was added; file times are not stored",
+                "info"
+            )
+        return options
+
+    def _folder_info(
+        self, evidence_fs, folder: str, options: Optional[dict], callbacks: ExtractorCallbacks
+    ) -> Dict[str, Any]:
+        """
+        The folder of this run for manifest.json: the path of the evidence,
+        the folder it resolves to now, and the one it resolved to when it
+        was added.
+
+        A link in the path of the evidence can be pointed elsewhere after
+        the folder was added. The run then reads another folder; a warning
+        in the run log says so, and manifest.json has both.
+        """
+        try:
+            resolved = evidence_fs.resolved_mount_point()
+        except Exception:
+            resolved = ""
+        when_added = (options or {}).get("resolved_folder")
+        info: Dict[str, Any] = {
+            "folder": folder,
+            "folder_resolved": resolved or None,
+            "folder_resolved_when_added": when_added,
+            "folder_differs_from_added": bool(when_added and resolved and when_added != resolved),
+        }
+        if resolved and resolved != folder:
+            callbacks.on_log(f"The folder resolves to {log_safe(resolved, limit=500)}", "info")
+        if info["folder_differs_from_added"]:
+            callbacks.on_log(
+                "The folder of this evidence is not the folder that was added: it resolves to "
+                f"{log_safe(resolved, limit=500)} now, and resolved to "
+                f"{log_safe(when_added, limit=500)} when it was added",
+                "warning"
+            )
+        return info
+
+    def _log_left_out(self, result, callbacks: ExtractorCallbacks) -> None:
+        """
+        Write what the folder walk left out to the run log.
+
+        One line per kind with its count, and the first entries of a kind by
+        name. Paths and error texts come from the folder; they are escaped
+        with log_safe() (manifest.json has them unchanged).
+        """
+        for kind in ("unreadable", "name", "link", "special"):
+            record = (result.left_out or {}).get(kind) or {}
+            count = record.get("count", 0)
+            if not count:
+                continue
+            level = "warning" if kind in ("unreadable", "name") else "info"
+            callbacks.on_log(
+                "Folder walk: " + left_out_text(result.left_out, [kind], examples=0), level
+            )
+            examples = record.get("examples") or []
+            for example in examples[:_MAX_LEFT_OUT_IN_LOG]:
+                detail = log_safe(example.get("detail") or "", limit=200)
+                callbacks.on_log(
+                    f"  not listed ({kind}): {log_safe(example.get('path') or '', limit=300)}"
+                    + (f" - {detail}" if detail else ""),
+                    level
+                )
+            if count > min(len(examples), _MAX_LEFT_OUT_IN_LOG):
+                callbacks.on_log(
+                    f"  ... and {count - min(len(examples), _MAX_LEFT_OUT_IN_LOG):,} more; "
+                    "see manifest.json",
+                    level
+                )
+
+    def _write_folder_manifest(
+        self,
+        output_dir: Path,
+        run_id: str,
+        folder_info: Dict[str, Any],
+        result,
+        status: str,
+    ) -> None:
+        """
+        Write manifest.json of a folder walk.
+
+        Records the folder (as given, as it resolves now and as it resolved
+        when it was added), whether the file times were stored, the rows the
+        run added (record_count is what a batch run puts into the
+        process_log row), the entries of the folder in the file list, and
+        what the walk left out, per kind with a count and the first entries.
+        incomplete_kinds names the kinds that make the run partial.
+        """
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "source": FOLDER_SOURCE,
+            "run_id": run_id,
+            "status": status,
+            "error": result.error_message,
+            "record_count": result.total_files,
+            "total_files": result.total_files,
+            "entries": result.entries,
+            "files_seen": result.files_seen,
+            "already_listed": result.already_listed,
+            "duration_seconds": result.duration_seconds,
+            **folder_info,
+            "file_times": result.file_times,
+            "links_followed": False,
+            "left_out": result.left_out,
+            "incomplete_kinds": result.incomplete_kinds,
+        }
+        (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
     def _log_warnings(self, result, callbacks: ExtractorCallbacks) -> None:
         """
         Write the fls errors and the partitions without entries to the run log.
@@ -389,7 +662,7 @@ class SystemFileListExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks
     ) -> Dict[str, int]:
         """
-        No ingestion phase: fls generation writes to the database during
+        No ingestion phase: the generation writes to the database during
         extraction. Present because BaseExtractor requires the method.
         """
         callbacks.on_log(

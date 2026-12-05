@@ -18,6 +18,9 @@ from .case import (
 # Evidence removal dialog
 from .remove_evidence import RemoveEvidenceDialog
 
+# Add Folder dialog (directory evidence)
+from .add_folder_evidence import AddFolderEvidenceDialog
+
 # Progress and validation dialogs
 from .progress import (
     EnhancedProgressDialog,
@@ -92,6 +95,8 @@ __all__ = [
     "PartitionSelectionDialog",
     # Evidence removal
     "RemoveEvidenceDialog",
+    # Folder evidence
+    "AddFolderEvidenceDialog",
     # Progress
     "EnhancedProgressDialog",
     "ValidationDialog",
