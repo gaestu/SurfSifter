@@ -10,6 +10,9 @@ folder as they read an image.
 - file times: stored only when the folder was added with the statement that
   its times are the original times (``folder_evidence_options``); else, and
   for a folder without that record, they are empty;
+- the accessed time: stored only on top of that, for a folder that was on a
+  read-only file system when it was added and is on one at the run
+  (elsewhere reading updates it);
 - a repeated run adds only new files; rows that are there stay;
 - links are not followed; they and special files are named in the run log
   and in ``manifest.json`` and do not change the status;
@@ -203,9 +206,11 @@ def test_rows_have_the_columns_of_an_fls_row(folder_fs, evidence_db, case_contex
 
 
 def test_file_times_are_stored_only_when_asked(folder_fs, evidence_db, case_context):
-    FolderFileListGenerator(
-        evidence_db, case_context.evidence_id, folder_fs, store_file_times=True
+    result = FolderFileListGenerator(
+        evidence_db, case_context.evidence_id, folder_fs,
+        store_file_times=True, store_accessed_time=True,
     ).generate()
+    assert (result.file_times, result.accessed_time) == ("stored", "stored")
 
     times = dict(
         (row[0], row[1:]) for row in rows(evidence_db, "file_name, modified_ts, accessed_ts, created_ts")
@@ -217,12 +222,23 @@ def test_file_times_are_stored_only_when_asked(folder_fs, evidence_db, case_cont
     assert created is None or (created.endswith("Z") and len(created) == 20)
 
 
-def test_result_says_whether_the_times_were_stored(folder_fs, evidence_db, case_context):
+def test_accessed_time_is_left_empty_unless_asked(folder_fs, evidence_db, case_context):
     result = FolderFileListGenerator(
         evidence_db, case_context.evidence_id, folder_fs, store_file_times=True
     ).generate()
 
-    assert result.file_times == "stored"
+    assert (result.file_times, result.accessed_time) == ("stored", "not_stored")
+    assert {row for row in rows(evidence_db, "modified_ts, accessed_ts")} == {("2017-07-14T02:40:00Z", None)}
+
+
+def test_accessed_time_is_never_stored_without_the_other_times(folder_fs, evidence_db, case_context):
+    result = FolderFileListGenerator(
+        evidence_db, case_context.evidence_id, folder_fs,
+        store_file_times=False, store_accessed_time=True,
+    ).generate()
+
+    assert (result.file_times, result.accessed_time) == ("not_stored", "not_stored")
+    assert {row for row in rows(evidence_db, "modified_ts, accessed_ts, created_ts")} == {(None, None, None)}
 
 
 def test_a_repeated_run_adds_only_new_files_and_keeps_the_rows(folder_fs, root, evidence_db, case_context):
@@ -426,6 +442,8 @@ def test_run_lists_the_folder_and_records_it(run, folder_fs, root, collector, co
     assert manifest["folder_differs_from_added"] is False
     assert manifest["already_listed"] == 0
     assert manifest["file_times"] == "not_stored"
+    assert manifest["accessed_time"] == "not_stored"
+    assert manifest["accessed_time_reason"] is None
     assert manifest["links_followed"] is False
     assert manifest["incomplete_kinds"] == []
     assert {kind: record["count"] for kind, record in manifest["left_out"].items()} == {
@@ -514,6 +532,54 @@ def test_the_choice_made_when_the_folder_was_added_decides_the_times(
     assert "has no record of how it was added" not in callbacks.text()
     # The run reads the choice and does not change it
     assert get_folder_evidence_options(evidence_db, config["evidence_id"])["store_file_times"] is store
+
+
+ACCESSED_CASES = [
+    # writable when added, read-only now, accessed time stored, reason
+    (False, True, True, "the folder is on a read-only file system, as it was when it was added"),
+    (False, False, False, "the folder is not on a read-only file system"),
+    (False, None, False, "it is not known whether the folder is on a read-only file system"),
+    (True, True, False, "the folder was not on a read-only file system when it was added"),
+    (None, True, False, "the folder was not on a read-only file system when it was added"),
+]
+
+
+@pytest.mark.parametrize("writable_when_added,read_only_now,stored,reason", ACCESSED_CASES)
+def test_accessed_time_only_for_a_folder_on_a_read_only_file_system(
+    writable_when_added, read_only_now, stored, reason, run, folder_fs, evidence_db, config, monkeypatch
+):
+    set_folder_evidence_options(
+        evidence_db, config["evidence_id"],
+        store_file_times=True, writable_when_added=writable_when_added, recorded_at_utc=RECORDED,
+    )
+    monkeypatch.setattr(MountedFS, "on_read_only_file_system", lambda self: read_only_now)
+
+    _returned, callbacks, manifest = run(folder_fs)
+
+    assert manifest["file_times"] == "stored"
+    assert manifest["accessed_time"] == ("stored" if stored else "not_stored")
+    assert manifest["accessed_time_reason"] == reason
+    assert {row for row in rows(evidence_db, "modified_ts, accessed_ts")} == {
+        ("2017-07-14T02:40:00Z", "2020-09-13T12:26:40Z" if stored else None)
+    }
+    not_stored_line = f"The accessed time is not stored: {reason}."
+    assert (not_stored_line in callbacks.text()) is (not stored)
+    assert ("without the accessed time" in callbacks.text()) is (not stored)
+
+
+def test_no_word_about_the_accessed_time_when_no_times_are_stored(run, folder_fs, evidence_db, config, monkeypatch):
+    set_folder_evidence_options(
+        evidence_db, config["evidence_id"],
+        store_file_times=False, writable_when_added=False, recorded_at_utc=RECORDED,
+    )
+    monkeypatch.setattr(MountedFS, "on_read_only_file_system", lambda self: True)
+
+    _returned, callbacks, manifest = run(folder_fs)
+
+    assert (manifest["file_times"], manifest["accessed_time"], manifest["accessed_time_reason"]) == (
+        "not_stored", "not_stored", None,
+    )
+    assert "accessed time" not in callbacks.text()
 
 
 def test_the_choice_of_another_evidence_is_not_used(run, folder_fs, evidence_db, config):

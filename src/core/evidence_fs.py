@@ -1223,6 +1223,34 @@ def resolved_folder_path(folder: "os.PathLike[str] | str") -> str:
     return str(Path(os.path.realpath(folder)))
 
 
+def on_read_only_file_system(folder: "os.PathLike[str] | str") -> Optional[bool]:
+    """
+    True if the file system that holds the folder is mounted read-only,
+    False if it is not, None if the operating system does not say.
+
+    Asked of the folder itself: a file system that is mounted below it can
+    differ. Nothing is read from or written to the folder.
+    """
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            volume = ctypes.create_unicode_buffer(1024)
+            if not kernel32.GetVolumePathNameW(str(folder), volume, len(volume)):
+                return None
+            flags = wintypes.DWORD(0)
+            if not kernel32.GetVolumeInformationW(
+                volume.value, None, 0, None, None, ctypes.byref(flags), None, 0
+            ):
+                return None
+            return bool(flags.value & 0x00080000)  # FILE_READ_ONLY_VOLUME
+        return bool(os.statvfs(folder).f_flag & os.ST_RDONLY)
+    except Exception:
+        return None
+
+
 def _is_link_entry(entry: "os.DirEntry[str]") -> bool:
     """
     True for a directory entry that is a link: a symbolic link or a Windows
@@ -1403,6 +1431,16 @@ class MountedFS(EvidenceFS):
         that is read now. Only the path is resolved, nothing is read.
         """
         return resolved_folder_path(self.mount_point)
+
+    def on_read_only_file_system(self) -> Optional[bool]:
+        """
+        True if the file system that holds the evidence folder is mounted
+        read-only, False if it is not, None if that is not known.
+
+        On a file system that is not read-only, the operating system can
+        update access times when folders and files are read.
+        """
+        return on_read_only_file_system(self.mount_point)
 
     def walk_files(
         self,

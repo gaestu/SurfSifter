@@ -248,6 +248,12 @@ def form(qtbot, case_folder, no_boxes):
     return dialog
 
 
+def test_form_says_when_the_accessed_time_is_stored(form):
+    hints = [label.text() for label in form.findChildren(QLabel)]
+
+    assert any("the accessed time only for a folder on a read-only file system" in text for text in hints)
+
+
 def test_form_starts_empty_and_cannot_be_accepted(form):
     assert form.windowTitle() == "Add Folder"
     assert form.folder_edit.text() == "" and form.label_edit.text() == ""
@@ -641,10 +647,29 @@ def test_file_times_are_stored_when_the_box_is_checked(env):
     assert label == "Laptop of A"
     assert env.window.main_tabs.tabText(2) == "Laptop of A"
     assert folder_options(env, label, evidence_id)["store_file_times"] is True
+    # The test folder is not on a read-only file system: no accessed time
+    assert set(evidence_rows(env, label, "SELECT modified_ts, accessed_ts FROM file_list")) == {
+        ("2017-07-14T02:40:00Z", None),
+    }
+    assert audit_entries(env, evidence_id)[1][2]["store_file_times"] is True
+    assert env.warnings == []
+
+
+def test_accessed_time_is_stored_for_a_folder_on_a_read_only_file_system(env):
+    from core.evidence_fs import MountedFS
+
+    env.choice["times"] = True
+    env.monkeypatch.setattr(dialog_module, "is_writable", lambda path: False)
+    env.monkeypatch.setattr(MountedFS, "on_read_only_file_system", lambda self: True)
+
+    env.window._add_folder_evidence_dialog()
+
+    [(evidence_id, label, *_rest)] = new_evidences(env)
+    assert folder_options(env, label, evidence_id)["writable_when_added"] is False
     assert set(evidence_rows(env, label, "SELECT modified_ts, accessed_ts FROM file_list")) == {
         ("2017-07-14T02:40:00Z", "2017-07-14T02:40:00Z"),
     }
-    assert audit_entries(env, evidence_id)[1][2]["store_file_times"] is True
+    assert audit_entries(env, evidence_id)[1][0] == "INFO"
     assert env.warnings == []
 
 

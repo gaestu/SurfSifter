@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
 from core.database import slugify_label
+from core.evidence_fs import on_read_only_file_system as _on_read_only_file_system
 from core.evidence_fs import resolved_folder_path
 
 __all__ = [
@@ -67,9 +68,10 @@ _RESERVED_NAMES = frozenset(
 
 FILE_TIMES_TEXT = "The file times of this folder are the original times (for example a mounted image)"
 FILE_TIMES_HINT = (
-    "Checked: the modified, accessed and created times of the files are stored in the "
-    "file list. Unchecked: the times stay empty. On a copied folder the times can be "
-    "those of the copy."
+    "Checked: the modified and created times of the files are stored in the file list, "
+    "and the accessed time only for a folder on a read-only file system (elsewhere, "
+    "reading updates it). Unchecked: the times stay empty. On a copied folder the times "
+    "can be those of the copy."
 )
 LIMITS_TEXT = (
     "A folder has no disk image behind it. Its file list is made by walking the folder: "
@@ -186,34 +188,6 @@ def label_problem(label_text: str, existing_labels: Iterable[str]) -> Optional[s
         except ValueError:
             continue
     return None
-
-
-def _on_read_only_file_system(folder: Path) -> Optional[bool]:
-    """
-    True if the file system that holds the folder is mounted read-only,
-    None if the operating system does not say.
-
-    Asked of the folder itself: a file system that is mounted below it can
-    differ.
-    """
-    try:
-        if sys.platform == "win32":
-            import ctypes
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            volume = ctypes.create_unicode_buffer(1024)
-            if not kernel32.GetVolumePathNameW(str(folder), volume, len(volume)):
-                return None
-            flags = wintypes.DWORD(0)
-            if not kernel32.GetVolumeInformationW(
-                volume.value, None, 0, None, None, ctypes.byref(flags), None, 0
-            ):
-                return None
-            return bool(flags.value & 0x00080000)  # FILE_READ_ONLY_VOLUME
-        return bool(os.statvfs(folder).f_flag & os.ST_RDONLY)
-    except Exception:
-        return None
 
 
 def is_writable(folder: Path) -> Optional[bool]:

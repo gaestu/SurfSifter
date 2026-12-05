@@ -16,6 +16,9 @@ What differs from an fls row:
 - The times are stored only when the folder was added with the statement
   that its file times are the original times; else they stay empty. On a
   copied folder the times can be those of the copy.
+- The accessed time is stored only when the caller says so on top of that.
+  Reading updates it on a file system that is not mounted read-only, so
+  the extractor asks for it only for a folder on a read-only file system.
 - A file that an older version listed for this evidence with partition 0
   (a CSV import) is not listed a second time: the extractors read such a
   row from the folder too.
@@ -99,6 +102,8 @@ class FolderGenerationResult:
         error_message: Error description if success is False
         cancelled: True if the walk was cancelled
         file_times: "stored" or "not_stored"
+        accessed_time: "stored" or "not_stored" (only stored together with
+            the other file times)
         left_out: Per kind (link, special, unreadable, name) the number of
             entries left out and up to MAX_LEFT_OUT_EXAMPLES of them
             ({"count": n, "examples": [{"path": ..., "detail": ...}]}).
@@ -112,6 +117,7 @@ class FolderGenerationResult:
     error_message: Optional[str] = None
     cancelled: bool = False
     file_times: str = "not_stored"
+    accessed_time: str = "not_stored"
     left_out: Dict[str, dict] = field(default_factory=dict)
     already_listed: int = 0
 
@@ -146,19 +152,24 @@ class FolderFileListGenerator:
         evidence_id: int,
         evidence_fs,
         store_file_times: bool = False,
+        store_accessed_time: bool = False,
     ):
         """
         Args:
             evidence_conn: SQLite connection to the evidence database
             evidence_id: Evidence ID for the file_list rows
             evidence_fs: The folder (``MountedFS``)
-            store_file_times: True to write the file times of the folder
-                to the rows; False leaves the times empty
+            store_file_times: True to write the modified and created time
+                of the files to the rows; False leaves all times empty
+            store_accessed_time: True to write the accessed time too (only
+                with store_file_times). For a folder on a read-only file
+                system: elsewhere reading updates the accessed time.
         """
         self.evidence_conn = evidence_conn
         self.evidence_id = evidence_id
         self.evidence_fs = evidence_fs
         self.store_file_times = bool(store_file_times)
+        self.store_accessed_time = bool(store_file_times and store_accessed_time)
         self._log_callback: Optional[Callable[[str, str], None]] = None
 
     def _log(self, message: str, level: str = "info") -> None:
@@ -212,7 +223,7 @@ class FolderFileListGenerator:
             times = (
                 _epoch_to_iso(stat.crtime_epoch),
                 _epoch_to_iso(stat.mtime_epoch),
-                _epoch_to_iso(stat.atime_epoch),
+                _epoch_to_iso(stat.atime_epoch) if self.store_accessed_time else None,
             )
         return (
             self.evidence_id,
@@ -292,6 +303,10 @@ class FolderFileListGenerator:
         self._log(
             "Walking the evidence folder (no link is followed); file times are "
             + ("stored" if self.store_file_times else "not stored")
+            + (
+                ", without the accessed time"
+                if self.store_file_times and not self.store_accessed_time else ""
+            )
         )
 
         try:
@@ -352,6 +367,7 @@ class FolderFileListGenerator:
             error_message=error_message,
             cancelled=cancelled,
             file_times="stored" if self.store_file_times else "not_stored",
+            accessed_time="stored" if self.store_accessed_time else "not_stored",
             left_out=left_out,
             already_listed=already_listed,
         )

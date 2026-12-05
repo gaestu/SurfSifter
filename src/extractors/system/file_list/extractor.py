@@ -80,7 +80,8 @@ class SystemFileListExtractor(BaseExtractor):
     - No link is followed, special files are not listed, and there are no
       deleted files and no inodes
     - The file times are stored only when the folder was added with the
-      statement that they are the original times (folder_evidence_options)
+      statement that they are the original times (folder_evidence_options),
+      and the accessed time only for a folder on a read-only file system
     - A folder or entry that cannot be read, or a name that cannot be
       stored, ends the run as partial
     """
@@ -388,11 +389,22 @@ class SystemFileListExtractor(BaseExtractor):
         store_file_times = bool(options and options.get("store_file_times"))
         folder = str(getattr(evidence_fs, "mount_point", ""))
         folder_info = self._folder_info(evidence_fs, folder, options, callbacks)
+        store_accessed_time = False
+        if store_file_times:
+            store_accessed_time, reason = self._folder_accessed_time(evidence_fs, options)
+            folder_info["accessed_time_reason"] = reason
+            if not store_accessed_time:
+                callbacks.on_log(
+                    f"The accessed time is not stored: {reason}. "
+                    "Reading updates the accessed time on such a file system.",
+                    "info"
+                )
         generator = FolderFileListGenerator(
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             evidence_fs=evidence_fs,
             store_file_times=store_file_times,
+            store_accessed_time=store_accessed_time,
         )
 
         callbacks.on_log("Starting file list generation...", "info")
@@ -480,6 +492,32 @@ class SystemFileListExtractor(BaseExtractor):
             )
         return options
 
+    @staticmethod
+    def _folder_accessed_time(evidence_fs, options: Optional[dict]) -> tuple[bool, str]:
+        """
+        Whether the accessed time of the files goes into the file list, and why.
+
+        Only for a folder whose file times are stored, and only when the
+        folder was on a read-only file system when it was added and is on
+        one now. On any other file system the operating system updates the
+        accessed time when a file or folder is read (also by SurfSifter),
+        so the value found can be the time of that reading.
+
+        Returns:
+            (store, reason); the reason goes to the run log and manifest.json
+        """
+        if (options or {}).get("writable_when_added") is not False:
+            return False, "the folder was not on a read-only file system when it was added"
+        try:
+            read_only = evidence_fs.on_read_only_file_system()
+        except Exception:
+            read_only = None
+        if read_only is True:
+            return True, "the folder is on a read-only file system, as it was when it was added"
+        if read_only is False:
+            return False, "the folder is not on a read-only file system"
+        return False, "it is not known whether the folder is on a read-only file system"
+
     def _folder_info(
         self, evidence_fs, folder: str, options: Optional[dict], callbacks: ExtractorCallbacks
     ) -> Dict[str, Any]:
@@ -558,7 +596,8 @@ class SystemFileListExtractor(BaseExtractor):
         Write manifest.json of a folder walk.
 
         Records the folder (as given, as it resolves now and as it resolved
-        when it was added), whether the file times were stored, the rows the
+        when it was added), whether the file times and the accessed time were
+        stored (accessed_time_reason says why, when the file times are), the rows the
         run added (record_count is what a batch run puts into the
         process_log row), the entries of the folder in the file list, and
         what the walk left out, per kind with a count and the first entries.
@@ -576,8 +615,10 @@ class SystemFileListExtractor(BaseExtractor):
             "files_seen": result.files_seen,
             "already_listed": result.already_listed,
             "duration_seconds": result.duration_seconds,
+            "accessed_time_reason": None,
             **folder_info,
             "file_times": result.file_times,
+            "accessed_time": result.accessed_time,
             "links_followed": False,
             "left_out": result.left_out,
             "incomplete_kinds": result.incomplete_kinds,

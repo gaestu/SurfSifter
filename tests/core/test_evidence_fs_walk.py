@@ -325,3 +325,12 @@ def test_resolving_a_folder_that_is_gone_gives_no_error(tmp_path):
     from core.evidence_fs import resolved_folder_path
 
     assert resolved_folder_path(tmp_path / "gone") == str((tmp_path / "gone").resolve())
+
+
+def test_read_only_file_system_is_asked_of_the_operating_system(root, tmp_path):
+    from core.evidence_fs import on_read_only_file_system
+
+    # The test folder can be written to, so its file system is not read-only
+    assert on_read_only_file_system(root) is False
+    assert MountedFS(root).on_read_only_file_system() is False
+    assert on_read_only_file_system(tmp_path / "missing") is None

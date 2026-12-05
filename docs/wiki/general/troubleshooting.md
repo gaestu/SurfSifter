@@ -63,7 +63,10 @@
 - The path of the evidence has a link, and the link points to another folder than when the folder was added. The run listed the folder the link points to now; `manifest.json` has both (`folder_resolved`, `folder_resolved_when_added`). Rows of the folder that was added stay in the file list. If the change was not intended, point the link back; if another folder is to be examined, add it as an evidence of its own.
 
 **Symptom:** The file list of a folder has no file times.
-- The folder was added without **The file times of this folder are the original times**, or it is in the case from a version without the Add Folder form. The times are left empty on purpose: on a copied folder they can be the times of the copy. The File List row says `File times: not stored`. To store them, remove the evidence and add the folder again with the box checked. Do that only for a folder that is mounted read-only: elsewhere the access times can have been updated by the reading in the meantime.
+- The folder was added without **The file times of this folder are the original times**, or it is in the case from a version without the Add Folder form. The times are left empty on purpose: on a copied folder they can be the times of the copy. The File List row says `File times: not stored`. To store them, remove the evidence and add the folder again with the box checked.
+
+**Symptom:** The file list of a folder has modified times but no accessed times; the File List row says `File times: stored, without the accessed time`.
+- The accessed time is stored only for a folder that was on a read-only file system when it was added and is on one when **File List** runs. Elsewhere reading updates it, so it is left empty. The run log and `manifest.json` (`accessed_time_reason`) say which condition was not met. To get the accessed times, mount the folder read-only, remove the evidence and add the folder again. On Windows the check is whether the volume is read-only.
 
 **Symptom:** **File List** cannot run: "No file list is available for this evidence".
 - The evidence is neither an E01 image nor a folder. Its file list cannot be made, and the extractors that need the file list stop with "File list required".
