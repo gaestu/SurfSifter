@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.log_box import append_log_record
 
 from app.common.screen_fit import limit_to_screen
 
@@ -249,7 +250,7 @@ class EnhancedProgressDialog(QDialog):
         Args:
             message: Log message to append
         """
-        self.log_output.append(plain_text(message))
+        append_log_record(self.log_output, message)
         # Auto-scroll to bottom
         scrollbar = self.log_output.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())

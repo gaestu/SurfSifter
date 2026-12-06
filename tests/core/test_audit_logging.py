@@ -465,13 +465,6 @@ class TestCaseLogger:
         finally:
             logger.close()
 
-    def test_one_line_keeps_printable_text(self):
-        from core.audit_logging import _one_line
-
-        assert _one_line("Müller & Söhne – Laptop 日本") == "Müller & Söhne – Laptop 日本"
-        assert _one_line("a\tb\r\nc\u2028d") == "a\\tb\\r\\nc\\u2028d"
-        assert _one_line(Path("/mnt/x")) == str(Path("/mnt/x"))
-
     def test_logs_case_opened_closed(self, temp_case_db):
         """Test that case open/close events are logged."""
         from core.audit_logging import CaseLogger

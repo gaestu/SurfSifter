@@ -2353,9 +2353,8 @@ class ExtractionTab(QWidget):
                 )
 
             except Exception as e:
-                import traceback
                 # Log full traceback for debugging
-                LOGGER.error("E01 mount error details:\n%s", traceback.format_exc())
+                LOGGER.error("E01 mount error details", exc_info=True)
                 return None, (
                     f"❌ Failed to mount E01 {source_path.name}: {e}"
                 )

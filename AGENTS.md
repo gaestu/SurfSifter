@@ -42,6 +42,7 @@ Used in legal proceedings — integrity violations can invalidate evidence.
 - Hard-code version numbers or migration counts
 - Mutate evidence — only the case workspace is writable
 - Use `QLabel`, `QMessageBox(...)` or `setTextFormat` directly, or hand `setHtml` a text built from data
+- Create a `logging.Formatter` or call `logging.basicConfig`, or put a traceback into a log message (see "Log Text")
 - Add timestamps or randomness to `core/`
 
 ---
@@ -75,6 +76,16 @@ Text in the GUI is plain text. Qt guesses the format of a text in a label, a mes
 - `setHtml` only with text made by `markup()`.
 
 `tests/app/test_gui_text_is_plain.py` scans the source and fails on a place that does not follow the rule.
+
+### Log Text
+One record of a log is one line. A log line can hold a file name, a path, a value or an error text from an evidence, and such text must not start a line that looks like a record of its own or reach a terminal as a control character. The writers of the logs keep the rule, so a call site passes its text as it is: `core.logging.OneLineFormatter` for `processing.log`, the console, the case audit log and the evidence logs (every character that is not printable is written as an escape, a line over 10,000 characters is cut), `WorkerCallbacks.on_log` for a message of an extractor, and `app.common.log_box` for the log boxes of the GUI (a message keeps its lines; every line after the first is indented, and so is a line the box wraps).
+
+- Log through `core.logging.get_logger`, the case or evidence logger of `core.audit_logging`, or the extractor callbacks. Do not create a formatter or a logging setup of your own.
+- A traceback goes into a record with `exc_info=True` or `LOGGER.exception`, not into the message: the formatter writes it on indented lines. Where only the text of a traceback is at hand (an error handed over from a worker thread): `core.logging.log_traceback_text`.
+- Add a message to a log box with `app.common.log_box.append_log_record`, not with `QTextEdit.append`.
+- `extractors._shared.log_text.log_safe` stays for a line from which the exact text must be readable (it also escapes `\`, `<`, `>` and `&` and cuts at a short limit). `manifest.json` and the databases keep the unchanged values.
+
+`tests/core/test_log_one_record_one_line.py` scans the source and fails on a formatter that is not a `OneLineFormatter`.
 
 ### Network
 All downloads route through `app.services.net_download.py`. URLs sanitized before fetch. `DownloadTask` writes outcomes to per-evidence `download_audit`.

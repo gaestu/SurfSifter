@@ -22,29 +22,14 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-import time
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .logging import get_logger
+from .logging import OneLineFormatter, get_logger
 
 LOGGER = get_logger("core.audit_logging")
-
-
-def _one_line(text: object) -> str:
-    """
-    Text for one line of a log file: every character that is not printable
-    (a line break, a control character) is written as an escape.
-
-    A name or path chosen for an evidence can hold such characters; written
-    as they are, they would start a new line in the log.
-    """
-    return "".join(
-        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
-        for ch in str(text)
-    )
 
 
 class ExtractorLoggerAdapter(logging.LoggerAdapter):
@@ -206,12 +191,12 @@ class CaseLogger:
             backupCount=backup_count,
             encoding="utf-8"
         )
-        # Use UTC formatter consistent with global logging
-        handler.setFormatter(logging.Formatter(
+        # UTC, and one record on one line whatever text it holds (a name or
+        # path chosen for an evidence can hold a line break)
+        handler.setFormatter(OneLineFormatter(
             "%(asctime)sZ %(levelname)-5s [case.%(case_number)s] %(message)s",
             datefmt="%Y-%m-%dT%H:%M:%S"
         ))
-        handler.formatter.converter = time.gmtime
         handler.addFilter(_CaseContextFilter(self.case_number))
         logger.addHandler(handler)
         return logger
@@ -248,8 +233,8 @@ class CaseLogger:
     def log_evidence_added(self, evidence_id: int, label: str, source_path: str, size_bytes: Optional[int] = None):
         size_str = self._format_size(size_bytes) if size_bytes else "unknown"
         msg = (
-            f"Evidence added: {_one_line(label)} "
-            f"(id={evidence_id}, size={size_str}, path={_one_line(source_path)})"
+            f"Evidence added: {label} "
+            f"(id={evidence_id}, size={size_str}, path={source_path})"
         )
         self._logger.info(msg)
         self._write_to_db("INFO", "evidence", "added", "evidence", evidence_id,
@@ -286,10 +271,10 @@ class CaseLogger:
         writable = {True: "yes", False: "no"}.get(writable_when_added, "unknown")
         resolved = ""
         if resolved_folder and resolved_folder != folder:
-            resolved = f", resolves to {_one_line(resolved_folder)}"
+            resolved = f", resolves to {resolved_folder}"
         msg = (
-            f"Folder evidence options: {_one_line(label)} "
-            f"(id={evidence_id}, folder={_one_line(folder)}{resolved}): "
+            f"Folder evidence options: {label} "
+            f"(id={evidence_id}, folder={folder}{resolved}): "
             f"file times {'stored' if store_file_times else 'not stored'} in the file list, "
             f"folder writable when added: {writable}"
         )
@@ -305,7 +290,7 @@ class CaseLogger:
                            "options_stored": bool(options_stored)})
 
     def log_evidence_removed(self, evidence_id: int, label: str):
-        msg = f"Evidence removed: {_one_line(label)} (id={evidence_id})"
+        msg = f"Evidence removed: {label} (id={evidence_id})"
         self._logger.info(msg)
         self._write_to_db("INFO", "evidence", "removed", "evidence", evidence_id, {"label": label})
 
@@ -412,11 +397,12 @@ class EvidenceLogger:
             backupCount=backup_count,
             encoding="utf-8"
         )
-        handler.setFormatter(logging.Formatter(
+        # One record on one line: a message of an extractor can hold a file
+        # name, a path or an error text from the evidence
+        handler.setFormatter(OneLineFormatter(
             "%(asctime)sZ %(levelname)-5s [evidence.%(evidence_id)s.%(extractor)s] %(message)s",
             datefmt="%Y-%m-%dT%H:%M:%S"
         ))
-        handler.formatter.converter = time.gmtime
         base_logger.addHandler(handler)
 
         # Wrap in adapter with default extractor field

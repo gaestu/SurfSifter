@@ -37,7 +37,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel
+from app.common.log_box import append_log_record, show_log_lines
 
 if TYPE_CHECKING:
     from core.audit_logging import AuditLogger
@@ -785,7 +786,8 @@ class LogsSubtab(QWidget):
             # Load last 500 lines from log file
             persisted_lines = evidence_logger.tail(500)
             if persisted_lines:
-                self._log_widget.setPlainText(
+                show_log_lines(
+                    self._log_widget,
                     "--- Previous session logs ---\n" +
                     "\n".join(persisted_lines) +
                     "\n--- Current session ---\n"
@@ -800,7 +802,7 @@ class LogsSubtab(QWidget):
 
     def append_log(self, message: str) -> None:
         """Append a log message to the widget."""
-        self._log_widget.append(plain_text(message))
+        append_log_record(self._log_widget, message)
         # Auto-scroll to bottom
         scrollbar = self._log_widget.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())

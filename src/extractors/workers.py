@@ -10,6 +10,8 @@ import inspect
 import time
 import uuid
 
+from core.logging import one_line
+
 from .base import BaseExtractor
 
 if TYPE_CHECKING:
@@ -60,11 +62,14 @@ class WorkerCallbacks(QObject):
 
     def on_log(self, message: str, level: str = "info"):
         """Emit log message signal AND write to persistent log."""
-        # Write to file/DB first (persistent)
+        # Write to file/DB first (persistent); the evidence log makes one
+        # line of every record itself
         if self._evidence_logger:
             self._evidence_logger.log_message(message, level, self._extractor_name)
-        # Then emit UI signal
-        self.log_message.emit(message, level)
+        # Then emit UI signal. A message of an extractor is one line in the
+        # log boxes too: it can hold a name or a text from the evidence. Not
+        # cut here: the box, or the log it is written to next, cuts it once.
+        self.log_message.emit(one_line(message, limit=None), level)
 
     def on_error(self, error: str, details: str = ""):
         """Emit error signal AND write to persistent log."""

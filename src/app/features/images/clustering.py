@@ -10,7 +10,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, TYPE_CHECKING
 
-from core.phash import hamming_distance
+from core.logging import get_logger
+from core.phash import hamming_distance, phash_to_int
+
+LOGGER = get_logger("app.features.images.clustering")
 
 if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess
@@ -63,6 +66,14 @@ def cluster_images(
 
     if not images:
         return []
+
+    # One line for all of them: hamming_distance() writes none per pair
+    not_valid = sum(1 for img in images if phash_to_int(img['phash']) is None)
+    if not_valid:
+        LOGGER.warning(
+            "Clusters: %d of %d images have a perceptual hash that is not 16 hex digits",
+            not_valid, len(images),
+        )
 
     # 2. Greedy clustering
     clusters: List[Dict[str, Any]] = []

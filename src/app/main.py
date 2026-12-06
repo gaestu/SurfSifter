@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap, QColor
 from app.common.gui_text import PlainLabel, PlainMessageBox, plain_text
+from app.common.log_box import append_log_record
 
 from core.app_paths import app_root
 from core.config import AppConfig, load_app_config
@@ -58,7 +59,7 @@ from core.audit_logging import AuditLogger
 from core.database import create_process_log, finalize_process_log, init_db
 from core.database import DatabaseManager, find_case_database, slugify_label
 from core.evidence_fs import MountedFS, PyEwfTskFS, find_ewf_segments, list_ewf_partitions
-from core.logging import configure_logging, get_logger
+from core.logging import configure_logging, get_logger, log_traceback_text
 
 from .data import STATS_PROCESS_LOG, OverviewStats, discard_case_stats_cache
 from .data.case_data import CaseDataAccess, EvidenceCounts
@@ -1165,7 +1166,10 @@ class MainWindow(QMainWindow):
             "Error",
             plain_text(f"Failed to open case:\n{error}"),
         )
-        self.logger.error("Case load error: %s\n%s", error, traceback_str)
+        # The traceback is a text here, not an exception
+        log_traceback_text(
+            self.logger, logging.ERROR, "Case load error: %s", error, traceback_text=traceback_str
+        )
 
     def _on_case_load_result(self, result: CaseLoadResult, generation: int) -> None:
         """Handle successful completion of case loading."""
@@ -2717,7 +2721,7 @@ class MainWindow(QMainWindow):
         """
         # Route to the specific evidence's log widget
         if hasattr(self, '_evidence_log_widgets') and evidence_id in self._evidence_log_widgets:
-            self._evidence_log_widgets[evidence_id].append(plain_text(message))
+            append_log_record(self._evidence_log_widgets[evidence_id], message)
 
     def _on_download_started_from_tab(self, selected_items: list) -> None:
         """

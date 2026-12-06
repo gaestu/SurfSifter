@@ -623,7 +623,7 @@ class DownloadedImagesPanel(QWidget):
             QMessageBox.warning(self, "Error", "No case data available.")
             return
 
-        from core.phash import hamming_distance
+        from core.phash import hamming_distance, phash_to_int
 
         target = selected[0]
         target_phash = target.get("phash")
@@ -649,13 +649,27 @@ class DownloadedImagesPanel(QWidget):
             limit=10000,
         )
 
+        if phash_to_int(target_phash) is None:
+            # Nothing can be similar to it: say why the result is empty
+            logger.warning(
+                "Find Similar: the perceptual hash of the selected image is not 16 hex digits"
+            )
+        not_valid = 0
         for download in all_downloads:
             phash = download.get("phash")
             if phash and phash != target_phash:
+                if phash_to_int(phash) is None:
+                    not_valid += 1
                 dist = hamming_distance(target_phash, phash)
                 if dist <= threshold:
                     download["hamming_distance"] = dist
                     similar.append(download)
+        if not_valid:
+            # One line for all of them: hamming_distance() writes none per pair
+            logger.warning(
+                "Find Similar: %d downloaded images have a perceptual hash that is not 16 hex digits",
+                not_valid,
+            )
 
         # Sort by distance
         similar.sort(key=lambda x: x["hamming_distance"])
