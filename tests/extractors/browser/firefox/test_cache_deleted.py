@@ -1090,6 +1090,28 @@ class TestRunWithIcatEdgeCases:
         assert entries_by_inode(manifest)[201]["content_check"] == CHECK_NOT_A_CACHE_ENTRY
         assert manifest["deleted_files"]["content_check"][CHECK_NOT_A_CACHE_ENTRY] == 1
 
+    @pytest.mark.parametrize("own_name", ["manifest.part-0001.jsonl", "manifest.json", "carved_images"])
+    def test_icat_copy_never_gets_a_name_of_the_run_folder(
+        self, own_name, tmp_path, output_dir, case_context, evidence_db, collector, icat_tool,
+        monkeypatch,
+    ):
+        """
+        icat writes into the file it is given. A cache file named like the
+        part file of the manifest used to be written into that part file,
+        and one named like the manifest was replaced by the manifest.
+        """
+        named_like_own = f"{LIVE.rsplit('/', 1)[0]}/{own_name}"
+        add_cache_file(evidence_db, case_context.evidence_id, LIVE, 101)
+        add_cache_file(evidence_db, case_context.evidence_id, named_like_own, 102)
+        fake_icat(monkeypatch, {101: ICAT_CONTENTS[101], 102: b"cache entry"})
+
+        run(PartitionFS(tmp_path, 1, EWF_PATHS), output_dir, case_context, evidence_db)
+
+        entries = entries_by_inode(read_manifest(output_dir))
+        assert set(entries) == {101, 102}
+        assert entries[102]["extracted_path"] == f"{own_name}_1"
+        assert (output_dir / RUN_ID / f"{own_name}_1").read_bytes() == b"cache entry"
+
     def test_run_without_deleted_files_has_no_deleted_block(
         self, tmp_path, output_dir, case_context, evidence_db, collector, icat_tool,
         monkeypatch,

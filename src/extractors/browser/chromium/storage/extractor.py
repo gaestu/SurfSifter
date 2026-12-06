@@ -67,6 +67,7 @@ from ._parsers import (
 )
 
 from core.logging import get_logger
+from core.output_paths import OutputNames
 from core.statistics_collector import StatisticsCollector
 
 if TYPE_CHECKING:
@@ -216,6 +217,8 @@ class ChromiumStorageExtractor(BaseExtractor):
 
             location_idx = 0
             cancelled = False
+            # The folders of the copies of this run: two locations never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             # Every location is read from the partition the file list gives
             # for it, also when all locations are on one other partition. A
             # partition that cannot be read is skipped (#79, #90).
@@ -242,7 +245,8 @@ class ChromiumStorageExtractor(BaseExtractor):
 
                             try:
                                 extracted = extract_storage_directory(
-                                    partition_fs, loc, output_dir, run_id, callbacks
+                                    partition_fs, loc, output_dir, run_id, callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["storage_locations"].append(extracted)
                                 if extracted.get("copy_status") == "cancelled":

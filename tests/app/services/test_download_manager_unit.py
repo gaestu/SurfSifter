@@ -15,6 +15,27 @@ def test_sanitize_filename_roundtrip():
     assert sanitize_filename("") == "download"
 
 
+@pytest.mark.parametrize("name", ["..", ".", "...", "a/../b", "host.", "nul", "x" * 400, "\u00e4.jpg"])
+def test_sanitize_filename_gives_one_usable_name(name, tmp_path: Path):
+    """Host and file name of a URL: never a path, never dots only (core.output_paths)."""
+    from app.services.net_download import sanitize_filename
+
+    safe = sanitize_filename(name)
+
+    assert safe and "/" not in safe and "\\" not in safe
+    assert set(safe) != {"."}
+    assert safe == safe.rstrip(". ")
+    assert len(safe.encode()) < 255
+    assert (tmp_path / safe).resolve().parent == tmp_path.resolve()
+
+
+def test_sanitize_filename_keeps_two_dot_names_apart():
+    from app.services.net_download import sanitize_filename
+
+    assert sanitize_filename("..") != sanitize_filename(".")
+    assert sanitize_filename("host.") != sanitize_filename("host")
+
+
 def test_download_requests_build(tmp_path: Path):
     base = tmp_path / "downloads"
     req = DownloadRequest(item_id=1, url="http://example.com/a", dest_path=base / "domain" / "file", domain="domain")
@@ -158,3 +179,102 @@ def test_download_task_writes_download_audit_rows(case_context, monkeypatch):
         assert rows[4]["outcome"] == "error"
     finally:
         conn.close()
+
+
+def test_download_task_gives_every_download_its_own_file(case_context, monkeypatch):
+    """
+    Host and file name come from the URL. Every download stays below the
+    downloads folder, two URLs with one host and file name do not share a
+    file, and no host gets the folder of the thumbnails.
+    """
+    requested = []
+
+    def fake_download_items(requests_list, **kwargs):  # noqa: ANN001
+        requested.extend(requests_list)
+        return []
+
+    monkeypatch.setattr("app.services.workers.download_items", fake_download_items)
+
+    items = [
+        {"url": "https://a.test/x/1.jpg", "domain": "a.test", "filename": "1.jpg"},
+        {"url": "https://a.test/y/1.jpg", "domain": "a.test", "filename": "1.jpg"},
+        {"url": "https://a.test/z/1.JPG", "domain": "A.test", "filename": "1.JPG"},
+        {"url": "https://dots.test/evidence.sqlite", "domain": "..", "filename": "evidence.sqlite"},
+        {"url": "https://b.test/", "domain": "b.test", "filename": ".."},
+        {"url": "https://thumbnails/a.jpg", "domain": "thumbnails", "filename": "a.jpg"},
+        {"url": "https://c.test/d", "domain": "c.test/../..", "filename": "../../d"},
+    ]
+    task = DownloadTask(
+        DownloadTaskConfig(
+            case_root=case_context.case_dir,
+            case_db_path=case_context.case_db_path,
+            evidence_id=case_context.evidence_id,
+            items=items,
+            network=NetworkSettings(concurrency=1, retries=0, timeout_s=5, max_bytes=1024 * 1024),
+            db_manager=case_context.manager,
+            evidence_label=case_context.evidence_label,
+            caller_info="download_tab",
+        )
+    )
+    task.run_task()
+
+    dests = [request.dest_path for request in requested]
+    base_dir = dests[0].parent.parent
+    assert base_dir.name == "_downloads"
+    assert dests[0] == base_dir / "a.test" / "1.jpg"
+    assert dests[1] == base_dir / "a.test" / "1_2.jpg"
+    # Every download: <downloads>/<one folder>/<one file>
+    assert all(dest.parent.parent == base_dir for dest in dests)
+    assert all(dest.resolve().parent.parent == base_dir.resolve() for dest in dests)
+    assert len({str(dest).lower() for dest in dests}) == len(items)
+    assert all(dest.parent.name.lower() != "thumbnails" for dest in dests)
+    assert [request.url for request in requested] == [item["url"] for item in items]
+
+
+def test_download_without_a_usable_folder_is_reported_and_the_others_go_on(case_context, monkeypatch, tmp_path):
+    """The folder of one host is a link that leads out of the downloads folder."""
+    from core.database import slugify_label
+
+    requested = []
+    monkeypatch.setattr(
+        "app.services.workers.download_items",
+        lambda requests_list, **kwargs: requested.extend(requests_list) or [],
+    )
+    slug = slugify_label(case_context.evidence_label, case_context.evidence_id)
+    base_dir = case_context.case_dir / "evidences" / slug / "_downloads"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    try:
+        (base_dir / "linked.test").symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("no symbolic links here")
+
+    task = DownloadTask(
+        DownloadTaskConfig(
+            case_root=case_context.case_dir,
+            case_db_path=case_context.case_db_path,
+            evidence_id=case_context.evidence_id,
+            items=[
+                {"url": "https://linked.test/a.jpg", "domain": "linked.test", "filename": "a.jpg", "download_id": 7},
+                {"url": "https://b.test/b.jpg", "domain": "b.test", "filename": "b.jpg"},
+            ],
+            network=NetworkSettings(concurrency=1, retries=0, timeout_s=5, max_bytes=1024 * 1024),
+            db_manager=case_context.manager,
+            evidence_label=case_context.evidence_label,
+            caller_info="download_tab",
+        )
+    )
+    finished = []
+    task.signals.item_finished.connect(lambda *args: finished.append(args))
+    task.run_task()
+
+    assert [request.url for request in requested] == ["https://b.test/b.jpg"]
+    assert requested[0].dest_path == base_dir / "b.test" / "b.jpg"
+    assert len(finished) == 1
+    item_id, ok, dest, error = finished[0][:4]
+    assert (item_id, ok, dest) == (1, False, "")
+    assert error.startswith("Not started:")
+    assert finished[0][8] == 7
+    assert list(elsewhere.iterdir()) == []
+

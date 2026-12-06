@@ -25,6 +25,8 @@ A live **size estimate** updates as options change. Export runs in the backgroun
 
 Opens the **Import Case** dialog. Select a previously exported `.zip` file — SurfSifter validates the archive before importing. After import you are offered to open the case immediately.
 
+The case is imported into a folder named after its case id. A case id that is not usable as a folder name (for example one with `/` or `:`) is changed as described under [[features/extraction/Overview|Extraction → Names of the copies]], and the case is imported under the changed id.
+
 ---
 
 ## CSV Export

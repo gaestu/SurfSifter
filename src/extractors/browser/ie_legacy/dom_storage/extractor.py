@@ -54,6 +54,7 @@ from .._ese_reader import (
     check_ese_available,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_local_storage,
     delete_browser_inventory_by_run,
@@ -230,6 +231,9 @@ class IEDOMStorageExtractor(BaseExtractor):
 
         # Every file is read from the partition the file list gives for it.
         # A partition that cannot be read is skipped (#79, #90, #111).
+        # The names of the copies of this run: two files with the same name
+        # (in two folders of one user) never share one copy
+        output_names = OutputNames(output_dir, own_names=["manifest.json"])
         for partition_index in sorted(files_by_partition.keys()):
             try:
                 with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
@@ -248,8 +252,11 @@ class IEDOMStorageExtractor(BaseExtractor):
                             logical_path = file_info.get("logical_path", "")
                             user = extract_user_from_path(logical_path)
 
-                            safe_name = Path(logical_path).name
-                            out_path = output_dir / f"p{partition_index}" / user / safe_name
+                            # User and file name come from the evidence path
+                            out_path = output_names.unique(
+                                f"p{partition_index}/{safe_name(user)}/{safe_name(Path(logical_path).name)}",
+                                logical_path,
+                            )
                             out_path.parent.mkdir(parents=True, exist_ok=True)
 
                             content = fs_to_use.read_file(logical_path)

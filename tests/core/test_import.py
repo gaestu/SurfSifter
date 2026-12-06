@@ -934,3 +934,162 @@ class TestReportsExport:
         assert size_with > size_without
         assert size_with - size_without >= 10000
 
+
+# --- The case id of the package as a folder name (core.output_paths) ---
+
+def _package_with_case_id(package: Path, case_id, dest: Path) -> Path:
+    """A copy of the package whose manifest gives another case id."""
+    with zipfile.ZipFile(package) as source, zipfile.ZipFile(dest, "w") as target:
+        for item in source.infolist():
+            data = source.read(item.filename)
+            if item.filename == "export_manifest.json":
+                manifest = json.loads(data)
+                manifest["case_id"] = case_id
+                data = json.dumps(manifest).encode()
+            target.writestr(item, data)
+    return dest
+
+
+@pytest.mark.parametrize("case_id", [
+    "../outside",
+    "../../outside",
+    "inner/outside",
+    "..",
+    ".",
+    "back\\slash",
+    "/abs/olute",
+    "",
+])
+def test_import_case_id_that_is_not_a_folder_name(case_id, valid_export_package: Path, tmp_path: Path):
+    """The case folder lies directly in the cases folder, whatever the package says."""
+    from core.import_case import case_folder_name
+
+    work = tmp_path / "work"
+    cases_dir = work / "deep" / "cases"
+    package = _package_with_case_id(valid_export_package, case_id, tmp_path / "crafted.zip")
+
+    result = import_case(package, cases_dir, ImportOptions())
+
+    assert result.success is True
+    assert result.imported_case_id == case_folder_name(case_id)
+    assert result.imported_path == cases_dir / result.imported_case_id
+    assert [p.name for p in cases_dir.iterdir()] == [result.imported_case_id]
+    # Nothing was written above the cases folder
+    assert [p.name for p in work.iterdir()] == ["deep"]
+    assert [p.name for p in (work / "deep").iterdir()] == ["cases"]
+
+
+def test_import_overwrite_never_removes_a_folder_outside(valid_export_package: Path, tmp_path: Path):
+    """OVERWRITE removes the case folder it replaces: only one in the cases folder."""
+    cases_dir = tmp_path / "work" / "cases"
+    other = tmp_path / "work" / "other"
+    other.mkdir(parents=True)
+    (other / "keep.txt").write_text("not a case")
+    package = _package_with_case_id(valid_export_package, "../other", tmp_path / "crafted.zip")
+
+    result = import_case(
+        package, cases_dir,
+        ImportOptions(collision_strategy=CollisionStrategy.OVERWRITE, case_id_confirmation="../other"),
+    )
+
+    assert (other / "keep.txt").read_text() == "not a case"
+    assert sorted(p.name for p in other.iterdir()) == ["keep.txt"]
+    assert result.success is True
+    assert result.imported_path.parent == cases_dir
+
+
+def test_case_folder_name_of_a_usable_id_is_unchanged():
+    from core.import_case import case_folder_name
+
+    for case_id in ("CASE-TEST-001", "2026_042 Smith", "Fall 12.3", "case-imported-2"):
+        assert case_folder_name(case_id) == case_id
+
+
+def test_detect_case_collision_uses_the_folder_name(minimal_case: Path, tmp_path: Path):
+    """A case id with path parts never points at a folder outside the cases folder."""
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+
+    assert minimal_case.exists()
+    relative = "../" + minimal_case.relative_to(tmp_path).as_posix() if tmp_path in minimal_case.parents else None
+    if relative is None:
+        pytest.skip("the case of the fixture is not below tmp_path")
+    assert (cases_dir / relative).exists()
+    assert detect_case_collision(relative, cases_dir) is False
+
+
+def _case_ids_in_db(case_folder: Path) -> list[tuple]:
+    import sqlite3
+
+    from core.database import find_case_database
+
+    conn = sqlite3.connect(find_case_database(case_folder))
+    try:
+        return conn.execute("SELECT case_id, imported_from FROM cases").fetchall()
+    finally:
+        conn.close()
+
+
+def test_import_changed_case_id_is_written_to_the_database(minimal_case: Path, tmp_path: Path):
+    """
+    A case whose id is not a folder name (it was created on another system):
+    folder name and case id of the imported case are the same, and the id of
+    the package is kept as its origin.
+    """
+    import sqlite3
+
+    from core.database import find_case_database
+    from core.import_case import case_folder_name
+
+    crafted = "CASE/TEST:001"
+    conn = sqlite3.connect(find_case_database(minimal_case))
+    try:
+        conn.execute("UPDATE cases SET case_id = ?", (crafted,))
+        conn.commit()
+    finally:
+        conn.close()
+    package = tmp_path / "exports" / "odd_id.zip"
+    assert create_export_package(minimal_case, package, ExportOptions()).success is True
+    assert json.loads(zipfile.ZipFile(package).read("export_manifest.json"))["case_id"] == crafted
+    cases_dir = tmp_path / "cases"
+
+    result = import_case(package, cases_dir, ImportOptions())
+
+    folder_name = case_folder_name(crafted)
+    assert folder_name != crafted and "/" not in folder_name and ":" not in folder_name
+    assert result.success is True
+    assert result.imported_case_id == folder_name
+    assert result.imported_path == cases_dir / folder_name
+    assert _case_ids_in_db(result.imported_path) == [(folder_name, crafted)]
+
+
+def test_import_rename_with_a_changed_case_id(valid_export_package: Path, tmp_path: Path):
+    """RENAME builds its new id from the folder name, not from the id of the package."""
+    from core.import_case import case_folder_name
+
+    crafted = "../CASE-TEST-001"
+    package = _package_with_case_id(valid_export_package, crafted, tmp_path / "crafted.zip")
+    cases_dir = tmp_path / "work" / "cases"
+    folder_name = case_folder_name(crafted)
+
+    first = import_case(package, cases_dir, ImportOptions())
+    second = import_case(package, cases_dir, ImportOptions(collision_strategy=CollisionStrategy.RENAME))
+
+    assert first.imported_case_id == folder_name
+    assert second.success is True
+    assert second.imported_case_id == f"{folder_name}-imported"
+    assert sorted(p.name for p in cases_dir.iterdir()) == [folder_name, f"{folder_name}-imported"]
+    assert [p.name for p in (tmp_path / "work").iterdir()] == ["cases"]
+
+
+def test_detect_case_collision_of_a_changed_case_id(valid_export_package: Path, tmp_path: Path):
+    """The dialog asks with the id of the package: it finds the folder the import used."""
+    crafted = "../CASE-TEST-001"
+    package = _package_with_case_id(valid_export_package, crafted, tmp_path / "crafted.zip")
+    cases_dir = tmp_path / "work" / "cases"
+
+    assert detect_case_collision(crafted, cases_dir) is False
+    import_case(package, cases_dir, ImportOptions())
+
+    assert detect_case_collision(crafted, cases_dir) is True
+

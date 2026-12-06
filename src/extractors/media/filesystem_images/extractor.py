@@ -38,7 +38,9 @@ from ...base import BaseExtractor, ExtractorMetadata
 if TYPE_CHECKING:
     from .parallel_extractor import ExtractionTask
 from ...callbacks import ExtractorCallbacks
+from .utils import compute_preserved_rel_path
 from core.logging import get_logger
+from core.output_paths import OutputNames, OutputPathError, contained_path
 from core.database import DatabaseManager, find_case_database, slugify_label
 from core.database import (
     get_image_by_sha256,
@@ -1001,6 +1003,10 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Cap at system limit
         max_workers = min(max_workers, MAX_WORKERS_CAP) if max_workers else MAX_WORKERS_CAP
 
+        # The output names of the run: two images never get one output file,
+        # and no copy leaves the folder (shared by all partitions)
+        output_names = OutputNames(extracted_dir)
+
         def extract_task_batch(
             batch_fs,
             batch_tasks: List[ExtractionTask],
@@ -1040,6 +1046,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                     preserve_structure=preserve_structure,
                     verify_signatures=use_signatures,
                     path_prefix=path_prefix,
+                    output_names=output_names,
                 )
 
                 def extract_progress(extracted: int, errors: int, total_bytes: int) -> None:
@@ -1158,15 +1165,17 @@ class FilesystemImagesExtractor(BaseExtractor):
 
                 try:
                     if preserve_structure:
-                        prefix = f"{path_prefix}/" if path_prefix else ""
-                        rel_path = f"{prefix}{task.fs_path}"
+                        rel_path = compute_preserved_rel_path(task.fs_path, path_prefix)
                     else:
                         # Use shared helper for deterministic flat naming
                         rel_path = self.compute_flat_rel_path(
                             task.fs_path, task.filename, task.inode, path_prefix
                         )
 
-                    dest_path = extracted_dir / rel_path
+                    # Reserved for this image: a second image that would get
+                    # the same file gets a numbered name
+                    dest_path = output_names.unique(rel_path, task.fs_path)
+                    rel_path = dest_path.relative_to(extracted_dir).as_posix()
                     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
                     callbacks.on_step(
@@ -1593,7 +1602,12 @@ class FilesystemImagesExtractor(BaseExtractor):
         for file_info in files:
             rel_path = file_info.get("rel_path")
             if rel_path:
-                full_path = extracted_dir / rel_path
+                try:
+                    # A path of the manifest that leaves the folder is not read
+                    full_path = contained_path(extracted_dir, rel_path)
+                except OutputPathError:
+                    missing_files += 1
+                    continue
                 if full_path.exists():
                     image_paths.append(full_path)
                 else:

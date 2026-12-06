@@ -25,6 +25,7 @@ from core.database import (
     insert_download_audit,
 )
 from core.database import DatabaseManager, slugify_label
+from core.output_paths import OutputNames, OutputPathError
 from app.services.net_download import DownloadRequest, download_items, sanitize_filename
 from app.config.settings import NetworkSettings
 from app.data.case_data import CaseDataAccess
@@ -496,12 +497,28 @@ class DownloadTask(BaseTask):
             requests_list: List[DownloadRequest] = []
             # Map item_id to download_id for database updates
             download_id_map: Dict[int, int] = {}
+            # Host and file name come from the URL. Every download of this
+            # run gets its own file below the downloads folder: two URLs
+            # with the same host and file name do not share one, and no host
+            # gets the folder of the thumbnails.
+            output_names = OutputNames(base_dir, own_names=["thumbnails"])
 
             for idx, item in enumerate(self.config.items, start=1):
                 domain = item.get("domain") or "misc"
                 domain_safe = sanitize_filename(domain)
                 filename = sanitize_filename(item.get("filename") or f"download-{idx}")
-                dest = base_dir / domain_safe / filename
+                try:
+                    dest = output_names.unique(f"{domain_safe}/{filename}", item["url"])
+                except OutputPathError as exc:
+                    # No file can be written for this URL (its folder leads
+                    # out of the downloads folder): it is reported as
+                    # failed, the other downloads go on
+                    _worker_logger.warning("Download of %s not started: %s", item["url"], exc)
+                    self.signals.item_finished.emit(
+                        idx, False, "", f"Not started: {exc}", 0, "", "", 0.0,
+                        int(item.get("download_id") or 0), "",
+                    )
+                    continue
                 requests_list.append(
                     DownloadRequest(
                         item_id=idx,

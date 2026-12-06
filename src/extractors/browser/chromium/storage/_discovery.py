@@ -21,6 +21,7 @@ from .._embedded_discovery import (
     discover_embedded_roots,
     EmbeddedRootPathIndex,
 )
+from core.output_paths import OutputNames, safe_name, safe_relative_path
 from extractors._shared.file_list_discovery import glob_to_sql_like, require_file_list
 
 if TYPE_CHECKING:
@@ -208,7 +209,8 @@ def extract_storage_directory(
     loc: Dict,
     output_dir: Path,
     run_id: str,
-    callbacks: "ExtractorCallbacks"
+    callbacks: "ExtractorCallbacks",
+    output_names: Optional[OutputNames] = None,
 ) -> Dict:
     """
     Copy storage directory from evidence to workspace.
@@ -221,6 +223,9 @@ def extract_storage_directory(
         output_dir: Output directory
         run_id: Run ID
         callbacks: Extractor callbacks
+        output_names: The folders given in this run. A second location that
+            would get the same folder (the hash in the name is short) gets
+            a numbered one.
 
     Returns:
         Dict with copy status and metadata
@@ -236,8 +241,16 @@ def extract_storage_directory(
         # Include partition_index AND path hash in dest name to prevent overwrites
         # (handles case where same browser/profile exists in different user folders)
         path_hash = hashlib.md5(source_path.encode()).hexdigest()[:8]
-        dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{storage_type}"
-        dest_path = output_dir / dest_name
+        dest_name = safe_name(
+            f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{storage_type}", 200
+        )
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique_folder(dest_name, source_path)
+        dest_name = dest_path.name
+        # The files of the folder: every name from the evidence is made one
+        # safe path part, and no two files get one destination
+        names = OutputNames(dest_path)
 
         callbacks.on_log(f"Copying {source_path} to {dest_name}", "info")
 
@@ -299,7 +312,7 @@ def extract_storage_directory(
                 else:
                     rel_path = Path(normalized_file).name
 
-                dest_file = dest_path / rel_path
+                dest_file = names.unique(safe_relative_path(rel_path), file_path)
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
 
                 # Use streaming for memory efficiency

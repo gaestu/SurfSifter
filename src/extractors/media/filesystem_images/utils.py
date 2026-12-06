@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 from typing import Optional
 
+from core.output_paths import safe_name, safe_relative_path
+
 
 def compute_flat_rel_path(
     fs_path: str,
@@ -40,10 +42,30 @@ def compute_flat_rel_path(
     path_hash = hashlib.sha256(
         fs_path.encode("utf-8", "replace")
     ).hexdigest()[:8]
-    name = filename or fs_path.rsplit("/", 1)[-1]
+    # The name comes from the evidence: one name that is usable on every
+    # platform. A usable name stays as it is.
+    name = safe_name(filename or fs_path.rsplit("/", 1)[-1], 200)
     prefix_str = f"{prefix}/" if prefix else ""
 
     if inode is not None:
         return f"{prefix_str}{inode}-{path_hash}_{name}"
     else:
         return f"{prefix_str}{path_hash}_{name}"
+
+
+def compute_preserved_rel_path(fs_path: str, prefix: Optional[str] = None) -> str:
+    """
+    Compute relative path for the mode that keeps the folders of the evidence.
+
+    Format: [prefix/]folder/.../filename, the path of the evidence with every
+    part made one usable name (``core.output_paths.safe_relative_path``): no
+    part is ``.`` or ``..``, so the path stays below the output folder. A
+    path of usable names stays as it is.
+
+    Shared by parallel and sequential extraction.
+
+    Raises:
+        core.output_paths.OutputPathError: the path of the evidence is empty.
+    """
+    prefix_str = f"{prefix}/" if prefix else ""
+    return f"{prefix_str}{safe_relative_path(fs_path, 200)}"

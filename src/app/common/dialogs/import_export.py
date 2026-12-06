@@ -615,7 +615,10 @@ class ImportDialog(QDialog):
         else:
             # Check if case subfolder would conflict (after validation)
             if self.validation_result and self.validation_result.valid:
-                case_id = self.validation_result.manifest.get("case_id", "")
+                # The folder the import will use: the case id as one folder name
+                from core.import_case import case_folder_name
+
+                case_id = case_folder_name(self.validation_result.manifest.get("case_id", ""))
                 case_folder = dest_path / case_id
                 if case_folder.exists():
                     self.dest_status_label.setText(f"⚠ Case folder exists: {case_id}")

@@ -70,6 +70,7 @@ from .._embedded_discovery import (
 from ._parser import parse_bookmarks_json, get_bookmark_stats
 
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import delete_bookmarks_by_run, delete_extraction_warnings_by_run, delete_urls_by_run
 
@@ -230,6 +231,8 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         file_index = 0
         # Every file is read from the partition the file list gives for it;
         # a partition that cannot be read is skipped (#79, #90, #111)
+        # The names of the copies of this run: two files never share one
+        output_names = OutputNames(output_dir, own_names=["manifest.json"])
         for partition_index, partition_files in files_by_partition.items():
             try:
                 with open_listed_partition(evidence_fs, partition_index) as partition_fs:
@@ -250,6 +253,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                                 browser,
                                 run_id,
                                 partition_index=partition_index,
+                                output_names=output_names,
                             )
                             manifest_data["files"].append(file_info)
                         except Exception as e:
@@ -499,18 +503,29 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         browser: str,
         run_id: str,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
         """
         Extract a single bookmark file from evidence.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
 
         Returns:
             File info dict for manifest
         """
         # Generate safe local filename
-        safe_name = source_path.replace("/", "_").replace("\\", "_")
+        flat_path = source_path.replace("/", "_").replace("\\", "_")
         partition_prefix = f"p{partition_index}_" if partition_index is not None else ""
-        local_filename = f"{partition_prefix}{browser}_{safe_name}"
-        local_path = output_dir / local_filename
+        # One usable file name (a long path is cut and gets a hash of the
+        # whole name). Two paths that give the same name ("a/b_c", "a_b/c")
+        # get numbered copies.
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        local_path = output_names.unique(
+            safe_name(f"{partition_prefix}{browser}_{flat_path}", 200), source_path,
+        )
+        local_filename = local_path.name
 
         # Copy file from evidence using EvidenceFS API
         content = evidence_fs.read_file(source_path)

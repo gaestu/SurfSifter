@@ -44,6 +44,7 @@ from typing import Callable, List, Optional
 
 from core.database import DatabaseManager
 from core.export import EXPORT_FORMAT_VERSION, FileEntry, _calculate_file_sha256
+from core.output_paths import contained_path, safe_name
 
 LOGGER = logging.getLogger(__name__)
 
@@ -317,6 +318,18 @@ def validate_export_package(
     return result
 
 
+def case_folder_name(case_id: object) -> str:
+    """
+    The folder name of an imported case.
+
+    The case id of the package, made one usable folder name
+    (``core.output_paths.safe_name``): it has no path separator and is never
+    ``.`` or ``..``, so the case folder lies directly in the cases folder.
+    A case id that is usable as a folder name stays as it is.
+    """
+    return safe_name(case_id)
+
+
 def detect_case_collision(case_id: str, cases_dir: Path) -> bool:
     """
     Check if a case with the given ID already exists.
@@ -324,7 +337,8 @@ def detect_case_collision(case_id: str, cases_dir: Path) -> bool:
     Uses find_case_database() to look for case database files.
 
     Args:
-        case_id: Case identifier to check
+        case_id: Case identifier to check, as the package gives it (the
+            folder that is checked is ``case_folder_name(case_id)``)
         cases_dir: Root directory containing all cases
 
     Returns:
@@ -334,8 +348,18 @@ def detect_case_collision(case_id: str, cases_dir: Path) -> bool:
         >>> if detect_case_collision("CASE-001", Path("/cases")):
         ...     print("Case already exists")
     """
+    return _case_folder_collision(case_folder_name(case_id), cases_dir)
+
+
+def _case_folder_collision(folder_name: str, cases_dir: Path) -> bool:
+    """True if the folder of that name in ``cases_dir`` holds a case.
+
+    ``folder_name`` is a folder name already (``case_folder_name`` is not
+    applied again: a changed name would be changed a second time).
+    """
     from core.database import find_case_database
-    case_folder = cases_dir / case_id
+    case_id = folder_name
+    case_folder = cases_dir / folder_name
 
     # Check if case folder exists and contains a case database
     exists = case_folder.exists() and find_case_database(case_folder) is not None
@@ -481,8 +505,16 @@ def import_case(
         file_list = manifest.get("file_list", [])
 
         # Handle collision
-        collision = detect_case_collision(original_case_id, dest_cases_dir)
-        final_case_id = original_case_id
+        # The folder of the case is named after the case id of the package;
+        # an id that is not usable as one folder name is changed
+        folder_case_id = case_folder_name(original_case_id)
+        if folder_case_id != original_case_id:
+            LOGGER.warning(
+                "Case id %r is not usable as a folder name; the case is imported as %s",
+                original_case_id, folder_case_id,
+            )
+        collision = _case_folder_collision(folder_case_id, dest_cases_dir)
+        final_case_id = folder_case_id
 
         if collision:
             if options.collision_strategy == CollisionStrategy.CANCEL:
@@ -496,11 +528,11 @@ def import_case(
                 suffix_num = 1
                 while True:
                     if suffix_num == 1:
-                        final_case_id = f"{original_case_id}-imported"
+                        final_case_id = f"{folder_case_id}-imported"
                     else:
-                        final_case_id = f"{original_case_id}-imported-{suffix_num}"
+                        final_case_id = f"{folder_case_id}-imported-{suffix_num}"
 
-                    if not detect_case_collision(final_case_id, dest_cases_dir):
+                    if not _case_folder_collision(final_case_id, dest_cases_dir):
                         break
                     suffix_num += 1
 
@@ -523,7 +555,8 @@ def import_case(
                 LOGGER.warning("Overwrite confirmed for: %s", original_case_id)
 
         # Determine final destination
-        dest_case_folder = dest_cases_dir / final_case_id
+        # (checked again: the folder lies in the cases folder)
+        dest_case_folder = contained_path(dest_cases_dir, final_case_id)
 
         # Check if destination already exists (outside collision strategy)
         if dest_case_folder.exists() and options.collision_strategy != CollisionStrategy.OVERWRITE:

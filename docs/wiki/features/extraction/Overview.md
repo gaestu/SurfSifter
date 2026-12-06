@@ -33,6 +33,18 @@ Each extractor writes its output to its own folder of the evidence, with a `mani
 - **Run Extraction** asks before it overwrites output that would be reused. The output of a run that ended `error` or `cancelled` is deleted without asking, so that no file of that run remains next to the new run's files; the evidence log records the deletion. A folder without `manifest.json` is left as it is: Chromium Cache resumes an interrupted run from its `manifest.partial.json`.
 - **Ingest Results** refuses the output of a run that ended `error` or `cancelled`: "The last extraction of … ended with status '…'. Run the extraction again.", followed by the reason from the notes of `manifest.json` (for example `Reason: File list discovery for … failed (database error): database is locked`). **Run All** skips its ingestion with the same message, without the reason.
 
+## Names of the copies
+
+Several extractors name a copy after its file in the evidence (a file name, the folders of a path, a user or a profile): Chromium Browser Storage, Cookies, Bookmarks and Favicons & Top Sites; Firefox Cache and Permissions; IE INetCookies, IE DOM Storage and Edge Legacy Reading List; Safari Cache and Favicons; Filesystem Images. One rule holds for them:
+
+- A name that is usable as a file name on Linux, Windows and macOS stays as it is. Ordinary evidence gives the names you expect.
+- A name that is not usable is changed, and gets `~` and eight hex characters (of the SHA-256 of the original name) at its end: a character that is not allowed in file names (`\ / : * ? " < > |`, control characters) becomes `_`, dots and spaces at the end are removed, a device name of Windows (`NUL`, `COM1.txt`) gets `_` in front, and a name longer than the limit is cut. A part of a path is never `.` or `..`.
+- The copy lies in the output folder of its extractor.
+- Two files of the evidence do not share one copy. The second file that would get a name gets a number: `name_2.ext`, or `name_2` for a name without a short extension; Firefox Cache adds a counter at the end (`name_1`). Chromium Browser Storage and Safari Favicons number the folder of the second source instead (`alice_2`), so that a database stays with its journal files. Names are compared without case: of two files whose paths differ only in case, the second gets a number, and the case folder can be moved to a file system that ignores case.
+- A copy does not get the name of a file the extractor writes itself (for example `manifest.json`).
+
+The `manifest.json` of the run gives the path in the evidence and the path of the copy for every file, so a changed or numbered name can always be traced to its source. The other extractors build the name of a copy from the partition, the user or profile and a short hash of the path.
+
 ## When a run is ingested again
 
 A run is ingested again by **Ingest Results** on output that was ingested before, and by a **Run All** or case-wide run that reuses the output (see above).

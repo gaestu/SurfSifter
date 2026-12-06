@@ -54,6 +54,7 @@ from .._patterns import (
     get_profile_root_like_patterns,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_permissions,
@@ -238,6 +239,8 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_permission_files), "Extracting permission files")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90).
@@ -268,7 +271,8 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                                     "info",
                                 )
                                 extracted = self._extract_single_file(
-                                    fs_to_use, file_info, output_dir, partition_index
+                                    fs_to_use, file_info, output_dir, partition_index,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted)
                                 file_index += 1
@@ -673,11 +677,15 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         file_info: Dict,
         output_dir: Path,
         partition_index: int,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """
         Extract a single permissions or content-prefs SQLite file.
 
-        Filename includes partition index and content hash to prevent collisions.
+        Filename includes partition index and content hash. Two files with
+        the same profile name and content (under two users) get numbered
+        copies (``output_names`` holds the names given in this run), so
+        that each keeps its own ``-wal`` and ``-shm`` files.
         """
         logical_path = file_info["logical_path"]
         browser = file_info["browser"]
@@ -700,11 +708,13 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             short_hash = md5[:8]
 
             if file_type == "content_prefs_sqlite":
-                safe_name = f"{browser}_{safe_profile}_p{partition_index}_{short_hash}_content-prefs.sqlite"
+                local_name = f"{browser}_{safe_profile}_p{partition_index}_{short_hash}_content-prefs.sqlite"
             else:
-                safe_name = f"{browser}_{safe_profile}_p{partition_index}_{short_hash}_permissions.sqlite"
+                local_name = f"{browser}_{safe_profile}_p{partition_index}_{short_hash}_permissions.sqlite"
 
-            output_path = output_dir / safe_name
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            output_path = output_names.unique(safe_name(local_name, 200), logical_path)
             output_path.write_bytes(content)
 
             sidecar_files = []

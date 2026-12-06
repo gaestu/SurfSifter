@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtWidgets import QWidget
 
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_relative_path
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
     FileListError,
@@ -190,9 +191,13 @@ class SafariCacheExtractor(BaseExtractor):
                     with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
                         group_dir = run_dir / f"cache_{group_id}"
                         group_dir.mkdir(parents=True, exist_ok=True)
+                        # No two files of the group in one copy
+                        group_names = OutputNames(group_dir)
                         for source_path in sorted(group_paths):
                             try:
-                                file_info = self._extract_file(fs_to_use, source_path, group_dir, run_dir)
+                                file_info = self._extract_file(
+                                    fs_to_use, source_path, group_dir, run_dir, group_names
+                                )
                             except Exception as exc:
                                 # Companion files without a file list row are
                                 # only tried; a listed file that cannot be
@@ -313,6 +318,7 @@ class SafariCacheExtractor(BaseExtractor):
         source_path: str,
         group_dir: Path,
         run_dir: Path,
+        names: Optional[OutputNames] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Copy one cache file.
@@ -328,7 +334,11 @@ class SafariCacheExtractor(BaseExtractor):
         if artifact_type is None or rel_dest is None:
             return None
 
-        dest_path = group_dir / rel_dest
+        # Every part of the path comes from the evidence: each is made one
+        # safe name, and the copy stays below the folder of its group
+        if names is None:
+            names = OutputNames(group_dir)
+        dest_path = names.unique(safe_relative_path(rel_dest.as_posix()), source_path)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         dest_path.write_bytes(content)
 

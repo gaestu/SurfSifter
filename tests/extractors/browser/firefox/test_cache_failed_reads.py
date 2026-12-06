@@ -232,6 +232,33 @@ class TestFailedReadLeavesNoFile:
             assert not (out / "manifest.part-0001.jsonl_1").exists()
 
 
+    @pytest.mark.parametrize("name", STRATEGIES)
+    @pytest.mark.parametrize("own_name", [
+        "manifest.json", "manifest.partial.json", "manifest.part-0002.jsonl", "carved_images",
+    ])
+    def test_name_the_run_writes_later_is_not_used(self, name, own_name, evidence, out, monkeypatch):
+        """
+        A cache file named like a file the run writes after the copy (the
+        manifest, a further part file, the folder of the carved images):
+        the copy used to get that name, and the manifest then replaced it.
+        """
+        named_like_own = f"{CACHE_DIR}/{own_name}"
+        write_file(evidence.root, named_like_own, b"cache entry")
+
+        result, entries = run_strategy(
+            name, evidence, out, monkeypatch, paths=(ENTRY_A, named_like_own),
+        )
+
+        assert result == (2, 0)
+        assert set(entries) == {ENTRY_A, named_like_own}
+        entry = entries[named_like_own]
+        assert entry["extracted_path"] == f"{own_name}_1"
+        assert (out / entry["extracted_path"]).read_bytes() == b"cache entry"
+        assert entry["sha256"] == hashlib.sha256(b"cache entry").hexdigest()
+        # The manifest of the run is the manifest, not the copy
+        assert json.loads((out / "manifest.json").read_text())["files"]
+
+
 class TestRemovePartialOutput:
     def test_removes_the_file(self, tmp_path):
         path = tmp_path / "partial"

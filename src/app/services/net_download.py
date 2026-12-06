@@ -10,6 +10,8 @@ from typing import Callable, Dict, Iterable, List, Optional
 
 import requests
 
+from core.output_paths import safe_name
+
 
 @dataclass
 class DownloadRequest:
@@ -36,8 +38,14 @@ class DownloadResult:
 
 
 def sanitize_filename(name: str) -> str:
+    """One file or folder name from a host name or the file name of a URL.
+
+    Letters, digits, ``-``, ``_`` and ``.`` stay; every other character
+    becomes ``_``. The result is one usable name (``core.output_paths.safe_name``):
+    never ``.`` or ``..``, no dots at its end, not longer than 200 bytes.
+    """
     safe = [c if c.isalnum() or c in {"-", "_", "."} else "_" for c in name]
-    return "".join(safe) or "download"
+    return safe_name("".join(safe) or "download", 200)
 
 
 def _normalize_content_type(raw: Optional[str]) -> str:

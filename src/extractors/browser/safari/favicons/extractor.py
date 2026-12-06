@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 from PySide6.QtWidgets import QWidget
 
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name, safe_relative_path
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
     FileListError,
@@ -153,6 +154,9 @@ class SafariFaviconsExtractor(BaseExtractor):
             manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Safari favicon cache artifacts found")
         else:
+            # The folders and names of the copies of this run
+            run_names = OutputNames(run_dir, own_names=["manifest.json"])
+            run_folders: Dict[tuple, str] = {}
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
 
@@ -168,6 +172,8 @@ class SafariFaviconsExtractor(BaseExtractor):
                             try:
                                 file_info = self._extract_file(
                                     fs_to_use, file_data["logical_path"], run_dir, output_dir,
+                                    partition_index=partition_idx,
+                                    names=run_names, folders=run_folders,
                                 )
                             except Exception as e:
                                 record_failed_copy(
@@ -230,21 +236,47 @@ class SafariFaviconsExtractor(BaseExtractor):
         source_path: str,
         run_dir: Path,
         output_dir: Path,
+        partition_index: Optional[int] = None,
+        names: Optional[OutputNames] = None,
+        folders: Optional[Dict[tuple, str]] = None,
     ) -> Optional[Dict[str, Any]]:
+        """
+        Copy one file to ``<group>/<profile>/<path below the cache folder>``.
+
+        ``names`` and ``folders`` hold the names given in this run. The
+        files of one cache folder of the evidence (a database with its
+        ``-wal`` and ``-shm`` files, the icons) stay together in one
+        folder; a second cache folder that would get the same one (the same
+        path on another partition, two profiles with one name) gets a
+        numbered folder, so that no file replaces one of another source.
+        """
         artifact_type, group, relative_tail = self._classify_source_path(source_path)
         if artifact_type is None or group is None:
             return None
+        if names is None:
+            names = OutputNames(run_dir, own_names=["manifest.json"])
+        if folders is None:
+            folders = {}
 
         content = evidence_fs.read_file(source_path)
 
         user = extract_user_from_path(source_path) or "unknown"
         profile = self._extract_profile(source_path, user=user)
-        dest_path = run_dir / group / _safe_slug(profile) / relative_tail
+        # Profile and tail come from the evidence path: every part is made
+        # one safe name, and the copy stays below the folder of the run
+        tail = relative_tail.as_posix()
+        normalized = source_path.replace("\\", "/")
+        source_folder = normalized[: -len(tail)] if normalized.endswith(tail) else normalized
+        folder_key = (partition_index, group, source_folder)
+        folder = folders.get(folder_key)
+        if folder is None:
+            folder_path = names.unique_folder(
+                f"{group}/{safe_name(_safe_slug(profile))}", source_folder,
+            )
+            folder = folder_path.relative_to(names.root).as_posix()
+            folders[folder_key] = folder
+        dest_path = names.unique(f"{folder}/{safe_relative_path(tail)}", source_path)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        if dest_path.exists():
-            # Preserve both files deterministically if a collision occurs.
-            suffix = hashlib.sha1(source_path.encode("utf-8", errors="ignore")).hexdigest()[:8]
-            dest_path = dest_path.with_name(f"{dest_path.stem}_{suffix}{dest_path.suffix}")
         dest_path.write_bytes(content)
 
         extracted_path = str(dest_path.relative_to(output_dir.parent))

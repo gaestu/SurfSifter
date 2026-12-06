@@ -13,6 +13,7 @@ from typing import Any, List, Tuple
 
 from core.logging import get_logger
 from .base import (
+    free_output_name,
     ExtractionStrategy,
     ExtractionContext,
     ExtractionResult,
@@ -128,14 +129,12 @@ class SequentialExtractionStrategy(ExtractionStrategy):
         output_path = None
         try:
             # Generate output path
-            output_filename = Path(file.path).name
+            # A name already in the run folder, or one the extractor writes
+            # there itself (the manifest), gets a counter
+            output_filename = free_output_name(
+                context.output_dir, Path(file.path).name, context.used_names,
+            )
             output_path = context.output_dir / output_filename
-
-            # A name already in the run folder gets a counter
-            counter = 0
-            while output_path.exists():
-                counter += 1
-                output_path = context.output_dir / f"{output_filename}_{counter}"
 
             # Read file from evidence
             try:

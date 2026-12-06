@@ -59,6 +59,7 @@ from .._embedded_discovery import (
 )
 from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 
 LOGGER = get_logger("extractors.browser.chromium.favicons")
@@ -518,6 +519,8 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         # Keyed by partition and path: the same path on two partitions is
         # two databases, and each is copied (#112)
         copied_paths: set[tuple[int, str]] = set()
+        # The names of the copies: two databases never share one copy
+        output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
         filename_patterns = ["Favicons"] if artifact_type == "favicons" else ["Top Sites"]
 
@@ -583,6 +586,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                             artifact_type,
                             callbacks,
                             partition_index=partition_index,
+                            output_names=output_names,
                         )
                         if file_info:
                             copied_paths.add((partition_index, path_str))
@@ -620,8 +624,13 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         artifact_type: str,
         callbacks: ExtractorCallbacks,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Optional[Dict]:
-        """Copy a single database file and its journal files."""
+        """Copy a single database file and its journal files.
+
+        ``output_names`` holds the names given by this search: two databases
+        never get the same copy.
+        """
         try:
             content = evidence_fs.read_file(source_path)
 
@@ -638,9 +647,18 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             # Mini-hash of source path prevents collision when same browser/profile
             # exists under different OS users (e.g., dual-boot, multiple Windows accounts)
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
-            filename = f"{safe_browser}_{safe_profile}{partition_suffix}_{path_hash}_{original_name}"
-
-            dest_path = output_dir / filename
+            # One usable file name. The hash is short: two paths with the
+            # same hash get numbered copies.
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(
+                safe_name(
+                    f"{safe_browser}_{safe_profile}{partition_suffix}_{path_hash}_{original_name}",
+                    200,
+                ),
+                source_path,
+            )
+            filename = dest_path.name
             dest_path.write_bytes(content)
 
             # Calculate hashes
