@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from jsonschema import Draft202012Validator
 
+from .app_paths import app_root
 from .logging import get_logger
 
 LOGGER = get_logger("core.manifest")
@@ -27,9 +27,7 @@ class ManifestValidationError(Exception):
 
 def _project_root() -> Path:
     """Return project root, handling PyInstaller frozen bundles."""
-    if getattr(sys, "frozen", False):
-        return Path(getattr(sys, "_MEIPASS", "."))
-    return Path(__file__).resolve().parents[2]
+    return app_root()
 
 
 def load_schema(schema_path: Path) -> Draft202012Validator:

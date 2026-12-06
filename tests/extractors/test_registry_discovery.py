@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pkgutil
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -90,6 +91,9 @@ def test_registry_discovery_fallback_in_frozen_mode(monkeypatch):
     """Frozen-mode fallback still discovers extractors when iter_modules yields nothing."""
     monkeypatch.setattr(pkgutil, "iter_modules", lambda *args, **kwargs: iter(()))
     monkeypatch.setattr(sys, "frozen", True, raising=False)
+    # A build names the folder of its bundled files; the extractors read
+    # the version from there
+    monkeypatch.setattr(sys, "_MEIPASS", str(Path(__file__).resolve().parents[2]), raising=False)
 
     registry = ExtractorRegistry()
 

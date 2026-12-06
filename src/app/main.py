@@ -1,9 +1,24 @@
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and not getattr(sys.flags, "safe_path", False):
+    # "python -m app.main" puts the folder it is started from first on the
+    # module search path, before the packages of the application. The other
+    # ways to start do not: the "surfsifter" command, "python src/run.py", a
+    # build, and Python with -P. Refused here, before any package of the
+    # application or of its dependencies is imported. (It cannot help when
+    # the start folder holds a module with the name of one that Python
+    # itself imports first; that is why this way to start is not offered.)
+    raise SystemExit(
+        "SurfSifter is not started with 'python -m app.main': that command loads "
+        "Python modules from the folder it is started in.\n"
+        "Start it with 'surfsifter' (from the source tree: 'poetry run surfsifter')."
+    )
+
 import logging
 import html
 import sqlite3
-import sys
 import time
 import weakref
 from contextlib import contextmanager
@@ -36,6 +51,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap, QColor
 
+from core.app_paths import app_root
 from core.config import AppConfig, load_app_config
 from core.validation import validate_case_full, ValidationReport
 from core.audit_logging import AuditLogger
@@ -3603,12 +3619,8 @@ def main() -> int:
         print(f"SurfSifter {get_app_version()}")
         return 0
 
-    if getattr(sys, 'frozen', False):
-        # Running in a PyInstaller bundle — bundled read-only assets live in _MEIPASS
-        base_dir = Path(getattr(sys, '_MEIPASS', '.'))
-    else:
-        # Running from source
-        base_dir = Path(__file__).resolve().parents[2]
+    # The source tree, or the unpacked bundle of a build; never the start folder
+    base_dir = app_root()
 
     app = QApplication(sys.argv)
     window = MainWindow(base_dir)

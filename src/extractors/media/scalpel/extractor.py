@@ -18,6 +18,7 @@ from PIL import Image
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from core.app_paths import app_root
 from core.logging import get_logger
 from core.tool_discovery import discover_tools
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
@@ -118,12 +119,7 @@ class ScalpelExtractor(BaseExtractor):
 
         if not config_file.is_absolute():
             # Resolve relative to project root
-            import sys as _sys
-            if getattr(_sys, "frozen", False):
-                project_root = Path(getattr(_sys, "_MEIPASS", "."))
-            else:
-                project_root = Path(__file__).parent.parent.parent.parent.parent
-            config_file = project_root / config_file
+            config_file = app_root() / config_file
 
         if not config_file.exists():
             callbacks.on_error(f"Carving config file not found: {config_file}")
