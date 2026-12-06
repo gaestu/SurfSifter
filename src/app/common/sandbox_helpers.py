@@ -17,6 +17,8 @@ from typing import Callable, Optional
 
 from PySide6.QtWidgets import QMenu, QMessageBox, QWidget
 
+from app.common.web_links import NOT_A_WEB_ADDRESS, web_url
+
 logger = logging.getLogger(__name__)
 
 
@@ -85,6 +87,9 @@ def open_in_embedded_sandbox(
     """
     if not url:
         return False
+    if web_url(url) is None:
+        QMessageBox.information(parent, "Not Opened", NOT_A_WEB_ADDRESS)
+        return False
 
     from app.common.dialogs import SandboxBrowserDialog, get_sandbox_availability
 
@@ -130,6 +135,9 @@ def open_with_firejail(
         True if launched successfully, False otherwise
     """
     if not url:
+        return False
+    if web_url(url) is None:
+        QMessageBox.information(parent, "Not Opened", NOT_A_WEB_ADDRESS)
         return False
 
     from app.common.dialogs import (

@@ -264,6 +264,7 @@ class SoftwareDetailsDialog(QDialog):
             else:
                 url_label.setTextFormat(Qt.PlainText)
                 url_label.setText(url)
+                url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             url_label.setWordWrap(True)
             form.addRow("Website:", url_label)
 

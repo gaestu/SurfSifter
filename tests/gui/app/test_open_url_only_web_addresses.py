@@ -131,3 +131,25 @@ def test_a_website_that_is_not_a_plain_web_address_is_no_other_link(qtbot, opene
         # one link, to the address itself
         assert label.text().count("<a ") == 1
         assert "&quot;&gt;&lt;a href=" in label.text()
+
+
+def test_a_website_that_is_not_a_link_can_be_selected_and_copied(qtbot, opened):
+    from PySide6.QtCore import Qt
+
+    dialog = SoftwareDetailsDialog({"name": "Tool", "url": "file://example/share/tool.exe"})
+    qtbot.addWidget(dialog)
+
+    assert website_label(dialog).textInteractionFlags() & Qt.TextSelectableByMouse
+
+
+@pytest.mark.parametrize("address", ["https://example.com/extension", *NOT_WEB])
+def test_the_homepage_of_an_extension_is_shown_as_text_that_can_be_selected(qtbot, opened, address):
+    from PySide6.QtCore import Qt
+
+    dialog = ExtensionDetailsDialog({"name": "Extension", "homepage_url": address})
+    qtbot.addWidget(dialog)
+
+    labels = [label for label in dialog.findChildren(QLabel) if label.text() == address]
+    assert len(labels) == 1
+    assert labels[0].textFormat() == Qt.PlainText
+    assert labels[0].textInteractionFlags() & Qt.TextSelectableByMouse

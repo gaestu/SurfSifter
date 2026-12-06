@@ -1,6 +1,7 @@
 """Extension details dialog."""
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -39,6 +40,16 @@ class ExtensionDetailsDialog(QDialog):
         form.addRow("Extension ID:", QLabel(self.row_data.get("extension_id", "N/A")))
         form.addRow("Version:", QLabel(self.row_data.get("version") or "N/A"))
         form.addRow("Author:", QLabel(self.row_data.get("author") or "N/A"))
+        homepage = self.row_data.get("homepage_url") or ""
+        if homepage:
+            # Shown as plain text that can be selected: the button below
+            # opens only a web address
+            homepage_label = QLabel()
+            homepage_label.setTextFormat(Qt.PlainText)
+            homepage_label.setText(homepage)
+            homepage_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            homepage_label.setWordWrap(True)
+            form.addRow("Homepage:", homepage_label)
         form.addRow("", QLabel(""))
 
         # Browser/Profile
@@ -128,7 +139,6 @@ class ExtensionDetailsDialog(QDialog):
         copy_id_btn.clicked.connect(lambda: QApplication.clipboard().setText(ext_id))
         button_layout.addWidget(copy_id_btn)
 
-        homepage = self.row_data.get("homepage_url", "")
         if homepage:
             open_btn = QPushButton("Open Homepage")
             connect_open_url_button(open_btn, homepage)

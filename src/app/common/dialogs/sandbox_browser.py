@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Optional, List
 
 from app.common.screen_fit import limit_to_screen
+from app.common.web_links import NOT_A_WEB_ADDRESS, web_url
 from core import executable_lookup
 from core.subprocess_env import clean_subprocess_env
 from PySide6.QtCore import Qt, QUrl, Signal
@@ -201,6 +202,16 @@ def open_url_external_sandboxed(
     Returns:
         True if browser was launched, False on error.
     """
+    # The address is text from the evidence and becomes an argument of the
+    # browser. Only an http or https address is passed on, in the encoded
+    # form of the address that was checked: it starts with "http", so the
+    # browser never reads it as an option.
+    checked = web_url(url)
+    if checked is None:
+        logger.error("Not opened in the sandbox, not an http or https address: %r", str(url)[:100])
+        return False
+    address = checked.toEncoded().data().decode("ascii")
+
     if settings is None:
         settings = SandboxSettings()
 
@@ -254,7 +265,7 @@ def open_url_external_sandboxed(
                     "--private-window",
                     "--profile", temp_profile,
                     "--no-remote",
-                    url,
+                    address,
                 ])
             else:
                 # Chromium-based browsers
@@ -264,7 +275,7 @@ def open_url_external_sandboxed(
                     f"--user-data-dir={temp_profile}",
                     "--no-first-run",
                     "--no-default-browser-check",
-                    url,
+                    address,
                 ])
             method = "firejail"
         else:
@@ -277,7 +288,7 @@ def open_url_external_sandboxed(
                     "--private-window",
                     "--profile", temp_profile,
                     "--no-remote",
-                    url,
+                    address,
                 ]
             else:
                 # Chromium-based browsers
@@ -287,7 +298,7 @@ def open_url_external_sandboxed(
                     f"--user-data-dir={temp_profile}",
                     "--no-first-run",
                     "--no-default-browser-check",
-                    url,
+                    address,
                 ]
             method = "disposable-profile"
 
@@ -330,6 +341,12 @@ class SandboxBrowserDialog(QDialog):
         settings: Optional[SandboxSettings] = None,
         forensic_context=None,  # Optional[ForensicContext] - avoid circular import
     ):
+        # Text from the evidence: only an http or https address is loaded.
+        # Checked before the dialog exists, so a refused text leaves nothing.
+        checked = web_url(url)
+        if checked is None:
+            raise ValueError(NOT_A_WEB_ADDRESS)
+
         super().__init__(parent)
 
         if not HAS_WEBENGINE:
@@ -347,7 +364,7 @@ class SandboxBrowserDialog(QDialog):
         limit_to_screen(self, 1200, 800)
 
         # Navigate to URL
-        self.webview.setUrl(QUrl(url))
+        self.webview.setUrl(checked)
         self.url_opened.emit(url)
 
     def _setup_ui(self) -> None:
@@ -478,6 +495,12 @@ class SandboxBrowserDialog(QDialog):
             QWebEngineSettings.WebAttribute.AutoLoadImages,
             True  # Images are generally safe and useful
         )
+        # A link of the page with another scheme (mailto:, search-ms:, ...)
+        # is not handed to the operating system, which would start the
+        # program registered for it on the workstation
+        settings.setUnknownUrlSchemePolicy(
+            QWebEngineSettings.UnknownUrlSchemePolicy.DisallowUnknownUrlSchemes
+        )
 
         # Create webview
         self.webview = QWebEngineView()
@@ -579,6 +602,10 @@ class SandboxBrowserDialog(QDialog):
     def _open_external(self) -> None:
         """Open current URL in external sandboxed browser."""
         current_url = self.webview.url().toString()
+        if web_url(current_url) is None:
+            # An error page or an empty view
+            QMessageBox.information(self, "Not Opened", NOT_A_WEB_ADDRESS)
+            return
         if open_url_external_sandboxed(current_url, self.settings):
             self.status_label.setText("Opened in external browser")
         else:

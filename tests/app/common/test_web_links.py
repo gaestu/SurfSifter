@@ -105,24 +105,31 @@ def links_opened_without_the_check(root: Path) -> list[str]:
         if where.as_posix() == "app/common/web_links.py":
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        # A file of the case folder: QDesktopServices.openUrl(QUrl.fromLocalFile(...))
+        local_file_calls = set()
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
                 continue
             if node.func.attr == "openUrl":
-                # A file of the case folder: QDesktopServices.openUrl(QUrl.fromLocalFile(...))
                 argument = node.args[0] if node.args else None
-                local_file = (
+                if (
                     isinstance(argument, ast.Call)
                     and isinstance(argument.func, ast.Attribute)
                     and argument.func.attr == "fromLocalFile"
-                )
-                if not local_file:
-                    found.append(f"{where}:{node.lineno} openUrl")
+                ):
+                    local_file_calls.add(id(node.func))
+        for node in ast.walk(tree):
+            # Every other use of openUrl: a call with another argument, and
+            # the function handed on (signal.connect(QDesktopServices.openUrl))
+            if isinstance(node, ast.Attribute) and node.attr == "openUrl" and id(node) not in local_file_calls:
+                found.append((where.as_posix(), node.lineno, "openUrl"))
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
             if node.func.attr == "setOpenExternalLinks":
                 argument = node.args[0] if node.args else None
                 if not (isinstance(argument, ast.Constant) and argument.value is False):
-                    found.append(f"{where}:{node.lineno} setOpenExternalLinks")
-    return found
+                    found.append((where.as_posix(), node.lineno, "setOpenExternalLinks"))
+    return [f"{where}:{line} {what}" for where, line, what in sorted(found)]
 
 
 def test_no_source_file_opens_an_address_without_the_check():
@@ -138,7 +145,8 @@ def test_the_scan_finds_what_it_looks_for(tmp_path):
         "QDesktopServices.openUrl(target)\n"
         "label.setOpenExternalLinks(True)\n"
         "label.setOpenExternalLinks(False)\n"
-        "label.setOpenExternalLinks(flag)\n",
+        "label.setOpenExternalLinks(flag)\n"
+        "label.linkActivated.connect(QDesktopServices.openUrl)\n",
         encoding="utf-8",
     )
     assert links_opened_without_the_check(tmp_path) == [
@@ -146,4 +154,5 @@ def test_the_scan_finds_what_it_looks_for(tmp_path):
         "old.py:5 openUrl",
         "old.py:6 setOpenExternalLinks",
         "old.py:8 setOpenExternalLinks",
+        "old.py:9 openUrl",
     ]

@@ -85,5 +85,7 @@ Controls for the secure URL preview feature (right-click → "Open in Sandbox Br
 - **External browser** — path to the browser executable for sandboxed preview (auto-detected if empty).
 - **Log opens** — write an audit log entry each time a URL is opened in the sandbox (default: enabled).
 
+The sandbox opens only `http` and `https` addresses. For any other text of the evidence (a file path, another scheme) a message says so and nothing is opened.
+
 ## Restoring defaults
 Click **Restore Defaults** in the Preferences dialog to reset all settings to their default values. The defaults are defined in `config/settings.defaults.json`.

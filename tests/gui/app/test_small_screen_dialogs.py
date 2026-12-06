@@ -306,7 +306,9 @@ def _sandbox():
     pytest.importorskip("PySide6.QtWebEngineWidgets")
     from app.common.dialogs.sandbox_browser import SandboxBrowserDialog
 
-    return SandboxBrowserDialog("about:blank")
+    # The dialog loads only http and https addresses; this one is on the
+    # workstation and answers nothing
+    return SandboxBrowserDialog("http://127.0.0.1:9/")
 
 
 def _create_case():
