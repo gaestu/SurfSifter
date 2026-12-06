@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QListView,
     QLineEdit,
     QMessageBox,
@@ -39,6 +38,7 @@ from PySide6.QtWidgets import (
     QMenu,
 )
 from PySide6.QtGui import QDesktopServices, QPainter, QPalette, QPen
+from app.common.gui_text import PlainLabel, markup, plain_text
 
 from app.common.dialogs import TagArtifactsDialog, HashListSelectorDialog, ImagePreviewDialog
 from app.data import STATS_IMAGES, STATS_PROCESS_LOG
@@ -283,14 +283,14 @@ class ImagesTab(QWidget):
 
         # Filters row (shared across all tabs)
         filter_layout = QGridLayout()
-        self.tags_label = QLabel("Tags")
+        self.tags_label = PlainLabel("Tags")
         filter_layout.addWidget(self.tags_label, 0, 0)
         self.tag_combo = QComboBox()
         self._rebuild_tag_combo([])
         self.tag_combo.currentIndexChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.tag_combo, 0, 1)
 
-        self.source_label = QLabel("Source")
+        self.source_label = PlainLabel("Source")
         filter_layout.addWidget(self.source_label, 0, 2)
         self.source_combo = QComboBox()
         self.source_combo.addItem("All sources", userData="")
@@ -298,7 +298,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.source_combo, 0, 3)
 
         # Extension filter
-        self.extension_label = QLabel("Extension")
+        self.extension_label = PlainLabel("Extension")
         filter_layout.addWidget(self.extension_label, 0, 4)
         self.extension_combo = QComboBox()
         self.extension_combo.addItem("All extensions", userData="")
@@ -307,7 +307,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.extension_combo, 0, 5)
 
         # Phase 3: Size filter
-        self.size_label = QLabel("Size")
+        self.size_label = PlainLabel("Size")
         filter_layout.addWidget(self.size_label, 0, 6)
         self.size_combo = QComboBox()
         for label, _min, _max in SIZE_FILTER_PRESETS:
@@ -317,7 +317,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.size_combo, 0, 7)
 
         # Hash match filter
-        self.hash_match_label = QLabel("Hash Match")
+        self.hash_match_label = PlainLabel("Hash Match")
         filter_layout.addWidget(self.hash_match_label, 0, 8)
         self.hash_match_combo = QComboBox()
         self.hash_match_combo.addItem("All images", userData="")
@@ -327,7 +327,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.hash_match_combo, 0, 9)
 
         # URL text filter
-        self.url_filter_label = QLabel("URL")
+        self.url_filter_label = PlainLabel("URL")
         filter_layout.addWidget(self.url_filter_label, 1, 0)
         self.url_filter_input = QLineEdit()
         self.url_filter_input.setPlaceholderText("Filter URLs (contains...)")
@@ -341,7 +341,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.url_filter_input, 1, 1, 1, 3)
 
         # URL exclude filter, next to its counterpart (issue #74)
-        filter_layout.addWidget(QLabel("URL exclude"), 1, 4)
+        filter_layout.addWidget(PlainLabel("URL exclude"), 1, 4)
         self.url_exclude_input = QLineEdit()
         self.url_exclude_input.setPlaceholderText("Exclude URLs containing...")
         self.url_exclude_input.setToolTip(
@@ -357,7 +357,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.url_exclude_input, 1, 5, 1, 3)
 
         # Cache Key text filter (row 2)
-        filter_layout.addWidget(QLabel("Cache Key"), 2, 0)
+        filter_layout.addWidget(PlainLabel("Cache Key"), 2, 0)
         self.cache_key_filter_input = QLineEdit()
         self.cache_key_filter_input.setPlaceholderText("Filter cache keys (contains...)")
         self.cache_key_filter_input.setToolTip("Case-insensitive cache key substring filter on image discoveries")
@@ -370,7 +370,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.cache_key_filter_input, 2, 1, 1, 3)
 
         # Cache Key exclude filter, next to its counterpart (issue #74)
-        filter_layout.addWidget(QLabel("Cache Key exclude"), 2, 4)
+        filter_layout.addWidget(PlainLabel("Cache Key exclude"), 2, 4)
         self.cache_key_exclude_input = QLineEdit()
         self.cache_key_exclude_input.setPlaceholderText("Exclude cache keys containing...")
         self.cache_key_exclude_input.setToolTip(
@@ -465,7 +465,7 @@ class ImagesTab(QWidget):
         members_container = QWidget()
         members_layout = QVBoxLayout(members_container)
         members_layout.setContentsMargins(0, 0, 0, 0)
-        self.cluster_members_label = QLabel("Click a cluster above to see all similar images")
+        self.cluster_members_label = PlainLabel("Click a cluster above to see all similar images")
         self.cluster_members_label.setStyleSheet("color: #666; padding: 4px;")
         members_layout.addWidget(self.cluster_members_label)
         members_layout.addWidget(self.cluster_members_view)
@@ -511,7 +511,7 @@ class ImagesTab(QWidget):
 
         # Phase 2: Checked count label
         checked_layout = QHBoxLayout()
-        self.checked_count_label = QLabel()
+        self.checked_count_label = PlainLabel()
         self.checked_count_label.setStyleSheet("color: #0066cc; font-weight: bold;")
         checked_layout.addWidget(self.checked_count_label)
 
@@ -538,7 +538,7 @@ class ImagesTab(QWidget):
         self.prev_button.clicked.connect(self._page_up)
         self.next_button = QPushButton("Next")
         self.next_button.clicked.connect(self._page_down)
-        self.page_label = QLabel()
+        self.page_label = PlainLabel()
 
         self.export_button = QPushButton("Export Selected")
         self.export_button.clicked.connect(self._export_selected)
@@ -570,7 +570,7 @@ class ImagesTab(QWidget):
         controls.addWidget(self.next_button)
 
         # Page size selector
-        controls.addWidget(QLabel("Per page:"))
+        controls.addWidget(PlainLabel("Per page:"))
         self.page_size_combo = QComboBox()
         self.page_size_combo.setFixedWidth(70)
         for size in [100, 200, 500, 1000]:
@@ -583,7 +583,7 @@ class ImagesTab(QWidget):
         controls.addWidget(self.page_label)
 
         # Go to page
-        controls.addWidget(QLabel("Go to:"))
+        controls.addWidget(PlainLabel("Go to:"))
         self.goto_page_input = QLineEdit()
         self.goto_page_input.setFixedWidth(50)
         self.goto_page_input.setPlaceholderText("#")
@@ -874,8 +874,7 @@ class ImagesTab(QWidget):
         for source, count in sources_with_counts:
             label = self._format_source_label(source, count)
             parts.append(label)
-        tooltip = "<br/>".join(parts) if parts else "No sources found"
-        self.source_label.setToolTip(tooltip)
+        self.source_label.setToolTip(plain_text(markup("<br/>").join(parts)) if parts else "No sources found")
 
     def _on_url_filter_text_changed(self, text: str) -> None:
         """Debounce URL filter text changes."""
@@ -1394,7 +1393,7 @@ class ImagesTab(QWidget):
         QMessageBox.information(
             self,
             "Export complete",
-            f"Exported {exported} images to {dest}",
+            plain_text(f"Exported {exported} images to {dest}"),
         )
 
     def _export_clusters(self) -> None:
@@ -1420,7 +1419,7 @@ class ImagesTab(QWidget):
         QMessageBox.information(
             self,
             "Export complete",
-            f"Clusters exported to {path_str}",
+            plain_text(f"Clusters exported to {path_str}"),
         )
 
     # ---------------------------------------------------------------
@@ -1534,7 +1533,7 @@ class ImagesTab(QWidget):
             # setValue() of a modal dialog that is shown processes events, so
             # _on_hash_check_finished can run inside it: label first, nothing
             # after.
-            dialog.setLabelText(f"Checking images... {progress}%")
+            dialog.setLabelText(plain_text(f"Checking images... {progress}%"))
             dialog.setValue(progress)
 
     def _on_hash_check_finished(self, results: dict) -> None:
@@ -1556,7 +1555,7 @@ class ImagesTab(QWidget):
             else:
                 message += f"• {list_name}: {count}\n"
 
-        QMessageBox.information(self, "Hash Check Complete", message)
+        QMessageBox.information(self, "Hash Check Complete", plain_text(message))
 
         # Repopulate filter dropdowns (including hash match options) and refresh data
         # _populate_filters starts a background worker that calls _on_filters_loaded,
@@ -1571,7 +1570,7 @@ class ImagesTab(QWidget):
         QMessageBox.critical(
             self,
             "Hash Check Error",
-            f"Hash check failed: {error_msg}"
+            plain_text(f"Hash check failed: {error_msg}")
         )
 
     def _find_similar(self) -> None:
@@ -1604,7 +1603,7 @@ class ImagesTab(QWidget):
             QMessageBox.information(
                 self,
                 "Find Similar",
-                f"No similar images found (threshold: {threshold} bits).",
+                plain_text(f"No similar images found (threshold: {threshold} bits)."),
             )
             return
 

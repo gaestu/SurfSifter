@@ -26,7 +26,6 @@ import sys
 from pathlib import Path
 from typing import Iterable, Optional
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -34,11 +33,11 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QPushButton,
     QWidget,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -245,7 +244,7 @@ class AddFolderEvidenceDialog(QDialog):
     def _setup_ui(self) -> None:
         layout = add_dialog_body(self)
 
-        intro = QLabel(
+        intro = PlainLabel(
             "Add a folder as evidence, for example a mounted image or a logical copy. "
             "An E01 image is added with Add Evidence."
         )
@@ -277,18 +276,17 @@ class AddFolderEvidenceDialog(QDialog):
         self.file_times_check.setChecked(False)
         layout.addWidget(self.file_times_check)
 
-        times_hint = QLabel(FILE_TIMES_HINT)
+        times_hint = PlainLabel(FILE_TIMES_HINT)
         times_hint.setWordWrap(True)
         times_hint.setStyleSheet("color: gray;")
         layout.addWidget(times_hint)
 
-        limits = QLabel(LIMITS_TEXT)
+        limits = PlainLabel(LIMITS_TEXT)
         limits.setWordWrap(True)
         layout.addWidget(limits)
 
         # The texts below can hold nothing from the folder, but stay plain text
-        self.writable_label = QLabel(WRITABLE_TEXT)
-        self.writable_label.setTextFormat(Qt.PlainText)
+        self.writable_label = PlainLabel(WRITABLE_TEXT)
         self.writable_label.setWordWrap(True)
         self.writable_label.setStyleSheet(
             "color: #d97000; padding: 8px; background: #fff8e6; border-radius: 4px;"
@@ -296,8 +294,7 @@ class AddFolderEvidenceDialog(QDialog):
         self.writable_label.setVisible(False)
         layout.addWidget(self.writable_label)
 
-        self.problem_label = QLabel("")
-        self.problem_label.setTextFormat(Qt.PlainText)
+        self.problem_label = PlainLabel("")
         self.problem_label.setWordWrap(True)
         self.problem_label.setStyleSheet("color: #b00020;")
         layout.addWidget(self.problem_label)

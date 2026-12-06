@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
 import logging
 import re
@@ -257,7 +258,7 @@ class AppendixImageListModule(BaseAppendixModule):
                 seen_ids.add(image_id)
                 images.append(dict(row))
         except Exception as exc:
-            return f'<div class="module-error">Error loading images: {exc}</div>'
+            return f'<div class="module-error">Error loading images: {html.escape(str(exc))}</div>'
 
         if progress_cb:
             progress_cb(5, f"Loaded {len(images)} images from database")

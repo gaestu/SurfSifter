@@ -20,10 +20,11 @@ import webbrowser
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
-    QGroupBox, QPushButton, QLabel, QFileDialog, QMessageBox, QTextEdit
+    QGroupBox, QPushButton, QFileDialog, QMessageBox, QTextEdit
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
+from app.common.gui_text import PlainLabel, plain_text
 
 from core.tool_discovery import clear_tool_version_cache
 from core.tool_registry import ToolRegistry, ToolInfo
@@ -42,7 +43,7 @@ class ToolsTab(QWidget):
         layout = QVBoxLayout()
 
         # Info label
-        info = QLabel(
+        info = PlainLabel(
             "Tool Discovery runs automatically on startup. "
             "You can override auto-detected paths or test tool functionality."
         )
@@ -70,8 +71,8 @@ class ToolsTab(QWidget):
         layout.addWidget(python_group)
 
         # Tool details section
-        details_label = QLabel("Selected Tool:")
-        self.details_tool_label = QLabel("(select a tool)")
+        details_label = PlainLabel("Selected Tool:")
+        self.details_tool_label = PlainLabel("(select a tool)")
         self.details_tool_label.setStyleSheet("font-weight: bold;")
 
         details_header = QHBoxLayout()
@@ -135,9 +136,9 @@ class ToolsTab(QWidget):
         widget = QWidget()
         layout = QVBoxLayout()
 
-        self.status_label = QLabel()
-        self.version_label = QLabel()
-        self.path_label = QLabel()
+        self.status_label = PlainLabel()
+        self.version_label = PlainLabel()
+        self.path_label = PlainLabel()
         self.path_label.setWordWrap(True)
 
         layout.addWidget(self.status_label)
@@ -145,35 +146,35 @@ class ToolsTab(QWidget):
         layout.addWidget(self.path_label)
 
         # Spacer
-        spacer = QLabel()
+        spacer = PlainLabel()
         spacer.setFixedHeight(10)
         layout.addWidget(spacer)
 
         # Capabilities
-        caps_title = QLabel("Capabilities:")
+        caps_title = PlainLabel("Capabilities:")
         caps_title.setStyleSheet("font-weight: bold;")
         layout.addWidget(caps_title)
 
-        self.capabilities_label = QLabel()
+        self.capabilities_label = PlainLabel()
         self.capabilities_label.setWordWrap(True)
         layout.addWidget(self.capabilities_label)
 
         # Spacer
-        spacer2 = QLabel()
+        spacer2 = PlainLabel()
         spacer2.setFixedHeight(10)
         layout.addWidget(spacer2)
 
         # Required by
-        req_title = QLabel("Required by:")
+        req_title = PlainLabel("Required by:")
         req_title.setStyleSheet("font-weight: bold;")
         layout.addWidget(req_title)
 
-        self.required_by_label = QLabel()
+        self.required_by_label = PlainLabel()
         self.required_by_label.setWordWrap(True)
         layout.addWidget(self.required_by_label)
 
         # Spacer
-        spacer3 = QLabel()
+        spacer3 = PlainLabel()
         spacer3.setFixedHeight(10)
         layout.addWidget(spacer3)
 
@@ -333,13 +334,13 @@ class ToolsTab(QWidget):
             QMessageBox.information(
                 self,
                 "Tool Test Successful",
-                message
+                plain_text(message)
             )
         else:
             QMessageBox.warning(
                 self,
                 "Tool Test Failed",
-                message
+                plain_text(message)
             )
 
     def _set_custom_path(self):

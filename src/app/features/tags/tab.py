@@ -8,7 +8,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QGridLayout,
-    QLabel,
     QLineEdit,
     QPushButton,
     QTableView,
@@ -22,6 +21,7 @@ from PySide6.QtWidgets import (
     QMenu,
 )
 from PySide6.QtGui import QAction
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.common.dialogs.tag_match_summary import TagMatchSummaryDialog
 from app.common.widgets import ignore_wheel
@@ -101,7 +101,7 @@ class TagsTab(QWidget):
         layout.addWidget(self.table_view)
 
         # Details Panel (Placeholder for now, maybe expand later)
-        self.details_label = QLabel()
+        self.details_label = PlainLabel()
         layout.addWidget(self.details_label)
 
     def set_case_data(self, case_data: Optional[CaseDataAccess]) -> None:
@@ -172,7 +172,7 @@ class TagsTab(QWidget):
                     self.case_data.create_tag(self.evidence_id, name)
                     self._refresh()
                 except Exception as e:
-                    QMessageBox.critical(self, "Error", str(e))
+                    QMessageBox.critical(self, "Error", plain_text(str(e)))
 
     def _rename_tag(self, index) -> None:
         if not self.evidence_id:
@@ -190,7 +190,7 @@ class TagsTab(QWidget):
                     self.case_data.rename_tag(self.evidence_id, tag['id'], new_name)
                     self._refresh()
                 except Exception as e:
-                    QMessageBox.critical(self, "Error", str(e))
+                    QMessageBox.critical(self, "Error", plain_text(str(e)))
 
     def _delete_tags(self) -> None:
         if not self.evidence_id:
@@ -204,7 +204,7 @@ class TagsTab(QWidget):
         reply = QMessageBox.question(
             self,
             "Confirm Delete",
-            f"Are you sure you want to delete {count} tags? This will remove the tag from all artifacts.",
+            plain_text(f"Are you sure you want to delete {count} tags? This will remove the tag from all artifacts."),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )
@@ -217,7 +217,7 @@ class TagsTab(QWidget):
                         self.case_data.delete_tag(self.evidence_id, tag['id'])
                 self._refresh()
             except Exception as e:
-                QMessageBox.critical(self, "Error", str(e))
+                QMessageBox.critical(self, "Error", plain_text(str(e)))
 
     def _merge_tags(self) -> None:
         if not self.evidence_id:
@@ -242,7 +242,7 @@ class TagsTab(QWidget):
                     self.case_data.merge_tags(self.evidence_id, source_ids, target_tag_id)
                     self._refresh()
                 except Exception as e:
-                    QMessageBox.critical(self, "Error", str(e))
+                    QMessageBox.critical(self, "Error", plain_text(str(e)))
 
     def _on_double_click(self, index) -> None:
         self._rename_tag(index)
@@ -338,7 +338,7 @@ class MergeTagsDialog(QDialog):
         self.tags = tags
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Select the target tag (others will be merged into it):"))
+        layout.addWidget(PlainLabel("Select the target tag (others will be merged into it):"))
 
         self.combo = QComboBox()
         for tag in tags:

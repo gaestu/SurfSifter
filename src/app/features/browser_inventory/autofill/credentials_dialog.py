@@ -6,10 +6,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -38,41 +38,41 @@ class CredentialsDetailsDialog(QDialog):
 
         form = QFormLayout()
 
-        form.addRow("Browser:", QLabel(self.row_data.get("browser", "N/A").capitalize()))
-        form.addRow("Profile:", QLabel(self.row_data.get("profile") or "N/A"))
-        form.addRow("", QLabel(""))
-        form.addRow("Username Field:", QLabel(self.row_data.get("username_element") or "N/A"))
-        form.addRow("Username:", QLabel(self.row_data.get("username_value") or "N/A"))
-        form.addRow("Password Field:", QLabel(self.row_data.get("password_element") or "N/A"))
+        form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
+        form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
+        form.addRow("", PlainLabel(""))
+        form.addRow("Username Field:", PlainLabel(self.row_data.get("username_element") or "N/A"))
+        form.addRow("Username:", PlainLabel(self.row_data.get("username_value") or "N/A"))
+        form.addRow("Password Field:", PlainLabel(self.row_data.get("password_element") or "N/A"))
 
         # Fix: Check password_value_encrypted (BLOB) not 'encrypted'
         encrypted_blob = self.row_data.get("password_value_encrypted")
         has_encrypted = encrypted_blob is not None and len(encrypted_blob) > 0 if isinstance(encrypted_blob, (bytes, bytearray)) else bool(encrypted_blob)
-        form.addRow("Has Password:", QLabel("Yes" if has_encrypted else "No"))
+        form.addRow("Has Password:", PlainLabel("Yes" if has_encrypted else "No"))
 
         # Security indicators
-        form.addRow("", QLabel(""))
+        form.addRow("", PlainLabel(""))
         is_insecure = self.row_data.get("is_insecure")
         is_breached = self.row_data.get("is_breached")
         if is_insecure is not None or is_breached is not None:
-            form.addRow("<b>Security Status:</b>", QLabel(""))
+            form.addRow(RichLabel(markup("<b>Security Status:</b>")), PlainLabel(""))
             if is_insecure:
-                label = QLabel("⚠️ INSECURE (reused or weak password)")
+                label = PlainLabel("⚠️ INSECURE (reused or weak password)")
                 label.setStyleSheet("QLabel { color: orange; }")
                 form.addRow("Insecure:", label)
             if is_breached:
-                label = QLabel("🚨 BREACHED (found in data breach)")
+                label = PlainLabel("🚨 BREACHED (found in data breach)")
                 label.setStyleSheet("QLabel { color: red; }")
                 form.addRow("Breached:", label)
 
-        form.addRow("", QLabel(""))
-        form.addRow("Created:", QLabel(self.row_data.get("date_created_utc") or "N/A"))
-        form.addRow("Last Used:", QLabel(self.row_data.get("date_last_used_utc") or "N/A"))
-        form.addRow("Times Used:", QLabel(str(self.row_data.get("times_used") or 0)))
+        form.addRow("", PlainLabel(""))
+        form.addRow("Created:", PlainLabel(self.row_data.get("date_created_utc") or "N/A"))
+        form.addRow("Last Used:", PlainLabel(self.row_data.get("date_last_used_utc") or "N/A"))
+        form.addRow("Times Used:", PlainLabel(str(self.row_data.get("times_used") or 0)))
 
         layout.addLayout(form)
 
-        layout.addWidget(QLabel("Origin URL:"))
+        layout.addWidget(PlainLabel("Origin URL:"))
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(60)
@@ -82,7 +82,7 @@ class CredentialsDetailsDialog(QDialog):
         # Password notes if present
         password_notes = self.row_data.get("password_notes")
         if password_notes:
-            layout.addWidget(QLabel("Password Notes:"))
+            layout.addWidget(PlainLabel("Password Notes:"))
             notes_text = QTextEdit()
             notes_text.setReadOnly(True)
             notes_text.setMaximumHeight(60)
@@ -93,9 +93,9 @@ class CredentialsDetailsDialog(QDialog):
         decrypted_pw = self.row_data.get("password_value_decrypted")
         decrypt_status = self.row_data.get("decrypt_status") or ""
         if decrypt_status:
-            layout.addWidget(QLabel(f"Decrypt Status: {decrypt_status}"))
+            layout.addWidget(PlainLabel(f"Decrypt Status: {decrypt_status}"))
         if decrypted_pw:
-            layout.addWidget(QLabel("Decrypted Password:"))
+            layout.addWidget(PlainLabel("Decrypted Password:"))
             pw_text = QTextEdit()
             pw_text.setReadOnly(True)
             pw_text.setMaximumHeight(60)
@@ -105,7 +105,7 @@ class CredentialsDetailsDialog(QDialog):
 
         # Encrypted password hex - show full hex in scrollable area
         if has_encrypted and isinstance(encrypted_blob, (bytes, bytearray)):
-            layout.addWidget(QLabel("Encrypted Password (Hex):"))
+            layout.addWidget(PlainLabel("Encrypted Password (Hex):"))
             hex_text = QTextEdit()
             hex_text.setReadOnly(True)
             hex_text.setMaximumHeight(80)

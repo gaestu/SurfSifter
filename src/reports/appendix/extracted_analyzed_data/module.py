@@ -5,6 +5,7 @@ Displays files extracted and analyzed from evidence, with provenance details.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -107,7 +108,7 @@ class AppendixExtractedAnalyzedDataModule(BaseAppendixModule):
                     }
                 )
         except Exception as exc:
-            return f'<div class="module-error">Error loading extracted files: {exc}</div>'
+            return f'<div class="module-error">Error loading extracted files: {html.escape(str(exc))}</div>'
 
         template_dir = get_module_template_dir(__file__)
         env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)

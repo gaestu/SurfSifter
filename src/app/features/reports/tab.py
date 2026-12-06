@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
 )
+from app.common.gui_text import plain_text
 
 from app.common.dialogs.tag_match_summary import TagMatchSummaryDialog
 from app.data import STATS_PROCESS_LOG
@@ -353,16 +354,16 @@ class ReportsTab(QWidget):
                 QMessageBox.warning(
                     self,
                     "Export Tag Summary",
-                    f"{exc}\n\nCase folder: {case_folder}\n\n"
-                    "Please save the export inside the case workspace.",
+                    plain_text(f"{exc}\n\nCase folder: {case_folder}\n\n"
+                    "Please save the export inside the case workspace."),
                 )
             else:
-                QMessageBox.critical(self, "Export Tag Summary", str(exc))
+                QMessageBox.critical(self, "Export Tag Summary", plain_text(str(exc)))
             return
         self._on_process_log_written()
 
         QMessageBox.information(
             self,
             "Export Tag Summary",
-            f"Tag summary exported to:\n{result.output_path}",
+            plain_text(f"Tag summary exported to:\n{result.output_path}"),
         )

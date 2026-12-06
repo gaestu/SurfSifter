@@ -8,10 +8,10 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -31,7 +31,7 @@ class SearchTermsSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Engine:"))
+        fl.addWidget(PlainLabel("Engine:"))
         self.engine_filter = QComboBox()
         self.engine_filter.addItem("All", "")
         fl.addWidget(self.engine_filter)

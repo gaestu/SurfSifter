@@ -6,10 +6,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -36,22 +36,22 @@ class MediaDetailsDialog(QDialog):
 
         form = QFormLayout()
 
-        form.addRow("Browser:", QLabel(self.row_data.get("browser", "N/A").capitalize()))
-        form.addRow("Profile:", QLabel(self.row_data.get("profile") or "N/A"))
-        form.addRow("", QLabel(""))
+        form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
+        form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
+        form.addRow("", PlainLabel(""))
 
         seconds = self.row_data.get("watch_time_seconds") or 0
         time_str = MediaHistoryTableModel.format_watch_time(seconds)
-        form.addRow("Watch Time:", QLabel(f"{time_str} ({seconds:,} seconds)"))
-        form.addRow("Has Video:", QLabel("Yes" if self.row_data.get("has_video") else "No"))
-        form.addRow("Has Audio:", QLabel("Yes" if self.row_data.get("has_audio") else "No"))
-        form.addRow("", QLabel(""))
-        form.addRow("Last Updated:", QLabel(self.row_data.get("last_updated") or "N/A"))
-        form.addRow("Origin ID:", QLabel(str(self.row_data.get("origin_id") or "N/A")))
+        form.addRow("Watch Time:", PlainLabel(f"{time_str} ({seconds:,} seconds)"))
+        form.addRow("Has Video:", PlainLabel("Yes" if self.row_data.get("has_video") else "No"))
+        form.addRow("Has Audio:", PlainLabel("Yes" if self.row_data.get("has_audio") else "No"))
+        form.addRow("", PlainLabel(""))
+        form.addRow("Last Updated:", PlainLabel(self.row_data.get("last_updated") or "N/A"))
+        form.addRow("Origin ID:", PlainLabel(str(self.row_data.get("origin_id") or "N/A")))
 
         layout.addLayout(form)
 
-        layout.addWidget(QLabel("URL:"))
+        layout.addWidget(PlainLabel("URL:"))
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(80)

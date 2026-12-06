@@ -18,13 +18,13 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QMessageBox,
     QPushButton,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -76,7 +76,7 @@ class ScreenshotsTab(QWidget):
         # Header with count and actions
         header_layout = QHBoxLayout()
 
-        self.count_label = QLabel("📷 Screenshots (0)")
+        self.count_label = PlainLabel("📷 Screenshots (0)")
         self.count_label.setStyleSheet("font-weight: bold; font-size: 14px;")
         header_layout.addWidget(self.count_label)
 
@@ -100,14 +100,14 @@ class ScreenshotsTab(QWidget):
         # Filters row
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Sequence:"))
+        filter_layout.addWidget(PlainLabel("Sequence:"))
         self.sequence_combo = QComboBox()
         self.sequence_combo.setMinimumWidth(150)
         self.sequence_combo.addItem("All", None)
         self.sequence_combo.currentIndexChanged.connect(self._apply_filters)
         filter_layout.addWidget(self.sequence_combo)
 
-        filter_layout.addWidget(QLabel("Source:"))
+        filter_layout.addWidget(PlainLabel("Source:"))
         self.source_combo = QComboBox()
         self.source_combo.addItem("All", None)
         self.source_combo.addItem("Sandbox", "sandbox")
@@ -165,7 +165,7 @@ class ScreenshotsTab(QWidget):
         layout.addWidget(self.table_view)
 
         # Status bar
-        self.status_label = QLabel("Select an evidence to view screenshots")
+        self.status_label = PlainLabel("Select an evidence to view screenshots")
         self.status_label.setStyleSheet("color: gray; padding: 5px;")
         layout.addWidget(self.status_label)
 
@@ -321,7 +321,7 @@ class ScreenshotsTab(QWidget):
             QMessageBox.warning(
                 self,
                 "File Not Found",
-                f"Screenshot file not found:\n{image_path}"
+                plain_text(f"Screenshot file not found:\n{image_path}")
             )
             return
 
@@ -330,7 +330,7 @@ class ScreenshotsTab(QWidget):
             QMessageBox.warning(
                 self,
                 "Load Error",
-                f"Could not load image:\n{image_path}"
+                plain_text(f"Could not load image:\n{image_path}")
             )
             return
 
@@ -402,7 +402,7 @@ class ScreenshotsTab(QWidget):
                 QMessageBox.warning(
                     self,
                     "Load Error",
-                    f"Could not load image:\n{path}\n\nSkipping this file."
+                    plain_text(f"Could not load image:\n{path}\n\nSkipping this file.")
                 )
                 continue
 
@@ -435,8 +435,8 @@ class ScreenshotsTab(QWidget):
         result = QMessageBox.question(
             self,
             "Confirm Delete",
-            f"Delete {len(checked)} selected screenshot(s)?\n\n"
-            "This will remove the files and database records.",
+            plain_text(f"Delete {len(checked)} selected screenshot(s)?\n\n"
+            "This will remove the files and database records."),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -472,9 +472,9 @@ class ScreenshotsTab(QWidget):
             QMessageBox.warning(
                 self,
                 "Partial Delete",
-                f"Deleted {deleted} screenshots.\n\n"
+                plain_text(f"Deleted {deleted} screenshots.\n\n"
                 f"Failed to delete {len(errors)} screenshots:\n" +
-                "\n".join(errors[:5])
+                "\n".join(errors[:5]))
             )
         else:
             self.status_label.setText(f"Deleted {deleted} screenshot(s)")
@@ -528,7 +528,7 @@ class UploadScreenshotDialog(QWidget):
         preview_group = QGroupBox("Preview")
         preview_layout = QVBoxLayout(preview_group)
 
-        preview_label = QLabel()
+        preview_label = PlainLabel()
         preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if not self.pixmap.isNull():
             scaled = self.pixmap.scaled(
@@ -539,7 +539,7 @@ class UploadScreenshotDialog(QWidget):
             preview_label.setPixmap(scaled)
         preview_layout.addWidget(preview_label)
 
-        info_label = QLabel(
+        info_label = PlainLabel(
             f"Original: {self.original_filename} | "
             f"Size: {self.pixmap.width()} × {self.pixmap.height()} pixels"
         )
@@ -575,7 +575,7 @@ class UploadScreenshotDialog(QWidget):
         self._load_sequences()
         seq_row.addWidget(self.sequence_combo)
 
-        seq_row.addWidget(QLabel("Order:"))
+        seq_row.addWidget(PlainLabel("Order:"))
         self.order_spin = QSpinBox()
         self.order_spin.setMinimum(0)
         self.order_spin.setMaximum(9999)
@@ -671,7 +671,7 @@ class UploadScreenshotDialog(QWidget):
             QMessageBox.critical(
                 self._dialog,
                 "Upload Error",
-                f"Failed to upload screenshot:\n{e}"
+                plain_text(f"Failed to upload screenshot:\n{e}")
             )
 
     def exec(self) -> int:

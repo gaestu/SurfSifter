@@ -6,10 +6,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -44,25 +44,25 @@ class BookmarkDetailsDialog(QDialog):
         form = QFormLayout()
 
         # Basic info
-        form.addRow("Title:", QLabel(self.row_data.get("title") or "N/A"))
-        form.addRow("Folder:", QLabel(self.row_data.get("folder_path") or "N/A"))
+        form.addRow("Title:", PlainLabel(self.row_data.get("title") or "N/A"))
+        form.addRow("Folder:", PlainLabel(self.row_data.get("folder_path") or "N/A"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Browser info
-        form.addRow("Browser:", QLabel(self.row_data.get("browser", "N/A").capitalize()))
-        form.addRow("Profile:", QLabel(self.row_data.get("profile") or "N/A"))
+        form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
+        form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Timestamps
-        form.addRow("Date Added:", QLabel(self.row_data.get("date_added_utc") or "N/A"))
-        form.addRow("Date Modified:", QLabel(self.row_data.get("date_modified_utc") or "N/A"))
+        form.addRow("Date Added:", PlainLabel(self.row_data.get("date_added_utc") or "N/A"))
+        form.addRow("Date Modified:", PlainLabel(self.row_data.get("date_modified_utc") or "N/A"))
 
         layout.addLayout(form)
 
         # URL section
-        layout.addWidget(QLabel("URL:"))
+        layout.addWidget(PlainLabel("URL:"))
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(60)

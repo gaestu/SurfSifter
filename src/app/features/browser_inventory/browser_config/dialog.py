@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -14,6 +13,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -47,7 +47,7 @@ class BrowserConfigDetailsDialog(QDialog):
             ("Filesystem Type:", "fs_type"),
             ("Created:", "created_at_utc"),
         ):
-            form.addRow(label, self._plain_label(self._display_value(self.row_data.get(key))))
+            form.addRow(PlainLabel(label), self._plain_label(self._display_value(self.row_data.get(key))))
         layout.addLayout(form)
 
         self._add_text_block(layout, "Config Value:", self.row_data.get("config_value"), 120)
@@ -88,8 +88,7 @@ class BrowserConfigDetailsDialog(QDialog):
 
     @staticmethod
     def _plain_label(value: str) -> QLabel:
-        label = QLabel(value)
-        label.setTextFormat(Qt.PlainText)
+        label = PlainLabel(value)
         return label
 
     @staticmethod

@@ -7,6 +7,7 @@ optional grouping by application.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
@@ -174,7 +175,7 @@ class AppendixJumpListsModule(BaseAppendixModule):
                     }
                 )
         except Exception as exc:
-            return f'<div class="module-error">Error loading jump list entries: {exc}</div>'
+            return f'<div class="module-error">Error loading jump list entries: {html.escape(str(exc))}</div>'
         finally:
             db_conn.row_factory = orig_row_factory
 

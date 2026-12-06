@@ -7,10 +7,10 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -27,19 +27,19 @@ class IndexedDBSubtab(BaseArtifactSubtab):
         return "0 entries (0 databases)"
 
     def _setup_filters(self, fl: QHBoxLayout):
-        fl.addWidget(QLabel("Origin:"))
+        fl.addWidget(PlainLabel("Origin:"))
         self.origin_filter = QLineEdit()
         self.origin_filter.setPlaceholderText("Filter by origin...")
         self.origin_filter.setMaximumWidth(200)
         fl.addWidget(self.origin_filter)
 
-        fl.addWidget(QLabel("Database:"))
+        fl.addWidget(PlainLabel("Database:"))
         self.database_filter = QLineEdit()
         self.database_filter.setPlaceholderText("Filter by database...")
         self.database_filter.setMaximumWidth(150)
         fl.addWidget(self.database_filter)
 
-        fl.addWidget(QLabel("Object Store:"))
+        fl.addWidget(PlainLabel("Object Store:"))
         self.store_filter = QComboBox()
         self.store_filter.addItem("All", "")
         self.store_filter.setMinimumWidth(120)

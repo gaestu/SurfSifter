@@ -7,11 +7,11 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QSpinBox,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -30,13 +30,13 @@ class StoredSitesSubtab(BaseArtifactSubtab):
         return "0 sites"
 
     def _setup_filters(self, fl: QHBoxLayout):
-        fl.addWidget(QLabel("Site:"))
+        fl.addWidget(PlainLabel("Site:"))
         self.origin_filter = QLineEdit()
         self.origin_filter.setPlaceholderText("Filter by site...")
         self.origin_filter.setMaximumWidth(200)
         fl.addWidget(self.origin_filter)
 
-        fl.addWidget(QLabel("Min Total:"))
+        fl.addWidget(PlainLabel("Min Total:"))
         self.min_total = QSpinBox()
         self.min_total.setMinimum(0)
         self.min_total.setMaximum(10000)

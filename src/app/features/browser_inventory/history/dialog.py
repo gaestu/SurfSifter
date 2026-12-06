@@ -6,10 +6,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -59,22 +59,22 @@ class HistoryDetailsDialog(QDialog):
         form = QFormLayout()
 
         # Basic info
-        form.addRow("Title:", QLabel(self.row_data.get("title") or "N/A"))
+        form.addRow("Title:", PlainLabel(self.row_data.get("title") or "N/A"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Browser info
         browser = self.row_data.get("browser", "N/A")
-        form.addRow("Browser:", QLabel(browser.capitalize() if browser else "N/A"))
-        form.addRow("Profile:", QLabel(str(self.row_data.get("profile") or "N/A")))
+        form.addRow("Browser:", PlainLabel(browser.capitalize() if browser else "N/A"))
+        form.addRow("Profile:", PlainLabel(str(self.row_data.get("profile") or "N/A")))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Visit info - ts_utc is the column name in browser_history table
         visit_time = self.row_data.get("ts_utc") or self.row_data.get("visit_time") or "N/A"
-        form.addRow("Visit Time:", QLabel(str(visit_time)))
-        form.addRow("Visit Count:", QLabel(str(self.row_data.get("visit_count") or "None")))
-        form.addRow("Typed Count:", QLabel(str(self.row_data.get("typed_count") or "None")))
+        form.addRow("Visit Time:", PlainLabel(str(visit_time)))
+        form.addRow("Visit Count:", PlainLabel(str(self.row_data.get("visit_count") or "None")))
+        form.addRow("Typed Count:", PlainLabel(str(self.row_data.get("typed_count") or "None")))
 
         # Visit type uses transition_type column (Chromium) or visit_type_label enriched by model
         visit_type_label = self.row_data.get("visit_type_label")
@@ -84,12 +84,12 @@ class HistoryDetailsDialog(QDialog):
             if transition is not None:
                 from .model import get_transition_label
                 visit_type_label = get_transition_label(transition)
-        form.addRow("Visit Type:", QLabel(visit_type_label or "N/A"))
+        form.addRow("Visit Type:", PlainLabel(visit_type_label or "N/A"))
 
         # Duration stores visit_duration_ms
         duration_ms = self.row_data.get("visit_duration_ms")
         duration_str = self._format_duration(duration_ms)
-        form.addRow("Duration:", QLabel(duration_str))
+        form.addRow("Duration:", PlainLabel(duration_str))
 
         # Hidden flag stores hidden as integer column
         hidden = self.row_data.get("hidden")
@@ -97,23 +97,23 @@ class HistoryDetailsDialog(QDialog):
             hidden_str = "Yes" if hidden else "No"
         else:
             hidden_str = "N/A"
-        form.addRow("Hidden:", QLabel(hidden_str))
+        form.addRow("Hidden:", PlainLabel(hidden_str))
 
         # From visit (navigation chain) stores from_visit column
         from_visit = self.row_data.get("from_visit")
         if from_visit is not None and from_visit > 0:
-            form.addRow("From Visit ID:", QLabel(str(from_visit)))
+            form.addRow("From Visit ID:", PlainLabel(str(from_visit)))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Source info
-        form.addRow("Source Path:", QLabel(self.row_data.get("source_path") or "N/A"))
-        form.addRow("Run ID:", QLabel(self.row_data.get("run_id") or "N/A"))
+        form.addRow("Source Path:", PlainLabel(self.row_data.get("source_path") or "N/A"))
+        form.addRow("Run ID:", PlainLabel(self.row_data.get("run_id") or "N/A"))
 
         layout.addLayout(form)
 
         # URL section
-        layout.addWidget(QLabel("URL:"))
+        layout.addWidget(PlainLabel("URL:"))
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(60)

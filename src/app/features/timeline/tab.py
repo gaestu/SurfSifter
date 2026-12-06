@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QMenu,
     QInputDialog,
     QMessageBox,
@@ -23,6 +22,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QStackedWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.data.case_data import CaseDataAccess
 from app.features.timeline.models import TimelineTableModel
@@ -72,7 +72,7 @@ class TimelineTab(QWidget):
         empty_layout = QVBoxLayout()
         empty_layout.addStretch()
 
-        self.empty_label = QLabel(
+        self.empty_label = PlainLabel(
             "No timeline events found.\n\n"
             "Click 'Build Timeline' to generate a unified timeline\n"
             "from all extracted browser artifacts.\n\n"
@@ -98,19 +98,19 @@ class TimelineTab(QWidget):
         stats_group = QGroupBox()
         stats_layout = QGridLayout()
 
-        self.total_events_label = QLabel("Total Events:")
+        self.total_events_label = PlainLabel("Total Events:")
         stats_layout.addWidget(self.total_events_label, 0, 0)
-        self.total_events_value = QLabel("0")
+        self.total_events_value = PlainLabel("0")
         stats_layout.addWidget(self.total_events_value, 0, 1)
 
-        self.time_range_label = QLabel("Time Range:")
+        self.time_range_label = PlainLabel("Time Range:")
         stats_layout.addWidget(self.time_range_label, 0, 2)
-        self.time_range_value = QLabel("—")
+        self.time_range_value = PlainLabel("—")
         stats_layout.addWidget(self.time_range_value, 0, 3)
 
-        self.kinds_label = QLabel("Event Types:")
+        self.kinds_label = PlainLabel("Event Types:")
         stats_layout.addWidget(self.kinds_label, 1, 0)
-        self.kinds_value = QLabel("—")
+        self.kinds_value = PlainLabel("—")
         self.kinds_value.setWordWrap(True)
         stats_layout.addWidget(self.kinds_value, 1, 1, 1, 3)
 
@@ -120,28 +120,28 @@ class TimelineTab(QWidget):
         # Filter controls
         filter_layout = QGridLayout()
 
-        self.kind_label = QLabel("Event Type:")
+        self.kind_label = PlainLabel("Event Type:")
         filter_layout.addWidget(self.kind_label, 0, 0)
         self.kind_combo = QComboBox()
         self.kind_combo.addItem("", userData="")  # All
         self.kind_combo.currentIndexChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.kind_combo, 0, 1)
 
-        self.confidence_label = QLabel("Confidence:")
+        self.confidence_label = PlainLabel("Confidence:")
         filter_layout.addWidget(self.confidence_label, 0, 2)
         self.confidence_combo = QComboBox()
         self.confidence_combo.addItem("", userData="")  # All
         self.confidence_combo.currentIndexChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.confidence_combo, 0, 3)
 
-        self.tag_label = QLabel("Tag:")
+        self.tag_label = PlainLabel("Tag:")
         filter_layout.addWidget(self.tag_label, 0, 4)
         self.tag_combo = QComboBox()
         self.tag_combo.addItem("", userData="*")
         self.tag_combo.currentIndexChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.tag_combo, 0, 5)
 
-        self.start_date_label = QLabel("Start Date:")
+        self.start_date_label = PlainLabel("Start Date:")
         filter_layout.addWidget(self.start_date_label, 1, 0)
         self.start_date_edit = QDateEdit()
         self.start_date_edit.setCalendarPopup(True)
@@ -150,7 +150,7 @@ class TimelineTab(QWidget):
         self.start_date_edit.dateChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.start_date_edit, 1, 1)
 
-        self.end_date_label = QLabel("End Date:")
+        self.end_date_label = PlainLabel("End Date:")
         filter_layout.addWidget(self.end_date_label, 1, 2)
         self.end_date_edit = QDateEdit()
         self.end_date_edit.setCalendarPopup(True)
@@ -200,7 +200,7 @@ class TimelineTab(QWidget):
         self.next_button.clicked.connect(self._page_down)
         controls_layout.addWidget(self.next_button)
 
-        self.page_label = QLabel()
+        self.page_label = PlainLabel()
         controls_layout.addWidget(self.page_label)
 
         controls_layout.addStretch()
@@ -498,7 +498,7 @@ class TimelineTab(QWidget):
             QMessageBox.information(
                 self,
                 "Tagging Complete",
-                f"Updated tags for {count} events.",
+                plain_text(f"Updated tags for {count} events."),
             )
 
     def _export_csv(self) -> None:
@@ -532,13 +532,13 @@ class TimelineTab(QWidget):
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Timeline exported to:\n{path}",
+                plain_text(f"Timeline exported to:\n{path}"),
             )
         except Exception as exc:
             QMessageBox.critical(
                 self,
                 "Export Failed",
-                f"Failed to export timeline:\n{exc}",
+                plain_text(f"Failed to export timeline:\n{exc}"),
             )
 
     def current_filters(self) -> Dict[str, Any]:
@@ -614,7 +614,7 @@ class TimelineTab(QWidget):
         QMessageBox.information(
             self,
             "Timeline Built",
-            f"Successfully built timeline with {count:,} events."
+            plain_text(f"Successfully built timeline with {count:,} events.")
         )
 
     def _on_build_error(self, error_msg: str, traceback_str: str) -> None:
@@ -627,5 +627,5 @@ class TimelineTab(QWidget):
         QMessageBox.critical(
             self,
             "Timeline Build Failed",
-            f"Failed to build timeline:\n{error_msg}"
+            plain_text(f"Failed to build timeline:\n{error_msg}")
         )

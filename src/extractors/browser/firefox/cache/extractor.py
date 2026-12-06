@@ -39,9 +39,10 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from PySide6.QtWidgets import (
-    QWidget, QLabel, QVBoxLayout, QHBoxLayout, QGroupBox,
+    QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QSpinBox, QComboBox,
 )
+from extractors._shared.gui_text import PlainLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -160,7 +161,7 @@ class CacheFirefoxExtractor(BaseExtractor):
 
         # Worker count
         worker_row = QHBoxLayout()
-        worker_label = QLabel("Worker Threads:")
+        worker_label = PlainLabel("Worker Threads:")
         worker_label.setToolTip(
             "Number of parallel extraction threads.\n"
             "More workers = faster extraction but higher memory usage."
@@ -176,7 +177,7 @@ class CacheFirefoxExtractor(BaseExtractor):
 
         # Hash mode
         hash_row = QHBoxLayout()
-        hash_label = QLabel("Hash Mode:")
+        hash_label = PlainLabel("Hash Mode:")
         hash_label.setToolTip(
             "When to compute SHA-256 hashes:\n"
             "• During Extraction: Hash computed inline (slower)\n"

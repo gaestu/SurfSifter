@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QApplication,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.data import (
     STATS_PROCESS_LOG,
@@ -281,7 +282,7 @@ class UrlsTab(QWidget):
         layout = QVBoxLayout()
 
         filter_layout = QGridLayout()
-        self.domain_label = QLabel("Domain")
+        self.domain_label = PlainLabel("Domain")
         filter_layout.addWidget(self.domain_label, 0, 0)
         # Issue #61: the dropdown selects one exact domain; substring search
         # on domains is a separate field.
@@ -301,7 +302,7 @@ class UrlsTab(QWidget):
         domain_layout.addWidget(self.domain_contains_edit, 1)
         filter_layout.addLayout(domain_layout, 0, 1)
 
-        self.search_label = QLabel("Search")
+        self.search_label = PlainLabel("Search")
         filter_layout.addWidget(self.search_label, 0, 2)
 
         # Search field + button layout (like FileListTab)
@@ -313,7 +314,7 @@ class UrlsTab(QWidget):
 
         # Issue #72: hides URLs containing a literal substring; applied with
         # Search, like the search text.
-        self.exclude_label = QLabel("Exclude")
+        self.exclude_label = PlainLabel("Exclude")
         search_layout.addWidget(self.exclude_label)
         self.exclude_edit = QLineEdit()
         self.exclude_edit.setPlaceholderText("Exclude URLs containing...")
@@ -330,21 +331,21 @@ class UrlsTab(QWidget):
         search_layout.addWidget(self.search_button)
 
         # Search index state (issue #62); hidden while the index is ready.
-        self.search_index_label = QLabel()
+        self.search_index_label = PlainLabel()
         self.search_index_label.setStyleSheet("color: palette(mid);")
         self.search_index_label.hide()
         search_layout.addWidget(self.search_index_label)
 
         filter_layout.addLayout(search_layout, 0, 3)
 
-        self.source_label = QLabel("Source")
+        self.source_label = PlainLabel("Source")
         filter_layout.addWidget(self.source_label, 1, 0)
         self.source_combo = QComboBox()
         self.source_combo.addItem("All sources", userData="")
         self.source_combo.currentIndexChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.source_combo, 1, 1)
 
-        self.match_label = QLabel("Match")  # Initialize with text
+        self.match_label = PlainLabel("Match")  # Initialize with text
         filter_layout.addWidget(self.match_label, 1, 2)  #
         self.match_combo = QComboBox()  #
         self.match_combo.addItem("All URLs", userData="all")
@@ -353,7 +354,7 @@ class UrlsTab(QWidget):
         self.match_combo.currentIndexChanged.connect(self._on_filters_changed)  #
         filter_layout.addWidget(self.match_combo, 1, 3)  #
 
-        self.tag_label = QLabel("Tag")
+        self.tag_label = PlainLabel("Tag")
         filter_layout.addWidget(self.tag_label, 2, 0)
         self.tag_combo = QComboBox()
         self._add_fixed_tag_items(self.tag_combo)
@@ -415,8 +416,8 @@ class UrlsTab(QWidget):
         self.prev_button.clicked.connect(self._page_up)
         self.next_button = QPushButton("Next")
         self.next_button.clicked.connect(self._page_down)
-        self.page_label = QLabel()
-        self.page_size_label = QLabel("Rows per page")
+        self.page_label = PlainLabel()
+        self.page_size_label = PlainLabel("Rows per page")
         self.page_size_combo = QComboBox()
         for size in self.model.PAGE_SIZE_CHOICES:
             self.page_size_combo.addItem(f"{size:,}", userData=size)
@@ -735,7 +736,7 @@ class UrlsTab(QWidget):
         self._filters_loading = False
         for combo, tooltip in self._filter_combo_tooltips.items():
             combo.setEnabled(True)
-            combo.setToolTip(tooltip)
+            combo.setToolTip(plain_text(tooltip))
         self.domain_combo.blockSignals(True)
         self.domain_combo.clear()
         self.domain_combo.addItem("All domains", userData="*")
@@ -851,7 +852,7 @@ class UrlsTab(QWidget):
 
         for combo, tooltip in self._filter_combo_tooltips.items():
             combo.setEnabled(not loading)
-            combo.setToolTip("Loading…" if loading else tooltip)
+            combo.setToolTip(plain_text("Loading…" if loading else tooltip))
 
     @staticmethod
     def _add_fixed_tag_items(combo: QComboBox) -> None:
@@ -1440,9 +1441,9 @@ class UrlsTab(QWidget):
         logger.error("URL search index build failed: %s", error)
         self.search_index_label.setText("Search index: build failed")
         self.search_index_label.setToolTip(
-            f"Building the search index failed: {error}\n"
+            plain_text(f"Building the search index failed: {error}\n"
             "Results stay complete: URLs not indexed yet are scanned. "
-            "The build is retried when the tab is shown again."
+            "The build is retried when the tab is shown again.")
         )
         self.search_index_label.show()
 
@@ -2082,7 +2083,7 @@ class UrlsTab(QWidget):
             QMessageBox.critical(
                 self,
                 "Match Error",
-                f"Failed to start matching: {str(e)}",
+                plain_text(f"Failed to start matching: {str(e)}"),
             )
 
     def _cancel_match_worker(self) -> None:
@@ -2124,7 +2125,7 @@ class UrlsTab(QWidget):
             # Set label BEFORE setValue — setValue(100) with autoClose
             # emits canceled, which nulls self.progress_dialog.
             self.progress_dialog.setLabelText(
-                f"Matching... {progress}%"
+                plain_text(f"Matching... {progress}%")
             )
             # Disconnect canceled before hitting 100%: autoClose emits
             # canceled which would bump _match_worker_generation and
@@ -2162,7 +2163,7 @@ class UrlsTab(QWidget):
         QMessageBox.information(
             self,
             "Matching Complete",
-            message,
+            plain_text(message),
         )
 
         # New matches: cached match lists are stale (issue #63). refresh()
@@ -2195,7 +2196,7 @@ class UrlsTab(QWidget):
         QMessageBox.critical(
             self,
             "Match Error",
-            f"Matching failed: {error_msg}",
+            plain_text(f"Matching failed: {error_msg}"),
         )
 
     def shutdown(self) -> None:

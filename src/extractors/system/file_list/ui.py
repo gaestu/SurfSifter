@@ -11,8 +11,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QWidget, QVBoxLayout
+from extractors._shared.gui_text import PlainLabel
 
 from core.logging import get_logger
 
@@ -135,8 +136,7 @@ class FileListStatusWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        self._status_label = QLabel("Loading...")
-        self._status_label.setTextFormat(Qt.PlainText)
+        self._status_label = PlainLabel("Loading...")
         self._status_label.setWordWrap(True)
         layout.addWidget(self._status_label)
 

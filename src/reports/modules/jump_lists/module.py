@@ -7,6 +7,7 @@ each entry shows the Jump List path and App ID.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List
 
@@ -313,7 +314,7 @@ class JumpListsModule(BaseReportModule):
                     }
                 )
         except Exception as e:
-            return f'<div class="module-error">Error loading jump list entries: {e}</div>'
+            return f'<div class="module-error">Error loading jump list entries: {html.escape(str(e))}</div>'
         finally:
             db_conn.row_factory = orig_row_factory
 

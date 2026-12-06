@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import wrap_in_scroll_area
@@ -63,7 +63,7 @@ class BulkExtractorReuseDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Info message
-        info_label = QLabel(
+        info_label = PlainLabel(
             f"bulk_extractor output already exists at:\n{str(output_dir)}"
         )
         info_label.setWordWrap(True)
@@ -86,9 +86,9 @@ class BulkExtractorReuseDialog(QDialog):
             mtime = report_xml.stat().st_mtime
             timestamp_str = datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
 
-        file_meta_layout.addRow("Files:", QLabel(str(file_count)))
-        file_meta_layout.addRow("Total Size:", QLabel(f"{size_mb:.1f} MB"))
-        file_meta_layout.addRow("Last Modified:", QLabel(timestamp_str))
+        file_meta_layout.addRow("Files:", PlainLabel(str(file_count)))
+        file_meta_layout.addRow("Total Size:", PlainLabel(f"{size_mb:.1f} MB"))
+        file_meta_layout.addRow("Last Modified:", PlainLabel(timestamp_str))
 
         file_meta_group.setLayout(file_meta_layout)
         layout.addWidget(file_meta_group)
@@ -115,9 +115,9 @@ class BulkExtractorReuseDialog(QDialog):
             )
             artifact_count = cursor.fetchone()[0]
 
-            db_meta_layout.addRow("URLs:", QLabel(str(url_count - artifact_count)))
-            db_meta_layout.addRow("Other Artifacts:", QLabel(str(artifact_count)))
-            db_meta_layout.addRow("Total Records:", QLabel(str(url_count)))
+            db_meta_layout.addRow("URLs:", PlainLabel(str(url_count - artifact_count)))
+            db_meta_layout.addRow("Other Artifacts:", PlainLabel(str(artifact_count)))
+            db_meta_layout.addRow("Total Records:", PlainLabel(str(url_count)))
 
             db_meta_group.setLayout(db_meta_layout)
             layout.addWidget(db_meta_group)
@@ -249,10 +249,11 @@ class CaseWideExtractIngestDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Header
-        header = QLabel(
-            f"<h3>⚡ Case-Wide Extract & Ingest</h3>"
-            f"<p>Process <b>{len(self.evidences)} evidence(s)</b> with selected extractors.</p>"
-        )
+        header = RichLabel(markup(
+            "<h3>⚡ Case-Wide Extract & Ingest</h3>"
+            "<p>Process <b>{} evidence(s)</b> with selected extractors.</p>",
+            len(self.evidences),
+        ))
         header.setWordWrap(True)
         layout.addWidget(header)
 
@@ -310,10 +311,10 @@ class CaseWideExtractIngestDialog(QDialog):
         layout.addWidget(mode_group)
 
         # Warning
-        warning = QLabel(
+        warning = RichLabel(markup(
             "⚠️ <b>Note:</b> Evidences will be processed sequentially. "
             "This may take a long time for large images."
-        )
+        ))
         warning.setWordWrap(True)
         warning.setStyleSheet("color: #d97000; padding: 8px;")
         layout.addWidget(warning)
@@ -384,7 +385,7 @@ class CaseWideExtractIngestDialog(QDialog):
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
                 item.setCheckState(Qt.Unchecked)
                 item.setData(Qt.UserRole, meta.name)  # Store name, not instance
-                item.setToolTip(meta.description)
+                item.setToolTip(plain_text(meta.description))
                 self.extractor_list.addItem(item)
 
     def _select_all_extractors(self):
@@ -426,7 +427,7 @@ class CaseWideExtractIngestDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Configuration",
-                f"{extractor.metadata.display_name} has no configuration options."
+                plain_text(f"{extractor.metadata.display_name} has no configuration options.")
             )
             return
 

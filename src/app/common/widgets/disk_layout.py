@@ -9,10 +9,10 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
-    QLabel,
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup
 
 
 class DiskLayoutWidget(QWidget):
@@ -29,7 +29,7 @@ class DiskLayoutWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         # Title
-        self.title_label = QLabel("Disk Layout")
+        self.title_label = PlainLabel("Disk Layout")
         title_font = self.title_label.font()
         title_font.setBold(True)
         self.title_label.setFont(title_font)
@@ -40,9 +40,8 @@ class DiskLayoutWidget(QWidget):
         layout.addWidget(self.partition_bar)
 
         # Partition details
-        self.details_label = QLabel()
+        self.details_label = RichLabel()
         self.details_label.setWordWrap(True)
-        self.details_label.setTextFormat(Qt.RichText)
         layout.addWidget(self.details_label)
 
         layout.addStretch()
@@ -83,35 +82,39 @@ class DiskLayoutWidget(QWidget):
         self.partition_bar.set_partitions(self.partitions, self.total_size)
 
         # Build details text
-        details_html = f"<p><b>Evidence:</b> {evidence_label}</p>"
-        details_html += f"<p><b>Total Size:</b> {self._format_size(self.total_size)}</p>"
-        details_html += f"<p><b>Partitions:</b> {len(self.partitions)}</p>"
+        details_html = [
+            markup("<p><b>Evidence:</b> {}</p>", evidence_label),
+            markup("<p><b>Total Size:</b> {}</p>", self._format_size(self.total_size)),
+            markup("<p><b>Partitions:</b> {}</p>", len(self.partitions)),
+        ]
 
         # List partitions
         if self.partitions:
-            details_html += "<table style='margin-top: 10px;'>"
-            details_html += "<tr><th align='left'>ID</th>"
-            details_html += "<th align='left'>Size</th>"
-            details_html += "<th align='left'>Type</th>"
-            details_html += "<th align='left'>Offset</th></tr>"
+            details_html.append(markup("<table style='margin-top: 10px;'>"))
+            details_html.append(markup("<tr><th align='left'>ID</th>"))
+            details_html.append(markup("<th align='left'>Size</th>"))
+            details_html.append(markup("<th align='left'>Type</th>"))
+            details_html.append(markup("<th align='left'>Offset</th></tr>"))
 
             for part in self.partitions:
                 part_id = part.get('index', part.get('addr', '?'))
                 size = self._format_size(part.get('length', 0))
                 desc = part.get('description', 'Unknown')
                 offset = self._format_size(part.get('offset', 0))
-                details_html += f"<tr><td>{part_id}</td><td>{size}</td><td>{desc}</td><td>{offset}</td></tr>"
+                details_html.append(markup(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", part_id, size, desc, offset
+                ))
 
-            details_html += "</table>"
+            details_html.append(markup("</table>"))
 
-        self.details_label.setText(details_html)
+        self.details_label.setText(markup("").join(details_html))
 
     def clear(self) -> None:
         """Clear partition display."""
         self.partitions = []
         self.total_size = 0
         self.partition_bar.set_partitions([], 0)
-        self.details_label.setText("<i>No partition information available.</i>")
+        self.details_label.setText(markup("<i>No partition information available.</i>"))
 
     @staticmethod
     def _format_size(size_bytes: int) -> str:

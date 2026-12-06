@@ -7,11 +7,11 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QMessageBox,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.common import add_sandbox_url_actions
 from app.common.dialogs import TagArtifactsDialog
@@ -33,13 +33,13 @@ class StorageKeysSubtab(BaseArtifactSubtab):
         return "0 keys (local: 0, session: 0)"
 
     def _setup_filters(self, fl: QHBoxLayout):
-        fl.addWidget(QLabel("Origin:"))
+        fl.addWidget(PlainLabel("Origin:"))
         self.origin_filter = QLineEdit()
         self.origin_filter.setPlaceholderText("Filter by origin...")
         self.origin_filter.setMaximumWidth(200)
         fl.addWidget(self.origin_filter)
 
-        fl.addWidget(QLabel("Type:"))
+        fl.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.addItem("Local Storage", "local")
@@ -48,7 +48,7 @@ class StorageKeysSubtab(BaseArtifactSubtab):
 
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Key:"))
+        fl.addWidget(PlainLabel("Key:"))
         self.key_filter = QLineEdit()
         self.key_filter.setPlaceholderText("Filter by key name...")
         self.key_filter.setMaximumWidth(150)
@@ -305,4 +305,4 @@ class StorageKeysSubtab(BaseArtifactSubtab):
             dialog.exec()
         except Exception as e:
             logger.error(f"Failed to load related URLs/emails: {e}", exc_info=True)
-            QMessageBox.warning(self, "Error", f"Failed to load related URLs/emails: {e}")
+            QMessageBox.warning(self, "Error", plain_text(f"Failed to load related URLs/emails: {e}"))

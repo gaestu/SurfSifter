@@ -8,10 +8,11 @@ from typing import List, Dict, Any, Optional
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
-    QTableWidgetItem, QCheckBox, QPushButton, QLabel,
+    QTableWidgetItem, QCheckBox, QPushButton, 
     QGroupBox, QHeaderView, QMessageBox
 )
 from PySide6.QtCore import Qt, Signal
+from app.common.gui_text import PlainLabel
 
 from .disk_layout import DiskLayoutWidget
 
@@ -43,7 +44,7 @@ class DiskTabWidget(QWidget):
         selection_layout = QVBoxLayout()
 
         # Info label
-        self.info_label = QLabel(
+        self.info_label = PlainLabel(
             "Select which partitions to scan. All partitions are selected by default."
         )
         self.info_label.setWordWrap(True)

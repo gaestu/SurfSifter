@@ -10,11 +10,11 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QVBoxLayout,
     QWidget,
 )
+from extractors._shared.gui_text import PlainLabel, RichLabel, markup
 
 from core.logging import get_logger
 
@@ -32,7 +32,7 @@ class DPAPIDecryptConfigWidget(QWidget):
         layout = QVBoxLayout(self)
 
         # Header
-        header = QLabel("<b>DPAPI Decrypt Configuration</b>")
+        header = RichLabel(markup("<b>DPAPI Decrypt Configuration</b>"))
         layout.addWidget(header)
 
         # Auto-SAM checkbox
@@ -46,7 +46,7 @@ class DPAPIDecryptConfigWidget(QWidget):
         creds_group = QGroupBox("User Credentials (Optional)")
         creds_layout = QVBoxLayout(creds_group)
 
-        creds_info = QLabel(
+        creds_info = PlainLabel(
             "If you know a Windows user password, enter it below.\n"
             "Most master keys can be unlocked with recovered SAM hashes."
         )
@@ -55,7 +55,7 @@ class DPAPIDecryptConfigWidget(QWidget):
         creds_layout.addWidget(creds_info)
 
         pw_layout = QHBoxLayout()
-        pw_layout.addWidget(QLabel("Password:"))
+        pw_layout.addWidget(PlainLabel("Password:"))
         self._password_input = QLineEdit()
         self._password_input.setEchoMode(QLineEdit.EchoMode.Password)
         self._password_input.setPlaceholderText("Enter known Windows password")

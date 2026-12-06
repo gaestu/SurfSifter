@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QLineEdit, QMenu
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import BrowserDownloadDetailsDialog
@@ -21,7 +22,7 @@ class DownloadsSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("State:"))
+        fl.addWidget(PlainLabel("State:"))
         self.state_filter = QComboBox()
         self.state_filter.addItem("All", "")
         self.state_filter.addItem("Complete", "complete")

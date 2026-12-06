@@ -6,10 +6,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -32,33 +32,33 @@ class ClosedTabDetailsDialog(QDialog):
         layout = add_dialog_body(self, read_only=True)
 
         form = QFormLayout()
-        form.addRow("Browser:", QLabel(self.row_data.get("browser", "N/A").capitalize()))
-        form.addRow("Profile:", QLabel(self.row_data.get("profile") or "N/A"))
-        form.addRow("", QLabel(""))
+        form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
+        form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
+        form.addRow("", PlainLabel(""))
 
         closed_at = self.row_data.get("closed_at_utc") or "N/A"
-        form.addRow("Closed At:", QLabel(closed_at))
+        form.addRow("Closed At:", PlainLabel(closed_at))
 
         window_id = self.row_data.get("original_window_id")
-        form.addRow("Window ID:", QLabel("N/A" if window_id is None else str(window_id)))
+        form.addRow("Window ID:", PlainLabel("N/A" if window_id is None else str(window_id)))
 
         tab_index = self.row_data.get("original_tab_index")
-        form.addRow("Tab Index:", QLabel("N/A" if tab_index is None else str(tab_index)))
+        form.addRow("Tab Index:", PlainLabel("N/A" if tab_index is None else str(tab_index)))
 
-        form.addRow("", QLabel(""))
+        form.addRow("", PlainLabel(""))
 
         source_path = self.row_data.get("source_path") or self.row_data.get("logical_path")
         if source_path:
-            form.addRow("Source File:", QLabel(source_path))
+            form.addRow("Source File:", PlainLabel(source_path))
 
         run_id = self.row_data.get("run_id")
         if run_id:
-            form.addRow("Run ID:", QLabel(run_id))
+            form.addRow("Run ID:", PlainLabel(run_id))
 
         layout.addLayout(form)
 
         # Title
-        layout.addWidget(QLabel("Title:"))
+        layout.addWidget(PlainLabel("Title:"))
         title_text = QTextEdit()
         title_text.setReadOnly(True)
         title_text.setMaximumHeight(40)
@@ -66,7 +66,7 @@ class ClosedTabDetailsDialog(QDialog):
         layout.addWidget(title_text)
 
         # URL
-        layout.addWidget(QLabel("URL:"))
+        layout.addWidget(PlainLabel("URL:"))
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(60)

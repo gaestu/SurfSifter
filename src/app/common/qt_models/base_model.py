@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Callable
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
 
@@ -166,6 +167,7 @@ class BaseArtifactTableModel(QAbstractTableModel):
         """Return number of columns."""
         return len(self.HEADERS)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for given index and role."""
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):

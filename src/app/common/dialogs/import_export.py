@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QProgressDialog,
@@ -27,6 +26,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
 from .utils import show_error_dialog
 
@@ -113,10 +113,10 @@ class ExportDialog(QDialog):
         layout = QVBoxLayout()
 
         # Header
-        header = QLabel(f"<h2>Export Case: {case_id}</h2>")
+        header = RichLabel(markup("<h2>Export Case: {}</h2>", case_id))
         layout.addWidget(header)
 
-        info = QLabel(
+        info = PlainLabel(
             "Create a ZIP archive of this case for archival, sharing, or migration. "
             "Select which artifacts to include in the export package."
         )
@@ -192,11 +192,11 @@ class ExportDialog(QDialog):
         size_group = QGroupBox("Estimated Export Size")
         size_layout = QVBoxLayout()
 
-        self.size_label = QLabel("Calculating...")
+        self.size_label = PlainLabel("Calculating...")
         self.size_label.setStyleSheet("font-size: 14pt; font-weight: bold;")
         size_layout.addWidget(self.size_label)
 
-        self.size_detail_label = QLabel("Database files only (minimal)")
+        self.size_detail_label = PlainLabel("Database files only (minimal)")
         self.size_detail_label.setStyleSheet("color: gray;")
         size_layout.addWidget(self.size_detail_label)
 
@@ -344,7 +344,7 @@ class ExportDialog(QDialog):
             if total_bytes > 0:
                 percent = int((current_bytes / total_bytes) * 100)
                 progress.setValue(percent)
-                progress.setLabelText(f"Exporting: {filename}")
+                progress.setLabelText(plain_text(f"Exporting: {filename}"))
 
         self.export_worker.progress.connect(update_progress)
         self.export_worker.finished.connect(lambda result: self._on_export_finished(result, progress))
@@ -364,10 +364,10 @@ class ExportDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Successfully exported {result.exported_files} files "
+                plain_text(f"Successfully exported {result.exported_files} files "
                 f"({result.total_size_bytes / (1024*1024):.1f} MB) "
                 f"in {result.duration_seconds:.1f}s\n\n"
-                f"Output: {result.export_path}",
+                f"Output: {result.export_path}"),
             )
             self.accept()
         else:
@@ -458,10 +458,10 @@ class ImportDialog(QDialog):
         layout = QVBoxLayout()
 
         # Header
-        header = QLabel("<h2>Import Case Package</h2>")
+        header = RichLabel(markup("<h2>Import Case Package</h2>"))
         layout.addWidget(header)
 
-        info = QLabel(
+        info = PlainLabel(
             "Import a case from a ZIP export package. The package will be "
             "validated before import to ensure integrity."
         )
@@ -491,7 +491,7 @@ class ImportDialog(QDialog):
         self.validation_group = QGroupBox("Validation Status")
         validation_layout = QVBoxLayout()
 
-        self.validation_label = QLabel("No package selected")
+        self.validation_label = PlainLabel("No package selected")
         self.validation_label.setWordWrap(True)
         validation_layout.addWidget(self.validation_label)
 
@@ -508,7 +508,7 @@ class ImportDialog(QDialog):
         dest_group = QGroupBox("Import Destination")
         dest_layout = QVBoxLayout()
 
-        dest_info = QLabel(
+        dest_info = PlainLabel(
             "Select the parent folder where the case will be imported. "
             "A subfolder will be created using the case ID from the package."
         )
@@ -529,7 +529,7 @@ class ImportDialog(QDialog):
         dest_layout.addLayout(dest_row)
 
         # Destination validation status label
-        self.dest_status_label = QLabel()
+        self.dest_status_label = PlainLabel()
         self.dest_status_label.setStyleSheet("color: gray;")
         dest_layout.addWidget(self.dest_status_label)
 
@@ -669,7 +669,7 @@ class ImportDialog(QDialog):
 
         def update_progress(current: int, total: int, step_name: str) -> None:
             progress.setValue(current)
-            progress.setLabelText(f"Step {current}/{total}: {step_name}")
+            progress.setLabelText(plain_text(f"Step {current}/{total}: {step_name}"))
 
         self.validation_worker.progress.connect(update_progress)
         self.validation_worker.finished.connect(lambda result: self._on_validation_finished(result, progress))
@@ -771,8 +771,8 @@ class ImportDialog(QDialog):
                 confirmation, ok = QInputDialog.getText(
                     self,
                     "Confirm Overwrite",
-                    f"Type the case ID '{case_id}' to confirm overwrite.\n\n"
-                    "WARNING: This will permanently delete the existing case!",
+                    plain_text(f"Type the case ID '{case_id}' to confirm overwrite.\n\n"
+                    "WARNING: This will permanently delete the existing case!"),
                 )
                 if not ok or confirmation != case_id:
                     QMessageBox.warning(
@@ -813,7 +813,7 @@ class ImportDialog(QDialog):
             if total_bytes > 0:
                 percent = int((current_bytes / total_bytes) * 100)
                 progress.setValue(percent)
-                progress.setLabelText(f"Importing: {filename}")
+                progress.setLabelText(plain_text(f"Importing: {filename}"))
 
         self.import_worker.progress.connect(update_progress)
         self.import_worker.finished.connect(lambda result: self._on_import_finished(result, progress))
@@ -844,10 +844,11 @@ class ImportDialog(QDialog):
 
         layout = QVBoxLayout()
 
-        warning = QLabel(
-            f"<h3>Case '{case_id}' already exists</h3>"
-            f"<p>Choose how to handle this collision:</p>"
-        )
+        warning = RichLabel(markup(
+            "<h3>Case '{}' already exists</h3>"
+            "<p>Choose how to handle this collision:</p>",
+            case_id,
+        ))
         warning.setWordWrap(True)
         layout.addWidget(warning)
 
@@ -910,10 +911,10 @@ class ImportDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Import Complete",
-                f"Successfully imported {result.imported_files} files "
+                plain_text(f"Successfully imported {result.imported_files} files "
                 f"({result.total_size_bytes / (1024*1024):.1f} MB) "
                 f"in {result.duration_seconds:.1f}s\n\n"
-                f"Case ID: {result.imported_case_id}{location_info}",
+                f"Case ID: {result.imported_case_id}{location_info}"),
             )
             self.accept()
         else:
@@ -934,7 +935,7 @@ class ImportDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "Case Already Exists",
-                error_msg[10:]
+                plain_text(error_msg[10:])
             )
         elif error_msg.startswith("VALIDATION:"):
             show_error_dialog(

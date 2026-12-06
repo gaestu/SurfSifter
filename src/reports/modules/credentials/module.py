@@ -7,6 +7,7 @@ Supports multi-select tag filtering with checkboxes.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -259,7 +260,7 @@ class CredentialsModule(BaseReportModule):
                 }
                 credentials.append(cred)
         except Exception as exc:
-            return f'<div class="module-error">Error loading credentials: {exc}</div>'
+            return f'<div class="module-error">Error loading credentials: {html.escape(str(exc))}</div>'
 
         # Build filter description
         filter_parts = []

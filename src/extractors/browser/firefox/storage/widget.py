@@ -18,13 +18,13 @@ from typing import Any, Dict, List, Optional
 
 from PySide6.QtWidgets import (
     QWidget,
-    QLabel,
     QVBoxLayout,
     QCheckBox,
     QSpinBox,
     QHBoxLayout,
     QGroupBox,
 )
+from extractors._shared.gui_text import PlainLabel
 
 from extractors.widgets import BrowserConfigWidget
 from .._patterns import FIREFOX_BROWSERS
@@ -106,7 +106,7 @@ class FirefoxStorageWidget(QWidget):
 
         # Value excerpt size
         excerpt_layout = QHBoxLayout()
-        excerpt_layout.addWidget(QLabel("Value excerpt size:"))
+        excerpt_layout.addWidget(PlainLabel("Value excerpt size:"))
         self._excerpt_size = QSpinBox()
         self._excerpt_size.setRange(256, 65536)
         self._excerpt_size.setValue(4096)

@@ -13,10 +13,10 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
-    QLabel,
     QProgressBar,
     QStackedWidget,
 )
+from app.common.gui_text import PlainLabel
 
 if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess
@@ -32,7 +32,7 @@ class LoadingOverlay(QWidget):
         layout = QVBoxLayout()
         layout.setAlignment(Qt.AlignCenter)
 
-        self.message_label = QLabel(message)
+        self.message_label = PlainLabel(message)
         self.message_label.setAlignment(Qt.AlignCenter)
         self.message_label.setStyleSheet("font-size: 14px; color: #666;")
 

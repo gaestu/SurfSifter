@@ -26,6 +26,7 @@ Usage:
 from __future__ import annotations
 
 import enum
+import html
 import logging
 import os
 import re
@@ -512,7 +513,7 @@ class ReportBuilder:
                         section_data.modules.append({
                             "module_id": module_id,
                             "config": config,
-                            "rendered_html": f'<p class="text-muted">Error rendering module: {e}</p>',
+                            "rendered_html": f'<p class="text-muted">Error rendering module: {html.escape(str(e))}</p>',
                         })
                 else:
                     logger.warning(f"Module not found: {module_id}")
@@ -595,7 +596,7 @@ class ReportBuilder:
                             "module_id": module_id,
                             "config": config,
                             "title": title or module_id,
-                            "rendered_html": f'<p class="text-muted">Error rendering appendix module: {e}</p>',
+                            "rendered_html": f'<p class="text-muted">Error rendering appendix module: {html.escape(str(e))}</p>',
                         }
                     )
             else:

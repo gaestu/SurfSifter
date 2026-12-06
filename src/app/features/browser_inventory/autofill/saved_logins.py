@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QMenu
+from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .credentials_model import CredentialsTableModel
@@ -21,7 +22,7 @@ class SavedLoginsSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Origin:"))
+        fl.addWidget(PlainLabel("Origin:"))
         self.origin_filter = QLineEdit()
         self.origin_filter.setPlaceholderText("Filter by origin URL...")
         self.origin_filter.setMaximumWidth(200)

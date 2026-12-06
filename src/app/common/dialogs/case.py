@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 
 class PartitionSelectionDialog(QDialog):
@@ -42,7 +42,7 @@ class PartitionSelectionDialog(QDialog):
         layout = QVBoxLayout()
 
         # Info label
-        info_label = QLabel(
+        info_label = PlainLabel(
             "The E01 image contains multiple partitions. "
             "Select which partition(s) to add as evidence:"
         )
@@ -174,7 +174,7 @@ class CreateCaseDialog(QDialog):
         # Case Number (mandatory)
         self.case_number_edit = QLineEdit()
         self.case_number_edit.setPlaceholderText("e.g., CASE-2026-001")
-        case_number_label = QLabel("Case Number:" + " *")
+        case_number_label = PlainLabel("Case Number:" + " *")
         form_layout.addRow(case_number_label, self.case_number_edit)
 
         # Case Name (optional)
@@ -197,7 +197,7 @@ class CreateCaseDialog(QDialog):
 
         # Destination folder selection
         dest_layout = QHBoxLayout()
-        dest_label = QLabel("Destination Folder:" + " *")
+        dest_label = PlainLabel("Destination Folder:" + " *")
         self.destination_edit = QLineEdit()
         self.destination_edit.setReadOnly(True)
         self.destination_edit.setPlaceholderText("Select where to create the case folder")
@@ -209,7 +209,7 @@ class CreateCaseDialog(QDialog):
         layout.addLayout(dest_layout)
 
         # Info label showing where case will be created
-        self.info_label = QLabel()
+        self.info_label = PlainLabel()
         self.info_label.setWordWrap(True)
         self.info_label.setStyleSheet("color: gray; font-style: italic;")
         layout.addWidget(self.info_label)
@@ -217,7 +217,7 @@ class CreateCaseDialog(QDialog):
         layout.addStretch()
 
         # Mandatory field note
-        mandatory_note = QLabel("* Required fields")
+        mandatory_note = PlainLabel("* Required fields")
         mandatory_note.setStyleSheet("color: gray; font-style: italic;")
         layout.addWidget(mandatory_note)
 
@@ -245,7 +245,7 @@ class CreateCaseDialog(QDialog):
         if text and not is_valid:
             # Show red border for invalid input
             palette.setColor(QPalette.Base, QColor(Qt.red).lighter(180))
-            self.case_number_edit.setToolTip(error_msg)
+            self.case_number_edit.setToolTip(plain_text(error_msg))
         else:
             # Reset to default
             palette.setColor(QPalette.Base, QColor(Qt.white))
@@ -337,7 +337,7 @@ class CreateCaseDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "Invalid Case Number",
-                error_msg
+                plain_text(error_msg)
             )
             return
 
@@ -355,8 +355,8 @@ class CreateCaseDialog(QDialog):
             reply = QMessageBox.question(
                 self,
                 "Case Already Exists",
-                f"A case folder with this name already exists:\n{self.case_folder}\n\n"
-                "Do you want to open the existing case instead?",
+                plain_text(f"A case folder with this name already exists:\n{self.case_folder}\n\n"
+                "Do you want to open the existing case instead?"),
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No
             )

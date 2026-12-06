@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QMenu
+from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -22,12 +23,12 @@ class ExtensionsSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Category:"))
+        fl.addWidget(PlainLabel("Category:"))
         self.category_filter = QComboBox()
         self.category_filter.addItem("All", "")
         fl.addWidget(self.category_filter)
 
-        fl.addWidget(QLabel("Risk:"))
+        fl.addWidget(PlainLabel("Risk:"))
         self.risk_filter = QComboBox()
         self.risk_filter.addItem("All", 0)
         self.risk_filter.addItem("Low (20+)", 20)

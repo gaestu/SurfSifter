@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QPushButton,
     QTableView,
@@ -38,6 +37,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 if TYPE_CHECKING:
     from core.audit_logging import AuditLogger
@@ -111,18 +111,18 @@ class ExtractionSubtab(QWidget):
         stats_layout.setSpacing(16)
 
         # Row 1: Total files, Total size
-        stats_layout.addWidget(QLabel("Total Files:"), 0, 0)
-        self._total_files_label = QLabel("0")
+        stats_layout.addWidget(PlainLabel("Total Files:"), 0, 0)
+        self._total_files_label = PlainLabel("0")
         self._total_files_label.setStyleSheet("font-weight: bold;")
         stats_layout.addWidget(self._total_files_label, 0, 1)
 
-        stats_layout.addWidget(QLabel("Total Size:"), 0, 2)
-        self._total_size_label = QLabel("0 B")
+        stats_layout.addWidget(PlainLabel("Total Size:"), 0, 2)
+        self._total_size_label = PlainLabel("0 B")
         self._total_size_label.setStyleSheet("font-weight: bold;")
         stats_layout.addWidget(self._total_size_label, 0, 3)
 
-        stats_layout.addWidget(QLabel("Errors:"), 0, 4)
-        self._error_count_label = QLabel("0")
+        stats_layout.addWidget(PlainLabel("Errors:"), 0, 4)
+        self._error_count_label = PlainLabel("0")
         self._error_count_label.setStyleSheet("font-weight: bold; color: #c62828;")
         stats_layout.addWidget(self._error_count_label, 0, 5)
 
@@ -136,7 +136,7 @@ class ExtractionSubtab(QWidget):
         filter_layout.setSpacing(16)
 
         # Extractor filter
-        filter_layout.addWidget(QLabel("Extractor:"))
+        filter_layout.addWidget(PlainLabel("Extractor:"))
         self._extractor_combo = QComboBox()
         self._extractor_combo.setMinimumWidth(200)
         self._extractor_combo.addItem("All Extractors", "")
@@ -144,7 +144,7 @@ class ExtractionSubtab(QWidget):
         filter_layout.addWidget(self._extractor_combo)
 
         # Status filter
-        filter_layout.addWidget(QLabel("Status:"))
+        filter_layout.addWidget(PlainLabel("Status:"))
         self._status_combo = QComboBox()
         self._status_combo.setMinimumWidth(120)
         for value, label in self.STATUS_OPTIONS:
@@ -176,7 +176,7 @@ class ExtractionSubtab(QWidget):
         layout.addWidget(self._table, 1)  # Stretch factor 1
 
         # === Empty state label ===
-        self._empty_label = QLabel(
+        self._empty_label = PlainLabel(
             "No extracted files found.\n\n"
             "Run extractors to populate this table."
         )
@@ -189,7 +189,7 @@ class ExtractionSubtab(QWidget):
         pagination_layout = QHBoxLayout()
         pagination_layout.setSpacing(8)
 
-        self._showing_label = QLabel("Showing 0 of 0")
+        self._showing_label = PlainLabel("Showing 0 of 0")
         pagination_layout.addWidget(self._showing_label)
 
         pagination_layout.addStretch()
@@ -199,7 +199,7 @@ class ExtractionSubtab(QWidget):
         self._prev_btn.setEnabled(False)
         pagination_layout.addWidget(self._prev_btn)
 
-        self._page_label = QLabel("Page 1")
+        self._page_label = PlainLabel("Page 1")
         pagination_layout.addWidget(self._page_label)
 
         self._next_btn = QPushButton("Next →")
@@ -397,19 +397,19 @@ class ExtractionWarningsSubtab(QWidget):
         stats_layout = QHBoxLayout(self._stats_frame)
         stats_layout.setSpacing(20)
 
-        self._total_label = QLabel("Total: 0")
+        self._total_label = PlainLabel("Total: 0")
         self._total_label.setStyleSheet("font-weight: bold;")
         stats_layout.addWidget(self._total_label)
 
-        self._info_label = QLabel("ℹ️ Info: 0")
+        self._info_label = PlainLabel("ℹ️ Info: 0")
         self._info_label.setStyleSheet("color: #1976d2;")
         stats_layout.addWidget(self._info_label)
 
-        self._warning_label = QLabel("⚠️ Warning: 0")
+        self._warning_label = PlainLabel("⚠️ Warning: 0")
         self._warning_label.setStyleSheet("color: #f57f17;")
         stats_layout.addWidget(self._warning_label)
 
-        self._error_label = QLabel("❌ Error: 0")
+        self._error_label = PlainLabel("❌ Error: 0")
         self._error_label.setStyleSheet("color: #c62828;")
         stats_layout.addWidget(self._error_label)
 
@@ -421,7 +421,7 @@ class ExtractionWarningsSubtab(QWidget):
         filter_layout.setSpacing(10)
 
         # Extractor filter
-        filter_layout.addWidget(QLabel("Extractor:"))
+        filter_layout.addWidget(PlainLabel("Extractor:"))
         self._extractor_combo = QComboBox()
         self._extractor_combo.setMinimumWidth(150)
         self._extractor_combo.addItem("All Extractors", "")
@@ -429,7 +429,7 @@ class ExtractionWarningsSubtab(QWidget):
         filter_layout.addWidget(self._extractor_combo)
 
         # Category filter
-        filter_layout.addWidget(QLabel("Category:"))
+        filter_layout.addWidget(PlainLabel("Category:"))
         self._category_combo = QComboBox()
         self._category_combo.setMinimumWidth(120)
         self._category_combo.addItem("All Categories", "")
@@ -437,7 +437,7 @@ class ExtractionWarningsSubtab(QWidget):
         filter_layout.addWidget(self._category_combo)
 
         # Severity filter
-        filter_layout.addWidget(QLabel("Severity:"))
+        filter_layout.addWidget(PlainLabel("Severity:"))
         self._severity_combo = QComboBox()
         self._severity_combo.setMinimumWidth(120)
         for value, label in self.SEVERITY_OPTIONS:
@@ -572,12 +572,12 @@ class DownloadAuditSubtab(QWidget):
         )
         stats_layout = QHBoxLayout(self._stats_frame)
         stats_layout.setSpacing(20)
-        self._total_label = QLabel("Total: 0")
-        self._success_label = QLabel("Success: 0")
-        self._failed_label = QLabel("Failed: 0")
-        self._blocked_label = QLabel("Blocked: 0")
-        self._cancelled_label = QLabel("Cancelled: 0")
-        self._error_label = QLabel("Error: 0")
+        self._total_label = PlainLabel("Total: 0")
+        self._success_label = PlainLabel("Success: 0")
+        self._failed_label = PlainLabel("Failed: 0")
+        self._blocked_label = PlainLabel("Blocked: 0")
+        self._cancelled_label = PlainLabel("Cancelled: 0")
+        self._error_label = PlainLabel("Error: 0")
         for label in (
             self._total_label,
             self._success_label,
@@ -592,7 +592,7 @@ class DownloadAuditSubtab(QWidget):
 
         filter_layout = QHBoxLayout()
         filter_layout.setSpacing(10)
-        filter_layout.addWidget(QLabel("Outcome:"))
+        filter_layout.addWidget(PlainLabel("Outcome:"))
         self._outcome_combo = QComboBox()
         self._outcome_combo.setMinimumWidth(150)
         for value, label in self.OUTCOME_OPTIONS:
@@ -600,7 +600,7 @@ class DownloadAuditSubtab(QWidget):
         self._outcome_combo.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self._outcome_combo)
 
-        filter_layout.addWidget(QLabel("Search:"))
+        filter_layout.addWidget(PlainLabel("Search:"))
         self._search_edit = QLineEdit()
         self._search_edit.setPlaceholderText("URL, reason, or caller info")
         self._search_edit.returnPressed.connect(self._on_filter_changed)
@@ -621,7 +621,7 @@ class DownloadAuditSubtab(QWidget):
         self._table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self._table, 1)
 
-        self._empty_label = QLabel(
+        self._empty_label = PlainLabel(
             "No download audit rows found.\n\n"
             "Run downloads from the Download tab to populate this view."
         )
@@ -631,14 +631,14 @@ class DownloadAuditSubtab(QWidget):
         layout.addWidget(self._empty_label)
 
         pagination_layout = QHBoxLayout()
-        self._showing_label = QLabel("Showing 0 of 0")
+        self._showing_label = PlainLabel("Showing 0 of 0")
         pagination_layout.addWidget(self._showing_label)
         pagination_layout.addStretch()
         self._prev_btn = QPushButton("← Previous")
         self._prev_btn.setEnabled(False)
         self._prev_btn.clicked.connect(self._on_prev_page)
         pagination_layout.addWidget(self._prev_btn)
-        self._page_label = QLabel("Page 1")
+        self._page_label = PlainLabel("Page 1")
         pagination_layout.addWidget(self._page_label)
         self._next_btn = QPushButton("Next →")
         self._next_btn.setEnabled(False)
@@ -800,7 +800,7 @@ class LogsSubtab(QWidget):
 
     def append_log(self, message: str) -> None:
         """Append a log message to the widget."""
-        self._log_widget.append(message)
+        self._log_widget.append(plain_text(message))
         # Auto-scroll to bottom
         scrollbar = self._log_widget.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())

@@ -19,8 +19,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QTabWidget,
     QPushButton,
-    QLabel,
 )
+from app.common.gui_text import RichLabel, markup
 
 from app.data.case_data import CaseDataAccess
 
@@ -90,7 +90,7 @@ class DownloadTab(QWidget):
         # Header with title and settings
         header_layout = QHBoxLayout()
 
-        header_label = QLabel("<b>DOWNLOAD MANAGER</b>")
+        header_label = RichLabel(markup("<b>DOWNLOAD MANAGER</b>"))
         header_layout.addWidget(header_label)
 
         header_layout.addStretch()

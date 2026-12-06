@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -30,6 +29,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -163,7 +163,7 @@ class DeduplicateUrlsDialog(QDialog):
         sources_group = QGroupBox("Sources to deduplicate")
         sources_layout = QVBoxLayout(sources_group)
 
-        sources_info = QLabel(
+        sources_info = PlainLabel(
             "Select which URL sources to deduplicate. "
             "Only URLs from selected sources will be affected."
         )
@@ -218,7 +218,7 @@ class DeduplicateUrlsDialog(QDialog):
         preview_group = QGroupBox("Preview")
         preview_layout = QVBoxLayout(preview_group)
 
-        self.preview_label = QLabel("Click 'Analyze' to see how many duplicates will be merged.")
+        self.preview_label = RichLabel(markup("Click 'Analyze' to see how many duplicates will be merged."))
         self.preview_label.setWordWrap(True)
         preview_layout.addWidget(self.preview_label)
 
@@ -230,14 +230,14 @@ class DeduplicateUrlsDialog(QDialog):
 
         # Warning
         warning_layout = QHBoxLayout()
-        warning_icon = QLabel("⚠️")
+        warning_icon = PlainLabel("⚠️")
         warning_icon.setStyleSheet("font-size: 18px;")
         warning_layout.addWidget(warning_icon)
 
-        warning_text = QLabel(
+        warning_text = RichLabel(markup(
             "This action is <b>permanent</b> and cannot be undone. "
             "Duplicate rows will be deleted and their source_path values merged."
-        )
+        ))
         warning_text.setWordWrap(True)
         warning_layout.addWidget(warning_text, 1)
         self.layout().addLayout(warning_layout)
@@ -276,11 +276,11 @@ class DeduplicateUrlsDialog(QDialog):
                 self.sources_list.addItem(item)
 
             if not sources:
-                self.preview_label.setText("No URL sources found in this evidence.")
+                self.preview_label.setText(markup("No URL sources found in this evidence."))
 
         except Exception as e:
             logger.error("Failed to load URL sources: %s", e)
-            self.preview_label.setText(f"Error loading sources: {e}")
+            self.preview_label.setText(markup("Error loading sources: {}", e))
 
     def _select_all_sources(self) -> None:
         """Select all sources."""
@@ -296,14 +296,14 @@ class DeduplicateUrlsDialog(QDialog):
         self.analyze_button.setEnabled(selected)
         self.deduplicate_button.setEnabled(False)
         self._analysis_result = None
-        self.preview_label.setText("Click 'Analyze' to see how many duplicates will be merged.")
+        self.preview_label.setText(markup("Click 'Analyze' to see how many duplicates will be merged."))
 
     def _on_constraint_changed(self) -> None:
         """Handle constraint checkbox change."""
         # Invalidate analysis when constraints change
         self.deduplicate_button.setEnabled(False)
         self._analysis_result = None
-        self.preview_label.setText("Click 'Analyze' to see how many duplicates will be merged.")
+        self.preview_label.setText(markup("Click 'Analyze' to see how many duplicates will be merged."))
 
     def _get_config(self) -> DeduplicationConfig:
         """Get current deduplication configuration."""
@@ -339,7 +339,7 @@ class DeduplicateUrlsDialog(QDialog):
 
         # Show progress
         self.analyze_button.setEnabled(False)
-        self.preview_label.setText("Analyzing duplicates...")
+        self.preview_label.setText(markup("Analyzing duplicates..."))
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)  # Indeterminate
 
@@ -364,19 +364,24 @@ class DeduplicateUrlsDialog(QDialog):
         duplicates = result.get("duplicates", 0)
 
         if duplicates == 0:
-            self.preview_label.setText(
-                f"<b>No duplicates found.</b>\n\n"
-                f"Total URLs: {total:,}\n"
-                f"All URLs are already unique based on selected constraints."
-            )
+            self.preview_label.setText(markup(
+                "<b>No duplicates found.</b>\n\n"
+                "Total URLs: {}\n"
+                "All URLs are already unique based on selected constraints.",
+                f"{total:,}",
+            ))
             self.deduplicate_button.setEnabled(False)
         else:
-            self.preview_label.setText(
-                f"<b>Found {duplicates:,} duplicate rows</b>\n\n"
-                f"• Total URLs matching sources: {total:,}\n"
-                f"• Unique entries after merge: {unique_count:,}\n"
-                f"• Rows to be removed: {duplicates:,}"
-            )
+            self.preview_label.setText(markup(
+                "<b>Found {} duplicate rows</b>\n\n"
+                "• Total URLs matching sources: {}\n"
+                "• Unique entries after merge: {}\n"
+                "• Rows to be removed: {}",
+                f"{duplicates:,}",
+                f"{total:,}",
+                f"{unique_count:,}",
+                f"{duplicates:,}",
+            ))
             self.deduplicate_button.setEnabled(True)
 
     def _on_analysis_error(self, error: str) -> None:
@@ -385,7 +390,7 @@ class DeduplicateUrlsDialog(QDialog):
         self.progress_bar.setVisible(False)
         self.analyze_button.setEnabled(True)
 
-        self.preview_label.setText(f"<b>Analysis failed:</b> {error}")
+        self.preview_label.setText(markup("<b>Analysis failed:</b> {}", error))
         logger.error("Deduplication analysis failed: %s", error)
 
     def _execute_deduplication(self) -> None:
@@ -400,10 +405,10 @@ class DeduplicateUrlsDialog(QDialog):
         reply = QMessageBox.warning(
             self,
             "Confirm Deduplication",
-            f"This will permanently remove {duplicates:,} duplicate rows.\n\n"
+            plain_text(f"This will permanently remove {duplicates:,} duplicate rows.\n\n"
             f"Sources affected: {', '.join(config.sources)}\n\n"
             "This action cannot be undone.\n\n"
-            "Continue?",
+            "Continue?"),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -420,7 +425,7 @@ class DeduplicateUrlsDialog(QDialog):
         self.last_seen_checkbox.setEnabled(False)
         self.source_checkbox.setEnabled(False)
 
-        self.preview_label.setText("Deduplicating URLs...")
+        self.preview_label.setText(markup("Deduplicating URLs..."))
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -438,9 +443,9 @@ class DeduplicateUrlsDialog(QDialog):
         """Handle execution progress update."""
         if total > 0:
             self.progress_bar.setValue(int((current / total) * 100))
-            self.preview_label.setText(
-                f"Deduplicating URLs... {current:,} / {total:,}"
-            )
+            self.preview_label.setText(markup(
+                "Deduplicating URLs... {} / {}", f"{current:,}", f"{total:,}"
+            ))
 
     def _on_execute_complete(self, result: Dict[str, Any]) -> None:
         """Handle execution completion."""
@@ -450,11 +455,11 @@ class DeduplicateUrlsDialog(QDialog):
         QMessageBox.information(
             self,
             "Deduplication Complete",
-            f"Successfully deduplicated URLs.\n\n"
+            plain_text(f"Successfully deduplicated URLs.\n\n"
             f"• URLs before: {result['total_before']:,}\n"
             f"• URLs after: {result['total_after']:,}\n"
             f"• Duplicates removed: {result['duplicates_removed']:,}\n"
-            f"• Unique URLs affected: {result['unique_urls_affected']:,}",
+            f"• Unique URLs affected: {result['unique_urls_affected']:,}"),
         )
 
         self.deduplication_complete.emit()
@@ -476,7 +481,7 @@ class DeduplicateUrlsDialog(QDialog):
         QMessageBox.critical(
             self,
             "Deduplication Failed",
-            f"Failed to deduplicate URLs:\n\n{error}",
+            plain_text(f"Failed to deduplicate URLs:\n\n{error}"),
         )
         logger.error("Deduplication execution failed: %s", error)
 

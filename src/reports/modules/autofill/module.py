@@ -6,6 +6,7 @@ and tags. Supports multi-select tag filtering with checkboxes.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -264,7 +265,7 @@ class AutofillModule(BaseReportModule):
                 }
                 entries.append(entry)
         except Exception as exc:
-            return f'<div class="module-error">Error loading autofill data: {exc}</div>'
+            return f'<div class="module-error">Error loading autofill data: {html.escape(str(exc))}</div>'
 
         # Build filter description
         filter_parts = []

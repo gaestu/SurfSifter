@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QRadioButton,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -81,7 +81,7 @@ class AddFileListDialog(QDialog):
         layout = add_dialog_body(self)
 
         # Info label
-        info_label = QLabel(
+        info_label = PlainLabel(
             "Configure metadata for the file list. "
             "All fields are required."
         )
@@ -145,7 +145,7 @@ class AddFileListDialog(QDialog):
         layout.addWidget(pattern_group)
 
         # Pattern preview
-        preview_label = QLabel(
+        preview_label = PlainLabel(
             f"Pattern Preview ({len(self.patterns)} patterns found):"
         )
         layout.addWidget(preview_label)

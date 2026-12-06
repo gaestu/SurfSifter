@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
@@ -30,6 +29,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -97,7 +97,7 @@ class ScreenshotCaptureDialog(QDialog):
         preview_group = QGroupBox("Preview")
         preview_layout = QVBoxLayout(preview_group)
 
-        self.preview_label = QLabel()
+        self.preview_label = PlainLabel()
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumHeight(200)
         self.preview_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -115,7 +115,7 @@ class ScreenshotCaptureDialog(QDialog):
 
         # Show dimensions
         if not self.pixmap.isNull():
-            dims_label = QLabel(f"Size: {self.pixmap.width()} × {self.pixmap.height()} pixels")
+            dims_label = PlainLabel(f"Size: {self.pixmap.width()} × {self.pixmap.height()} pixels")
             dims_label.setStyleSheet("color: gray; font-size: 11px;")
             dims_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             preview_layout.addWidget(dims_label)
@@ -125,7 +125,7 @@ class ScreenshotCaptureDialog(QDialog):
         # URL display
         if self.captured_url:
             url_layout = QHBoxLayout()
-            url_label = QLabel("URL:")
+            url_label = PlainLabel("URL:")
             url_label.setStyleSheet("font-weight: bold;")
             self.url_display = QLineEdit(self.captured_url)
             self.url_display.setReadOnly(True)
@@ -178,7 +178,7 @@ class ScreenshotCaptureDialog(QDialog):
         seq_row.addWidget(self.sequence_combo)
 
         # Sequence order
-        seq_row.addWidget(QLabel("Order:"))
+        seq_row.addWidget(PlainLabel("Order:"))
         self.sequence_order_spin = QSpinBox()
         self.sequence_order_spin.setMinimum(0)
         self.sequence_order_spin.setMaximum(9999)
@@ -189,7 +189,7 @@ class ScreenshotCaptureDialog(QDialog):
 
         seq_layout.addRow("Sequence:", seq_row)
 
-        help_label = QLabel(
+        help_label = PlainLabel(
             "Group related screenshots (e.g., 'login_flow', 'payment_process') "
             "for organized report sections."
         )
@@ -329,7 +329,7 @@ class ScreenshotCaptureDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to save screenshot:\n{e}"
+                plain_text(f"Failed to save screenshot:\n{e}")
             )
 
     def _save_edit(
@@ -370,7 +370,7 @@ class ScreenshotCaptureDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to update screenshot:\n{e}"
+                plain_text(f"Failed to update screenshot:\n{e}")
             )
 
     @property

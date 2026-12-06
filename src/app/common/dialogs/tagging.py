@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -21,6 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.common.constants import ARTIFACT_DISPLAY_NAMES
 
@@ -79,7 +79,7 @@ class TagArtifactsDialog(QDialog):
         else:
             info_text = f"Tagging {count} {artifact_name.lower()}s"
 
-        info_label = QLabel(info_text)
+        info_label = PlainLabel(info_text)
         layout.addWidget(info_label)
 
         # Tag input with autocomplete
@@ -96,7 +96,7 @@ class TagArtifactsDialog(QDialog):
         layout.addLayout(input_layout)
 
         # Selected tags list
-        layout.addWidget(QLabel("Selected Tags:"))
+        layout.addWidget(PlainLabel("Selected Tags:"))
         self.selected_tags_list = QListWidget()
         self.selected_tags_list.setMaximumHeight(150)
         layout.addWidget(self.selected_tags_list)
@@ -111,7 +111,7 @@ class TagArtifactsDialog(QDialog):
         layout.addLayout(remove_layout)
 
         # Existing tags (suggestions)
-        layout.addWidget(QLabel("All Tags (double-click to add):"))
+        layout.addWidget(PlainLabel("All Tags (double-click to add):"))
         self.all_tags_list = QListWidget()
         self.all_tags_list.itemDoubleClicked.connect(self._add_tag_from_list)
         layout.addWidget(self.all_tags_list)
@@ -146,7 +146,7 @@ class TagArtifactsDialog(QDialog):
                 item.setForeground(QColor(tag['color']))
             # Show usage count in tooltip
             item.setToolTip(
-                f"Used {tag['usage_count']} times"
+                plain_text(f"Used {tag['usage_count']} times")
             )
             self.all_tags_list.addItem(item)
 
@@ -215,7 +215,7 @@ class TagArtifactsDialog(QDialog):
                 QMessageBox.warning(
                     self,
                     "Error",
-                    f"Failed to create tag: {str(e)}",
+                    plain_text(f"Failed to create tag: {str(e)}"),
                 )
                 return
 
@@ -296,5 +296,5 @@ class TagArtifactsDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to apply tags: {str(e)}",
+                plain_text(f"Failed to apply tags: {str(e)}"),
             )

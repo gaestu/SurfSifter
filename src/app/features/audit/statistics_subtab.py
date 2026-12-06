@@ -16,13 +16,13 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
-    QLabel,
     QFrame,
     QScrollArea,
     QGridLayout,
 )
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QFont
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
 from core.statistics_collector import StatisticsCollector, ExtractorRunStats
 from core.logging import get_logger
@@ -55,17 +55,17 @@ class StatisticCard(QFrame):
 
         # Header: extractor name + status badge
         header = QHBoxLayout()
-        self._name_label = QLabel()
+        self._name_label = PlainLabel()
         self._name_label.setFont(QFont("", 11, QFont.Bold))
         header.addWidget(self._name_label)
         header.addStretch()
-        self._status_label = QLabel()
+        self._status_label = PlainLabel()
         self._status_label.setStyleSheet("padding: 2px 8px; border-radius: 4px;")
         header.addWidget(self._status_label)
         layout.addLayout(header)
 
         # Runtime info
-        self._runtime_label = QLabel()
+        self._runtime_label = PlainLabel()
         self._runtime_label.setStyleSheet("color: #666;")
         layout.addWidget(self._runtime_label)
 
@@ -110,7 +110,7 @@ class StatisticCard(QFrame):
             )
             if value
         ]
-        self._status_label.setToolTip("\n".join(phases))
+        self._status_label.setToolTip(plain_text("\n".join(phases)))
 
         # Runtime
         if stats.duration_seconds is not None:
@@ -145,16 +145,16 @@ class StatisticCard(QFrame):
                 continue
 
             # Category header
-            cat_label = QLabel(label)
+            cat_label = PlainLabel(label)
             cat_label.setStyleSheet(f"color: {color}; font-weight: bold;")
             self._stats_layout.addWidget(cat_label, row, 0, 1, 2)
             row += 1
 
             # Items
             for item_type, count in sorted(data.items()):
-                type_label = QLabel(f"  {item_type}:")
+                type_label = PlainLabel(f"  {item_type}:")
                 type_label.setStyleSheet("color: #666;")
-                count_label = QLabel(f"{count:,}")
+                count_label = PlainLabel(f"{count:,}")
                 count_label.setStyleSheet("font-weight: bold;")
                 count_label.setAlignment(Qt.AlignRight)
                 self._stats_layout.addWidget(type_label, row, 0)
@@ -179,12 +179,12 @@ class AggregatedTotalsCard(QFrame):
 
         layout = QVBoxLayout(self)
 
-        title = QLabel("📊 Totals Across All Extractors")
+        title = PlainLabel("📊 Totals Across All Extractors")
         title.setFont(QFont("", 12, QFont.Bold))
         title.setStyleSheet("color: #1976d2;")
         layout.addWidget(title)
 
-        self._content = QLabel()
+        self._content = RichLabel()
         self._content.setWordWrap(True)
         layout.addWidget(self._content)
 
@@ -195,27 +195,27 @@ class AggregatedTotalsCard(QFrame):
         discovered = totals.get("discovered", {})
         if discovered:
             items = ", ".join(f"{k}: {v:,}" for k, v in sorted(discovered.items()))
-            lines.append(f"🔍 <b>Discovered:</b> {items}")
+            lines.append(markup("🔍 <b>Discovered:</b> {}", items))
 
         ingested = totals.get("ingested", {})
         if ingested:
             items = ", ".join(f"{k}: {v:,}" for k, v in sorted(ingested.items()))
-            lines.append(f"✅ <b>Ingested:</b> {items}")
+            lines.append(markup("✅ <b>Ingested:</b> {}", items))
 
         failed = totals.get("failed", {})
         if failed:
             items = ", ".join(f"{k}: {v:,}" for k, v in sorted(failed.items()))
-            lines.append(f"❌ <b>Failed:</b> {items}")
+            lines.append(markup("❌ <b>Failed:</b> {}", items))
 
         skipped = totals.get("skipped", {})
         if skipped:
             items = ", ".join(f"{k}: {v:,}" for k, v in sorted(skipped.items()))
-            lines.append(f"⏭ <b>Skipped:</b> {items}")
+            lines.append(markup("⏭ <b>Skipped:</b> {}", items))
 
         if not lines:
             lines.append("No extraction statistics available yet.")
 
-        self._content.setText("<br>".join(lines))
+        self._content.setText(markup("<br>").join(lines))
 
 
 class StatisticsSubtab(QWidget):
@@ -244,7 +244,7 @@ class StatisticsSubtab(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
 
         # Header
-        header = QLabel("📈 Extraction Statistics")
+        header = PlainLabel("📈 Extraction Statistics")
         header.setFont(QFont("", 16, QFont.Bold))
         layout.addWidget(header)
 
@@ -266,7 +266,7 @@ class StatisticsSubtab(QWidget):
         layout.addWidget(scroll, 1)
 
         # Empty state
-        self._empty_label = QLabel(
+        self._empty_label = PlainLabel(
             "No extraction statistics available.\n\n"
             "Run extractors to see their statistics here."
         )

@@ -9,6 +9,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from app.common.gui_text import plain_tooltips
 
 from core.appid_loader import get_app_name
 from core.database import DatabaseManager
@@ -236,6 +237,7 @@ class JumpListsTableModel(QAbstractTableModel):
                 return self.HEADERS[section]
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
         if not index.isValid():
             return None

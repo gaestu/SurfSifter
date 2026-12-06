@@ -1,7 +1,8 @@
 """Cache container with nested tabs for cache entries and Firefox cache index."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QLabel, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
+from app.common.gui_text import RichLabel, markup
 
 from app.features.browser_inventory._base import SubtabContext
 from app.features.browser_inventory.cache.widget import CacheSubtab
@@ -20,12 +21,12 @@ class CacheContainer(QWidget):
     def _setup_ui(self):
         layout = QVBoxLayout(self)
 
-        desc_label = QLabel(
+        desc_label = RichLabel(markup(
             "<b>Browser cache data:</b> Entries shows parsed URLs from "
             "cached content. Index (Firefox) shows the binary cache index "
             "metadata — including entries whose content has been evicted or "
             "deleted, which can prove site visits even without cached files."
-        )
+        ))
         desc_label.setWordWrap(True)
         desc_label.setStyleSheet(
             "QLabel { padding: 4px; background-color: #f0f0f0; "

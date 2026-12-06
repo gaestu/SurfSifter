@@ -5,6 +5,7 @@ Displays browser download history entries with tag filtering.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from urllib.parse import unquote, urlparse
 from typing import Any, Dict, List
@@ -239,7 +240,7 @@ class BrowserDownloadsModule(BaseReportModule):
                     }
                 )
         except Exception as exc:
-            return f'<div class="module-error">Error loading browser downloads: {exc}</div>'
+            return f'<div class="module-error">Error loading browser downloads: {html.escape(str(exc))}</div>'
 
         shown_count = len(downloads)
         is_truncated = shown_count < total_count

@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, Qt
 from PySide6.QtGui import QIcon, QPixmap
+from app.common.gui_text import plain_tooltips
 
 if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess
@@ -81,6 +82,7 @@ class ImagesListModel(QAbstractListModel):
             return 0
         return len(self._rows)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:  # noqa: N802
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):
             return None

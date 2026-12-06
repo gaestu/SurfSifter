@@ -10,6 +10,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from app.common.gui_text import plain_tooltips
 
 from core.database import (
     refresh_stored_sites,
@@ -180,6 +181,7 @@ class StoredSitesTableModel(QAbstractTableModel):
             return 0
         return len(self.COLUMNS)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for the given index and role."""
         if not index.isValid():

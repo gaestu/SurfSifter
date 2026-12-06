@@ -4,7 +4,8 @@ from __future__ import annotations
 import logging
 import sqlite3
 
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QMenu
+from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .credit_cards_model import CreditCardsTableModel
@@ -22,7 +23,7 @@ class CreditCardsSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Name:"))
+        fl.addWidget(PlainLabel("Name:"))
         self.name_filter = QLineEdit()
         self.name_filter.setPlaceholderText("Filter by name/nickname/last4...")
         self.name_filter.setMaximumWidth(260)

@@ -6,10 +6,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -43,35 +43,35 @@ class CookieDetailsDialog(QDialog):
         form = QFormLayout()
 
         # Basic info
-        form.addRow("Domain:", QLabel(self.row_data.get("domain", "N/A")))
-        form.addRow("Name:", QLabel(self.row_data.get("name", "N/A")))
-        form.addRow("Path:", QLabel(self.row_data.get("path") or "/"))
+        form.addRow("Domain:", PlainLabel(self.row_data.get("domain", "N/A")))
+        form.addRow("Name:", PlainLabel(self.row_data.get("name", "N/A")))
+        form.addRow("Path:", PlainLabel(self.row_data.get("path") or "/"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Browser info
-        form.addRow("Browser:", QLabel(self.row_data.get("browser", "N/A").capitalize()))
-        form.addRow("Profile:", QLabel(self.row_data.get("profile") or "N/A"))
+        form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
+        form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Security flags
-        form.addRow("Secure:", QLabel("Yes" if self.row_data.get("is_secure") else "No"))
-        form.addRow("HttpOnly:", QLabel("Yes" if self.row_data.get("is_httponly") else "No"))
-        form.addRow("SameSite:", QLabel(self.row_data.get("samesite") or "unset"))
-        form.addRow("Encrypted:", QLabel("Yes" if self.row_data.get("encrypted") else "No"))
+        form.addRow("Secure:", PlainLabel("Yes" if self.row_data.get("is_secure") else "No"))
+        form.addRow("HttpOnly:", PlainLabel("Yes" if self.row_data.get("is_httponly") else "No"))
+        form.addRow("SameSite:", PlainLabel(self.row_data.get("samesite") or "unset"))
+        form.addRow("Encrypted:", PlainLabel("Yes" if self.row_data.get("encrypted") else "No"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Timestamps
-        form.addRow("Created:", QLabel(self.row_data.get("creation_utc") or "N/A"))
-        form.addRow("Last Access:", QLabel(self.row_data.get("last_access_utc") or "N/A"))
-        form.addRow("Expires:", QLabel(self.row_data.get("expires_utc") or "Session"))
+        form.addRow("Created:", PlainLabel(self.row_data.get("creation_utc") or "N/A"))
+        form.addRow("Last Access:", PlainLabel(self.row_data.get("last_access_utc") or "N/A"))
+        form.addRow("Expires:", PlainLabel(self.row_data.get("expires_utc") or "Session"))
 
         layout.addLayout(form)
 
         # Value section
-        layout.addWidget(QLabel("Value:"))
+        layout.addWidget(PlainLabel("Value:"))
         value_text = QTextEdit()
         value_text.setReadOnly(True)
         value_text.setMaximumHeight(80)
@@ -85,7 +85,7 @@ class CookieDetailsDialog(QDialog):
         # Encrypted value section (if encrypted)
         encrypted_value = self.row_data.get("encrypted_value")
         if encrypted_value and isinstance(encrypted_value, bytes):
-            layout.addWidget(QLabel("Encrypted Value (hex):"))
+            layout.addWidget(PlainLabel("Encrypted Value (hex):"))
             enc_text = QTextEdit()
             enc_text.setReadOnly(True)
             enc_text.setMaximumHeight(80)

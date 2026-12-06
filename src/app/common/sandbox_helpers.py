@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from PySide6.QtWidgets import QMenu, QMessageBox, QWidget
+from app.common.gui_text import plain_text
 
 from app.common.web_links import NOT_A_WEB_ADDRESS, web_url
 
@@ -88,7 +89,7 @@ def open_in_embedded_sandbox(
     if not url:
         return False
     if web_url(url) is None:
-        QMessageBox.information(parent, "Not Opened", NOT_A_WEB_ADDRESS)
+        QMessageBox.information(parent, "Not Opened", plain_text(NOT_A_WEB_ADDRESS))
         return False
 
     from app.common.dialogs import SandboxBrowserDialog, get_sandbox_availability
@@ -113,7 +114,7 @@ def open_in_embedded_sandbox(
         QMessageBox.critical(
             parent,
             "Error",
-            f"Failed to open sandbox viewer:\n{e}",
+            plain_text(f"Failed to open sandbox viewer:\n{e}"),
         )
         return False
 
@@ -137,7 +138,7 @@ def open_with_firejail(
     if not url:
         return False
     if web_url(url) is None:
-        QMessageBox.information(parent, "Not Opened", NOT_A_WEB_ADDRESS)
+        QMessageBox.information(parent, "Not Opened", plain_text(NOT_A_WEB_ADDRESS))
         return False
 
     from app.common.dialogs import (

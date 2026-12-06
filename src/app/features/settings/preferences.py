@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import wrap_in_scroll_area
@@ -67,7 +67,7 @@ class PreferencesDialog(QDialog):
         self._build_reports_tab(settings)  #
         self._build_text_blocks_tab()  #
 
-        self.error_label = QLabel()
+        self.error_label = PlainLabel()
         self.error_label.setStyleSheet("color: #c62828;")
         self.error_label.setWordWrap(True)
         self.restore_button = QPushButton("Restore defaults")
@@ -164,7 +164,7 @@ class PreferencesDialog(QDialog):
         container.addWidget(test)
         row_widget = QWidget()
         row_widget.setLayout(container)
-        form.addRow(name.replace("_", " ").title(), row_widget)
+        form.addRow(PlainLabel(name.replace("_", " ").title()), row_widget)
         self._tool_line_edits[name] = line
         return line
 
@@ -217,7 +217,7 @@ class PreferencesDialog(QDialog):
         layout.setSpacing(12)
 
         # Info label
-        info_label = QLabel(
+        info_label = PlainLabel(
             "Set default branding values for reports. These will be used as defaults\n"
             "when opening a new case that has no per-case settings saved yet."
         )
@@ -262,7 +262,7 @@ class PreferencesDialog(QDialog):
 
         # Logo section
         logo_layout = QHBoxLayout()
-        logo_label = QLabel("Logo:")
+        logo_label = PlainLabel("Logo:")
         logo_label.setFixedWidth(100)
         logo_layout.addWidget(logo_label)
 
@@ -321,11 +321,11 @@ class PreferencesDialog(QDialog):
         options_sep.setFrameShadow(QFrame.Shadow.Sunken)
         layout.addWidget(options_sep)
 
-        options_label = QLabel("Default Title-Page & Footer Options")
+        options_label = PlainLabel("Default Title-Page & Footer Options")
         options_label.setStyleSheet("font-weight: bold; margin-top: 4px;")
         layout.addWidget(options_label)
 
-        options_hint = QLabel(
+        options_hint = PlainLabel(
             "These defaults are applied when a new evidence has no saved report settings."
         )
         options_hint.setWordWrap(True)
@@ -401,7 +401,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "Error Copying Logo",
-                f"Failed to copy logo to config directory:\n{exc}",
+                plain_text(f"Failed to copy logo to config directory:\n{exc}"),
             )
 
     def _on_report_logo_clear(self) -> None:
@@ -441,7 +441,7 @@ class PreferencesDialog(QDialog):
             "File lists contain filename patterns (wildcards or regex) for matching files.\n"
             f"Location: {self.ref_manager.filelists_dir}"
         )
-        info_label = QLabel(info_text)
+        info_label = PlainLabel(info_text)
         info_label.setWordWrap(True)
         layout.addWidget(info_label)
 
@@ -500,7 +500,7 @@ class PreferencesDialog(QDialog):
             "Hash lists contain MD5, SHA1, or SHA256 hashes for exact file matching.\n"
             f"Location: {self.ref_manager.hashlists_dir}"
         )
-        info_label = QLabel(info_text)
+        info_label = PlainLabel(info_text)
         info_label.setWordWrap(True)
         layout.addWidget(info_label)
 
@@ -556,7 +556,7 @@ class PreferencesDialog(QDialog):
             "URL lists contain URL patterns (domains, wildcards, or regex) for matching discovered URLs.\n"
             f"Location: {self.ref_manager.urllists_dir}"
         )
-        info_label = QLabel(info_text)
+        info_label = PlainLabel(info_text)
         info_label.setWordWrap(True)
         layout.addWidget(info_label)
 
@@ -669,7 +669,7 @@ class PreferencesDialog(QDialog):
                 reply = QMessageBox.question(
                     self,
                     "Overwrite?",
-                    "Hash list '{name}' already exists. Overwrite?".format(name=name),
+                    plain_text("Hash list '{name}' already exists. Overwrite?".format(name=name)),
                     QMessageBox.Yes | QMessageBox.No
                 )
                 if reply != QMessageBox.Yes:
@@ -679,14 +679,14 @@ class PreferencesDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Success",
-                "Hash list '{name}' added successfully".format(name=name)
+                plain_text("Hash list '{name}' added successfully".format(name=name))
             )
             self._refresh_reference_lists()
         except Exception as e:
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to add hash list: {error}".format(error=str(e))
+                plain_text("Failed to add hash list: {error}".format(error=str(e)))
             )
 
     def _import_hashlist_folder(self) -> None:
@@ -774,7 +774,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Import Complete",
-                summary
+                plain_text(summary)
             )
 
             # Refresh the list
@@ -785,7 +785,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Import Error",
-                f"Import failed: {error}"
+                plain_text(f"Import failed: {error}")
             )
 
         def on_finished() -> None:
@@ -897,7 +897,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Import Complete",
-                summary
+                plain_text(summary)
             )
 
             self._refresh_url_lists()
@@ -907,7 +907,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Import Error",
-                f"Import failed: {error}"
+                plain_text(f"Import failed: {error}")
             )
 
         def on_finished() -> None:
@@ -956,7 +956,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to read file: {error}".format(error=str(e))
+                plain_text("Failed to read file: {error}".format(error=str(e)))
             )
             return
 
@@ -985,7 +985,7 @@ class PreferencesDialog(QDialog):
             reply = QMessageBox.question(
                 self,
                 "Overwrite?",
-                "File list '{name}' already exists. Overwrite?".format(name=dialog.name),
+                plain_text("File list '{name}' already exists. Overwrite?".format(name=dialog.name)),
                 QMessageBox.Yes | QMessageBox.No
             )
             if reply != QMessageBox.Yes:
@@ -1006,10 +1006,10 @@ class PreferencesDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Success",
-                "File list '{name}' added successfully with {count} patterns.".format(
+                plain_text("File list '{name}' added successfully with {count} patterns.".format(
                     name=dialog.name,
                     count=len(patterns)
-                )
+                ))
             )
             self._refresh_reference_lists()
 
@@ -1017,7 +1017,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to create file list: {error}".format(error=str(e))
+                plain_text("Failed to create file list: {error}".format(error=str(e)))
             )
 
     def _view_hashlist(self) -> None:
@@ -1051,7 +1051,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to load hash list: {error}".format(error=str(e))
+                plain_text("Failed to load hash list: {error}".format(error=str(e)))
             )
 
     def _view_filelist(self) -> None:
@@ -1085,7 +1085,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to load file list: {error}".format(error=str(e))
+                plain_text("Failed to load file list: {error}".format(error=str(e)))
             )
 
     def _delete_hashlist(self) -> None:
@@ -1098,7 +1098,7 @@ class PreferencesDialog(QDialog):
         reply = QMessageBox.question(
             self,
             "Confirm Delete",
-            "Are you sure you want to delete hash list '{name}'?".format(name=name),
+            plain_text("Are you sure you want to delete hash list '{name}'?".format(name=name)),
             QMessageBox.Yes | QMessageBox.No
         )
 
@@ -1110,14 +1110,14 @@ class PreferencesDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Success",
-                "Hash list '{name}' deleted".format(name=name)
+                plain_text("Hash list '{name}' deleted".format(name=name))
             )
             self._refresh_reference_lists()
         except Exception as e:
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to delete hash list: {error}".format(error=str(e))
+                plain_text("Failed to delete hash list: {error}".format(error=str(e)))
             )
 
     def _delete_filelist(self) -> None:
@@ -1130,7 +1130,7 @@ class PreferencesDialog(QDialog):
         reply = QMessageBox.question(
             self,
             "Confirm Delete",
-            "Are you sure you want to delete file list '{name}'?".format(name=name),
+            plain_text("Are you sure you want to delete file list '{name}'?".format(name=name)),
             QMessageBox.Yes | QMessageBox.No
         )
 
@@ -1142,14 +1142,14 @@ class PreferencesDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Success",
-                "File list '{name}' deleted".format(name=name)
+                plain_text("File list '{name}' deleted".format(name=name))
             )
             self._refresh_reference_lists()
         except Exception as e:
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to delete file list: {error}".format(error=str(e))
+                plain_text("Failed to delete file list: {error}".format(error=str(e)))
             )
 
     def _refresh_url_lists(self) -> None:
@@ -1198,7 +1198,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to read file: {error}".format(error=str(e))
+                plain_text("Failed to read file: {error}".format(error=str(e)))
             )
             return
 
@@ -1227,7 +1227,7 @@ class PreferencesDialog(QDialog):
             reply = QMessageBox.question(
                 self,
                 "Overwrite?",
-                "URL list '{name}' already exists. Overwrite?".format(name=dialog.name),
+                plain_text("URL list '{name}' already exists. Overwrite?".format(name=dialog.name)),
                 QMessageBox.Yes | QMessageBox.No
             )
             if reply != QMessageBox.Yes:
@@ -1248,10 +1248,10 @@ class PreferencesDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Success",
-                "URL list '{name}' added successfully with {count} patterns.".format(
+                plain_text("URL list '{name}' added successfully with {count} patterns.".format(
                     name=dialog.name,
                     count=len(patterns)
-                )
+                ))
             )
             self._refresh_url_lists()
 
@@ -1259,7 +1259,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to create URL list: {error}".format(error=str(e))
+                plain_text("Failed to create URL list: {error}".format(error=str(e)))
             )
 
     def _view_urllist(self) -> None:
@@ -1293,7 +1293,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to load URL list: {error}".format(error=str(e))
+                plain_text("Failed to load URL list: {error}".format(error=str(e)))
             )
 
     def _delete_urllist(self) -> None:
@@ -1306,7 +1306,7 @@ class PreferencesDialog(QDialog):
         reply = QMessageBox.question(
             self,
             "Confirm Delete",
-            "Are you sure you want to delete URL list '{name}'?".format(name=name),
+            plain_text("Are you sure you want to delete URL list '{name}'?".format(name=name)),
             QMessageBox.Yes | QMessageBox.No
         )
 
@@ -1318,14 +1318,14 @@ class PreferencesDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Success",
-                "URL list '{name}' deleted".format(name=name)
+                plain_text("URL list '{name}' deleted".format(name=name))
             )
             self._refresh_url_lists()
         except Exception as e:
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to delete URL list: {error}".format(error=str(e))
+                plain_text("Failed to delete URL list: {error}".format(error=str(e)))
             )
 
     def _install_predefined_lists(self) -> None:
@@ -1339,7 +1339,7 @@ class PreferencesDialog(QDialog):
                     count=len(installed),
                     lists="\n".join(f"• {name}" for name in installed)
                 )
-                QMessageBox.information(self, "Success", msg)
+                QMessageBox.information(self, "Success", plain_text(msg))
                 self._refresh_reference_lists()
             else:
                 QMessageBox.information(
@@ -1351,7 +1351,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Error",
-                "Failed to install predefined lists: {error}".format(error=str(e))
+                plain_text("Failed to install predefined lists: {error}".format(error=str(e)))
             )
 
     # Helpers -------------------------------------------------------------
@@ -1384,7 +1384,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "Test Tool",
-                "Path not found: {path}".format(path=candidate),
+                plain_text("Path not found: {path}".format(path=candidate)),
             )
             return
         version = get_tool_version([str(candidate)])
@@ -1392,13 +1392,13 @@ class PreferencesDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Test Tool",
-                "{tool} responded with:\n{version}".format(tool=tool_name, version=version),
+                plain_text("{tool} responded with:\n{version}".format(tool=tool_name, version=version)),
             )
         else:
             QMessageBox.warning(
                 self,
                 "Test Tool",
-                "Unable to determine version for {tool}.".format(tool=tool_name),
+                plain_text("Unable to determine version for {tool}.".format(tool=tool_name)),
             )
 
     def _parse_content_types(self) -> List[str]:

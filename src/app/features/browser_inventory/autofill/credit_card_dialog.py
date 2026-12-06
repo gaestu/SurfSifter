@@ -6,10 +6,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -32,28 +32,28 @@ class CreditCardDetailsDialog(QDialog):
         layout = add_dialog_body(self, read_only=True)
 
         form = QFormLayout()
-        form.addRow("Browser:", QLabel((self.row_data.get("browser") or "N/A").capitalize()))
-        form.addRow("Profile:", QLabel(self.row_data.get("profile") or "N/A"))
-        form.addRow("", QLabel(""))
-        form.addRow("Name On Card:", QLabel(self.row_data.get("name_on_card") or "N/A"))
-        form.addRow("Nickname:", QLabel(self.row_data.get("nickname") or "N/A"))
-        form.addRow("Last Four:", QLabel(self.row_data.get("card_number_last_four") or "N/A"))
+        form.addRow("Browser:", PlainLabel((self.row_data.get("browser") or "N/A").capitalize()))
+        form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
+        form.addRow("", PlainLabel(""))
+        form.addRow("Name On Card:", PlainLabel(self.row_data.get("name_on_card") or "N/A"))
+        form.addRow("Nickname:", PlainLabel(self.row_data.get("nickname") or "N/A"))
+        form.addRow("Last Four:", PlainLabel(self.row_data.get("card_number_last_four") or "N/A"))
         exp_month = self.row_data.get("expiration_month")
         exp_year = self.row_data.get("expiration_year")
         exp_text = f"{int(exp_month):02d}/{exp_year}" if exp_month and exp_year else "N/A"
-        form.addRow("Expiration:", QLabel(exp_text))
-        form.addRow("", QLabel(""))
-        form.addRow("Use Count:", QLabel(str(self.row_data.get("use_count") or 0)))
-        form.addRow("Last Used:", QLabel(self.row_data.get("use_date_utc") or "N/A"))
-        form.addRow("Modified:", QLabel(self.row_data.get("date_modified_utc") or "N/A"))
-        form.addRow("", QLabel(""))
-        form.addRow("GUID:", QLabel(self.row_data.get("guid") or "N/A"))
-        form.addRow("Billing Address ID:", QLabel(self.row_data.get("billing_address_id") or "N/A"))
+        form.addRow("Expiration:", PlainLabel(exp_text))
+        form.addRow("", PlainLabel(""))
+        form.addRow("Use Count:", PlainLabel(str(self.row_data.get("use_count") or 0)))
+        form.addRow("Last Used:", PlainLabel(self.row_data.get("use_date_utc") or "N/A"))
+        form.addRow("Modified:", PlainLabel(self.row_data.get("date_modified_utc") or "N/A"))
+        form.addRow("", PlainLabel(""))
+        form.addRow("GUID:", PlainLabel(self.row_data.get("guid") or "N/A"))
+        form.addRow("Billing Address ID:", PlainLabel(self.row_data.get("billing_address_id") or "N/A"))
         layout.addLayout(form)
 
         encrypted_blob = self.row_data.get("card_number_encrypted")
         if encrypted_blob and isinstance(encrypted_blob, (bytes, bytearray)):
-            layout.addWidget(QLabel("Encrypted Card Number (Hex):"))
+            layout.addWidget(PlainLabel("Encrypted Card Number (Hex):"))
             hex_text = QTextEdit()
             hex_text.setReadOnly(True)
             hex_text.setMaximumHeight(100)

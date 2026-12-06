@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -24,6 +23,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.dialogs import TagArtifactsDialog
 
@@ -113,7 +113,7 @@ class BaseArtifactSubtab(QWidget):
         # Optional description label (override to provide)
         desc = self._description_text()
         if desc:
-            desc_label = QLabel(desc)
+            desc_label = PlainLabel(desc)
             desc_label.setWordWrap(True)
             desc_label.setStyleSheet(
                 "QLabel { color: #666; font-style: italic; margin-bottom: 4px; }"
@@ -147,7 +147,7 @@ class BaseArtifactSubtab(QWidget):
         layout.addWidget(self.table)
 
         # Status label
-        self.status_label = QLabel(self._default_status_text())
+        self.status_label = PlainLabel(self._default_status_text())
         layout.addWidget(self.status_label)
 
     def _description_text(self) -> str:
@@ -166,7 +166,7 @@ class BaseArtifactSubtab(QWidget):
 
     def _add_browser_filter(self, filter_layout: QHBoxLayout) -> QComboBox:
         """Add a standard Browser: combo to the filter layout."""
-        filter_layout.addWidget(QLabel("Browser:"))
+        filter_layout.addWidget(PlainLabel("Browser:"))
         combo = QComboBox()
         combo.addItem("All", "")
         filter_layout.addWidget(combo)

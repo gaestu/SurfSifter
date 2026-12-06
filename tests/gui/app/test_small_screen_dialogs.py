@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from app.common.dialogs.extraction import CaseWideExtractIngestDialog
 from app.common import screen_fit
+from app.common.gui_text import markup
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import ContentScrollArea, add_dialog_body, ignore_wheel
 from app.config.settings import AppSettings
@@ -361,7 +362,7 @@ def _deduplicate():
     case_data = MagicMock()
     case_data.list_url_sources.return_value = [f"source{index}" for index in range(30)]
     dialog = DeduplicateUrlsDialog(case_data, 1)
-    dialog.preview_label.setText("<br>".join(["line"] * 8))
+    dialog.preview_label.setText(markup("<br>").join(["line"] * 8))
     dialog.progress_bar.setVisible(True)
     return dialog
 

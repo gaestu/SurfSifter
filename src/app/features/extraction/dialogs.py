@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QPushButton,
-    QLabel,
     QMessageBox,
     QDialog,
     QDialogButtonBox,
@@ -28,6 +27,7 @@ from PySide6.QtWidgets import (
     QSplitter,
 )
 from PySide6.QtGui import QFont
+from app.common.gui_text import RichLabel, markup, plain_text
 
 from app.common.screen_fit import limit_to_screen
 from core.logging import get_logger
@@ -84,18 +84,19 @@ class PurgeDataDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Warning header
-        warning = QLabel(
-            f"<h2>⚠️ Purge Evidence Data</h2>"
-            f"<p><b>Warning:</b> This will permanently delete ALL ingested artifact data for "
-            f"evidence <b>{self.evidence_label}</b>.</p>"
-            f"<p>Extraction output files and configuration will be preserved, allowing you to "
-            f"re-run ingestion with different settings.</p>"
-        )
+        warning = RichLabel(markup(
+            "<h2>⚠️ Purge Evidence Data</h2>"
+            "<p><b>Warning:</b> This will permanently delete ALL ingested artifact data for "
+            "evidence <b>{}</b>.</p>"
+            "<p>Extraction output files and configuration will be preserved, allowing you to "
+            "re-run ingestion with different settings.</p>",
+            self.evidence_label,
+        ))
         warning.setWordWrap(True)
         layout.addWidget(warning)
 
         # Table counts preview
-        counts_label = QLabel("<b>Data to be deleted:</b>")
+        counts_label = RichLabel(markup("<b>Data to be deleted:</b>"))
         layout.addWidget(counts_label)
 
         self.counts_table = QTableWidget()
@@ -108,7 +109,7 @@ class PurgeDataDialog(QDialog):
         layout.addWidget(self.counts_table)
 
         # Total summary
-        self.total_label = QLabel()
+        self.total_label = RichLabel()
         total_font = QFont()
         total_font.setBold(True)
         self.total_label.setFont(total_font)
@@ -172,16 +173,16 @@ class PurgeDataDialog(QDialog):
             self.counts_table.setItem(row, 0, total_table_item)
             self.counts_table.setItem(row, 1, total_count_item)
 
-            self.total_label.setText(
-                f"<b>Total records to be deleted: {total:,}</b>"
-            )
+            self.total_label.setText(markup(
+                "<b>Total records to be deleted: {}</b>", f"{total:,}"
+            ))
 
         except Exception as e:
             LOGGER.exception("Failed to load evidence counts")
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to load data counts:\n{e}"
+                plain_text(f"Failed to load data counts:\n{e}")
             )
             self.reject()
 
@@ -237,7 +238,7 @@ class PurgeDataDialog(QDialog):
             QMessageBox.critical(
                 self,
                 "Purge Failed",
-                f"Failed to purge data:\n{e}"
+                plain_text(f"Failed to purge data:\n{e}")
             )
 
 
@@ -270,10 +271,10 @@ class ExtractAndIngestDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Info header
-        info = QLabel(
+        info = RichLabel(markup(
             "<h3>⚡ Extract & Ingest</h3>"
             "<p>Extract data from evidence and immediately ingest into database in one step.</p>"
-        )
+        ))
         info.setWordWrap(True)
         layout.addWidget(info)
 
@@ -285,7 +286,7 @@ class ExtractAndIngestDialog(QDialog):
         left_layout = QVBoxLayout(left_widget)
         left_layout.setContentsMargins(0, 0, 0, 0)
 
-        list_label = QLabel("<b>Available Extractors:</b>")
+        list_label = RichLabel(markup("<b>Available Extractors:</b>"))
         left_layout.addWidget(list_label)
 
         self.extractor_list = QListWidget()
@@ -332,7 +333,7 @@ class ExtractAndIngestDialog(QDialog):
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(Qt.Unchecked)
                 item.setData(Qt.UserRole, extractor)
-                item.setToolTip(meta.description)
+                item.setToolTip(plain_text(meta.description))
                 self.extractor_list.addItem(item)
 
         self.extractor_list.itemChanged.connect(self._update_preview)
@@ -356,7 +357,7 @@ class ExtractAndIngestDialog(QDialog):
         right_layout.setContentsMargins(0, 0, 0, 0)
 
         # Mode selector (for ingestion phase)
-        mode_label = QLabel("<b>Ingestion Mode:</b>")
+        mode_label = RichLabel(markup("<b>Ingestion Mode:</b>"))
         right_layout.addWidget(mode_label)
 
         from PySide6.QtWidgets import QRadioButton, QButtonGroup
@@ -383,7 +384,7 @@ class ExtractAndIngestDialog(QDialog):
         right_layout.addSpacing(20)
 
         # Preview (dual-column table)
-        preview_label = QLabel("<b>Execution Preview:</b>")
+        preview_label = RichLabel(markup("<b>Execution Preview:</b>"))
         right_layout.addWidget(preview_label)
 
         from PySide6.QtWidgets import QTableWidget, QHeaderView
@@ -398,7 +399,7 @@ class ExtractAndIngestDialog(QDialog):
         right_layout.addWidget(self.preview_table)
 
         # Summary label below table
-        self.summary_label = QLabel("")
+        self.summary_label = RichLabel()
         self.summary_label.setWordWrap(True)
         right_layout.addWidget(self.summary_label)
 
@@ -454,7 +455,7 @@ class ExtractAndIngestDialog(QDialog):
 
         if not selected:
             self.preview_table.setRowCount(0)
-            self.summary_label.setText("")
+            self.summary_label.setText(markup(""))
             return
 
         # Populate table
@@ -488,10 +489,11 @@ class ExtractAndIngestDialog(QDialog):
 
         # Update summary
         mode_text = self.selected_mode.replace('_', ' ').title()
-        self.summary_label.setText(
-            f"<b>Ingestion Mode:</b> {mode_text}<br>"
-            f"<b>Total Operations:</b> {extract_count} extractions, {ingest_count} ingestions"
-        )
+        self.summary_label.setText(markup(
+            "<b>Ingestion Mode:</b> {}<br>"
+            "<b>Total Operations:</b> {} extractions, {} ingestions",
+            mode_text, extract_count, ingest_count,
+        ))
 
     def get_selected_extractors(self) -> list:
         """Return list of selected extractors in order."""

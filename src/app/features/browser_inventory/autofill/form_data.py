@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QMenu
+from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .model import AutofillTableModel
@@ -21,7 +22,7 @@ class FormDataSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Field:"))
+        fl.addWidget(PlainLabel("Field:"))
         self.field_filter = QLineEdit()
         self.field_filter.setPlaceholderText("Filter by field name...")
         self.field_filter.setMaximumWidth(200)

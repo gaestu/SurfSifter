@@ -6,6 +6,7 @@ Shows every download attempt with outcome, HTTP status, duration, and reason.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -149,7 +150,7 @@ class AppendixDownloadAuditModule(BaseAppendixModule):
         except Exception as exc:
             return (
                 f'<div class="module-error">'
-                f"Error loading download audit log: {exc}</div>"
+                f"Error loading download audit log: {html.escape(str(exc))}</div>"
             )
 
         # Render template

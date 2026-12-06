@@ -18,10 +18,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QCheckBox,
     QGroupBox,
-    QLabel,
     QPushButton,
 )
 from PySide6.QtCore import Signal
+from extractors._shared.gui_text import RichLabel, markup, plain_text
 
 from .browser_patterns import BROWSER_PATTERNS, get_browser_display_name
 
@@ -200,7 +200,7 @@ class BrowserSelectionWidget(QWidget):
             checkbox = QCheckBox(choice.label)
             checkbox.setObjectName(f"browser_{choice.key}")
             if choice.tooltip:
-                checkbox.setToolTip(choice.tooltip)
+                checkbox.setToolTip(plain_text(choice.tooltip))
             checkbox.setChecked(any(b in self._default_browsers for b in choice.selects))
             checkbox.stateChanged.connect(self._on_selection_changed)
 
@@ -234,10 +234,10 @@ class BrowserSelectionWidget(QWidget):
         layout.addWidget(group)
 
         # Info label
-        info_label = QLabel(
+        info_label = RichLabel(markup(
             "<small>Select which browsers to scan for artifacts. "
             "Chromium-based browsers (Chrome, Edge, Opera, Brave) share similar formats.</small>"
-        )
+        ))
         info_label.setWordWrap(True)
         info_label.setStyleSheet("color: #666; margin-top: 5px;")
         layout.addWidget(info_label)
@@ -429,28 +429,28 @@ class ESEStatusWidget(QWidget):
         group_layout = QVBoxLayout(group)
 
         if ese_ok:
-            status_label = QLabel(f"✅ ESE library available: <b>{ese_info}</b>")
+            status_label = RichLabel(markup("✅ ESE library available: <b>{}</b>", ese_info))
             status_label.setStyleSheet("color: #2e7d32;")  # Green
         else:
-            status_label = QLabel("⚠️ ESE library <b>not installed</b>")
+            status_label = RichLabel(markup("⚠️ ESE library <b>not installed</b>"))
             status_label.setStyleSheet("color: #d84315;")  # Orange-red
 
         group_layout.addWidget(status_label)
 
         if not ese_ok and self._show_install_hint:
-            hint_label = QLabel(
+            hint_label = RichLabel(markup(
                 "<small>Install with: <code>pip install libesedb-python</code><br>"
                 "Or: <code>pip install dissect.esedb</code></small>"
-            )
+            ))
             hint_label.setStyleSheet("color: #666; margin-top: 5px;")
             hint_label.setWordWrap(True)
             group_layout.addWidget(hint_label)
 
         # Info about what ESE is used for
-        info_label = QLabel(
+        info_label = RichLabel(markup(
             "<small>The ESE library is required to parse Internet Explorer and "
             "Legacy Edge WebCacheV01.dat database files.</small>"
-        )
+        ))
         info_label.setStyleSheet("color: #666; margin-top: 5px;")
         info_label.setWordWrap(True)
         group_layout.addWidget(info_label)

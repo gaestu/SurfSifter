@@ -6,6 +6,7 @@ Uses a compact two-row layout to fit more content per page.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -151,7 +152,7 @@ class AppendixFileListModule(BaseAppendixModule):
                     }
                 )
         except Exception as exc:
-            return f'<div class="module-error">Error loading files: {exc}</div>'
+            return f'<div class="module-error">Error loading files: {html.escape(str(exc))}</div>'
 
         # Sort by file path
         files.sort(key=lambda x: x["file_path"].lower())

@@ -31,6 +31,7 @@ Used in legal proceedings — integrity violations can invalidate evidence.
 - Run tests before committing: `poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q`
 - Use `core.database.helpers.*` — never raw SQL in UI code
 - Use `core.evidence_fs` for evidence access
+- Show text in the GUI as plain text with `app.common.gui_text` (see "GUI Text")
 - Place new UI code in `src/app/features/<feature>/`
 - Keep extractors self-contained in `src/extractors/` (no `src/app/` imports)
 - Check the migrations directory for the current highest number before adding migrations
@@ -40,6 +41,7 @@ Used in legal proceedings — integrity violations can invalidate evidence.
 - Import between feature modules (`features/*` may not import other `features/*`)
 - Hard-code version numbers or migration counts
 - Mutate evidence — only the case workspace is writable
+- Use `QLabel`, `QMessageBox(...)` or `setTextFormat` directly, or hand `setHtml` a text built from data
 - Add timestamps or randomness to `core/`
 
 ---
@@ -62,6 +64,17 @@ If two features need shared logic → move it to `common/`, `services/`, or `cor
 - **UI:** `app.data.CaseDataAccess` or feature-local query mixins
 - **Core/extractors:** `core.database.helpers.*` modules
 - **Never:** raw SQL in `src/app/features/`
+
+### GUI Text
+Text in the GUI is plain text. Qt guesses the format of a text in a label, a message box, a tooltip, a progress dialog and in `QTextEdit.append` / `setText`, and renders a text that looks like markup. A file name, a URL or an error text from an evidence must be shown as the text it is. The rule holds for every text, so nobody has to judge where a text comes from. Use `app.common.gui_text` (under `src/extractors`: `extractors._shared.gui_text`, the same code):
+
+- `PlainLabel` for every label. Markup on purpose: `RichLabel(markup("<b>{}</b>", value))`; the template is a string literal, `markup()` escapes the values.
+- `PlainMessageBox` for a message box object.
+- `plain_text(text)` for a text that is not a literal in the static `QMessageBox` functions, `setToolTip`, `QProgressDialog`, `QInputDialog`, `QTextEdit.append`.
+- `@plain_tooltips` on the `data` method of a model that answers `Qt.ToolTipRole`.
+- `setHtml` only with text made by `markup()`.
+
+`tests/app/test_gui_text_is_plain.py` scans the source and fails on a place that does not follow the rule.
 
 ### Network
 All downloads route through `app.services.net_download.py`. URLs sanitized before fetch. `DownloadTask` writes outcomes to per-evidence `download_audit`.

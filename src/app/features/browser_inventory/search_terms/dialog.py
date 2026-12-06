@@ -7,10 +7,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -46,7 +46,7 @@ class SearchTermsDetailsDialog(QDialog):
 
         # Search term (the main content)
         term = self.row_data.get("term") or "N/A"
-        term_label = QLabel(term)
+        term_label = PlainLabel(term)
         term_label.setWordWrap(True)
         term_label.setFont(QFont("", 12, QFont.Bold))
         form.addRow("Search Term:", term_label)
@@ -54,52 +54,52 @@ class SearchTermsDetailsDialog(QDialog):
         # Normalized term
         normalized = self.row_data.get("normalized_term")
         if normalized and normalized != term:
-            form.addRow("Normalized:", QLabel(normalized))
+            form.addRow("Normalized:", PlainLabel(normalized))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Browser info
         browser = self.row_data.get("browser", "N/A")
-        form.addRow("Browser:", QLabel(browser.capitalize() if browser else "N/A"))
-        form.addRow("Profile:", QLabel(str(self.row_data.get("profile") or "N/A")))
+        form.addRow("Browser:", PlainLabel(browser.capitalize() if browser else "N/A"))
+        form.addRow("Profile:", PlainLabel(str(self.row_data.get("profile") or "N/A")))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Search context
         search_time = self.row_data.get("search_time_utc") or "N/A"
-        form.addRow("Search Time:", QLabel(str(search_time)))
+        form.addRow("Search Time:", PlainLabel(str(search_time)))
 
         search_engine = self.row_data.get("search_engine")
         if search_engine:
-            form.addRow("Search Engine:", QLabel(search_engine))
+            form.addRow("Search Engine:", PlainLabel(search_engine))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Chromium metadata
         keyword_id = self.row_data.get("chromium_keyword_id")
         if keyword_id is not None:
-            form.addRow("Keyword ID:", QLabel(str(keyword_id)))
+            form.addRow("Keyword ID:", PlainLabel(str(keyword_id)))
 
         url_id = self.row_data.get("chromium_url_id")
         if url_id is not None:
-            form.addRow("URL ID:", QLabel(str(url_id)))
+            form.addRow("URL ID:", PlainLabel(str(url_id)))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Source info
-        form.addRow("Source Path:", QLabel(self.row_data.get("source_path") or "N/A"))
-        form.addRow("Run ID:", QLabel(self.row_data.get("run_id") or "N/A"))
+        form.addRow("Source Path:", PlainLabel(self.row_data.get("source_path") or "N/A"))
+        form.addRow("Run ID:", PlainLabel(self.row_data.get("run_id") or "N/A"))
 
         partition = self.row_data.get("partition_index")
         if partition is not None:
-            form.addRow("Partition:", QLabel(str(partition)))
+            form.addRow("Partition:", PlainLabel(str(partition)))
 
         layout.addLayout(form)
 
         # URL section
         url = self.row_data.get("url", "")
         if url:
-            layout.addWidget(QLabel("Associated URL:"))
+            layout.addWidget(PlainLabel("Associated URL:"))
             url_text = QTextEdit()
             url_text.setReadOnly(True)
             url_text.setMaximumHeight(60)

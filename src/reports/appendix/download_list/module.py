@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import logging
 import re
 import sqlite3
@@ -225,7 +226,7 @@ class AppendixDownloadListModule(BaseAppendixModule):
         except Exception as exc:
             return (
                 f'<div class="module-error">'
-                f"Error loading downloaded images: {exc}</div>"
+                f"Error loading downloaded images: {html.escape(str(exc))}</div>"
             )
 
         if progress_cb:

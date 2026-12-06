@@ -9,10 +9,10 @@ from typing import Optional
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
-    QLabel,
     QCheckBox,
     QGroupBox,
 )
+from extractors._shared.gui_text import PlainLabel, RichLabel, markup
 
 
 class RegistryConfigWidget(QWidget):
@@ -32,14 +32,14 @@ class RegistryConfigWidget(QWidget):
         layout = QVBoxLayout(self)
 
         # Header
-        header = QLabel("<b>Registry Extraction Configuration</b>")
+        header = RichLabel(markup("<b>Registry Extraction Configuration</b>"))
         layout.addWidget(header)
 
         # Hive selection info
         hive_group = QGroupBox("Registry Hives")
         hive_layout = QVBoxLayout(hive_group)
 
-        info_label = QLabel(
+        info_label = PlainLabel(
             "All standard machine hives (SYSTEM, SOFTWARE, SAM, SECURITY) "
             "and all discovered user hives (NTUSER.DAT, UsrClass.dat) "
             "will be exported automatically."

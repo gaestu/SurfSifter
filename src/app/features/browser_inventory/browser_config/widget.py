@@ -8,10 +8,10 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
 )
+from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import BrowserConfigDetailsDialog
@@ -29,20 +29,20 @@ class BrowserConfigSubtab(BaseArtifactSubtab):
     def _setup_filters(self, filter_layout: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(filter_layout)
 
-        filter_layout.addWidget(QLabel("Type:"))
+        filter_layout.addWidget(PlainLabel("Type:"))
         self.config_type_filter = QComboBox()
         self.config_type_filter.addItem("All", "")
         self.config_type_filter.setMinimumWidth(150)
         filter_layout.addWidget(self.config_type_filter)
 
-        filter_layout.addWidget(QLabel("Key:"))
+        filter_layout.addWidget(PlainLabel("Key:"))
         self.key_search = QLineEdit()
         self.key_search.setPlaceholderText("Search key")
         self.key_search.setClearButtonEnabled(True)
         self.key_search.returnPressed.connect(self._apply_filters)
         filter_layout.addWidget(self.key_search)
 
-        filter_layout.addWidget(QLabel("Profile:"))
+        filter_layout.addWidget(PlainLabel("Profile:"))
         self.profile_search = QLineEdit()
         self.profile_search.setPlaceholderText("Search profile")
         self.profile_search.setClearButtonEnabled(True)

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
+from app.common.gui_text import plain_tooltips
 
 from core.database import get_storage_tokens, get_storage_token_stats
 
@@ -171,6 +172,7 @@ class AuthTokensTableModel(QAbstractTableModel):
             return 0
         return len(self.COLUMNS)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for the given index and role."""
         if not index.isValid():

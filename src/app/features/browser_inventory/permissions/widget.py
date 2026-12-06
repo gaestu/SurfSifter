@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QMenu
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import PermissionDetailsDialog
@@ -21,7 +22,7 @@ class PermissionsSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Type:"))
+        fl.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.setMinimumWidth(150)

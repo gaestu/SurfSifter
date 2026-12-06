@@ -27,6 +27,7 @@ To create a new appendix module:
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -187,7 +188,7 @@ class AppendixExampleModule(BaseAppendixModule):
             for row in cursor.fetchall():
                 items.append(dict(row))
         except Exception as exc:
-            return f'<div class="module-error">Error loading data: {exc}</div>'
+            return f'<div class="module-error">Error loading data: {html.escape(str(exc))}</div>'
 
         # ── Render template ───────────────────────────────────────────
         template_dir = get_module_template_dir(__file__)

@@ -5,6 +5,7 @@ Displays a table of bookmarks with filtering by tags.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List
 
@@ -224,7 +225,7 @@ class BookmarksModule(BaseReportModule):
                 )
         except Exception as e:
             # Return error HTML
-            return f'<div class="module-error">Error loading bookmarks: {e}</div>'
+            return f'<div class="module-error">Error loading bookmarks: {html.escape(str(e))}</div>'
 
         # Determine if list is truncated
         shown_count = len(bookmarks)

@@ -13,6 +13,7 @@ import sqlite3
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from app.common.gui_text import plain_tooltips
 
 from core.database import get_session_form_data
 
@@ -228,6 +229,7 @@ class SessionFormDataTableModel(QAbstractTableModel):
         """Return number of columns."""
         return len(self.HEADERS)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for given index and role."""
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):

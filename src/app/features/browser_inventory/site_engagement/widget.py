@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QMenu
+from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -22,14 +23,14 @@ class SiteEngagementSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Type:"))
+        fl.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.addItem("Site Engagement", "site_engagement")
         self.type_filter.addItem("Media Engagement", "media_engagement")
         fl.addWidget(self.type_filter)
 
-        fl.addWidget(QLabel("Min Score:"))
+        fl.addWidget(PlainLabel("Min Score:"))
         self.min_score = QComboBox()
         self.min_score.addItem("Any", None)
         self.min_score.addItem("1+", 1.0)

@@ -7,6 +7,7 @@ and search engine filters. Mirrors the conventions of other appendix modules
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -244,7 +245,7 @@ class AppendixSearchTermsModule(BaseAppendixModule):
                     }
                 )
         except Exception as exc:
-            return f'<div class="module-error">Error loading search terms: {exc}</div>'
+            return f'<div class="module-error">Error loading search terms: {html.escape(str(exc))}</div>'
         finally:
             db_conn.row_factory = orig_row_factory
 

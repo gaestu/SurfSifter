@@ -6,6 +6,7 @@ optional browser filter, and configurable column visibility.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -329,7 +330,7 @@ class CookiesModule(BaseReportModule):
                 }
                 cookies.append(cookie)
         except Exception as exc:
-            return f'<div class="module-error">Error loading cookies: {exc}</div>'
+            return f'<div class="module-error">Error loading cookies: {html.escape(str(exc))}</div>'
 
         # ── Truncation ──────────────────────────────────────────────
         shown_count = len(cookies)

@@ -6,10 +6,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -45,20 +45,20 @@ class BrowserDownloadDetailsDialog(QDialog):
         form = QFormLayout()
 
         # File info
-        form.addRow("Filename:", QLabel(self.row_data.get("filename") or "N/A"))
-        form.addRow("Target Path:", QLabel(self.row_data.get("target_path") or "N/A"))
+        form.addRow("Filename:", PlainLabel(self.row_data.get("filename") or "N/A"))
+        form.addRow("Target Path:", PlainLabel(self.row_data.get("target_path") or "N/A"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Browser info
-        form.addRow("Browser:", QLabel(self.row_data.get("browser", "N/A").capitalize()))
-        form.addRow("Profile:", QLabel(self.row_data.get("profile") or "N/A"))
+        form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
+        form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # State info
         state = self.row_data.get("state") or ""
-        form.addRow("State:", QLabel(state.replace("_", " ").title()))
+        form.addRow("State:", PlainLabel(state.replace("_", " ").title()))
 
         danger = self.row_data.get("danger_type") or "not_dangerous"
         danger_explanations = {
@@ -71,29 +71,29 @@ class BrowserDownloadDetailsDialog(QDialog):
         }
         danger_display = danger.replace("_", " ").title()
         danger_explain = danger_explanations.get(danger, "")
-        form.addRow("Danger Type:", QLabel(f"{danger_display} ({danger_explain})"))
+        form.addRow("Danger Type:", PlainLabel(f"{danger_display} ({danger_explain})"))
 
-        form.addRow("Opened:", QLabel("Yes" if self.row_data.get("opened") else "No"))
+        form.addRow("Opened:", PlainLabel("Yes" if self.row_data.get("opened") else "No"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Size info
         total_bytes = self.row_data.get("total_bytes") or 0
         received_bytes = self.row_data.get("received_bytes") or 0
-        form.addRow("Total Size:", QLabel(BrowserDownloadsTableModel.format_bytes(total_bytes)))
-        form.addRow("Received:", QLabel(BrowserDownloadsTableModel.format_bytes(received_bytes)))
-        form.addRow("MIME Type:", QLabel(self.row_data.get("mime_type") or "N/A"))
+        form.addRow("Total Size:", PlainLabel(BrowserDownloadsTableModel.format_bytes(total_bytes)))
+        form.addRow("Received:", PlainLabel(BrowserDownloadsTableModel.format_bytes(received_bytes)))
+        form.addRow("MIME Type:", PlainLabel(self.row_data.get("mime_type") or "N/A"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Timestamps
-        form.addRow("Start Time:", QLabel(self.row_data.get("start_time_utc") or "N/A"))
-        form.addRow("End Time:", QLabel(self.row_data.get("end_time_utc") or "N/A"))
+        form.addRow("Start Time:", PlainLabel(self.row_data.get("start_time_utc") or "N/A"))
+        form.addRow("End Time:", PlainLabel(self.row_data.get("end_time_utc") or "N/A"))
 
         layout.addLayout(form)
 
         # URL section
-        layout.addWidget(QLabel("URL:"))
+        layout.addWidget(PlainLabel("URL:"))
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(60)
@@ -103,7 +103,7 @@ class BrowserDownloadDetailsDialog(QDialog):
         # Referrer section
         referrer = self.row_data.get("referrer")
         if referrer:
-            layout.addWidget(QLabel("Referrer:"))
+            layout.addWidget(PlainLabel("Referrer:"))
             ref_text = QTextEdit()
             ref_text.setReadOnly(True)
             ref_text.setMaximumHeight(40)

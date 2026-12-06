@@ -1,7 +1,8 @@
 """Bookmarks subtab widget."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QMenu
+from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -18,7 +19,7 @@ class BookmarksSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Folder:"))
+        fl.addWidget(PlainLabel("Folder:"))
         self.folder_filter = QComboBox()
         self.folder_filter.addItem("All", "")
         self.folder_filter.setMinimumWidth(200)

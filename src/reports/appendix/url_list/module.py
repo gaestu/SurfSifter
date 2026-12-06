@@ -6,6 +6,7 @@ Supports multi-select filtering by tags and reference list matches.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from collections import defaultdict
 from pathlib import Path
@@ -141,7 +142,7 @@ class AppendixUrlListModule(BaseAppendixModule):
                     }
                 )
         except Exception as exc:
-            return f'<div class="module-error">Error loading URLs: {exc}</div>'
+            return f'<div class="module-error">Error loading URLs: {html.escape(str(exc))}</div>'
 
         # Sort alphabetically by URL
         urls.sort(key=lambda x: x["url"].lower())

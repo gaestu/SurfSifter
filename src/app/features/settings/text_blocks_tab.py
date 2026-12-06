@@ -9,7 +9,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -19,6 +18,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, PlainMessageBox, plain_text
 
 from app.config.text_blocks import TextBlock, TextBlockImportResult, TextBlockStore
 
@@ -42,7 +42,7 @@ class TextBlocksTab(QWidget):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
-        info_label = QLabel(
+        info_label = PlainLabel(
             "Manage reusable plain-text snippets for report custom sections. "
             f"Stored in: {self._store.path}"
         )
@@ -65,13 +65,13 @@ class TextBlocksTab(QWidget):
 
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Filter:"))
+        filter_layout.addWidget(PlainLabel("Filter:"))
         self._search_input = QLineEdit()
         self._search_input.setPlaceholderText("Search title, content, tags...")
         self._search_input.textChanged.connect(self._refresh_list)
         filter_layout.addWidget(self._search_input, 1)
 
-        filter_layout.addWidget(QLabel("Tag:"))
+        filter_layout.addWidget(PlainLabel("Tag:"))
         self._tag_combo = QComboBox()
         self._tag_combo.currentIndexChanged.connect(self._refresh_list)
         filter_layout.addWidget(self._tag_combo)
@@ -92,7 +92,7 @@ class TextBlocksTab(QWidget):
         self._list_widget.setMinimumWidth(260)
         list_layout.addWidget(self._list_widget, 1)
 
-        self._empty_hint_label = QLabel(
+        self._empty_hint_label = PlainLabel(
             "No text blocks yet. Create your first text block to reuse section text."
         )
         self._empty_hint_label.setWordWrap(True)
@@ -153,7 +153,7 @@ class TextBlocksTab(QWidget):
             self._all_blocks = self._store.load_blocks()
         except Exception as exc:
             self._all_blocks = []
-            QMessageBox.warning(self, "Text Blocks", f"Failed to load text blocks: {exc}")
+            QMessageBox.warning(self, "Text Blocks", plain_text(f"Failed to load text blocks: {exc}"))
 
         self._refresh_tag_filter()
         self._refresh_list()
@@ -331,7 +331,7 @@ class TextBlocksTab(QWidget):
         QMessageBox.information(
             self,
             "Export Text Blocks",
-            f"Exported {count} {scope} text block(s) to:\n{export_path}",
+            plain_text(f"Exported {count} {scope} text block(s) to:\n{export_path}"),
         )
 
     def _on_import(self) -> None:
@@ -354,18 +354,18 @@ class TextBlocksTab(QWidget):
         try:
             result = self._store.import_blocks(Path(path), duplicate_strategy=duplicate_strategy)
         except Exception as exc:
-            QMessageBox.warning(self, "Import Text Blocks", f"Import failed: {exc}")
+            QMessageBox.warning(self, "Import Text Blocks", plain_text(f"Import failed: {exc}"))
             return
 
         self._reload_blocks()
         summary = self._format_import_summary(result)
         if result.skipped_invalid > 0:
-            QMessageBox.warning(self, "Import Text Blocks", summary)
+            QMessageBox.warning(self, "Import Text Blocks", plain_text(summary))
         else:
-            QMessageBox.information(self, "Import Text Blocks", summary)
+            QMessageBox.information(self, "Import Text Blocks", plain_text(summary))
 
     def _ask_duplicate_strategy(self) -> Optional[str]:
-        dialog = QMessageBox(self)
+        dialog = PlainMessageBox(self)
         dialog.setIcon(QMessageBox.Question)
         dialog.setWindowTitle("Duplicate Titles")
         dialog.setText("How should duplicate titles be handled during import?")

@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
+from app.common.gui_text import plain_tooltips
 
 from core.database import get_browser_downloads, get_distinct_download_browsers, get_browser_download_stats
 from core.database import DatabaseManager
@@ -222,6 +223,7 @@ class BrowserDownloadsTableModel(QAbstractTableModel):
         """Return number of columns."""
         return len(self.HEADERS)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for given index and role."""
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):

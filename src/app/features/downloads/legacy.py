@@ -8,7 +8,6 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -17,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QDesktopServices
+from app.common.gui_text import PlainLabel
 
 
 @dataclass
@@ -52,7 +52,7 @@ class DownloadManagerDialog(QDialog):
         self._row_ids: List[int] = []
 
         layout = QVBoxLayout()
-        self.info_label = QLabel("Downloads pending…")
+        self.info_label = PlainLabel("Downloads pending…")
         layout.addWidget(self.info_label)
 
         self.table = QTableWidget(0, 7)

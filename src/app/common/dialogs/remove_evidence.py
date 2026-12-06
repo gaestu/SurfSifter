@@ -16,13 +16,13 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QMessageBox,
     QRadioButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -68,11 +68,11 @@ class RemoveEvidenceDialog(QDialog):
         layout = add_dialog_body(self)
 
         # Warning header
-        warning_label = QLabel(
+        warning_label = RichLabel(markup(
             "⚠️ <b>Warning:</b> Removing evidence will permanently delete all "
             "extracted data, downloads, and logs associated with that evidence. "
             "This action cannot be undone."
-        )
+        ))
         warning_label.setWordWrap(True)
         warning_label.setStyleSheet("color: #d97000; padding: 10px; background: #fff8e6; border-radius: 4px;")
         layout.addWidget(warning_label)
@@ -82,7 +82,7 @@ class RemoveEvidenceDialog(QDialog):
         selection_layout = QVBoxLayout()
 
         if not self.evidences:
-            no_evidence_label = QLabel("No evidences available to remove.")
+            no_evidence_label = PlainLabel("No evidences available to remove.")
             no_evidence_label.setStyleSheet("color: gray; font-style: italic;")
             selection_layout.addWidget(no_evidence_label)
         else:
@@ -128,7 +128,7 @@ class RemoveEvidenceDialog(QDialog):
         self.summary_group = QGroupBox("Data Summary")
         self.summary_layout = QVBoxLayout()
 
-        self.summary_label = QLabel("Select an evidence to see what will be deleted.")
+        self.summary_label = RichLabel(markup("Select an evidence to see what will be deleted."))
         self.summary_label.setStyleSheet("color: gray; font-style: italic;")
         self.summary_label.setWordWrap(True)
         self.summary_layout.addWidget(self.summary_label)
@@ -165,7 +165,7 @@ class RemoveEvidenceDialog(QDialog):
             counts = self.get_counts_callback(ev_id)
             self._update_summary(ev_label, counts)
         except Exception as e:
-            self.summary_label.setText(f"Error loading data summary: {e}")
+            self.summary_label.setText(markup("Error loading data summary: {}", e))
             self.summary_label.setStyleSheet("color: red;")
 
     def _update_summary(self, label: str, counts: Dict[str, int]) -> None:
@@ -183,7 +183,7 @@ class RemoveEvidenceDialog(QDialog):
             "timeline": "Timeline Events",
         }
 
-        lines = [f"<b>Evidence:</b> {label}", "", "<b>Data to be deleted:</b>"]
+        lines = [markup("<b>Evidence:</b> {}", label), "", markup("<b>Data to be deleted:</b>")]
 
         total_records = 0
         for table, display_name in key_tables.items():
@@ -205,14 +205,14 @@ class RemoveEvidenceDialog(QDialog):
             lines.append("  • No extracted data found")
 
         lines.append("")
-        lines.append("<b>Also deleted:</b>")
+        lines.append(markup("<b>Also deleted:</b>"))
         lines.append("  • Evidence database file")
         lines.append("  • Extracted artifacts folder")
         lines.append("  • Downloaded files")
         lines.append("  • Thumbnails")
         lines.append("  • Evidence log file")
 
-        self.summary_label.setText("<br>".join(lines))
+        self.summary_label.setText(markup("<br>").join(lines))
         self.summary_label.setStyleSheet("")  # Reset style
 
     def _confirm_removal(self) -> None:
@@ -225,9 +225,9 @@ class RemoveEvidenceDialog(QDialog):
         reply = QMessageBox.warning(
             self,
             "Confirm Evidence Removal",
-            f"Are you sure you want to permanently remove:\n\n"
+            plain_text(f"Are you sure you want to permanently remove:\n\n"
             f"  {label}\n\n"
-            f"This will delete all associated data and cannot be undone.",
+            f"This will delete all associated data and cannot be undone."),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )

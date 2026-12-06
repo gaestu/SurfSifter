@@ -7,10 +7,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -42,18 +42,18 @@ class StorageKeyDetailsDialog(QDialog):
 
         # Origin header
         origin = self.row_data.get("origin", "Unknown")
-        origin_label = QLabel(f"<b>{origin}</b>")
+        origin_label = RichLabel(markup("<b>{}</b>", origin))
         origin_label.setWordWrap(True)
         layout.addWidget(origin_label)
 
-        layout.addWidget(QLabel(""))  # Spacer
+        layout.addWidget(PlainLabel(""))  # Spacer
 
         # Form layout for metadata
         form = QFormLayout()
 
         # Storage type
         storage_type = self.row_data.get("storage_type", "unknown")
-        type_label = QLabel(storage_type.capitalize())
+        type_label = PlainLabel(storage_type.capitalize())
         if storage_type == "session":
             type_label.setStyleSheet("color: orange; font-weight: bold;")
         else:
@@ -62,35 +62,35 @@ class StorageKeyDetailsDialog(QDialog):
 
         # Key name
         key = self.row_data.get("key", "")
-        key_label = QLabel(key)
+        key_label = PlainLabel(key)
         key_label.setWordWrap(True)
         key_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("Key:", key_label)
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Browser info
         browser = self.row_data.get("browser", "unknown")
-        form.addRow("Browser:", QLabel(browser.capitalize()))
+        form.addRow("Browser:", PlainLabel(browser.capitalize()))
 
         profile = self.row_data.get("profile") or "Default"
-        form.addRow("Profile:", QLabel(profile))
+        form.addRow("Profile:", PlainLabel(profile))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Value size
         value = self.row_data.get("value") or ""
         value_size = self.row_data.get("value_size") or len(value)
-        form.addRow("Value Size:", QLabel(f"{value_size:,} bytes"))
+        form.addRow("Value Size:", PlainLabel(f"{value_size:,} bytes"))
 
         value_type = self.row_data.get("value_type") or "string"
-        form.addRow("Value Type:", QLabel(value_type))
+        form.addRow("Value Type:", PlainLabel(value_type))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Forensic provenance
         source_path = self.row_data.get("source_path") or "N/A"
-        source_label = QLabel(source_path)
+        source_label = PlainLabel(source_path)
         source_label.setWordWrap(True)
         source_label.setStyleSheet("color: gray; font-size: 10px;")
         form.addRow("Source Path:", source_label)
@@ -98,7 +98,7 @@ class StorageKeyDetailsDialog(QDialog):
         layout.addLayout(form)
 
         # Value section with scrollable text area
-        layout.addWidget(QLabel("Value:"))
+        layout.addWidget(PlainLabel("Value:"))
 
         value_text = QTextEdit()
         value_text.setReadOnly(True)

@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QCheckBox,
     QPushButton,
-    QLabel,
     QLineEdit,
     QComboBox,
     QMessageBox,
@@ -33,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QDesktopServices, QPainter, QPixmap, QIcon
 from PySide6.QtCore import QUrl
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.data.case_data import CaseDataAccess
 from app.features.downloads.workers import DownloadsListWorker
@@ -157,13 +157,13 @@ class DownloadedImagesPanel(QWidget):
         # Filters
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Domain:"))
+        filter_layout.addWidget(PlainLabel("Domain:"))
         self.domain_filter = QComboBox()
         self.domain_filter.addItem("All", "")
         self.domain_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.domain_filter)
 
-        filter_layout.addWidget(QLabel("Search:"))
+        filter_layout.addWidget(PlainLabel("Search:"))
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Filter by filename...")
         self.search_edit.setClearButtonEnabled(True)
@@ -219,7 +219,7 @@ class DownloadedImagesPanel(QWidget):
         layout.addLayout(actions_layout)
 
         # Status
-        self.status_label = QLabel("0 images downloaded")
+        self.status_label = PlainLabel("0 images downloaded")
         layout.addWidget(self.status_label)
 
     def _on_filter_changed(self):
@@ -383,7 +383,7 @@ class DownloadedImagesPanel(QWidget):
             tooltip += f"Size: {self._format_size(download.get('size_bytes', 0))}\n"
             if download.get("sha256"):
                 tooltip += f"SHA256: {download['sha256'][:16]}..."
-            item.setToolTip(tooltip)
+            item.setToolTip(plain_text(tooltip))
 
             model.appendRow(item)
 
@@ -542,7 +542,7 @@ class DownloadedImagesPanel(QWidget):
                     except Exception as e:
                         logger.warning("Failed to export %s: %s", src, e)
 
-        QMessageBox.information(self, "Export Complete", f"Exported {exported} images.")
+        QMessageBox.information(self, "Export Complete", plain_text(f"Exported {exported} images."))
 
     def _on_hash_check_clicked(self):
         """Check selected downloaded images against hash lists."""
@@ -600,8 +600,8 @@ class DownloadedImagesPanel(QWidget):
         QMessageBox.information(
             self,
             "Hash Check Complete",
-            f"Checked {len(selected)} images.\n"
-            f"Found {matched} matching hash list entries."
+            plain_text(f"Checked {len(selected)} images.\n"
+            f"Found {matched} matching hash list entries.")
         )
 
     def _on_find_similar_clicked(self):
@@ -664,7 +664,7 @@ class DownloadedImagesPanel(QWidget):
             QMessageBox.information(
                 self,
                 "No Similar Images",
-                f"No similar images found (threshold: Hamming distance ≤ {threshold})."
+                plain_text(f"No similar images found (threshold: Hamming distance ≤ {threshold}).")
             )
             return
 
@@ -678,7 +678,7 @@ class DownloadedImagesPanel(QWidget):
         if len(similar) > 10:
             msg += f"\n...and {len(similar) - 10} more."
 
-        QMessageBox.information(self, "Similar Images Found", msg)
+        QMessageBox.information(self, "Similar Images Found", plain_text(msg))
 
     def _on_open_folder_clicked(self):
         """Open downloads folder."""

@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QHBoxLayout,
-    QLabel,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -23,6 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
 from app.common.screen_fit import limit_to_screen
 
@@ -125,7 +125,7 @@ class ImagePreviewDialog(QDialog):
         self.scroll_area.setAlignment(Qt.AlignCenter)
 
         # Image label
-        self.image_label = QLabel()
+        self.image_label = PlainLabel()
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.image_label.setStyleSheet("background-color: #2d2d2d;")
@@ -134,7 +134,7 @@ class ImagePreviewDialog(QDialog):
         image_layout.addWidget(self.scroll_area)
 
         # Status bar for image loading
-        self.status_label = QLabel("Loading thumbnail...")
+        self.status_label = PlainLabel("Loading thumbnail...")
         self.status_label.setAlignment(Qt.AlignCenter)
         self.status_label.setStyleSheet("color: gray; font-style: italic;")
         image_layout.addWidget(self.status_label)
@@ -161,7 +161,7 @@ class ImagePreviewDialog(QDialog):
         metadata_container = QWidget()
         metadata_layout = QVBoxLayout()
 
-        metadata_label = QLabel("<b>Image Details</b>")
+        metadata_label = RichLabel(markup("<b>Image Details</b>"))
         metadata_layout.addWidget(metadata_label)
 
         self.metadata_display = QTextEdit()
@@ -276,7 +276,7 @@ class ImagePreviewDialog(QDialog):
                 all_fs_timestamps.append({'path': view_fs_path, 'mtime': None, 'crtime': None, 'atime': None, 'inode': None})
 
         # === HEADER SECTION ===
-        lines.append(f"<b>Filename:</b> {self.image_data.get('filename', 'N/A')}")
+        lines.append(markup("<b>Filename:</b> {}", self.image_data.get('filename', 'N/A')))
         lines.append("")
 
         # === DISCOVERED BY (with source count) ===
@@ -284,28 +284,28 @@ class ImagePreviewDialog(QDialog):
         if all_sources:
             sources_formatted = [self._format_source(s) for s in all_sources]
             if source_count > 1:
-                lines.append(f"<b>Discovered by ({source_count} sources):</b>")
+                lines.append(markup("<b>Discovered by ({} sources):</b>", source_count))
             else:
-                lines.append(f"<b>Discovered by:</b>")
+                lines.append(markup("<b>Discovered by:</b>"))
             for src_fmt in sources_formatted:
-                lines.append(f"&nbsp;&nbsp;• {src_fmt}")
+                lines.append(markup("&nbsp;&nbsp;• {}", src_fmt))
         else:
-            lines.append(f"<b>Discovered by:</b> Unknown")
+            lines.append(markup("<b>Discovered by:</b> Unknown"))
         lines.append("")
 
         # === OFFSETS (if any) ===
         if all_offsets:
-            lines.append(f"<b>Offset:</b>")
+            lines.append(markup("<b>Offset:</b>"))
             for offset in sorted(all_offsets):
-                lines.append(f"&nbsp;&nbsp;• {offset:,} bytes (0x{offset:X})")
+                lines.append(markup("&nbsp;&nbsp;• {} bytes (0x{})", f"{offset:,}", f"{offset:X}"))
             lines.append("")
 
         # === FILESYSTEM PATHS (if any) ===
         if all_fs_paths:
-            lines.append(f"<b>Filesystem Path:</b>")
+            lines.append(markup("<b>Filesystem Path:</b>"))
             for ts_info in all_fs_timestamps:
                 path = ts_info['path']
-                lines.append(f"&nbsp;&nbsp;📁 <code>{path}</code>")
+                lines.append(markup("&nbsp;&nbsp;📁 <code>{}</code>", path))
                 # Show timestamps inline if available
                 ts_parts = []
                 if ts_info.get('mtime'):
@@ -320,43 +320,43 @@ class ImagePreviewDialog(QDialog):
                 if ts_info.get('partition') is not None:
                     ts_parts.append(f"Partition: {ts_info['partition']}")
                 if ts_parts:
-                    lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;<small>{' | '.join(ts_parts)}</small>")
+                    lines.append(markup("&nbsp;&nbsp;&nbsp;&nbsp;<small>{}</small>", ' | '.join(ts_parts)))
             lines.append("")
 
         # === CACHE URLs (if any) ===
         if all_cache_urls:
-            lines.append(f"<b>Cache URL:</b>")
+            lines.append(markup("<b>Cache URL:</b>"))
             for url in all_cache_urls:
                 url_display = url[:100] + '...' if len(url) > 100 else url
-                lines.append(f"&nbsp;&nbsp;🌐 <code>{url_display}</code>")
+                lines.append(markup("&nbsp;&nbsp;🌐 <code>{}</code>", url_display))
             lines.append("")
 
         # === CACHE KEYS (if different from URLs) ===
         cache_keys_unique = [k for k in all_cache_keys if k not in all_cache_urls]
         if cache_keys_unique:
-            lines.append(f"<b>Cache Key:</b>")
+            lines.append(markup("<b>Cache Key:</b>"))
             for key in cache_keys_unique:
                 key_display = key[:80] + '...' if len(key) > 80 else key
-                lines.append(f"&nbsp;&nbsp;🔑 <code>{key_display}</code>")
+                lines.append(markup("&nbsp;&nbsp;🔑 <code>{}</code>", key_display))
             lines.append("")
 
         # === OUTPUT PATH (where the extracted file is stored) ===
         rel_path = self.image_data.get('rel_path')
         if rel_path:
-            lines.append(f"<b>Output Path:</b> <code>{rel_path}</code>")
+            lines.append(markup("<b>Output Path:</b> <code>{}</code>", rel_path))
             lines.append("")
 
         # === HASHES ===
-        lines.append(f"<b>MD5:</b> <code>{self.image_data.get('md5', 'N/A')}</code>")
+        lines.append(markup("<b>MD5:</b> <code>{}</code>", self.image_data.get('md5', 'N/A')))
         sha256 = self.image_data.get('sha256', 'N/A')
-        lines.append(f"<b>SHA256:</b> <code>{sha256 if sha256 else 'N/A'}</code>")
+        lines.append(markup("<b>SHA256:</b> <code>{}</code>", sha256 if sha256 else 'N/A'))
         phash = self.image_data.get('phash')
-        lines.append(f"<b>pHash:</b> <code>{phash if phash else 'N/A'}</code>")
+        lines.append(markup("<b>pHash:</b> <code>{}</code>", phash if phash else 'N/A'))
         lines.append("")
 
         # === HASH MATCHES ===
         if self.hash_matches:
-            lines.append(f"<b>Hash Matches ({len(self.hash_matches)}):</b>")
+            lines.append(markup("<b>Hash Matches ({}):</b>", len(self.hash_matches)))
             for match in self.hash_matches:
                 list_name = match.get("list_name") or match.get("db_name", "Unknown")
                 matched_at = match.get("matched_at_utc", "")
@@ -364,12 +364,12 @@ class ImagePreviewDialog(QDialog):
                 parts = [f"🔒 {list_name}"]
                 if matched_at:
                     parts.append(f"matched {matched_at}")
-                line = " — ".join(parts)
+                line = markup("{}", " — ".join(parts))
                 if note:
-                    line += f" <small>({note})</small>"
-                lines.append(f"&nbsp;&nbsp;{line}")
+                    line = markup("{} <small>({})</small>", line, note)
+                lines.append(markup("&nbsp;&nbsp;{}", line))
         else:
-            lines.append("<b>Hash Matches:</b> None")
+            lines.append(markup("<b>Hash Matches:</b> None"))
         lines.append("")
 
         # Size info
@@ -381,36 +381,36 @@ class ImagePreviewDialog(QDialog):
                 size_str = f"{size_bytes / 1024:.1f} KB"
             else:
                 size_str = f"{size_bytes / (1024 * 1024):.1f} MB"
-            lines.append(f"<b>{'Size:'}</b> {size_str}")
+            lines.append(markup("<b>Size:</b> {}", size_str))
 
         # Timestamp and tags
-        lines.append(f"<b>{'Timestamp:'}</b> {self.image_data.get('ts_utc', 'N/A')}")
+        lines.append(markup("<b>Timestamp:</b> {}", self.image_data.get('ts_utc', 'N/A')))
         tags = self.image_data.get('tags', '')
-        lines.append(f"<b>{'Tags:'}</b> {tags if tags else 'None'}")
+        lines.append(markup("<b>Tags:</b> {}", tags if tags else 'None'))
         lines.append("")
 
         # EXIF data
         exif_json = self.image_data.get('exif_json')
         if exif_json:
-            lines.append(f"<b>{'EXIF Data:'}</b>")
+            lines.append(markup("<b>EXIF Data:</b>"))
             try:
                 exif = json.loads(exif_json)
                 for key, value in exif.items():
                     if value is not None:
-                        lines.append(f"&nbsp;&nbsp;{key}: {value}")
+                        lines.append(markup("&nbsp;&nbsp;{}: {}", key, value))
             except json.JSONDecodeError:
-                lines.append(f"&nbsp;&nbsp;{'(invalid EXIF data)'}")
+                lines.append(markup("&nbsp;&nbsp;(invalid EXIF data)"))
         else:
-            lines.append(f"<b>{'EXIF Data:'}</b> {'None'}")
+            lines.append(markup("<b>EXIF Data:</b> None"))
 
         # Notes
         notes = self.image_data.get('notes', '')
         if notes:
             lines.append("")
-            lines.append(f"<b>{'Notes:'}</b>")
+            lines.append(markup("<b>Notes:</b>"))
             lines.append(notes)
 
-        self.metadata_display.setHtml("<br/>".join(lines))
+        self.metadata_display.setHtml(markup("<br/>").join(lines))
 
     def _get_source_icon(self, source: str) -> str:
         """Get icon for discovery source type."""
@@ -491,8 +491,8 @@ class ImagePreviewDialog(QDialog):
                 reply = QMessageBox.question(
                     self,
                     "Large Image",
-                    f"This image is {size_mb:.1f} MB. Loading large images may "
-                    "take time and memory.\n\nContinue?",
+                    plain_text(f"This image is {size_mb:.1f} MB. Loading large images may "
+                    "take time and memory.\n\nContinue?"),
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )
@@ -537,7 +537,7 @@ class ImagePreviewDialog(QDialog):
         QMessageBox.warning(
             self,
             "Image Load Error",
-            message,
+            plain_text(message),
         )
 
     def _open_external(self) -> None:

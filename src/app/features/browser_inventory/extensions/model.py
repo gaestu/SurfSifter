@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
+from app.common.gui_text import plain_tooltips
 
 from core.database import get_extensions
 
@@ -220,6 +221,7 @@ class ExtensionsTableModel(QAbstractTableModel):
                 return self.HEADERS[section]
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return cell data."""
         if not index.isValid():

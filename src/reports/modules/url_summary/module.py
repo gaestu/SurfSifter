@@ -6,6 +6,7 @@ with filtering by source, match, and tag.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List
@@ -291,7 +292,7 @@ class UrlSummaryModule(BaseReportModule):
                 )
         except Exception as e:
             # Return error HTML
-            return f'<div class="module-error">Error loading URL summary: {e}</div>'
+            return f'<div class="module-error">Error loading URL summary: {html.escape(str(e))}</div>'
 
         # Group by domain if requested
         grouped_data = None

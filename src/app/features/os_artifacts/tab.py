@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
@@ -21,6 +20,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QMessageBox,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.common.dialogs.tagging import TagArtifactsDialog
 from app.data.case_data import CaseDataAccess
@@ -71,7 +71,7 @@ class OSArtifactsTab(QWidget):
 
         # Registry filters
         registry_filter_layout = QHBoxLayout()
-        registry_filter_layout.addWidget(QLabel("Indicator Type"))
+        registry_filter_layout.addWidget(PlainLabel("Indicator Type"))
         self.type_combo = QComboBox()
         self.type_combo.addItem("All", userData="")
         self.type_combo.currentIndexChanged.connect(self._on_filters_changed)
@@ -94,7 +94,7 @@ class OSArtifactsTab(QWidget):
         self.table.setSortingEnabled(True)
         registry_layout.addWidget(self.table)
 
-        self.summary_label = QLabel("No indicators loaded.")
+        self.summary_label = PlainLabel("No indicators loaded.")
         registry_layout.addWidget(self.summary_label)
 
         self.tabs.addTab(registry_widget, "Registry Findings")
@@ -105,13 +105,13 @@ class OSArtifactsTab(QWidget):
 
         # Jump Lists filters
         jl_filter_layout = QHBoxLayout()
-        jl_filter_layout.addWidget(QLabel("Browser"))
+        jl_filter_layout.addWidget(PlainLabel("Browser"))
         self.jl_browser_combo = QComboBox()
         self.jl_browser_combo.addItem("All", userData="")
         self.jl_browser_combo.currentIndexChanged.connect(self._on_jump_lists_filters_changed)
         jl_filter_layout.addWidget(self.jl_browser_combo)
 
-        jl_filter_layout.addWidget(QLabel("Pin Status"))
+        jl_filter_layout.addWidget(PlainLabel("Pin Status"))
         self.jl_pin_combo = QComboBox()
         self.jl_pin_combo.addItem("All", userData="")
         self.jl_pin_combo.addItem("Recent", userData="recent")
@@ -143,7 +143,7 @@ class OSArtifactsTab(QWidget):
         self.jl_table.customContextMenuRequested.connect(self._show_jump_lists_context_menu)
         jump_lists_layout.addWidget(self.jl_table)
 
-        self.jl_summary_label = QLabel("No Jump List entries loaded.")
+        self.jl_summary_label = PlainLabel("No Jump List entries loaded.")
         jump_lists_layout.addWidget(self.jl_summary_label)
 
         self.tabs.addTab(self.jump_lists_widget, "Jump Lists")
@@ -154,7 +154,7 @@ class OSArtifactsTab(QWidget):
 
         # Software filters
         sw_filter_layout = QHBoxLayout()
-        sw_filter_layout.addWidget(QLabel("Search"))
+        sw_filter_layout.addWidget(PlainLabel("Search"))
         self.sw_search_edit = QLineEdit()
         self.sw_search_edit.setPlaceholderText("Filter by name or publisher...")
         self.sw_search_edit.textChanged.connect(self._on_software_filters_changed)
@@ -184,7 +184,7 @@ class OSArtifactsTab(QWidget):
         self.sw_table.customContextMenuRequested.connect(self._show_software_context_menu)
         software_layout.addWidget(self.sw_table)
 
-        self.sw_summary_label = QLabel("No installed software loaded.")
+        self.sw_summary_label = PlainLabel("No installed software loaded.")
         software_layout.addWidget(self.sw_summary_label)
 
         self.tabs.addTab(self.software_widget, "Installed Applications")
@@ -195,7 +195,7 @@ class OSArtifactsTab(QWidget):
 
         # App Execution filters
         ae_filter_layout = QHBoxLayout()
-        ae_filter_layout.addWidget(QLabel("Search"))
+        ae_filter_layout.addWidget(PlainLabel("Search"))
         self.ae_search_edit = QLineEdit()
         self.ae_search_edit.setPlaceholderText("Filter by application path...")
         self.ae_search_edit.textChanged.connect(self._on_app_execution_filters_changed)
@@ -224,7 +224,7 @@ class OSArtifactsTab(QWidget):
         self.ae_table.customContextMenuRequested.connect(self._show_app_execution_context_menu)
         app_exec_layout.addWidget(self.ae_table)
 
-        self.ae_summary_label = QLabel("No application execution data loaded.")
+        self.ae_summary_label = PlainLabel("No application execution data loaded.")
         app_exec_layout.addWidget(self.ae_summary_label)
 
         self.tabs.addTab(self.app_exec_widget, "Application Execution")
@@ -235,7 +235,7 @@ class OSArtifactsTab(QWidget):
 
         # User Activity filters
         ua_filter_layout = QHBoxLayout()
-        ua_filter_layout.addWidget(QLabel("Search"))
+        ua_filter_layout.addWidget(PlainLabel("Search"))
         self.ua_search_edit = QLineEdit()
         self.ua_search_edit.setPlaceholderText("Filter by name, value, or type...")
         self.ua_search_edit.textChanged.connect(self._on_user_activity_filters_changed)
@@ -260,7 +260,7 @@ class OSArtifactsTab(QWidget):
         self.ua_table.customContextMenuRequested.connect(self._show_user_activity_context_menu)
         ua_layout.addWidget(self.ua_table)
 
-        self.ua_summary_label = QLabel("No user activity data loaded.")
+        self.ua_summary_label = PlainLabel("No user activity data loaded.")
         ua_layout.addWidget(self.ua_summary_label)
 
         self.tabs.addTab(self.ua_widget, "User Activity")
@@ -684,12 +684,12 @@ class OSArtifactsTab(QWidget):
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Exported {self.model.rowCount()} registry indicators to:\n{file_path}"
+                plain_text(f"Exported {self.model.rowCount()} registry indicators to:\n{file_path}")
             )
             LOGGER.info(f"Exported {self.model.rowCount()} registry indicators to {file_path}")
         except Exception as e:
             LOGGER.error(f"Export failed: {e}")
-            QMessageBox.critical(self, "Export Error", f"Failed to export: {e}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Failed to export: {e}"))
 
     def _export_jump_lists_csv(self) -> None:
         """Export Jump List entries to CSV."""
@@ -739,12 +739,12 @@ class OSArtifactsTab(QWidget):
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Exported {self.jl_model.rowCount()} Jump List entries to:\n{file_path}"
+                plain_text(f"Exported {self.jl_model.rowCount()} Jump List entries to:\n{file_path}")
             )
             LOGGER.info(f"Exported {self.jl_model.rowCount()} Jump List entries to {file_path}")
         except Exception as e:
             LOGGER.error(f"Export failed: {e}")
-            QMessageBox.critical(self, "Export Error", f"Failed to export: {e}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Failed to export: {e}"))
 
     # ===== Installed Applications Methods =====
 
@@ -869,12 +869,12 @@ class OSArtifactsTab(QWidget):
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Exported {self.sw_model.rowCount()} installed software entries to:\n{file_path}"
+                plain_text(f"Exported {self.sw_model.rowCount()} installed software entries to:\n{file_path}")
             )
             LOGGER.info(f"Exported {self.sw_model.rowCount()} installed software entries to {file_path}")
         except Exception as e:
             LOGGER.error(f"Export failed: {e}")
-            QMessageBox.critical(self, "Export Error", f"Failed to export: {e}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Failed to export: {e}"))
 
     def _show_software_context_menu(self, pos) -> None:
         """Show context menu for software table."""
@@ -1103,12 +1103,12 @@ class OSArtifactsTab(QWidget):
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Exported {self.ae_model.rowCount()} application execution entries to:\n{file_path}",
+                plain_text(f"Exported {self.ae_model.rowCount()} application execution entries to:\n{file_path}"),
             )
             LOGGER.info(f"Exported {self.ae_model.rowCount()} app execution entries to {file_path}")
         except Exception as e:
             LOGGER.error(f"Export failed: {e}")
-            QMessageBox.critical(self, "Export Error", f"Failed to export: {e}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Failed to export: {e}"))
 
     # ===== User Activity Methods =====
 
@@ -1274,9 +1274,9 @@ class OSArtifactsTab(QWidget):
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Exported {self.ua_model.rowCount()} user activity entries to:\n{file_path}",
+                plain_text(f"Exported {self.ua_model.rowCount()} user activity entries to:\n{file_path}"),
             )
             LOGGER.info(f"Exported {self.ua_model.rowCount()} user activity entries to {file_path}")
         except Exception as e:
             LOGGER.error(f"Export failed: {e}")
-            QMessageBox.critical(self, "Export Error", f"Failed to export: {e}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Failed to export: {e}"))

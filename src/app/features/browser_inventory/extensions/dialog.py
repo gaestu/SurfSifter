@@ -7,10 +7,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QTextEdit,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -36,46 +36,45 @@ class ExtensionDetailsDialog(QDialog):
         form = QFormLayout()
 
         # Basic info
-        form.addRow("Name:", QLabel(self.row_data.get("name", "N/A")))
-        form.addRow("Extension ID:", QLabel(self.row_data.get("extension_id", "N/A")))
-        form.addRow("Version:", QLabel(self.row_data.get("version") or "N/A"))
-        form.addRow("Author:", QLabel(self.row_data.get("author") or "N/A"))
+        form.addRow("Name:", PlainLabel(self.row_data.get("name", "N/A")))
+        form.addRow("Extension ID:", PlainLabel(self.row_data.get("extension_id", "N/A")))
+        form.addRow("Version:", PlainLabel(self.row_data.get("version") or "N/A"))
+        form.addRow("Author:", PlainLabel(self.row_data.get("author") or "N/A"))
         homepage = self.row_data.get("homepage_url") or ""
         if homepage:
             # Shown as plain text that can be selected: the button below
             # opens only a web address
-            homepage_label = QLabel()
-            homepage_label.setTextFormat(Qt.PlainText)
+            homepage_label = PlainLabel()
             homepage_label.setText(homepage)
             homepage_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             homepage_label.setWordWrap(True)
             form.addRow("Homepage:", homepage_label)
-        form.addRow("", QLabel(""))
+        form.addRow("", PlainLabel(""))
 
         # Browser/Profile
-        form.addRow("Browser:", QLabel(self.row_data.get("browser", "N/A").capitalize()))
-        form.addRow("Profile:", QLabel(self.row_data.get("profile") or "N/A"))
-        form.addRow("", QLabel(""))
+        form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
+        form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
+        form.addRow("", PlainLabel(""))
 
         # Status
         enabled = self.row_data.get("enabled")
         enabled_str = "Yes" if enabled else "No" if enabled is not None else "Unknown"
-        form.addRow("Enabled:", QLabel(enabled_str))
+        form.addRow("Enabled:", PlainLabel(enabled_str))
 
         # Install info
         install_loc = self.row_data.get("install_location_text") or "Unknown"
-        form.addRow("Install Source:", QLabel(install_loc))
+        form.addRow("Install Source:", PlainLabel(install_loc))
 
         from_webstore = self.row_data.get("from_webstore")
         webstore_str = "Yes" if from_webstore else "No" if from_webstore is not None else "Unknown"
-        form.addRow("From Web Store:", QLabel(webstore_str))
+        form.addRow("From Web Store:", PlainLabel(webstore_str))
 
-        form.addRow("Install Time:", QLabel(self.row_data.get("install_time") or "N/A"))
-        form.addRow("", QLabel(""))
+        form.addRow("Install Time:", PlainLabel(self.row_data.get("install_time") or "N/A"))
+        form.addRow("", PlainLabel(""))
 
         # Risk info
         risk_score = self.row_data.get("risk_score") or 0
-        risk_label = QLabel(f"{risk_score}")
+        risk_label = PlainLabel(f"{risk_score}")
         if risk_score >= 80:
             risk_label.setStyleSheet("color: red; font-weight: bold;")
         elif risk_score >= 60:
@@ -86,14 +85,14 @@ class ExtensionDetailsDialog(QDialog):
 
         category = self.row_data.get("known_category")
         if category:
-            form.addRow("Category:", QLabel(category.replace("_", " ").title()))
+            form.addRow("Category:", PlainLabel(category.replace("_", " ").title()))
 
         layout.addLayout(form)
 
         # Risk factors
         risk_factors = self.row_data.get("risk_factors", "")
         if risk_factors:
-            layout.addWidget(QLabel("Risk Factors:"))
+            layout.addWidget(PlainLabel("Risk Factors:"))
             rf_text = QTextEdit()
             rf_text.setReadOnly(True)
             rf_text.setMaximumHeight(60)
@@ -103,7 +102,7 @@ class ExtensionDetailsDialog(QDialog):
         # Description
         description = self.row_data.get("description", "")
         if description:
-            layout.addWidget(QLabel("Description:"))
+            layout.addWidget(PlainLabel("Description:"))
             desc_text = QTextEdit()
             desc_text.setReadOnly(True)
             desc_text.setMaximumHeight(60)
@@ -113,7 +112,7 @@ class ExtensionDetailsDialog(QDialog):
         # Permissions
         permissions = self.row_data.get("permissions", "")
         if permissions:
-            layout.addWidget(QLabel("Permissions:"))
+            layout.addWidget(PlainLabel("Permissions:"))
             perm_text = QTextEdit()
             perm_text.setReadOnly(True)
             perm_text.setMaximumHeight(80)
@@ -123,7 +122,7 @@ class ExtensionDetailsDialog(QDialog):
         # Host permissions
         host_perms = self.row_data.get("host_permissions", "")
         if host_perms:
-            layout.addWidget(QLabel("Host Permissions:"))
+            layout.addWidget(PlainLabel("Host Permissions:"))
             host_text = QTextEdit()
             host_text.setReadOnly(True)
             host_text.setMaximumHeight(60)

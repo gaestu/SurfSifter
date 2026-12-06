@@ -6,7 +6,6 @@ button was out of reach. The table scrolls, and the buttons stay visible.
 """
 from __future__ import annotations
 
-import html
 from typing import List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import Qt
@@ -16,12 +15,12 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHeaderView,
-    QLabel,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import Markup, PlainLabel, markup, plain_text
 
 from app.common.screen_fit import limit_to_screen
 
@@ -32,7 +31,7 @@ SimilarImageRow = Tuple[str, object, str]
 # A tooltip breaks its lines at spaces only; a long name without spaces gets
 # a place to break after every so many characters.
 _TOOLTIP_BREAK_EVERY = 40
-_ZERO_WIDTH_SPACE = "&#8203;"
+_ZERO_WIDTH_SPACE = markup("&#8203;")
 
 # Control characters of a file name, shown as the symbols Unicode has for them
 # (tab as U+2409, line feed as U+240A, ...). Other line breaks as U+2424.
@@ -51,7 +50,7 @@ def visible_name(name: str) -> str:
     return name.translate(_CONTROL_SYMBOLS)
 
 
-def _plain_tooltip(text: str) -> str:
+def _plain_tooltip(text: str) -> Markup:
     """Tooltip that shows ``text`` as it is.
 
     Qt shows a tooltip that looks like markup as rich text. A file name comes
@@ -60,10 +59,10 @@ def _plain_tooltip(text: str) -> str:
     screen.
     """
     pieces = [
-        html.escape(text[start:start + _TOOLTIP_BREAK_EVERY])
+        text[start:start + _TOOLTIP_BREAK_EVERY]
         for start in range(0, len(text), _TOOLTIP_BREAK_EVERY)
     ]
-    return f"<qt><p style='white-space: pre-wrap;'>{_ZERO_WIDTH_SPACE.join(pieces)}</p></qt>"
+    return markup("<qt><p style='white-space: pre-wrap;'>{}</p></qt>", _ZERO_WIDTH_SPACE.join(pieces))
 
 
 class SimilarImagesDialog(QDialog):
@@ -85,9 +84,7 @@ class SimilarImagesDialog(QDialog):
         ]
 
         layout = QVBoxLayout(self)
-        self.header_label = QLabel(f"Found {len(self._rows)} similar image(s) (threshold: {threshold} bits):")
-        # No file name in it; plain text all the same
-        self.header_label.setTextFormat(Qt.PlainText)
+        self.header_label = PlainLabel(f"Found {len(self._rows)} similar image(s) (threshold: {threshold} bits):")
         layout.addWidget(self.header_label)
 
         self.table = QTableWidget(len(self._rows), len(self.COLUMNS))
@@ -104,7 +101,7 @@ class SimilarImagesDialog(QDialog):
         for row, (filename, distance, similarity) in enumerate(self._rows):
             # Item text is shown as plain text (the file name is evidence text)
             name_item = QTableWidgetItem(filename)
-            name_item.setToolTip(_plain_tooltip(filename))
+            name_item.setToolTip(plain_text(_plain_tooltip(filename)))
             self.table.setItem(row, 0, name_item)
             distance_item = QTableWidgetItem(distance)
             distance_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)

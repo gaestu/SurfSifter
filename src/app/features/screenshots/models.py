@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QSize
 from PySide6.QtGui import QIcon, QPixmap
+from app.common.gui_text import plain_tooltips
 
 from core.database.manager import slugify_label
 
@@ -82,6 +83,7 @@ class ScreenshotsTableModel(QAbstractTableModel):
                 return self.COLUMNS[section][0]
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
         if not index.isValid():
             return None

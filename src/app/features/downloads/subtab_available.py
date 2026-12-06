@@ -20,11 +20,11 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QCheckBox,
     QPushButton,
-    QLabel,
     QLineEdit,
     QComboBox,
     QMessageBox,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.data.case_data import CaseDataAccess
 from core.file_classifier import classify_file_type, FILE_TYPE_LABELS
@@ -79,7 +79,7 @@ class AvailableDownloadsPanel(QWidget):
         # Filters row
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Domain:"))
+        filter_layout.addWidget(PlainLabel("Domain:"))
         self.domain_filter = QComboBox()
         self.domain_filter.setEditable(True)
         self.domain_filter.setMinimumWidth(150)
@@ -89,7 +89,7 @@ class AvailableDownloadsPanel(QWidget):
         filter_layout.addWidget(self.domain_filter)
 
         # Tag filter
-        filter_layout.addWidget(QLabel("Tag:"))
+        filter_layout.addWidget(PlainLabel("Tag:"))
         self.tag_filter = QComboBox()
         self.tag_filter.addItem("All Tags", "")
         self.tag_filter.setMinimumWidth(100)
@@ -97,7 +97,7 @@ class AvailableDownloadsPanel(QWidget):
         filter_layout.addWidget(self.tag_filter)
 
         # Match filter
-        filter_layout.addWidget(QLabel("Match:"))
+        filter_layout.addWidget(PlainLabel("Match:"))
         self.match_filter = QComboBox()
         self.match_filter.addItem("All", "")
         self.match_filter.addItem("Matched Only", "matched")
@@ -106,7 +106,7 @@ class AvailableDownloadsPanel(QWidget):
         self.match_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.match_filter)
 
-        filter_layout.addWidget(QLabel("Search:"))
+        filter_layout.addWidget(PlainLabel("Search:"))
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Filter by URL...")
         self.search_edit.setClearButtonEnabled(True)
@@ -118,7 +118,7 @@ class AvailableDownloadsPanel(QWidget):
 
         # Type filter row (radio-like buttons)
         type_layout = QHBoxLayout()
-        type_layout.addWidget(QLabel("Type:"))
+        type_layout.addWidget(PlainLabel("Type:"))
 
         self.type_buttons: Dict[str, QPushButton] = {}
         for type_key in ["all", "image", "video", "audio", "document", "archive"]:
@@ -155,14 +155,14 @@ class AvailableDownloadsPanel(QWidget):
         self.prev_btn.clicked.connect(self._prev_page)
         page_layout.addWidget(self.prev_btn)
 
-        self.page_label = QLabel("Page 1 of 1")
+        self.page_label = PlainLabel("Page 1 of 1")
         page_layout.addWidget(self.page_label)
 
         self.next_btn = QPushButton("Next >")
         self.next_btn.clicked.connect(self._next_page)
         page_layout.addWidget(self.next_btn)
 
-        page_layout.addWidget(QLabel("Per page:"))
+        page_layout.addWidget(PlainLabel("Per page:"))
         self.page_size_combo = QComboBox()
         self.page_size_combo.addItems(["100", "250", "500", "1000"])
         self.page_size_combo.setCurrentText("500")
@@ -183,7 +183,7 @@ class AvailableDownloadsPanel(QWidget):
         self.select_none_btn.clicked.connect(self._select_none)
         selection_layout.addWidget(self.select_none_btn)
 
-        self.selected_label = QLabel("0 selected")
+        self.selected_label = PlainLabel("0 selected")
         selection_layout.addWidget(self.selected_label)
 
         selection_layout.addStretch()
@@ -196,7 +196,7 @@ class AvailableDownloadsPanel(QWidget):
         layout.addLayout(selection_layout)
 
         # Status bar
-        self.status_label = QLabel("Ready")
+        self.status_label = PlainLabel("Ready")
         layout.addWidget(self.status_label)
 
         self.download_btn.setToolTip("")
@@ -350,7 +350,7 @@ class AvailableDownloadsPanel(QWidget):
 
             # URL
             url_item = QTableWidgetItem(item.get("url", ""))
-            url_item.setToolTip(item.get("url", ""))
+            url_item.setToolTip(plain_text(item.get("url", "")))
             url_item.setData(Qt.UserRole, item)  # Store full item data
             self.table.setItem(row, 1, url_item)
 
@@ -367,7 +367,7 @@ class AvailableDownloadsPanel(QWidget):
             sources_str = item.get("discovered_by") or ""
             source_count = item.get("source_count", 1)
             source_item = QTableWidgetItem(self._format_sources(sources_str, source_count))
-            source_item.setToolTip(sources_str.replace(",", ", ") if sources_str else "")
+            source_item.setToolTip(plain_text(sources_str.replace(",", ", ") if sources_str else ""))
             self.table.setItem(row, 4, source_item)
 
             # Status
@@ -454,7 +454,7 @@ class AvailableDownloadsPanel(QWidget):
         reply = QMessageBox.question(
             self,
             "Confirm Download",
-            f"Download {len(selected)} item(s)?\n\nAll downloads will be logged with full metadata.",
+            plain_text(f"Download {len(selected)} item(s)?\n\nAll downloads will be logged with full metadata."),
             QMessageBox.Cancel | QMessageBox.Ok,
             QMessageBox.Ok,
         )

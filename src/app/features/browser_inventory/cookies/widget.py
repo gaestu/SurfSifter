@@ -4,7 +4,8 @@ from __future__ import annotations
 import logging
 import sqlite3
 
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QLineEdit, QMenu
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -24,7 +25,7 @@ class CookiesSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Domain:"))
+        fl.addWidget(PlainLabel("Domain:"))
         self.domain_filter = QLineEdit()
         self.domain_filter.setPlaceholderText("Filter by domain...")
         self.domain_filter.setMaximumWidth(200)

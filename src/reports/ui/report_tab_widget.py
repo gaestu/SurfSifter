@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QDate, QUrl, Signal, QThreadPool
 from PySide6.QtGui import QDesktopServices
+from app.common.gui_text import PlainLabel, plain_text
 
 from .collapsible_group import CollapsibleGroupBox
 from .section_editor import SectionEditorDialog
@@ -161,7 +162,7 @@ class ReportTabWidget(QWidget):
 
     def _make_sub_heading(self, text: str) -> QLabel:
         """Create a styled sub-heading label for section groups."""
-        label = QLabel(text)
+        label = PlainLabel(text)
         label.setStyleSheet("font-weight: 600; font-size: 10pt; margin-top: 4px;")
         return label
 
@@ -191,7 +192,7 @@ class ReportTabWidget(QWidget):
 
         # Title row
         title_row = QHBoxLayout()
-        label = QLabel("Title:")
+        label = PlainLabel("Title:")
         label.setFixedWidth(90)
         title_row.addWidget(label)
 
@@ -202,7 +203,7 @@ class ReportTabWidget(QWidget):
 
         # Language row
         lang_row = QHBoxLayout()
-        lang_label = QLabel("Language:")
+        lang_label = PlainLabel("Language:")
         lang_label.setFixedWidth(90)
         lang_row.addWidget(lang_label)
 
@@ -221,7 +222,7 @@ class ReportTabWidget(QWidget):
 
         # Date format row
         date_fmt_row = QHBoxLayout()
-        date_fmt_label = QLabel("Date Format:")
+        date_fmt_label = PlainLabel("Date Format:")
         date_fmt_label.setFixedWidth(90)
         date_fmt_row.addWidget(date_fmt_label)
 
@@ -241,7 +242,7 @@ class ReportTabWidget(QWidget):
 
         # Org name row
         org_layout = QHBoxLayout()
-        org_label = QLabel("Organization:")
+        org_label = PlainLabel("Organization:")
         org_label.setFixedWidth(90)
         org_layout.addWidget(org_label)
 
@@ -252,7 +253,7 @@ class ReportTabWidget(QWidget):
 
         # Department row
         dept_layout = QHBoxLayout()
-        dept_label = QLabel("Department:")
+        dept_label = PlainLabel("Department:")
         dept_label.setFixedWidth(90)
         dept_layout.addWidget(dept_label)
 
@@ -263,7 +264,7 @@ class ReportTabWidget(QWidget):
 
         # Logo path row
         logo_layout = QHBoxLayout()
-        logo_label = QLabel("Logo:")
+        logo_label = PlainLabel("Logo:")
         logo_label.setFixedWidth(90)
         logo_layout.addWidget(logo_label)
 
@@ -286,7 +287,7 @@ class ReportTabWidget(QWidget):
 
         # Footer text row
         footer_layout = QHBoxLayout()
-        footer_label = QLabel("Footer Text:")
+        footer_label = PlainLabel("Footer Text:")
         footer_label.setFixedWidth(90)
         footer_layout.addWidget(footer_label)
 
@@ -301,7 +302,7 @@ class ReportTabWidget(QWidget):
 
         # Function row
         func_layout = QHBoxLayout()
-        func_label = QLabel("Function:")
+        func_label = PlainLabel("Function:")
         func_label.setFixedWidth(90)
         func_layout.addWidget(func_label)
 
@@ -313,7 +314,7 @@ class ReportTabWidget(QWidget):
 
         # Name row
         name_layout = QHBoxLayout()
-        name_label = QLabel("Name:")
+        name_label = PlainLabel("Name:")
         name_label.setFixedWidth(90)
         name_layout.addWidget(name_label)
 
@@ -324,7 +325,7 @@ class ReportTabWidget(QWidget):
 
         # Date row
         date_layout = QHBoxLayout()
-        date_label = QLabel("Date:")
+        date_label = PlainLabel("Date:")
         date_label.setFixedWidth(90)
         date_layout.addWidget(date_label)
 
@@ -341,7 +342,7 @@ class ReportTabWidget(QWidget):
         group_layout.addWidget(self._make_sub_heading("Options"))
 
         # Title page field visibility
-        tp_label = QLabel("Title Page Fields:")
+        tp_label = PlainLabel("Title Page Fields:")
         tp_label.setStyleSheet("color: palette(mid); margin-left: 2px;")
         group_layout.addWidget(tp_label)
 
@@ -374,7 +375,7 @@ class ReportTabWidget(QWidget):
 
         # Footer evidence label override
         ev_layout = QHBoxLayout()
-        ev_label = QLabel("Evidence label\n(header):")
+        ev_label = PlainLabel("Evidence label\n(header):")
         ev_label.setFixedWidth(90)
         ev_layout.addWidget(ev_label)
 
@@ -417,7 +418,7 @@ class ReportTabWidget(QWidget):
         group_layout.setSpacing(8)
 
         header_layout = QHBoxLayout()
-        info_label = QLabel("Add appendix modules (tables and lists) to the report.")
+        info_label = PlainLabel("Add appendix modules (tables and lists) to the report.")
         info_label.setStyleSheet("color: palette(mid);")
         header_layout.addWidget(info_label)
         header_layout.addStretch()
@@ -472,7 +473,7 @@ class ReportTabWidget(QWidget):
         # Header with Add button
         header_layout = QHBoxLayout()
 
-        info_label = QLabel("Add custom sections to include in your report.")
+        info_label = PlainLabel("Add custom sections to include in your report.")
         info_label.setStyleSheet("color: palette(mid);")
         header_layout.addWidget(info_label)
 
@@ -501,7 +502,7 @@ class ReportTabWidget(QWidget):
         group_layout.addWidget(self._sections_container, 1)
 
         # Empty state label (shown when no sections)
-        self._empty_label = QLabel("No custom sections yet. Click 'Add Section' to create one.")
+        self._empty_label = PlainLabel("No custom sections yet. Click 'Add Section' to create one.")
         self._empty_label.setStyleSheet("color: palette(mid); font-style: italic;")
         self._empty_label.setAlignment(Qt.AlignCenter)
         # Word wrap here and in the cards gives the content a height-for-width,
@@ -730,7 +731,7 @@ class ReportTabWidget(QWidget):
             QMessageBox.critical(
                 self,
                 "Preview Error",
-                f"Failed to open preview: {e}"
+                plain_text(f"Failed to open preview: {e}")
             )
 
     def _open_preview_with_audit(self, html_content: str, preview_kind: str) -> None:
@@ -780,7 +781,7 @@ class ReportTabWidget(QWidget):
             QMessageBox.critical(
                 self,
                 "Preview Error",
-                f"Failed to open preview: {e}"
+                plain_text(f"Failed to open preview: {e}")
             )
 
     def _on_preview_complete(self) -> None:
@@ -798,7 +799,7 @@ class ReportTabWidget(QWidget):
             QMessageBox.critical(
                 self,
                 "Preview Error",
-                f"Failed to open preview: {e}"
+                plain_text(f"Failed to open preview: {e}")
             )
 
     # ── Helpers for PDF generation ────────────────────────────────────
@@ -948,7 +949,7 @@ class ReportTabWidget(QWidget):
         dlg = getattr(self, "_pdf_progress_dlg", None)
         if dlg and not dlg.wasCanceled():
             dlg.setValue(min(pct, 99))
-            dlg.setLabelText(msg)
+            dlg.setLabelText(plain_text(msg))
 
     def _on_pdf_result(self, result: object) -> None:
         data = result if isinstance(result, dict) else {}
@@ -964,12 +965,12 @@ class ReportTabWidget(QWidget):
         msg = "PDF(s) saved to:\n" + "\n".join(paths)
         if data.get("appendix_note"):
             msg += "\n\nAppendix renderer note:\n" + data["appendix_note"]
-        QMessageBox.information(self, "PDF Created", msg)
+        QMessageBox.information(self, "PDF Created", plain_text(msg))
         for p in paths:
             QDesktopServices.openUrl(QUrl.fromLocalFile(p))
 
     def _on_pdf_error(self, error: str, tb: str) -> None:
-        QMessageBox.critical(self, "PDF Error", f"Failed to create PDF:\n{error}")
+        QMessageBox.critical(self, "PDF Error", plain_text(f"Failed to create PDF:\n{error}"))
 
     def _on_pdf_finished(self) -> None:
         dlg = getattr(self, "_pdf_progress_dlg", None)

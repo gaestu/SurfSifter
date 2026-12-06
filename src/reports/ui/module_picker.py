@@ -6,7 +6,6 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QComboBox,
     QCheckBox,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
     QSplitter,
 )
 from PySide6.QtCore import Qt, QDate
+from app.common.gui_text import PlainLabel, plain_text
 
 from .small_screens import ScreenLimitedDialog, WheelGuard
 from ..modules import ModuleRegistry, BaseReportModule, FilterType, FilterField
@@ -145,7 +145,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
                 for meta in modules:
                     item = QListWidgetItem(f"  {meta.icon} {meta.name}")
                     item.setData(Qt.UserRole, meta.module_id)
-                    item.setToolTip(meta.description)
+                    item.setToolTip(plain_text(meta.description))
                     self._module_list.addItem(item)
 
         layout.addWidget(self._module_list)
@@ -163,7 +163,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
         # Empty state
         empty_widget = QWidget()
         empty_layout = QVBoxLayout(empty_widget)
-        empty_label = QLabel("Select a module from the list to configure its filters.")
+        empty_label = PlainLabel("Select a module from the list to configure its filters.")
         empty_label.setStyleSheet("color: palette(mid); font-style: italic;")
         empty_label.setAlignment(Qt.AlignCenter)
         empty_layout.addWidget(empty_label)
@@ -237,7 +237,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
             self._config_form_layout.addRow("Title", self._title_input)
 
         # Add module description
-        desc_label = QLabel(module.metadata.description)
+        desc_label = PlainLabel(module.metadata.description)
         desc_label.setStyleSheet("color: palette(mid); margin-bottom: 8px;")
         desc_label.setWordWrap(True)
         self._config_form_layout.addRow(desc_label)
@@ -256,7 +256,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
         filter_fields = module.get_filter_fields()
 
         if not filter_fields:
-            no_filters = QLabel("This module has no configurable filters.")
+            no_filters = PlainLabel("This module has no configurable filters.")
             no_filters.setStyleSheet("color: palette(mid); font-style: italic;")
             self._config_form_layout.addRow(no_filters)
             return
@@ -284,11 +284,11 @@ class ModulePickerDialog(ScreenLimitedDialog):
             if field.required:
                 label_text += " *"
 
-            self._config_form_layout.addRow(label_text, widget)
+            self._config_form_layout.addRow(PlainLabel(label_text), widget)
 
             # Add help text if provided
             if field.help_text:
-                help_label = QLabel(field.help_text)
+                help_label = PlainLabel(field.help_text)
                 help_label.setStyleSheet("color: palette(mid); font-size: 11px; margin-left: 4px;")
                 help_label.setWordWrap(True)
                 self._config_form_layout.addRow("", help_label)
@@ -360,7 +360,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
             start_date.setDate(QDate.currentDate().addMonths(-1))
             start_date.setObjectName("start")
 
-            layout.addWidget(QLabel("From:"))
+            layout.addWidget(PlainLabel("From:"))
             layout.addWidget(start_date)
 
             end_date = QDateEdit()
@@ -368,7 +368,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
             end_date.setDate(QDate.currentDate())
             end_date.setObjectName("end")
 
-            layout.addWidget(QLabel("To:"))
+            layout.addWidget(PlainLabel("To:"))
             layout.addWidget(end_date)
 
             return container
@@ -383,14 +383,14 @@ class ModulePickerDialog(ScreenLimitedDialog):
             min_spin.setRange(0, 999999)
             min_spin.setObjectName("min")
 
-            layout.addWidget(QLabel("Min:"))
+            layout.addWidget(PlainLabel("Min:"))
             layout.addWidget(min_spin)
 
             max_spin = QSpinBox()
             max_spin.setRange(0, 999999)
             max_spin.setObjectName("max")
 
-            layout.addWidget(QLabel("Max:"))
+            layout.addWidget(PlainLabel("Max:"))
             layout.addWidget(max_spin)
 
             return container
@@ -502,7 +502,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
             QMessageBox.warning(
                 self,
                 "Validation Error",
-                "\n".join(errors)
+                plain_text("\n".join(errors))
             )
             return
 

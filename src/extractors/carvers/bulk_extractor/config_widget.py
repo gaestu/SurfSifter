@@ -2,9 +2,10 @@
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QGroupBox, QCheckBox, QSpinBox,
-    QLabel, QHBoxLayout, QRadioButton, QButtonGroup
+    QHBoxLayout, QRadioButton, QButtonGroup
 )
 from PySide6.QtCore import Signal
+from extractors._shared.gui_text import PlainLabel, plain_text
 
 
 class BulkExtractorConfigWidget(QWidget):
@@ -47,7 +48,7 @@ class BulkExtractorConfigWidget(QWidget):
         self.images_scanner_cb.setToolTip("Enable bulk_extractor jpeg_carve scanner to carve images (outputs jpeg_carved/)")
         scanner_layout.addWidget(self.images_scanner_cb)
 
-        info_label = QLabel("Note: More scanners slow down extraction significantly")
+        info_label = PlainLabel("Note: More scanners slow down extraction significantly")
         info_label.setStyleSheet("color: gray; font-size: 10px;")
         scanner_layout.addWidget(info_label)
 
@@ -58,7 +59,7 @@ class BulkExtractorConfigWidget(QWidget):
         thread_group = QGroupBox("Performance")
         thread_layout = QHBoxLayout()
 
-        thread_layout.addWidget(QLabel("Threads:"))
+        thread_layout.addWidget(PlainLabel("Threads:"))
 
         self.thread_spinner = QSpinBox()
         self.thread_spinner.setMinimum(1)
@@ -68,7 +69,7 @@ class BulkExtractorConfigWidget(QWidget):
         default_threads = max(1, min(cpu_count - 2, 16))
         self.thread_spinner.setValue(default_threads)
         self.thread_spinner.setToolTip(
-            f"Recommended: {default_threads} (CPU cores: {cpu_count})"
+            plain_text(f"Recommended: {default_threads} (CPU cores: {cpu_count})")
         )
         thread_layout.addWidget(self.thread_spinner)
 

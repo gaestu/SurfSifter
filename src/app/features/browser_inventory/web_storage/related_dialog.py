@@ -8,13 +8,13 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QPushButton,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
 )
+from app.common.gui_text import PlainLabel
 
 
 class RelatedUrlsEmailsDialog(QDialog):
@@ -46,7 +46,7 @@ class RelatedUrlsEmailsDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Source context
-        context_label = QLabel(self.source_context)
+        context_label = PlainLabel(self.source_context)
         context_label.setWordWrap(True)
         context_label.setStyleSheet("QLabel { padding: 4px; background-color: #f0f0f0; border-radius: 4px; }")
         layout.addWidget(context_label)
@@ -104,7 +104,7 @@ class RelatedUrlsEmailsDialog(QDialog):
 
         # Summary
         summary = f"Found {len(self.urls)} URLs and {len(self.emails)} emails from this storage source."
-        summary_label = QLabel(summary)
+        summary_label = PlainLabel(summary)
         layout.addWidget(summary_label)
 
         # Buttons

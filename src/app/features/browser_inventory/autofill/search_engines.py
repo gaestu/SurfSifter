@@ -7,12 +7,12 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QTextEdit,
     QVBoxLayout,
 )
+from app.common.gui_text import PlainLabel, markup
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .search_engines_model import SearchEnginesTableModel
@@ -29,7 +29,7 @@ class SearchEnginesSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Keyword:"))
+        fl.addWidget(PlainLabel("Keyword:"))
         self.keyword_filter = QLineEdit()
         self.keyword_filter.setPlaceholderText("Filter by keyword...")
         self.keyword_filter.setMaximumWidth(200)
@@ -95,8 +95,8 @@ class SearchEnginesSubtab(BaseArtifactSubtab):
         details = []
         for key, value in row_data.items():
             if value is not None:
-                details.append(f"<b>{key}:</b> {value}")
-        text.setHtml("<br>".join(details))
+                details.append(markup("<b>{}:</b> {}", key, value))
+        text.setHtml(markup("<br>").join(details))
         layout.addWidget(text)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok)
         buttons.accepted.connect(dialog.accept)

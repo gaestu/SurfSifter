@@ -18,6 +18,7 @@ from typing import Any, Optional
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QAbstractButton
+from app.common.gui_text import plain_text
 
 __all__ = ["NOT_A_WEB_ADDRESS", "connect_open_url_button", "open_web_url", "web_url"]
 
@@ -60,5 +61,5 @@ def connect_open_url_button(button: QAbstractButton, text: Any) -> None:
     allowed = web_url(text) is not None
     button.setEnabled(allowed)
     if not allowed and text:
-        button.setToolTip(NOT_A_WEB_ADDRESS)
+        button.setToolTip(plain_text(NOT_A_WEB_ADDRESS))
     button.clicked.connect(lambda: open_web_url(text))

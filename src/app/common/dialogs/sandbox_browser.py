@@ -37,13 +37,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QPushButton,
-    QLabel,
     QToolBar,
     QLineEdit,
     QMessageBox,
     QCheckBox,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
 logger = logging.getLogger(__name__)
 
@@ -381,10 +381,10 @@ class SandboxBrowserDialog(QDialog):
         warning_layout = QHBoxLayout(warning_widget)
         warning_layout.setContentsMargins(10, 5, 10, 5)
 
-        warning_label = QLabel(
+        warning_label = RichLabel(markup(
             "⚠️ <b>Sandbox Mode</b> - Isolated browsing session. "
             "No data persists after closing."
-        )
+        ))
         warning_layout.addWidget(warning_label)
         warning_layout.addStretch()
 
@@ -455,7 +455,7 @@ class SandboxBrowserDialog(QDialog):
         layout.addLayout(self.webview_container, stretch=1)
 
         # Status bar
-        self.status_label = QLabel("Ready")
+        self.status_label = PlainLabel("Ready")
         self.status_label.setStyleSheet(
             "padding: 5px; background-color: #f8f9fa; border-top: 1px solid #dee2e6;"
         )
@@ -604,7 +604,7 @@ class SandboxBrowserDialog(QDialog):
         current_url = self.webview.url().toString()
         if web_url(current_url) is None:
             # An error page or an empty view
-            QMessageBox.information(self, "Not Opened", NOT_A_WEB_ADDRESS)
+            QMessageBox.information(self, "Not Opened", plain_text(NOT_A_WEB_ADDRESS))
             return
         if open_url_external_sandboxed(current_url, self.settings):
             self.status_label.setText("Opened in external browser")

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 from PySide6.QtCore import Signal, Qt
+from app.common.gui_text import PlainLabel
 
 from ..modules import ModuleRegistry
 
@@ -92,7 +93,7 @@ class SectionCard(QFrame):
         header_layout.setSpacing(8)
 
         # Title label
-        self._title_label = QLabel(self._title)
+        self._title_label = PlainLabel(self._title)
         self._title_label.setStyleSheet("font-weight: bold; font-size: 14px;")
         self._title_label.setWordWrap(True)
         self._ignore_text_width(self._title_label)
@@ -145,7 +146,7 @@ class SectionCard(QFrame):
             layout.addWidget(self._content_browser)
         elif not self._modules:
             # Show placeholder only if no content AND no modules
-            empty_label = QLabel("(No content)")
+            empty_label = PlainLabel("(No content)")
             empty_label.setStyleSheet("color: palette(mid); font-style: italic;")
             layout.addWidget(empty_label)
 
@@ -164,7 +165,7 @@ class SectionCard(QFrame):
             modules_layout.setContentsMargins(8, 6, 8, 6)
             modules_layout.setSpacing(4)
 
-            modules_header = QLabel(f"📦 Modules ({len(self._modules)})")
+            modules_header = PlainLabel(f"📦 Modules ({len(self._modules)})")
             modules_header.setStyleSheet("font-weight: bold; color: #e67e22;")
             modules_layout.addWidget(modules_header)
 
@@ -181,7 +182,7 @@ class SectionCard(QFrame):
                     name = f"❓ {module_id}"
                     summary = "(unknown module)"
 
-                mod_label = QLabel(f"  {name}: {summary}")
+                mod_label = PlainLabel(f"  {name}: {summary}")
                 mod_label.setStyleSheet("color: palette(text); font-size: 11px;")
                 mod_label.setWordWrap(True)
                 self._ignore_text_width(mod_label)

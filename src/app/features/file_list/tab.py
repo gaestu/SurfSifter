@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -34,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from PySide6.QtCore import QThreadPool
+from app.common.gui_text import PlainLabel, plain_text
 
 from core.database import DatabaseManager
 from core.matching import ReferenceListManager, ReferenceListMatcher
@@ -320,14 +320,14 @@ class FileListTab(QWidget):
         filter_layout = QGridLayout()
 
         # Extension filter
-        filter_layout.addWidget(QLabel("Extension:"), 0, 0)
+        filter_layout.addWidget(PlainLabel("Extension:"), 0, 0)
         self.extension_combo = QComboBox()
         self.extension_combo.addItem("All", "")
         self.extension_combo.currentTextChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.extension_combo, 0, 1)
 
         # Size filter
-        filter_layout.addWidget(QLabel("Size:"), 0, 2)
+        filter_layout.addWidget(PlainLabel("Size:"), 0, 2)
         self.size_combo = QComboBox()
         self.size_combo.addItem("Any", "")
         self.size_combo.addItem("> 1 MB", "1048576")
@@ -337,7 +337,7 @@ class FileListTab(QWidget):
         filter_layout.addWidget(self.size_combo, 0, 3)
 
         # Deleted filter
-        filter_layout.addWidget(QLabel("Deleted:"), 0, 4)
+        filter_layout.addWidget(PlainLabel("Deleted:"), 0, 4)
         self.deleted_combo = QComboBox()
         self.deleted_combo.addItem("All", "all")
         self.deleted_combo.addItem("Hide Deleted", "hide")
@@ -346,7 +346,7 @@ class FileListTab(QWidget):
         filter_layout.addWidget(self.deleted_combo, 0, 5)
 
         # Matches filter
-        filter_layout.addWidget(QLabel("Matches:"), 1, 0)
+        filter_layout.addWidget(PlainLabel("Matches:"), 1, 0)
         self.matches_combo = QComboBox()
         self.matches_combo.addItem("All", "")
         self.matches_combo.addItem("Any Match", "any")
@@ -354,7 +354,7 @@ class FileListTab(QWidget):
         filter_layout.addWidget(self.matches_combo, 1, 1)
 
         # Tags filter
-        filter_layout.addWidget(QLabel("Tags:"), 1, 2)
+        filter_layout.addWidget(PlainLabel("Tags:"), 1, 2)
         self.tags_combo = QComboBox()
         self._add_fixed_tag_items(self.tags_combo)
         # By index: a tag named "Untagged" has the fixed entry's text (issue #73)
@@ -362,7 +362,7 @@ class FileListTab(QWidget):
         filter_layout.addWidget(self.tags_combo, 1, 3)
 
         # Search filter with button
-        filter_layout.addWidget(QLabel("Search:"), 1, 4)
+        filter_layout.addWidget(PlainLabel("Search:"), 1, 4)
         search_layout = QHBoxLayout()
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search filename or path...")
@@ -375,7 +375,7 @@ class FileListTab(QWidget):
 
         # Issue #73: hides files whose name or path contains a literal
         # substring; applied with Search, like the search text.
-        self.exclude_label = QLabel("Exclude:")
+        self.exclude_label = PlainLabel("Exclude:")
         search_layout.addWidget(self.exclude_label)
         self.exclude_edit = QLineEdit()
         self.exclude_edit.setPlaceholderText("Exclude filename or path...")
@@ -437,7 +437,7 @@ class FileListTab(QWidget):
         self.prev_page_btn.clicked.connect(self._load_previous_page)
         pagination_layout.addWidget(self.prev_page_btn)
 
-        self.page_label = QLabel("Page 1")
+        self.page_label = PlainLabel("Page 1")
         self.page_label.setStyleSheet("font-weight: bold; padding: 0 10px;")
         pagination_layout.addWidget(self.page_label)
 
@@ -451,7 +451,7 @@ class FileListTab(QWidget):
 
         # Summary bar
         summary_layout = QHBoxLayout()
-        self.summary_label = QLabel()
+        self.summary_label = PlainLabel()
         summary_layout.addWidget(self.summary_label)
 
         # Selection actions
@@ -871,7 +871,7 @@ class FileListTab(QWidget):
             self.progress_dialog.show()
 
         except Exception as e:
-            QMessageBox.critical(self, "Match Error", f"Failed to start matching: {e}")
+            QMessageBox.critical(self, "Match Error", plain_text(f"Failed to start matching: {e}"))
 
     def _cancel_match_worker(self) -> None:
         """Gracefully cancel match worker when user clicks Cancel."""
@@ -893,7 +893,7 @@ class FileListTab(QWidget):
             progress = int((current / total) * 100)
             # setValue() of a modal dialog that is shown processes events, so
             # _match_finished can run inside it: label first, nothing after.
-            dialog.setLabelText(f"Matching... {progress}%")
+            dialog.setLabelText(plain_text(f"Matching... {progress}%"))
             dialog.setValue(progress)
 
     def _match_finished(self, results):
@@ -914,7 +914,7 @@ class FileListTab(QWidget):
             count = results[list_name]
             message += f"• {list_name}: {count:,} matches\n"
 
-        QMessageBox.information(self, "Matching Complete", message)
+        QMessageBox.information(self, "Matching Complete", plain_text(message))
 
         # Defer refresh to allow UI to settle after message box closes.
         # This prevents UI freeze by allowing the event loop to process
@@ -975,7 +975,7 @@ class FileListTab(QWidget):
             self._refresh_worker.deleteLater()
             self._refresh_worker = None
 
-        QMessageBox.warning(self, "Refresh Error", f"Failed to refresh file list: {error_msg}")
+        QMessageBox.warning(self, "Refresh Error", plain_text(f"Failed to refresh file list: {error_msg}"))
 
     def _match_error(self, error_msg):
         """Handle match error."""
@@ -987,7 +987,7 @@ class FileListTab(QWidget):
             self.match_worker.deleteLater()
             self.match_worker = None
 
-        QMessageBox.critical(self, "Match Error", f"Matching failed: {error_msg}")
+        QMessageBox.critical(self, "Match Error", plain_text(f"Matching failed: {error_msg}"))
 
     def export_csv(self):
         """Export filtered file list to CSV."""
@@ -1047,10 +1047,10 @@ class FileListTab(QWidget):
             else:
                 msg = f"Exported {exported_count:,} files to {file_path}"
 
-            QMessageBox.information(self, "Export Complete", msg)
+            QMessageBox.information(self, "Export Complete", plain_text(msg))
 
         except Exception as e:
-            QMessageBox.critical(self, "Export Error", f"Export failed: {e}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Export failed: {e}"))
 
     def _show_context_menu(self, position):
         """Show context menu for table."""
@@ -1159,7 +1159,7 @@ class FileListTab(QWidget):
         # Wire up progress dialog
         total = len(requests)
         progress = QProgressDialog(
-            f"Exporting 0 / {total} files…",
+            plain_text(f"Exporting 0 / {total} files…"),
             "Cancel",
             0,
             100,
@@ -1174,7 +1174,7 @@ class FileListTab(QWidget):
                 task.cancel()
                 return
             progress.setValue(percent)
-            progress.setLabelText(message)
+            progress.setLabelText(plain_text(message))
 
         def _on_result(result: object) -> None:
             progress.close()
@@ -1184,7 +1184,7 @@ class FileListTab(QWidget):
             answer = QMessageBox.information(
                 self,
                 "Export Complete",
-                result.summary_message(),
+                plain_text(result.summary_message()),
                 buttons,
                 QMessageBox.Open,
             )
@@ -1194,7 +1194,7 @@ class FileListTab(QWidget):
 
         def _on_error(error: str, _tb: str) -> None:
             progress.close()
-            QMessageBox.critical(self, "Export Error", f"Export failed:\n{error}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Export failed:\n{error}"))
             self._export_task = None
 
         task.signals.progress.connect(_on_progress)

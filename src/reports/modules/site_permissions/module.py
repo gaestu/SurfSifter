@@ -5,6 +5,7 @@ Displays tagged site permission entries with multi-tag filtering.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -309,7 +310,7 @@ class SitePermissionsModule(BaseReportModule):
                     }
                 )
         except Exception as e:
-            return f'<div class="module-error">Error loading site permissions: {e}</div>'
+            return f'<div class="module-error">Error loading site permissions: {html.escape(str(e))}</div>'
 
         shown_count = len(permissions)
         is_truncated = shown_count < total_count

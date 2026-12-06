@@ -33,7 +33,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -50,6 +49,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap, QColor
+from app.common.gui_text import PlainLabel, PlainMessageBox, plain_text
 
 from core.app_paths import app_root
 from core.config import AppConfig, load_app_config
@@ -105,8 +105,7 @@ def _show_plain_warning(parent, title: str, text: str) -> None:
     For texts that hold tool output or other data from an evidence: a
     message box renders text that looks like HTML as rich text otherwise.
     """
-    box = QMessageBox(QMessageBox.Warning, title, text, QMessageBox.Ok, parent)
-    box.setTextFormat(Qt.PlainText)
+    box = PlainMessageBox(QMessageBox.Warning, title, text, QMessageBox.Ok, parent)
     box.exec()
 
 
@@ -321,7 +320,7 @@ class MainWindow(QMainWindow):
 
         # Header with buttons and settings
         header_layout = QHBoxLayout()
-        self.case_label = QLabel("No case open.")
+        self.case_label = PlainLabel("No case open.")
         self.case_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
         self.open_case_button = QPushButton("Open Case")
@@ -402,7 +401,7 @@ class MainWindow(QMainWindow):
 
         # Status bar with validation warning icon
         status_bar = self.statusBar()
-        self.validation_warning_label = QLabel()
+        self.validation_warning_label = PlainLabel()
         self.validation_warning_label.setVisible(False)
         self.validation_warning_label.setStyleSheet("QLabel { color: #d97000; }")  # Orange text
         self.validation_warning_label.setText("⚠ Validation issues")
@@ -424,7 +423,7 @@ class MainWindow(QMainWindow):
         layout = add_scroll_body(outer)
 
         # Info label explaining workflow
-        info_label = QLabel(
+        info_label = PlainLabel(
             "All partitions are processed automatically. Review them below before running extractors."
         )
         info_label.setWordWrap(True)
@@ -434,17 +433,17 @@ class MainWindow(QMainWindow):
         # Evidence summary statistics (read-only)
         stats_group = QGroupBox("Evidence Summary")
         stats_form = QFormLayout()
-        urls_count_label = QLabel("—")
-        images_count_label = QLabel("—")
-        indicators_count_label = QLabel("—")
-        last_run_label = QLabel("—")
-        coverage_label = QLabel("Full Image (all partitions)")
+        urls_count_label = PlainLabel("—")
+        images_count_label = PlainLabel("—")
+        indicators_count_label = PlainLabel("—")
+        last_run_label = PlainLabel("—")
+        coverage_label = PlainLabel("Full Image (all partitions)")
         coverage_label.setStyleSheet("color: green; font-weight: bold;")
-        stats_form.addRow(QLabel("Partition Coverage"), coverage_label)
-        stats_form.addRow(QLabel("URLs"), urls_count_label)
-        stats_form.addRow(QLabel("Images"), images_count_label)
-        stats_form.addRow(QLabel("Indicators"), indicators_count_label)
-        stats_form.addRow(QLabel("Last Extraction (UTC)"), last_run_label)
+        stats_form.addRow(PlainLabel("Partition Coverage"), coverage_label)
+        stats_form.addRow(PlainLabel("URLs"), urls_count_label)
+        stats_form.addRow(PlainLabel("Images"), images_count_label)
+        stats_form.addRow(PlainLabel("Indicators"), indicators_count_label)
+        stats_form.addRow(PlainLabel("Last Extraction (UTC)"), last_run_label)
         stats_group.setLayout(stats_form)
         layout.addWidget(stats_group)
 
@@ -457,10 +456,10 @@ class MainWindow(QMainWindow):
         # Tag summary statistics
         tag_group = QGroupBox("Tag Summary")
         tag_form = QFormLayout()
-        tags_count_label = QLabel("—")
-        tagged_artifacts_label = QLabel("—")
-        tag_form.addRow(QLabel("Total Tags"), tags_count_label)
-        tag_form.addRow(QLabel("Tagged Artifacts"), tagged_artifacts_label)
+        tags_count_label = PlainLabel("—")
+        tagged_artifacts_label = PlainLabel("—")
+        tag_form.addRow(PlainLabel("Total Tags"), tags_count_label)
+        tag_form.addRow(PlainLabel("Tagged Artifacts"), tagged_artifacts_label)
         tag_group.setLayout(tag_form)
         layout.addWidget(tag_group)
 
@@ -471,7 +470,7 @@ class MainWindow(QMainWindow):
         disk_group = QGroupBox("Disk & Partitions")
         disk_layout = QVBoxLayout()
 
-        disk_info_label = QLabel(
+        disk_info_label = PlainLabel(
             "Partitions are detected for reference. The analyzer processes the entire E01 image."
         )
         disk_info_label.setWordWrap(True)
@@ -787,7 +786,7 @@ class MainWindow(QMainWindow):
     def _build_placeholder_tab(self, label: str) -> QWidget:
         widget = QWidget()
         layout = QVBoxLayout()
-        layout.addWidget(QLabel(f"{label} tab placeholder – functionality coming soon."))
+        layout.addWidget(PlainLabel(f"{label} tab placeholder – functionality coming soon."))
         layout.addStretch()
         widget.setLayout(layout)
         return widget
@@ -881,7 +880,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Validation Error",
-                f"Validation failed:\n{exc}"
+                plain_text(f"Validation failed:\n{exc}")
             )
 
     def _show_validation_dialog(self) -> None:
@@ -945,7 +944,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(
                     self,
                     "Error",
-                    f"Case folder exists but database file not found:\n{str(db_path)}"
+                    plain_text(f"Case folder exists but database file not found:\n{str(db_path)}")
                 )
                 return
 
@@ -957,7 +956,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to create case folder:\n{exc}"
+                plain_text(f"Failed to create case folder:\n{exc}")
             )
             self.logger.exception("Failed to create case folder")
             return
@@ -991,7 +990,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to initialize case database:\n{exc}"
+                plain_text(f"Failed to initialize case database:\n{exc}")
             )
             self.logger.exception("Failed to initialize database")
             # Clean up failed folder
@@ -1107,7 +1106,7 @@ class MainWindow(QMainWindow):
         # loop when the outermost setValue() has returned, so the case UI and
         # the message boxes are not created from in here. A counter, because
         # a second progress signal can arrive inside the first.
-        progress.setLabelText(message)
+        progress.setLabelText(plain_text(message))
         self._case_load_set_value_depth += 1
         try:
             progress.setValue(percent)
@@ -1164,7 +1163,7 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(
             self,
             "Error",
-            f"Failed to open case:\n{error}",
+            plain_text(f"Failed to open case:\n{error}"),
         )
         self.logger.error("Case load error: %s\n%s", error, traceback_str)
 
@@ -1194,7 +1193,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to open case:\n{result.error}",
+                plain_text(f"Failed to open case:\n{result.error}"),
             )
             self.logger.error("Case load failed: %s", result.error)
             return
@@ -1520,11 +1519,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 SLEUTHKIT_REQUIRED_TITLE,
-                "No file list was generated for the evidence that was just added.\n\n"
+                plain_text("No file list was generated for the evidence that was just added.\n\n"
                 f"{SLEUTHKIT_REQUIRED_DETAILS}\n\n"
                 "Without a file list, extractors do not find files on other "
                 "partitions, and some find nothing or stop with an error. "
-                "After installing SleuthKit, run File List in the Extraction tab.",
+                "After installing SleuthKit, run File List in the Extraction tab."),
             )
             return False
 
@@ -1629,7 +1628,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Preferences",
-                f"Failed to save settings: {exc}",
+                plain_text(f"Failed to save settings: {exc}"),
             )
 
         # Update all open evidence tabs' ImagesTab instances with new settings
@@ -2152,7 +2151,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Evidence Removed",
-                f"Evidence '{evidence_label}' has been removed successfully.",
+                plain_text(f"Evidence '{evidence_label}' has been removed successfully."),
             )
 
         except Exception as e:
@@ -2160,7 +2159,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Removal Failed",
-                f"Failed to remove evidence:\n\n{e}",
+                plain_text(f"Failed to remove evidence:\n\n{e}"),
             )
 
     def _remove_evidence(self, evidence_id: int, evidence_label: str) -> None:
@@ -2505,7 +2504,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "Direct E01 Reading Unavailable",
-                    f"Could not read E01 directly: {str(exc)}\n\nPlease mount the image and select the mount point.",
+                    plain_text(f"Could not read E01 directly: {str(exc)}\n\nPlease mount the image and select the mount point."),
                 )
                 mount_dir = QFileDialog.getExistingDirectory(
                     self,
@@ -2573,7 +2572,7 @@ class MainWindow(QMainWindow):
 
     def _on_task_progress(self, percent: int, message: str) -> None:  # noqa: ARG002
         if self.progress_dialog:
-            self.progress_dialog.setLabelText(message)
+            self.progress_dialog.setLabelText(plain_text(message))
 
     def _on_url_page_size_changed(self, page_size: int) -> None:
         """Persist the URLs tab rows-per-page choice (issue #61)."""
@@ -2669,7 +2668,7 @@ class MainWindow(QMainWindow):
         are all marked stale (issue #63).
         """
         self.log_widget.append(
-            f"Extraction finished: {extractor_name}"
+            plain_text(f"Extraction finished: {extractor_name}")
         )
 
         # The run may have written to this evidence's DB (e.g. process_log)
@@ -2718,7 +2717,7 @@ class MainWindow(QMainWindow):
         """
         # Route to the specific evidence's log widget
         if hasattr(self, '_evidence_log_widgets') and evidence_id in self._evidence_log_widgets:
-            self._evidence_log_widgets[evidence_id].append(message)
+            self._evidence_log_widgets[evidence_id].append(plain_text(message))
 
     def _on_download_started_from_tab(self, selected_items: list) -> None:
         """
@@ -2810,7 +2809,7 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self.log_widget.append(f"Starting download of {len(urls_for_download)} items...")
+        self.log_widget.append(plain_text(f"Starting download of {len(urls_for_download)} items..."))
 
         # Show download dialog and start task (reusing existing flow)
         dialog = DownloadManagerDialog(self)
@@ -3257,7 +3256,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Rescan Complete",
-                f"Found {num_partitions} partition(s) in {source_path.name}",
+                plain_text(f"Found {num_partitions} partition(s) in {source_path.name}"),
             )
 
         except Exception as exc:
@@ -3265,7 +3264,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Rescan Failed",
-                f"Could not rescan partitions: {str(exc)}",
+                plain_text(f"Could not rescan partitions: {str(exc)}"),
             )
 
     def _on_partition_rescan_requested(self) -> None:
@@ -3419,9 +3418,9 @@ class MainWindow(QMainWindow):
                     reply = QMessageBox.question(
                         self,
                         "Open Imported Case?",
-                        f"Case '{result.imported_case_id}' imported successfully to:\n"
+                        plain_text(f"Case '{result.imported_case_id}' imported successfully to:\n"
                         f"{imported_case_folder}\n\n"
-                        f"Would you like to open it now?",
+                        f"Would you like to open it now?"),
                         QMessageBox.Yes | QMessageBox.No,
                         QMessageBox.Yes
                     )
@@ -3436,7 +3435,7 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(
                         self,
                         "Import Warning",
-                        f"Case imported but no database found in:\n{imported_case_folder}"
+                        plain_text(f"Case imported but no database found in:\n{imported_case_folder}")
                     )
             else:
                 # Legacy path - result not stored or incomplete
@@ -3555,7 +3554,7 @@ class MainWindow(QMainWindow):
             # deliver a queued batch_finished signal that sets _case_wide_progress
             # to None before we return here.
             if self._case_wide_progress is not None:
-                self._case_wide_progress.setLabelText(message)
+                self._case_wide_progress.setLabelText(plain_text(message))
 
     def _on_case_wide_log(self, evidence_id: int, message: str) -> None:
         """Route log message to appropriate evidence's log tab."""
@@ -3588,9 +3587,9 @@ class MainWindow(QMainWindow):
         # Show summary; evidences with partial runs are listed (#107)
         summary = case_wide_summary(results)
         if summary.warning:
-            QMessageBox.warning(self, summary.title, summary.text)
+            QMessageBox.warning(self, summary.title, plain_text(summary.text))
         else:
-            QMessageBox.information(self, summary.title, summary.text)
+            QMessageBox.information(self, summary.title, plain_text(summary.text))
 
         # Show the new data: the current evidence refreshes what is shown,
         # the others refresh their sub-tabs when shown (issue #63).

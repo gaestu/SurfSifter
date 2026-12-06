@@ -5,6 +5,7 @@ Displays a table of files from the file_list with filtering by tags and matches.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List
@@ -257,7 +258,7 @@ class TaggedFileListModule(BaseReportModule):
                 )
         except Exception as e:
             # Return error HTML
-            return f'<div class="module-error">Error loading file list: {e}</div>'
+            return f'<div class="module-error">Error loading file list: {html.escape(str(e))}</div>'
 
         # Determine if list is truncated
         shown_count = len(files)

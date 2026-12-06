@@ -33,9 +33,10 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QLabel, QCheckBox, QGroupBox,
+    QWidget, QVBoxLayout, QCheckBox, QGroupBox,
     QComboBox, QHBoxLayout
 )
+from extractors._shared.gui_text import PlainLabel
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
@@ -81,7 +82,7 @@ class BrowserCarverConfigWidget(QWidget):
         layout = QVBoxLayout(self)
 
         # Warning label
-        warning = QLabel(
+        warning = PlainLabel(
             "⚠️ Deep scan of unallocated space.\n"
             "This operation may take several hours on large images."
         )
@@ -146,7 +147,7 @@ class BrowserCarverConfigWidget(QWidget):
         limits_group = QGroupBox("Safety Limits")
         limits_layout = QVBoxLayout(limits_group)
 
-        limits_note = QLabel(
+        limits_note = PlainLabel(
             "⚠️ Carving can generate massive output. Set caps to prevent disk exhaustion."
         )
         limits_note.setWordWrap(True)
@@ -155,7 +156,7 @@ class BrowserCarverConfigWidget(QWidget):
 
         # Max size
         size_layout = QHBoxLayout()
-        size_layout.addWidget(QLabel("Max carved output (GB):"))
+        size_layout.addWidget(PlainLabel("Max carved output (GB):"))
         from PySide6.QtWidgets import QSpinBox
         self.max_size_spin = QSpinBox()
         self.max_size_spin.setRange(1, 1000)
@@ -169,7 +170,7 @@ class BrowserCarverConfigWidget(QWidget):
 
         # Max files
         files_layout = QHBoxLayout()
-        files_layout.addWidget(QLabel("Max carved files:"))
+        files_layout.addWidget(PlainLabel("Max carved files:"))
         self.max_files_spin = QSpinBox()
         self.max_files_spin.setRange(100, 500000)
         self.max_files_spin.setValue(50000)  # 50,000 files default

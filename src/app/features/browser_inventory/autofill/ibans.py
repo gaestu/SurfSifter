@@ -8,12 +8,12 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QTextEdit,
     QVBoxLayout,
 )
+from app.common.gui_text import PlainLabel, markup
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .ibans_model import AutofillIbansTableModel
@@ -30,14 +30,14 @@ class IbansSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Source:"))
+        fl.addWidget(PlainLabel("Source:"))
         self.source_filter = QComboBox()
         self.source_filter.addItem("All", "")
         self.source_filter.addItem("Local", "local_ibans")
         self.source_filter.addItem("Masked", "masked_ibans")
         fl.addWidget(self.source_filter)
 
-        fl.addWidget(QLabel("Term:"))
+        fl.addWidget(PlainLabel("Term:"))
         self.term_filter = QLineEdit()
         self.term_filter.setPlaceholderText("Filter by nickname/prefix/suffix...")
         self.term_filter.setMaximumWidth(260)
@@ -129,8 +129,8 @@ class IbansSubtab(BaseArtifactSubtab):
         for key, value in row_data.items():
             if value is not None:
                 label = display_names.get(key, key)
-                details.append(f"<b>{label}:</b> {value}")
-        text.setHtml("<br>".join(details))
+                details.append(markup("<b>{}:</b> {}", label, value))
+        text.setHtml(markup("<br>").join(details))
         layout.addWidget(text)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok)
         buttons.accepted.connect(dialog.accept)

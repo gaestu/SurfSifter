@@ -10,12 +10,12 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -83,7 +83,7 @@ class StoredSiteDetailsDialog(QDialog):
 
         # Site origin header
         origin = self._origin or "Unknown"
-        origin_label = QLabel(f"<b style='font-size: 14px;'>{origin}</b>")
+        origin_label = RichLabel(markup("<b style='font-size: 14px;'>{}</b>", origin))
         origin_label.setWordWrap(True)
         layout.addWidget(origin_label)
 
@@ -97,28 +97,28 @@ class StoredSiteDetailsDialog(QDialog):
         indexeddb_count = self.row_data.get("indexeddb_count", 0)
         cookie_count = self.row_data.get("cookie_count", 0)
 
-        summary_layout.addRow("Local Storage:", QLabel(str(local_count)))
-        summary_layout.addRow("Session Storage:", QLabel(str(session_count)))
-        summary_layout.addRow("IndexedDB:", QLabel(str(indexeddb_count)))
-        summary_layout.addRow("Cookies:", QLabel(str(cookie_count)))
+        summary_layout.addRow("Local Storage:", PlainLabel(str(local_count)))
+        summary_layout.addRow("Session Storage:", PlainLabel(str(session_count)))
+        summary_layout.addRow("IndexedDB:", PlainLabel(str(indexeddb_count)))
+        summary_layout.addRow("Cookies:", PlainLabel(str(cookie_count)))
 
         # Forensically interesting data
         tokens = self.row_data.get("token_count", 0)
         identifiers = self.row_data.get("identifier_count", 0)
 
-        token_label = QLabel(str(tokens))
+        token_label = PlainLabel(str(tokens))
         if tokens > 0:
             token_label.setStyleSheet("color: red; font-weight: bold;")
         summary_layout.addRow("Auth Tokens:", token_label)
 
-        id_label = QLabel(str(identifiers))
+        id_label = PlainLabel(str(identifiers))
         if identifiers >= 5:
             id_label.setStyleSheet("color: orange; font-weight: bold;")
         summary_layout.addRow("Identifiers:", id_label)
 
         # Total
         total = self.row_data.get("total_keys", 0)
-        total_label = QLabel(f"<b>{total}</b>")
+        total_label = RichLabel(markup("<b>{}</b>", total))
         summary_layout.addRow("Total Keys:", total_label)
 
         layout.addWidget(summary_group)
@@ -129,18 +129,18 @@ class StoredSiteDetailsDialog(QDialog):
 
         # Local Storage table
         self._local_table = self._create_keys_table("Local Storage")
-        keys_layout.addWidget(QLabel("<b>Local Storage</b>"))
+        keys_layout.addWidget(RichLabel(markup("<b>Local Storage</b>")))
         keys_layout.addWidget(self._local_table)
 
         # Session Storage table
         self._session_table = self._create_keys_table("Session Storage")
-        keys_layout.addWidget(QLabel("<b>Session Storage</b>"))
+        keys_layout.addWidget(RichLabel(markup("<b>Session Storage</b>")))
         keys_layout.addWidget(self._session_table)
 
         # Placeholder if no DB access
-        self._no_data_label = QLabel(
+        self._no_data_label = RichLabel(markup(
             "<i>Database access not available - showing counts only</i>"
-        )
+        ))
         self._no_data_label.setStyleSheet("color: gray;")
         keys_layout.addWidget(self._no_data_label)
 
@@ -236,9 +236,9 @@ class StoredSiteDetailsDialog(QDialog):
                 self._no_data_label.hide()
                 self._view_all_btn.setEnabled(True)
             else:
-                self._no_data_label.setText(
+                self._no_data_label.setText(markup(
                     "<i>No storage keys found for this origin</i>"
-                )
+                ))
 
             # Show/hide tables based on content
             if has_local:
@@ -247,7 +247,7 @@ class StoredSiteDetailsDialog(QDialog):
                 self._session_table.show()
 
         except Exception as e:
-            self._no_data_label.setText(f"<i>Error loading keys: {e}</i>")
+            self._no_data_label.setText(markup("<i>Error loading keys: {}</i>", e))
 
     def _populate_table(
         self,
@@ -302,7 +302,7 @@ class StoredSiteDetailsDialog(QDialog):
 
             # Set tooltip for full value
             if len(value) > 100:
-                value_item.setToolTip(value[:500] + ("..." if len(value) > 500 else ""))
+                value_item.setToolTip(plain_text(value[:500] + ("..." if len(value) > 500 else "")))
 
             table.setItem(i, 0, key_item)
             table.setItem(i, 1, value_item)

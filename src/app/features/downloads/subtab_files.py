@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QCheckBox,
     QPushButton,
-    QLabel,
     QLineEdit,
     QComboBox,
     QSpinBox,
@@ -33,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.data.case_data import CaseDataAccess
 from core.file_classifier import FILE_TYPE_LABELS
@@ -80,7 +80,7 @@ class DownloadedFilesPanel(QWidget):
         # Filters
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Type:"))
+        filter_layout.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         for ftype in ["video", "audio", "document", "archive", "other"]:
@@ -88,13 +88,13 @@ class DownloadedFilesPanel(QWidget):
         self.type_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.type_filter)
 
-        filter_layout.addWidget(QLabel("Domain:"))
+        filter_layout.addWidget(PlainLabel("Domain:"))
         self.domain_filter = QComboBox()
         self.domain_filter.addItem("All", "")
         self.domain_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.domain_filter)
 
-        filter_layout.addWidget(QLabel("Search:"))
+        filter_layout.addWidget(PlainLabel("Search:"))
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Filter by filename...")
         self.search_edit.setClearButtonEnabled(True)
@@ -148,7 +148,7 @@ class DownloadedFilesPanel(QWidget):
         layout.addLayout(actions_layout)
 
         # Status
-        self.status_label = QLabel("0 files downloaded")
+        self.status_label = PlainLabel("0 files downloaded")
         layout.addWidget(self.status_label)
 
     def _on_filter_changed(self):
@@ -452,7 +452,7 @@ class DownloadedFilesPanel(QWidget):
                     except Exception as e:
                         logger.warning("Failed to export %s: %s", src, e)
 
-        QMessageBox.information(self, "Export Complete", f"Exported {exported} files.")
+        QMessageBox.information(self, "Export Complete", plain_text(f"Exported {exported} files."))
 
     def _on_properties_clicked(self):
         """Show properties of selected file."""
@@ -477,7 +477,7 @@ class DownloadedFilesPanel(QWidget):
         props.append(f"Duration: {download.get('duration_seconds', 0):.2f}s")
         props.append(f"Path: {download.get('dest_path', 'N/A')}")
 
-        QMessageBox.information(self, "File Properties", "\n".join(props))
+        QMessageBox.information(self, "File Properties", plain_text("\n".join(props)))
 
     def _on_open_folder_clicked(self):
         """Open downloads folder."""

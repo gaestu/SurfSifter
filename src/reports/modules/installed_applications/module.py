@@ -9,6 +9,7 @@ listed partition by partition and a "Partition" column says which one.
 
 from __future__ import annotations
 
+import html
 import json
 import sqlite3
 from typing import Any, Dict, List
@@ -229,7 +230,7 @@ class InstalledApplicationsModule(BaseReportModule):
         except Exception as exc:
             return (
                 '<div class="module-error">'
-                f"Error loading installed applications: {exc}"
+                f"Error loading installed applications: {html.escape(str(exc))}"
                 "</div>"
             )
 

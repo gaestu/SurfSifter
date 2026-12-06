@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,7 @@ class DPAPITab(QWidget):
         users_widget = QWidget()
         users_layout = QVBoxLayout(users_widget)
         users_layout.setContentsMargins(0, 0, 0, 0)
-        users_layout.addWidget(QLabel("Windows Users"))
+        users_layout.addWidget(PlainLabel("Windows Users"))
 
         self._users_model = WindowsUsersModel(self)
         self._users_table = QTableView()
@@ -148,7 +149,7 @@ class DPAPITab(QWidget):
         self._users_table.selectionModel().selectionChanged.connect(self._on_user_selected)
         users_layout.addWidget(self._users_table)
 
-        self._users_summary = QLabel("No Windows users loaded.")
+        self._users_summary = PlainLabel("No Windows users loaded.")
         users_layout.addWidget(self._users_summary)
 
         splitter.addWidget(users_widget)
@@ -157,7 +158,7 @@ class DPAPITab(QWidget):
         keys_widget = QWidget()
         keys_layout = QVBoxLayout(keys_widget)
         keys_layout.setContentsMargins(0, 0, 0, 0)
-        self._keys_label = QLabel("Master Keys")
+        self._keys_label = PlainLabel("Master Keys")
         keys_layout.addWidget(self._keys_label)
 
         self._keys_model = MasterKeysModel(self)
@@ -168,7 +169,7 @@ class DPAPITab(QWidget):
         self._keys_table.setSortingEnabled(True)
         keys_layout.addWidget(self._keys_table)
 
-        self._keys_summary = QLabel("Select a user to view master keys.")
+        self._keys_summary = PlainLabel("Select a user to view master keys.")
         keys_layout.addWidget(self._keys_summary)
 
         splitter.addWidget(keys_widget)
@@ -192,7 +193,7 @@ class DPAPITab(QWidget):
         self._app_keys_table.setSortingEnabled(True)
         layout.addWidget(self._app_keys_table)
 
-        self._app_keys_summary = QLabel("No Chromium app keys loaded.")
+        self._app_keys_summary = PlainLabel("No Chromium app keys loaded.")
         layout.addWidget(self._app_keys_summary)
 
         return widget
@@ -211,32 +212,32 @@ class DPAPITab(QWidget):
         self._lbl_failed = self._make_stat_label("0")
         self._lbl_no_key = self._make_stat_label("0")
 
-        cards_layout.addWidget(QLabel("Total Records"), 0, 0, alignment=Qt.AlignmentFlag.AlignCenter)
+        cards_layout.addWidget(PlainLabel("Total Records"), 0, 0, alignment=Qt.AlignmentFlag.AlignCenter)
         cards_layout.addWidget(self._lbl_total, 1, 0, alignment=Qt.AlignmentFlag.AlignCenter)
-        cards_layout.addWidget(QLabel("Decrypted"), 0, 1, alignment=Qt.AlignmentFlag.AlignCenter)
+        cards_layout.addWidget(PlainLabel("Decrypted"), 0, 1, alignment=Qt.AlignmentFlag.AlignCenter)
         cards_layout.addWidget(self._lbl_decrypted, 1, 1, alignment=Qt.AlignmentFlag.AlignCenter)
-        cards_layout.addWidget(QLabel("Failed"), 0, 2, alignment=Qt.AlignmentFlag.AlignCenter)
+        cards_layout.addWidget(PlainLabel("Failed"), 0, 2, alignment=Qt.AlignmentFlag.AlignCenter)
         cards_layout.addWidget(self._lbl_failed, 1, 2, alignment=Qt.AlignmentFlag.AlignCenter)
-        cards_layout.addWidget(QLabel("No Key"), 0, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        cards_layout.addWidget(PlainLabel("No Key"), 0, 3, alignment=Qt.AlignmentFlag.AlignCenter)
         cards_layout.addWidget(self._lbl_no_key, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
 
         layout.addWidget(cards_frame)
 
         # Per-table breakdown
-        layout.addWidget(QLabel("Breakdown by Artifact Type"))
+        layout.addWidget(PlainLabel("Breakdown by Artifact Type"))
         self._breakdown_table = QTableView()
         self._breakdown_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self._breakdown_table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self._breakdown_table)
 
-        self._summary_note = QLabel("Run a DPAPI decryption extraction to populate this tab.")
+        self._summary_note = PlainLabel("Run a DPAPI decryption extraction to populate this tab.")
         layout.addWidget(self._summary_note)
 
         return widget
 
     @staticmethod
     def _make_stat_label(text: str) -> QLabel:
-        lbl = QLabel(text)
+        lbl = PlainLabel(text)
         lbl.setStyleSheet("font-size: 24px; font-weight: bold;")
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         return lbl

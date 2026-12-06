@@ -5,6 +5,7 @@ Displays site engagement data from Chromium browsers with filtering by tags.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any, Dict, List
 
@@ -295,7 +296,7 @@ class SiteEngagementModule(BaseReportModule):
                 )
         except Exception as e:
             # Return error HTML
-            return f'<div class="module-error">Error loading site engagement: {e}</div>'
+            return f'<div class="module-error">Error loading site engagement: {html.escape(str(e))}</div>'
 
         # Determine if list is truncated
         shown_count = len(engagements)

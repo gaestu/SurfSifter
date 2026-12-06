@@ -5,7 +5,6 @@ Dialog windows for OS artifacts details display.
 """
 from __future__ import annotations
 
-import html
 from typing import Dict, Any, Optional
 
 from PySide6.QtCore import Qt
@@ -13,10 +12,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QFormLayout,
-    QLabel,
     QTextEdit,
     QPushButton,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import open_web_url, web_url
@@ -61,66 +60,66 @@ class JumpListDetailsDialog(QDialog):
 
         # Browser info
         browser = self.row_data.get("browser") or "Unknown"
-        form.addRow("Browser:", QLabel(browser))
+        form.addRow("Browser:", PlainLabel(browser))
 
         appid = self.row_data.get("appid") or "N/A"
-        form.addRow("App ID:", QLabel(appid))
+        form.addRow("App ID:", PlainLabel(appid))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # URL and Title
         url = self.row_data.get("url") or ""
-        url_label = QLabel(url or "[No URL]")
+        url_label = PlainLabel(url or "[No URL]")
         url_label.setWordWrap(True)
         url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("URL:", url_label)
 
         title = self.row_data.get("title") or ""
-        title_label = QLabel(title or "[No Title]")
+        title_label = PlainLabel(title or "[No Title]")
         title_label.setWordWrap(True)
         form.addRow("Title:", title_label)
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # LNK Timestamps (forensically important)
-        form.addRow("Access Time:", QLabel(self.row_data.get("lnk_access_time") or "N/A"))
-        form.addRow("Creation Time:", QLabel(self.row_data.get("lnk_creation_time") or "N/A"))
-        form.addRow("Modification Time:", QLabel(self.row_data.get("lnk_modification_time") or "N/A"))
+        form.addRow("Access Time:", PlainLabel(self.row_data.get("lnk_access_time") or "N/A"))
+        form.addRow("Creation Time:", PlainLabel(self.row_data.get("lnk_creation_time") or "N/A"))
+        form.addRow("Modification Time:", PlainLabel(self.row_data.get("lnk_modification_time") or "N/A"))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Access metadata
         access_count = self.row_data.get("access_count")
-        form.addRow("Access Count:", QLabel(str(access_count) if access_count is not None else "N/A"))
+        form.addRow("Access Count:", PlainLabel(str(access_count) if access_count is not None else "N/A"))
 
         pin_status = (self.row_data.get("pin_status") or "recent").title()
-        form.addRow("Pin Status:", QLabel(pin_status))
+        form.addRow("Pin Status:", PlainLabel(pin_status))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Target info
         target_path = self.row_data.get("target_path") or ""
         if target_path:
-            target_label = QLabel(target_path)
+            target_label = PlainLabel(target_path)
             target_label.setWordWrap(True)
             form.addRow("Target Path:", target_label)
 
         arguments = self.row_data.get("arguments") or ""
         if arguments:
-            args_label = QLabel(arguments)
+            args_label = PlainLabel(arguments)
             args_label.setWordWrap(True)
             form.addRow("Arguments:", args_label)
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Provenance
-        form.addRow("Run ID:", QLabel(self.row_data.get("run_id") or "N/A"))
-        form.addRow("Discovered By:", QLabel(self.row_data.get("discovered_by") or "N/A"))
+        form.addRow("Run ID:", PlainLabel(self.row_data.get("run_id") or "N/A"))
+        form.addRow("Discovered By:", PlainLabel(self.row_data.get("discovered_by") or "N/A"))
 
         layout.addLayout(form)
 
         # Jump List Path section
-        layout.addWidget(QLabel("Jump List File:"))
+        layout.addWidget(PlainLabel("Jump List File:"))
         jl_path_text = QTextEdit()
         jl_path_text.setReadOnly(True)
         jl_path_text.setMaximumHeight(60)
@@ -130,7 +129,7 @@ class JumpListDetailsDialog(QDialog):
         # Source path if different
         source_path = self.row_data.get("source_path") or ""
         if source_path and source_path != self.row_data.get("jumplist_path"):
-            layout.addWidget(QLabel("Source Path:"))
+            layout.addWidget(PlainLabel("Source Path:"))
             source_text = QTextEdit()
             source_text.setReadOnly(True)
             source_text.setMaximumHeight(60)
@@ -192,32 +191,32 @@ class SoftwareDetailsDialog(QDialog):
 
         # Software name (large, bold)
         name = self.row_data.get("name") or "Unknown"
-        name_label = QLabel(f"<b>{name}</b>")
+        name_label = RichLabel(markup("<b>{}</b>", name))
         name_label.setStyleSheet("font-size: 14px;")
         form.addRow("Software:", name_label)
 
         # Publisher
         publisher = self.row_data.get("publisher") or "N/A"
-        form.addRow("Publisher:", QLabel(publisher))
+        form.addRow("Publisher:", PlainLabel(publisher))
 
         # Version
         version = self.row_data.get("version") or "N/A"
-        form.addRow("Version:", QLabel(version))
+        form.addRow("Version:", PlainLabel(version))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Install info
         install_date = self.row_data.get("install_date") or "N/A"
-        form.addRow("Install Date:", QLabel(install_date))
+        form.addRow("Install Date:", PlainLabel(install_date))
 
         install_location = self.row_data.get("install_location") or "N/A"
-        loc_label = QLabel(install_location)
+        loc_label = PlainLabel(install_location)
         loc_label.setWordWrap(True)
         form.addRow("Install Location:", loc_label)
 
         install_source = self.row_data.get("install_source") or ""
         if install_source:
-            source_label = QLabel(install_source)
+            source_label = PlainLabel(install_source)
             source_label.setWordWrap(True)
             form.addRow("Install Source:", source_label)
 
@@ -225,18 +224,18 @@ class SoftwareDetailsDialog(QDialog):
         size_kb = self.row_data.get("size_kb")
         if size_kb:
             size_mb = int(size_kb) / 1024
-            form.addRow("Size:", QLabel(f"{int(size_kb):,} KB ({size_mb:.1f} MB)"))
+            form.addRow("Size:", PlainLabel(f"{int(size_kb):,} KB ({size_mb:.1f} MB)"))
 
         # Architecture
         architecture = self.row_data.get("architecture") or ""
         if architecture:
-            form.addRow("Architecture:", QLabel(architecture))
+            form.addRow("Architecture:", PlainLabel(architecture))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Forensic interest section
         if self.row_data.get("forensic_interest"):
-            forensic_label = QLabel("FORENSIC INTEREST")
+            forensic_label = PlainLabel("FORENSIC INTEREST")
             forensic_label.setStyleSheet("color: red; font-weight: bold;")
             form.addRow("", forensic_label)
 
@@ -246,9 +245,9 @@ class SoftwareDetailsDialog(QDialog):
                 "anti_forensic": "Anti-Forensic / Privacy Tool",
                 "forensic_interest": "Forensically Interesting Software",
             }.get(category, category.title())
-            form.addRow("Category:", QLabel(category_display))
+            form.addRow("Category:", PlainLabel(category_display))
 
-            form.addRow("", QLabel(""))  # Spacer
+            form.addRow("", PlainLabel(""))  # Spacer
 
         # URL
         url = self.row_data.get("url") or ""
@@ -256,14 +255,11 @@ class SoftwareDetailsDialog(QDialog):
             # Text from the registry of the evidence: a link only for a web
             # address, opened through the one check; any other text is shown
             # as plain text
-            url_label = QLabel()
             if web_url(url) is not None:
-                url_label.setTextFormat(Qt.RichText)
-                url_label.setText(f'<a href="{html.escape(url, quote=True)}">{html.escape(url)}</a>')
+                url_label = RichLabel(markup('<a href="{}">{}</a>', url, url))
                 url_label.linkActivated.connect(open_web_url)
             else:
-                url_label.setTextFormat(Qt.PlainText)
-                url_label.setText(url)
+                url_label = PlainLabel(url)
                 url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             url_label.setWordWrap(True)
             form.addRow("Website:", url_label)
@@ -271,14 +267,14 @@ class SoftwareDetailsDialog(QDialog):
         # Comments
         comments = self.row_data.get("comments") or ""
         if comments:
-            comments_label = QLabel(comments)
+            comments_label = PlainLabel(comments)
             comments_label.setWordWrap(True)
             form.addRow("Comments:", comments_label)
 
         layout.addLayout(form)
 
         # Registry info section
-        layout.addWidget(QLabel("<b>Registry Information</b>"))
+        layout.addWidget(RichLabel(markup("<b>Registry Information</b>")))
 
         registry_text = QTextEdit()
         registry_text.setReadOnly(True)
@@ -305,7 +301,7 @@ class SoftwareDetailsDialog(QDialog):
         # Uninstall command
         uninstall = self.row_data.get("uninstall_command") or ""
         if uninstall:
-            layout.addWidget(QLabel("<b>Uninstall Command</b>"))
+            layout.addWidget(RichLabel(markup("<b>Uninstall Command</b>")))
             uninstall_text = QTextEdit()
             uninstall_text.setReadOnly(True)
             uninstall_text.setMaximumHeight(60)
@@ -352,36 +348,36 @@ class AppExecutionDetailsDialog(QDialog):
 
         # Decoded path (large, bold)
         decoded_path = self.row_data.get("decoded_path") or "Unknown"
-        path_label = QLabel(f"<b>{decoded_path}</b>")
+        path_label = RichLabel(markup("<b>{}</b>", decoded_path))
         path_label.setStyleSheet("font-size: 13px;")
         path_label.setWordWrap(True)
         path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("Application:", path_label)
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Execution stats
         run_count = self.row_data.get("run_count")
-        form.addRow("Run Count:", QLabel(str(run_count) if run_count is not None else "N/A"))
+        form.addRow("Run Count:", PlainLabel(str(run_count) if run_count is not None else "N/A"))
 
         focus_count = self.row_data.get("focus_count")
-        form.addRow("Focus Count:", QLabel(str(focus_count) if focus_count is not None else "N/A"))
+        form.addRow("Focus Count:", PlainLabel(str(focus_count) if focus_count is not None else "N/A"))
 
         focus_time_ms = self.row_data.get("focus_time_ms")
         if focus_time_ms is not None:
             from app.features.os_artifacts.models.app_execution_model import _format_focus_time
-            form.addRow("Focus Time:", QLabel(_format_focus_time(focus_time_ms)))
+            form.addRow("Focus Time:", PlainLabel(_format_focus_time(focus_time_ms)))
 
         last_run = self.row_data.get("last_run_utc") or "N/A"
         if last_run != "N/A":
             last_run = last_run.replace("T", " ").split("+")[0]
-        form.addRow("Last Run (UTC):", QLabel(last_run))
+        form.addRow("Last Run (UTC):", PlainLabel(last_run))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Forensic interest section
         if self.row_data.get("forensic_interest"):
-            forensic_label = QLabel("FORENSIC INTEREST")
+            forensic_label = PlainLabel("FORENSIC INTEREST")
             forensic_label.setStyleSheet("color: red; font-weight: bold;")
             form.addRow("", forensic_label)
 
@@ -394,14 +390,14 @@ class AppExecutionDetailsDialog(QDialog):
                 "privacy": "Privacy / VPN Tool",
                 "file_sharing": "File Sharing / P2P",
             }.get(category, category.title())
-            form.addRow("Category:", QLabel(category_display))
+            form.addRow("Category:", PlainLabel(category_display))
 
-            form.addRow("", QLabel(""))  # Spacer
+            form.addRow("", PlainLabel(""))  # Spacer
 
         layout.addLayout(form)
 
         # Registry info section
-        layout.addWidget(QLabel("<b>Registry Information</b>"))
+        layout.addWidget(RichLabel(markup("<b>Registry Information</b>")))
 
         registry_text = QTextEdit()
         registry_text.setReadOnly(True)
@@ -478,72 +474,71 @@ class UserActivityDetailsDialog(QDialog):
 
         # Activity type (bold header)
         activity_type = self.row_data.get("activity_type") or "Unknown"
-        type_label = QLabel(f"<b>{activity_type}</b>")
+        type_label = RichLabel(markup("<b>{}</b>", activity_type))
         type_label.setStyleSheet("font-size: 14px;")
         form.addRow("Activity Type:", type_label)
 
         # Indicator type (raw)
         raw_type = self.row_data.get("type") or ""
         if raw_type:
-            form.addRow("Indicator Type:", QLabel(raw_type))
+            form.addRow("Indicator Type:", PlainLabel(raw_type))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Name
         name = self.row_data.get("name") or ""
-        name_label = QLabel(name)
+        name_label = PlainLabel(name)
         name_label.setWordWrap(True)
         name_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("Name:", name_label)
 
         # Value
         value = self.row_data.get("value") or ""
-        value_label = QLabel(value)
+        value_label = PlainLabel(value)
         value_label.setWordWrap(True)
         value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("Value:", value_label)
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Timestamp
         timestamp = self.row_data.get("detected_at_utc") or "N/A"
         if timestamp != "N/A":
             timestamp = timestamp.replace("T", " ").split("+")[0]
-        form.addRow("Timestamp (UTC):", QLabel(timestamp))
+        form.addRow("Timestamp (UTC):", PlainLabel(timestamp))
 
         # OS
         os_source = self.row_data.get("os_source") or "N/A"
-        form.addRow("Operating System:", QLabel(os_source))
+        form.addRow("Operating System:", PlainLabel(os_source))
 
         # Confidence
         confidence = self.row_data.get("confidence") or "N/A"
-        form.addRow("Confidence:", QLabel(confidence))
+        form.addRow("Confidence:", PlainLabel(confidence))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Source path
         source_path = self.row_data.get("path") or ""
         if source_path:
-            path_label = QLabel(source_path)
+            path_label = PlainLabel(source_path)
             path_label.setWordWrap(True)
             path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             form.addRow("Source Path:", path_label)
 
         # Partition of the source file
-        partition_label = QLabel(_partition_text(self.row_data))
-        partition_label.setTextFormat(Qt.PlainText)
+        partition_label = PlainLabel(_partition_text(self.row_data))
         form.addRow("Partition:", partition_label)
 
         # Provenance
         provenance = self.row_data.get("provenance") or "N/A"
-        form.addRow("Provenance:", QLabel(provenance))
+        form.addRow("Provenance:", PlainLabel(provenance))
 
         layout.addLayout(form)
 
         # Extra JSON section
         extra = self.row_data.get("extra", {})
         if extra:
-            layout.addWidget(QLabel("<b>Additional Details</b>"))
+            layout.addWidget(RichLabel(markup("<b>Additional Details</b>")))
             extra_text = QTextEdit()
             extra_text.setReadOnly(True)
             extra_text.setMaximumHeight(150)

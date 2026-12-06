@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -23,6 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text
 
 from app.features.browser_inventory._base import SubtabContext
 from .model import BrowserInventoryModel
@@ -62,19 +62,19 @@ class InventorySubtab(QWidget):
         # Filter controls
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Browser:"))
+        filter_layout.addWidget(PlainLabel("Browser:"))
         self.browser_filter = QComboBox()
         self.browser_filter.addItem("All", "")
         self.browser_filter.currentIndexChanged.connect(self._apply_filters)
         filter_layout.addWidget(self.browser_filter)
 
-        filter_layout.addWidget(QLabel("Type:"))
+        filter_layout.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.currentIndexChanged.connect(self._apply_filters)
         filter_layout.addWidget(self.type_filter)
 
-        filter_layout.addWidget(QLabel("Status:"))
+        filter_layout.addWidget(PlainLabel("Status:"))
         self.status_filter = QComboBox()
         self.status_filter.addItem("All", "")
         self.status_filter.addItem("OK", "ok")
@@ -118,7 +118,7 @@ class InventorySubtab(QWidget):
 
         layout.addWidget(self.table_view)
 
-        self.status_label = QLabel()
+        self.status_label = PlainLabel()
         self._update_status()
         layout.addWidget(self.status_label)
 
@@ -227,7 +227,7 @@ class InventorySubtab(QWidget):
         )
 
         if not full_path.exists():
-            QMessageBox.warning(self, "File Not Found", f"Extracted file not found:\n\n{full_path}")
+            QMessageBox.warning(self, "File Not Found", plain_text(f"Extracted file not found:\n\n{full_path}"))
             return
 
         if sys.platform == "win32":
@@ -241,14 +241,14 @@ class InventorySubtab(QWidget):
         # folder the application was started from (Windows)
         program_path = executable_lookup.find_executable(program)
         if not program_path:
-            QMessageBox.warning(self, "Error", f"Failed to open file browser:\n\n{program} was not found.")
+            QMessageBox.warning(self, "Error", plain_text(f"Failed to open file browser:\n\n{program} was not found."))
             return
 
         try:
             subprocess.run([program_path, *arguments], env=clean_subprocess_env())
         except Exception as e:
             logger.error(f"Failed to open file browser: {e}", exc_info=True)
-            QMessageBox.warning(self, "Error", f"Failed to open file browser:\n\n{e}")
+            QMessageBox.warning(self, "Error", plain_text(f"Failed to open file browser:\n\n{e}"))
 
     def _copy_path(self, row_data: dict):
         logical_path = row_data.get("logical_path", "")

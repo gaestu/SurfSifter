@@ -10,6 +10,7 @@ listed partition by partition and a "Partition" column says which one.
 
 from __future__ import annotations
 
+import html
 import json
 import sqlite3
 from pathlib import PureWindowsPath
@@ -205,7 +206,7 @@ class ApplicationExecutionModule(BaseReportModule):
         except Exception as exc:
             return (
                 '<div class="module-error">'
-                f"Error loading application execution data: {exc}"
+                f"Error loading application execution data: {html.escape(str(exc))}"
                 "</div>"
             )
 

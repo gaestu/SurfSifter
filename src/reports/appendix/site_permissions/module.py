@@ -9,6 +9,7 @@ or browser.
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
@@ -318,7 +319,7 @@ class AppendixSitePermissionsModule(BaseAppendixModule):
         except Exception as exc:
             return (
                 f'<div class="module-error">'
-                f"Error loading site permissions: {exc}</div>"
+                f"Error loading site permissions: {html.escape(str(exc))}</div>"
             )
         finally:
             db_conn.row_factory = orig_row_factory

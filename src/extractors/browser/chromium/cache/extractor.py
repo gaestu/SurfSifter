@@ -54,9 +54,10 @@ from typing import TYPE_CHECKING, Dict, Any, Optional, List, Tuple
 from urllib.parse import urlparse
 
 from PySide6.QtWidgets import (
-    QWidget, QLabel, QVBoxLayout, QHBoxLayout, QGroupBox,
+    QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QSpinBox, QComboBox, QCheckBox, QMessageBox,
 )
+from extractors._shared.gui_text import PlainLabel, PlainMessageBox
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -310,7 +311,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
         # Worker count
         worker_row = QHBoxLayout()
-        worker_label = QLabel("Worker Threads:")
+        worker_label = PlainLabel("Worker Threads:")
         worker_label.setToolTip(
             "Number of parallel extraction threads. Each worker opens its own E01 handle.\n"
             "More workers = faster extraction but higher memory usage (~50MB per worker)."
@@ -326,7 +327,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
         # Hash mode
         hash_row = QHBoxLayout()
-        hash_label = QLabel("Hash Mode:")
+        hash_label = PlainLabel("Hash Mode:")
         hash_label.setToolTip(
             "When to compute MD5+SHA-256 hashes:\n"
             "• During Extraction: Forensically preferred, hash computed inline\n"
@@ -1013,7 +1014,7 @@ class CacheSimpleExtractor(BaseExtractor):
         run_id = incomplete_info["run_id"]
         file_count = len(incomplete_info["files"])
 
-        msg = QMessageBox()
+        msg = PlainMessageBox()
         msg.setIcon(QMessageBox.Question)
         msg.setWindowTitle("Incomplete Extraction Found")
         msg.setText(
