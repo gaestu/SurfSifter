@@ -14,12 +14,10 @@ class LoggingConfig:
     """Logging configuration from config.yml."""
 
     level: str = "INFO"
+    # Size at which a new log file is started; every file is kept
     app_log_max_mb: int = 50
-    app_log_backup_count: int = 10
     case_log_max_mb: int = 50
-    case_log_backup_count: int = 5
     evidence_log_max_mb: int = 100
-    evidence_log_backup_count: int = 5
 
 
 @dataclass(slots=True)
@@ -85,11 +83,8 @@ def load_app_config(base_dir: Path) -> AppConfig:
     logging_config = LoggingConfig(
         level=logging_cfg.get("level", "INFO"),
         app_log_max_mb=logging_cfg.get("app_log_max_mb", 50),
-        app_log_backup_count=logging_cfg.get("app_log_backup_count", 10),
         case_log_max_mb=logging_cfg.get("case_log_max_mb", 50),
-        case_log_backup_count=logging_cfg.get("case_log_backup_count", 5),
         evidence_log_max_mb=logging_cfg.get("evidence_log_max_mb", 100),
-        evidence_log_backup_count=logging_cfg.get("evidence_log_backup_count", 5),
     )
 
     # Load extraction configuration

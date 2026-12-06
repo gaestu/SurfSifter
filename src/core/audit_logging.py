@@ -6,7 +6,8 @@ Provides:
 - CaseLogger: Case-level logging (file + database)
 - EvidenceLogger: Evidence-level logging (file + database process_log)
 - ExtractorLoggerAdapter: Safe logging with default extractor field
-- Configured RotatingFileHandler with size-based rotation (no auto-delete)
+- Log files that start a new file at a size and keep every file
+  (core.logging.KeepAllRotatingFileHandler)
 
 Key Design:
 - propagate=False on case/evidence loggers to prevent duplicate writes to global log
@@ -23,11 +24,10 @@ import json
 import logging
 import sqlite3
 from datetime import datetime, timezone
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .logging import OneLineFormatter, get_logger
+from .logging import KeepAllRotatingFileHandler, OneLineFormatter, get_logger
 
 LOGGER = get_logger("core.audit_logging")
 
@@ -68,9 +68,8 @@ class AuditLogger:
 
         Args:
             logging_config: Optional config dict from AppConfig.logging
-                Keys: app_log_max_mb, case_log_max_mb, evidence_log_max_mb,
-                      app_log_backup_count, case_log_backup_count, evidence_log_backup_count,
-                      level
+                Keys: case_log_max_mb, evidence_log_max_mb (the size at
+                which a new log file is started; every file is kept)
         """
         self.config = logging_config or {}
         self.case_path: Optional[Path] = None
@@ -106,7 +105,6 @@ class AuditLogger:
             case_number,
             case_db_path,
             max_bytes=self.config.get("case_log_max_mb", 50) * 1024 * 1024,
-            backup_count=self.config.get("case_log_backup_count", 5)
         )
         self._case_logger.log_case_opened()
         return self._case_logger
@@ -136,7 +134,6 @@ class AuditLogger:
                 evidence_id,
                 evidence_db_path,
                 max_bytes=self.config.get("evidence_log_max_mb", 100) * 1024 * 1024,
-                backup_count=self.config.get("evidence_log_backup_count", 5)
             )
         return self._evidence_loggers[evidence_id]
 
@@ -158,7 +155,7 @@ class CaseLogger:
     Case-level audit logging with file + database.
 
     Writes to:
-    - {case_folder}/case_audit.log (rotating file)
+    - {case_folder}/case_audit.log (a full file is kept as case_audit.log.<n>)
     - case_audit_log table in case database
 
     Logger has propagate=False to prevent duplicate writes to global log.
@@ -170,27 +167,21 @@ class CaseLogger:
         case_number: str,
         case_db_path: Path,
         max_bytes: int = 50 * 1024 * 1024,
-        backup_count: int = 5
     ):
         self.case_path = case_path
         self.case_number = case_number
         self.case_db_path = case_db_path
         self.log_path = case_path / "case_audit.log"
-        self._logger = self._setup_logger(max_bytes, backup_count)
+        self._logger = self._setup_logger(max_bytes)
 
-    def _setup_logger(self, max_bytes: int, backup_count: int) -> logging.Logger:
+    def _setup_logger(self, max_bytes: int) -> logging.Logger:
         # Create unique logger name to avoid conflicts
         logger = logging.getLogger(f"audit.case.{self.case_number}.{id(self)}")
         logger.setLevel(logging.INFO)
         logger.propagate = False  # Prevent duplicate writes to global log
         logger.handlers.clear()
 
-        handler = RotatingFileHandler(
-            self.log_path,
-            maxBytes=max_bytes,
-            backupCount=backup_count,
-            encoding="utf-8"
-        )
+        handler = KeepAllRotatingFileHandler(self.log_path, max_bytes)
         # UTC, and one record on one line whatever text it holds (a name or
         # path chosen for an evidence can hold a line break)
         handler.setFormatter(OneLineFormatter(
@@ -349,7 +340,7 @@ class EvidenceLogger:
     Evidence-level audit logging with file + process_log table.
 
     Writes to:
-    - {case_folder}/logs/evidence_{id}.log (rotating file)
+    - {case_folder}/logs/evidence_{id}.log (a full file is kept as evidence_{id}.log.<n>)
     - process_log table in evidence database (for structured queries)
 
     Logger has propagate=False to prevent duplicate writes.
@@ -367,7 +358,6 @@ class EvidenceLogger:
         evidence_id: int,
         evidence_db_path: Path,
         max_bytes: int = 100 * 1024 * 1024,
-        backup_count: int = 5
     ):
         self.case_path = case_path
         self.evidence_id = evidence_id
@@ -378,25 +368,20 @@ class EvidenceLogger:
         logs_dir.mkdir(exist_ok=True)
         self.log_path = logs_dir / f"evidence_{evidence_id}.log"
 
-        self._logger = self._setup_logger(max_bytes, backup_count)
+        self._logger = self._setup_logger(max_bytes)
 
         # Track active process_log entries for enrichment
         self._active_process_log_id: Optional[int] = None
         self._active_run_id: Optional[str] = None
 
-    def _setup_logger(self, max_bytes: int, backup_count: int) -> ExtractorLoggerAdapter:
+    def _setup_logger(self, max_bytes: int) -> ExtractorLoggerAdapter:
         # Create unique logger name to avoid conflicts
         base_logger = logging.getLogger(f"audit.evidence.{self.evidence_id}.{id(self)}")
         base_logger.setLevel(logging.INFO)
         base_logger.propagate = False  # Prevent duplicate writes
         base_logger.handlers.clear()
 
-        handler = RotatingFileHandler(
-            self.log_path,
-            maxBytes=max_bytes,
-            backupCount=backup_count,
-            encoding="utf-8"
-        )
+        handler = KeepAllRotatingFileHandler(self.log_path, max_bytes)
         # One record on one line: a message of an extractor can hold a file
         # name, a path or an error text from the evidence
         handler.setFormatter(OneLineFormatter(

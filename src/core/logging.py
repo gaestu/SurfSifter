@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from logging import Logger
@@ -159,20 +161,114 @@ def log_traceback_text(
     logger.handle(record)
 
 
+def _keep_under_next_number(path: str) -> str:
+    """
+    Rename a log file to its own name with the next number as ending.
+
+    ``case_audit.log`` becomes ``case_audit.log.3`` when ``.2`` is the
+    highest number in its folder. No file is deleted or replaced: the new
+    name is taken first, by creating it (which fails when it exists), and
+    only the empty file made that way is replaced. When the rename fails,
+    that file is removed again, and only if it is empty: on a network file
+    system an error can be reported for a rename that was done, and the
+    name then holds the log.
+    """
+    folder, name = os.path.split(path)
+    prefix = name + "."
+    numbers = [
+        int(entry[len(prefix):])
+        for entry in os.listdir(folder or ".")
+        if entry.startswith(prefix)
+        and entry[len(prefix):].isascii() and entry[len(prefix):].isdecimal()
+    ]
+    number = max(numbers, default=0) + 1
+    while True:
+        target = f"{path}.{number}"
+        try:
+            os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            number += 1
+            continue
+        try:
+            os.replace(path, target)
+        except OSError:
+            # Only the empty file made above, never a file with records
+            with contextlib.suppress(OSError):
+                if os.stat(target).st_size == 0:
+                    os.unlink(target)
+            raise
+        return target
+
+
+class KeepAllRotatingFileHandler(RotatingFileHandler):
+    """
+    The handler of every log file the application writes: a new file at a
+    size, and every file is kept.
+
+    ``RotatingFileHandler`` with a ``backupCount`` deletes the oldest file at
+    a rotation, and without one it never starts a new file. Here the full
+    file gets the next number that is free (``processing.log.1``, then
+    ``.2``, ...) and keeps that name; a higher number is a later file. A
+    file is never deleted, replaced or renamed a second time.
+
+    When the full file cannot be renamed (it is open in another program on
+    Windows, the folder cannot be written to), the log continues in the same
+    file, so no record is lost. The application log gets one warning, and
+    the rotation is tried again when the file has grown by another tenth of
+    the size.
+    """
+
+    def __init__(self, filename: os.PathLike | str, max_bytes: int, encoding: str = "utf-8"):
+        super().__init__(filename, maxBytes=max_bytes, backupCount=0, encoding=encoding)
+        self._retry_at = 0
+        self._failure_reported = False
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:
+        if not super().shouldRollover(record):
+            return False
+        size = self.stream.tell()
+        # Not an empty file, and after a failed rotation not at every record
+        return size > 0 and size >= self._retry_at
+
+    def doRollover(self) -> None:
+        size = 0
+        if self.stream:
+            size = self.stream.tell()
+            self.stream.close()
+            self.stream = None
+        error: Optional[OSError] = None
+        try:
+            _keep_under_next_number(self.baseFilename)
+        except OSError as exc:
+            error = exc
+        if not self.delay:
+            self.stream = self._open()
+        if error is None:
+            self._retry_at = 0
+            self._failure_reported = False
+            return
+        self._retry_at = size + max(1, self.maxBytes // 10)
+        if not self._failure_reported:
+            self._failure_reported = True
+            get_logger("core.logging").warning(
+                "Could not start a new file for the log %s (%s: %s). The log continues in the same file.",
+                self.baseFilename, type(error).__name__, error,
+            )
+
+
 def configure_logging(
     log_dir: Path,
     level: int = logging.INFO,
     max_bytes: int = 50 * 1024 * 1024,  # 50 MB default
-    backup_count: int = 10,
 ) -> Logger:
     """
-    Configure the root logger with console and rotating file handlers.
+    Configure the root logger with console and file handlers.
 
     Args:
         log_dir: Directory for log files
         level: Logging level (default: INFO)
-        max_bytes: Maximum size per log file before rotation (default: 50 MB)
-        backup_count: Number of backup files to keep (default: 10)
+        max_bytes: Size at which a new log file is started (default: 50 MB);
+            the full files are kept, see ``KeepAllRotatingFileHandler``
 
     Returns:
         Configured root logger
@@ -189,13 +285,7 @@ def configure_logging(
     root_logger.setLevel(level)
     root_logger.handlers.clear()
 
-    # Use RotatingFileHandler for size-based log rotation
-    file_handler = RotatingFileHandler(
-        log_path,
-        maxBytes=max_bytes,
-        backupCount=backup_count,
-        encoding="utf-8",
-    )
+    file_handler = KeepAllRotatingFileHandler(log_path, max_bytes)
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
 
@@ -208,8 +298,8 @@ def configure_logging(
     if logging.lastResort is not None:
         logging.lastResort.setFormatter(OneLineFormatter("%(message)s"))
 
-    root_logger.debug("Logging configured. File: %s (max %d MB, %d backups)",
-                      log_path, max_bytes // (1024 * 1024), backup_count)
+    root_logger.debug("Logging configured. File: %s (new file at %d MB, all files kept)",
+                      log_path, max_bytes // (1024 * 1024))
     return root_logger
 
 

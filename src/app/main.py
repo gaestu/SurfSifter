@@ -140,13 +140,12 @@ class MainWindow(QMainWindow):
         self.settings_file = settings_file
         self._restore_window_geometry()
 
-        # Apply logging config (level, rotation sizes)
+        # Apply logging config (level, size at which a new log file is started)
         log_level = getattr(logging, self.app_config.logging.level.upper(), logging.INFO)
         configure_logging(
             self.app_config.logs_dir,
             level=log_level,
             max_bytes=self.app_config.logging.app_log_max_mb * 1024 * 1024,
-            backup_count=self.app_config.logging.app_log_backup_count
         )
         self.logger = get_logger("app.gui")
 
@@ -186,9 +185,7 @@ class MainWindow(QMainWindow):
         # Forensic audit logging
         logging_config = {
             "case_log_max_mb": self.app_config.logging.case_log_max_mb,
-            "case_log_backup_count": self.app_config.logging.case_log_backup_count,
             "evidence_log_max_mb": self.app_config.logging.evidence_log_max_mb,
-            "evidence_log_backup_count": self.app_config.logging.evidence_log_backup_count,
         }
         self.audit_logger = AuditLogger(logging_config)
 
@@ -2209,7 +2206,7 @@ class MainWindow(QMainWindow):
         if evidence_log.exists():
             self.logger.info("Deleting evidence log: %s", evidence_log)
             evidence_log.unlink()
-        # Also delete rotated logs (evidence_1.log.1, evidence_1.log.2, etc.)
+        # And the full files kept beside it (evidence_1.log.1, evidence_1.log.2, etc.)
         for rotated_log in self.case_path.glob(f"logs/evidence_{evidence_id}.log.*"):
             self.logger.info("Deleting rotated log: %s", rotated_log)
             rotated_log.unlink()

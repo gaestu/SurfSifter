@@ -627,9 +627,7 @@ class TestAuditLogger:
 
         config = {
             "case_log_max_mb": 25,
-            "case_log_backup_count": 3,
             "evidence_log_max_mb": 75,
-            "evidence_log_backup_count": 4,
         }
 
         audit_logger = AuditLogger(config)
@@ -639,7 +637,9 @@ class TestAuditLogger:
             # Check that case logger uses custom config
             handler = case_logger._logger.handlers[0]
             assert handler.maxBytes == 25 * 1024 * 1024
-            assert handler.backupCount == 3
+
+            evidence_logger = audit_logger.get_evidence_logger(1, evidence_db_path)
+            assert evidence_logger._logger.logger.handlers[0].maxBytes == 75 * 1024 * 1024
         finally:
             audit_logger.close()
 
