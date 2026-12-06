@@ -48,6 +48,7 @@ from .._patterns import (
 )
 from .._ese_reader import check_ese_available
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.webcache")
@@ -227,6 +228,9 @@ class IEWebCacheExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_files), "Extracting WebCache databases")
 
             file_index = 0
+            # The names of the copies of this run: two databases never share
+            # one, and the logs of a database are named after the name it got
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Process each partition
             for partition_index in sorted(files_by_partition.keys()):
@@ -256,7 +260,8 @@ class IEWebCacheExtractor(BaseExtractor):
                             try:
                                 # Copy main WebCache file
                                 result = self._extract_file(
-                                    fs_to_use, file_info, output_dir, callbacks
+                                    fs_to_use, file_info, output_dir, callbacks,
+                                    output_names=output_names,
                                 )
                                 result["partition_index"] = partition_index
                                 result["user"] = file_info.get("user", "unknown")
@@ -265,7 +270,9 @@ class IEWebCacheExtractor(BaseExtractor):
 
                                 # Copy associated log files
                                 log_files = self._extract_log_files(
-                                    fs_to_use, file_info, output_dir, callbacks
+                                    fs_to_use, file_info, output_dir, callbacks,
+                                    output_names=output_names,
+                                    database_name=Path(result["extracted_path"]).name,
                                 )
                                 for log_file in log_files:
                                     log_file["partition_index"] = partition_index
@@ -484,16 +491,25 @@ class IEWebCacheExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy WebCache file from evidence to workspace with metadata."""
-        source_path = file_info["logical_path"]
-        dest_path = output_dir / f"{self._output_prefix(file_info)}WebCacheV01.dat"
+        """Copy WebCache file from evidence to workspace with metadata.
 
-        callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
+        ``output_names`` holds the names given in this run: two databases of
+        the evidence never get the same copy (the hash in the name is short;
+        a second database with the same name gets a numbered one).
+        """
+        source_path = file_info["logical_path"]
 
         # Read and write file
         file_content = evidence_fs.read_file(source_path)
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(
+            safe_name(f"{self._output_prefix(file_info)}WebCacheV01.dat", 200), source_path,
+        )
+        callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
         dest_path.write_bytes(file_content)
 
         # Calculate hashes
@@ -518,7 +534,9 @@ class IEWebCacheExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
+        database_name: Optional[str] = None,
     ) -> List[Dict]:
         """
         Copy WebCache log/journal files for ESE database recovery.
@@ -534,12 +552,23 @@ class IEWebCacheExtractor(BaseExtractor):
             - WebCacheV01.jfm: Flush map file
             - V01*.log: Numbered transaction log files (V0100001.log, etc.)
             - V01res*.jrs: Reserved journal files for emergency recovery
+
+        The files are named like the database they belong to (#113):
+        ``database_name`` is the name its copy got. A database that kept the
+        name ``{prefix}WebCacheV01.dat`` has logs ``{prefix}V01.log``; one
+        that got a numbered name (``{prefix}WebCacheV01_2.dat``) has logs
+        ``{prefix}WebCacheV01_2_V01.log``. ``output_names`` holds the names
+        given in this run: a log never gets the file of another source.
         """
         source_path = file_info["logical_path"]
         source_dir = str(Path(source_path).parent)
         user = file_info.get("user", "unknown")
         # Named like the database they belong to (#113)
         prefix = self._output_prefix(file_info)
+        if database_name is not None and database_name != f"{prefix}WebCacheV01.dat":
+            prefix = f"{database_name.removesuffix('.dat')}_"
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
         log_files = []
 
@@ -558,7 +587,7 @@ class IEWebCacheExtractor(BaseExtractor):
                 log_content = evidence_fs.read_file(log_path)
 
                 dest_filename = f"{prefix}{pattern}"
-                dest_path = output_dir / dest_filename
+                dest_path = output_names.unique(safe_name(dest_filename, 200), log_path)
                 dest_path.write_bytes(log_content)
 
                 log_files.append({
@@ -591,7 +620,7 @@ class IEWebCacheExtractor(BaseExtractor):
                     try:
                         log_content = evidence_fs.read_file(entry)
                         dest_filename = f"{prefix}{filename}"
-                        dest_path = output_dir / dest_filename
+                        dest_path = output_names.unique(safe_name(dest_filename, 200), entry)
                         dest_path.write_bytes(log_content)
 
                         log_files.append({
@@ -620,7 +649,7 @@ class IEWebCacheExtractor(BaseExtractor):
                     try:
                         log_content = evidence_fs.read_file(entry)
                         dest_filename = f"{prefix}{filename}"
-                        dest_path = output_dir / dest_filename
+                        dest_path = output_names.unique(safe_name(dest_filename, 200), entry)
                         dest_path.write_bytes(log_content)
 
                         log_files.append({

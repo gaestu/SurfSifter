@@ -86,6 +86,7 @@ from .._embedded_discovery import (
     EmbeddedRootPathIndex,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_session_windows,
@@ -261,6 +262,8 @@ class ChromiumSessionsExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_session_files), "Copying session files")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
@@ -287,6 +290,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
                                     output_dir,
                                     partition_index,
                                     callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 file_index += 1
@@ -731,13 +735,16 @@ class ChromiumSessionsExtractor(BaseExtractor):
         file_info: Dict,
         output_dir: Path,
         partition_index: int,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """Copy file from evidence to workspace and collect metadata.
 
         Uses a hash suffix to ensure uniqueness when multiple files have the same
         browser/profile/type combination (e.g., legacy "Current Session" files from
-        different partitions or paths).
+        different partitions or paths). The hash is of the content and short:
+        ``output_names`` holds the names given in this run, so two files of the
+        evidence never get the same copy.
         """
         try:
             source_path = file_info["logical_path"]
@@ -771,7 +778,10 @@ class ChromiumSessionsExtractor(BaseExtractor):
             # Include partition index and hash suffix for uniqueness
             hash_suffix = md5[:8]
             filename = f"{browser}_{safe_profile}_{file_type}_p{partition_index}{timestamp_suffix}_{hash_suffix}"
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
+            filename = dest_path.name
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

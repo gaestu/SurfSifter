@@ -79,6 +79,7 @@ from ._schemas import (
     DANGER_TYPE_MAP,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import delete_extraction_warnings_by_run, delete_urls_by_run
 from core.database.helpers.browser_downloads import delete_browser_downloads_by_run
 
@@ -267,6 +268,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_history_files), "Extracting History databases")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
@@ -288,7 +291,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                                 )
 
                                 extracted = self._extract_file_from_info(
-                                    fs_to_use, file_info, output_dir, run_id
+                                    fs_to_use, file_info, output_dir, run_id,
+                                    output_names=output_names,
                                 )
                                 extracted["partition_index"] = partition_index
                                 manifest_data["files"].append(extracted)
@@ -620,10 +624,14 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        run_id: str
+        run_id: str,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
         """
         Extract a single History file from evidence (dict-based API for multi-partition).
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
 
         Args:
             evidence_fs: Evidence filesystem handle
@@ -646,7 +654,11 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         partition_index = file_info.get("partition_index", 0)
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_History"
-        dest_path = output_dir / filename
+        # The hash is short: two paths with the same hash get numbered copies
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
+        filename = dest_path.name
 
         # Read and write file
         file_content = evidence_fs.read_file(source_path)

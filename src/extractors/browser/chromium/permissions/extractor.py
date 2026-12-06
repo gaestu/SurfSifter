@@ -58,6 +58,7 @@ from ._schemas import (
     KNOWN_SETTING_VALUES,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_permissions,
@@ -202,6 +203,8 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_index, files in files_by_partition.items():
                 try:
                     with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
@@ -223,6 +226,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                                     file_info,
                                     output_dir,
                                     callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -566,9 +570,14 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy file from evidence to workspace and collect metadata."""
+        """Copy file from evidence to workspace and collect metadata.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         try:
             source_path = file_info["logical_path"]
             browser = file_info["browser"]
@@ -579,7 +588,10 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             safe_profile = profile.replace(' ', '_').replace('/', '_')
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_preferences"
-            dest_path = output_dir / filename
+            # The hash is short: two paths with the same hash get numbered copies
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

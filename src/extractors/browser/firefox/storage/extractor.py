@@ -64,6 +64,7 @@ from ._parsers import (
 )
 
 from core.logging import get_logger
+from core.output_paths import OutputNames
 from core.statistics_collector import StatisticsCollector
 
 if TYPE_CHECKING:
@@ -208,6 +209,8 @@ class FirefoxStorageExtractor(BaseExtractor):
             # it. A partition that cannot be read is skipped (#79, #90).
             location_index = 0
             cancelled = False
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_idx in sorted(files_by_partition):
                 locations = files_by_partition[partition_idx]
                 if not locations:
@@ -229,7 +232,10 @@ class FirefoxStorageExtractor(BaseExtractor):
                                     f"Copying {loc['browser']} {loc['storage_type']} (partition {partition_idx})"
                                 )
 
-                                extracted = extract_storage_file(partition_fs, loc, output_dir, callbacks)
+                                extracted = extract_storage_file(
+                                    partition_fs, loc, output_dir, callbacks,
+                                    output_names=output_names,
+                                )
                                 manifest_data["storage_locations"].append(extracted)
                                 if extracted.get("copy_status") == "error":
                                     record_failed_copy(

@@ -17,6 +17,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.output_paths import OutputNames, safe_name
+
 from ...._shared.file_list_discovery import require_file_list
 from .._discovery import discover_safari_files
 
@@ -164,6 +166,7 @@ def extract_storage_file(
     loc: Dict[str, Any],
     output_dir: Path,
     callbacks: Any = None,
+    output_names: Optional[OutputNames] = None,
 ) -> Dict[str, Any]:
     """
     Extract (copy) a single storage file from evidence to workspace.
@@ -176,6 +179,9 @@ def extract_storage_file(
         loc: File location dict (from discovery).
         output_dir: Target directory for extracted files.
         callbacks: Optional ExtractorCallbacks.
+        output_names: The names given in this run. A second file that would
+            get the same name (the hash in the name is short) gets a
+            numbered copy.
 
     Returns:
         Enriched location dict with ``extracted_path``, ``md5``, ``sha256``,
@@ -194,8 +200,10 @@ def extract_storage_file(
         user = loc.get("user", "unknown")
         storage_type = loc.get("storage_type", "storage")
 
-        safe_name = f"safari_{user}_p{partition_idx}_{path_hash}_{original_name}"
-        dest_path = output_dir / safe_name
+        local_name = f"safari_{user}_p{partition_idx}_{path_hash}_{original_name}"
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(local_name, 200), path_str)
         dest_path.write_bytes(content)
 
         md5 = hashlib.md5(content).hexdigest()

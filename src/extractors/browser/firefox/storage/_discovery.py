@@ -21,6 +21,8 @@ import re
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
 
+from core.output_paths import OutputNames, safe_name
+
 from .._patterns import (
     FIREFOX_BROWSERS,
     get_artifact_patterns,
@@ -308,7 +310,8 @@ def extract_storage_file(
     evidence_fs,
     loc: Dict,
     output_dir: Path,
-    callbacks: "ExtractorCallbacks"
+    callbacks: "ExtractorCallbacks",
+    output_names: Optional[OutputNames] = None,
 ) -> Dict:
     """
     Copy storage SQLite file from evidence to workspace.
@@ -320,6 +323,9 @@ def extract_storage_file(
         loc: Location dict with logical_path, browser, profile, partition_index
         output_dir: Output directory
         callbacks: Extractor callbacks
+        output_names: The names given in this run. A second file that would
+            get the same name (the hash in the name is short) gets a
+            numbered copy.
 
     Returns:
         Dict with copy status and metadata
@@ -350,7 +356,10 @@ def extract_storage_file(
             origin_safe = origin_safe.replace("://", "_").replace(".", "_").replace("/", "_").replace(":", "_")
             dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_indexeddb_{origin_safe}.sqlite"
 
-        dest_path = output_dir / dest_name
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(dest_name, 200), source_path)
+        dest_name = dest_path.name
 
         callbacks.on_log(f"Copying {source_path} to {dest_name}", "info")
 

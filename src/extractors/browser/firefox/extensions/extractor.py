@@ -63,6 +63,7 @@ from .._patterns import (
 )
 from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 
 # Import shared utilities
@@ -251,6 +252,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             progress = 0
             callbacks.on_progress(0, total_files, "Extracting extension files")
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index in sorted(files_by_partition.keys()):
                 partition_data = files_by_partition[partition_index]
@@ -270,6 +273,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                             fs, json_files, xpi_files, output_dir, callbacks,
                             manifest_data, progress, total_files,
                             stats=stats, evidence_id=evidence_id,
+                            output_names=output_names,
                         )
                 except PartitionUnavailable as exc:
                     record_skipped_partition(
@@ -675,6 +679,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         *,
         stats=None,
         evidence_id: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> int:
         """
         Extract files from a single partition.
@@ -691,10 +696,14 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             manifest_data: Manifest dict to update
             progress: Current progress count
             total_files: Total file count
+            output_names: The names given in this run (all partitions)
 
         Returns:
             Updated progress count
         """
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+
         # Extract JSON files
         for file_info in json_files:
             if callbacks.is_cancelled():
@@ -705,7 +714,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             callbacks.on_progress(progress, total_files, f"Copying {file_info.get('filename', 'unknown')}")
 
             try:
-                extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
+                extracted = self._extract_file(
+                    evidence_fs, file_info, output_dir, callbacks, output_names=output_names,
+                )
                 manifest_data["files"].append(extracted)
                 if extracted.get("copy_status") == "error":
                     record_failed_copy(
@@ -730,7 +741,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             callbacks.on_progress(progress, total_files, f"Copying {file_info.get('filename', 'unknown')}")
 
             try:
-                extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
+                extracted = self._extract_file(
+                    evidence_fs, file_info, output_dir, callbacks, output_names=output_names,
+                )
                 manifest_data["xpi_files"].append(extracted)
                 if extracted.get("copy_status") == "error":
                     record_failed_copy(
@@ -752,9 +765,14 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy extension file from evidence to workspace with metadata."""
+        """Copy extension file from evidence to workspace with metadata.
+
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
+        """
         try:
             source_path = file_info["logical_path"]
             browser = file_info["browser"]
@@ -767,7 +785,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             safe_profile = re.sub(r'[^a-zA-Z0-9_-]', '_', profile)[:MAX_SAFE_PROFILE_LENGTH]
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             output_filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{filename}"
-            dest_path = output_dir / output_filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(output_filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

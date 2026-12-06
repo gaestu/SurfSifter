@@ -61,6 +61,7 @@ from ._schemas import (
     ALL_ENGAGEMENT_SETTING_FIELDS,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_site_engagements,
@@ -209,6 +210,8 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_index, files in files_by_partition.items():
                 try:
                     with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
@@ -230,6 +233,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
                                     file_info,
                                     output_dir,
                                     callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -575,9 +579,14 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Extract single Preferences file from evidence."""
+        """Extract single Preferences file from evidence.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         logical_path = file_info["logical_path"]
         browser = file_info["browser"]
         profile = file_info.get("profile", "Default")
@@ -590,7 +599,10 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
         partition_suffix = f"_p{file_info.get('partition_index', 0)}" if file_info.get('partition_index') else ""
         path_hash = hashlib.sha256(logical_path.encode()).hexdigest()[:8]
         output_filename = f"{safe_browser}_{safe_profile}{partition_suffix}_{path_hash}_Preferences"
-        output_path = output_dir / output_filename
+        # The hash is short: two paths with the same hash get numbered copies
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        output_path = output_names.unique(safe_name(output_filename, 200), logical_path)
 
         result = {
             "logical_path": logical_path,

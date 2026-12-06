@@ -35,6 +35,7 @@ from .._patterns import get_patterns, extract_user_from_path, get_browser_displa
 from .._parsers import parse_history_visits, get_history_stats, cocoa_to_iso
 
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
     delete_browser_inventory_by_run,
@@ -182,6 +183,8 @@ class SafariHistoryExtractor(BaseExtractor):
             callbacks.on_step(f"Extracting {total_discovered} Safari history files")
 
             multi = len(files_by_partition) > 1
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(files_dir, own_names=["manifest.json"])
 
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
@@ -196,6 +199,7 @@ class SafariHistoryExtractor(BaseExtractor):
                                 file_info = self._extract_file(
                                     fs_to_use, path_str, files_dir, run_id,
                                     partition_index=partition_idx if multi else None,
+                                    output_names=output_names,
                                 )
                                 if file_info:
                                     file_info["partition_index"] = partition_idx
@@ -476,6 +480,7 @@ class SafariHistoryExtractor(BaseExtractor):
         output_dir: Path,
         run_id: str,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
         """
         Extract a single file from evidence.
@@ -505,11 +510,15 @@ class SafariHistoryExtractor(BaseExtractor):
         user = extract_user_from_path(path_str) or "unknown"
         path_hash = hashlib.sha256(path_str.encode()).hexdigest()[:8]
         if partition_index is not None:
-            safe_name = f"safari_{user}_p{partition_index}_{path_hash}_{original_name}"
+            local_name = f"safari_{user}_p{partition_index}_{path_hash}_{original_name}"
         else:
-            safe_name = f"safari_{user}_{path_hash}_{original_name}"
+            local_name = f"safari_{user}_{path_hash}_{original_name}"
 
-        dest_path = output_dir / safe_name
+        # The hash is short: a second path that gets the same name (in this
+        # run, ``output_names``) gets a numbered copy
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(local_name, 200), path_str)
         dest_path.write_bytes(content)
 
         md5 = hashlib.md5(content).hexdigest()

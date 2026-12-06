@@ -70,6 +70,7 @@ from ._parsers import (
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.phash import compute_phash, compute_phash_prefix
 
 LOGGER = get_logger("extractors.browser.firefox.favicons")
@@ -206,6 +207,11 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
+            # The names of the copies of this run: two files never share one.
+            # Ingestion writes the icons into "favicons" and "thumbnails".
+            output_names = OutputNames(
+                output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
+            )
             for partition_index, file_list in files_by_partition.items():
                 if callbacks.is_cancelled():
                     manifest_data["status"] = "cancelled"
@@ -222,7 +228,8 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
                             try:
                                 extracted = self._copy_database(
-                                    part_fs, file_info, output_dir, callbacks
+                                    part_fs, file_info, output_dir, callbacks,
+                                    output_names=output_names,
                                 )
                                 if not extracted:
                                     raise RuntimeError("the copy could not be written")
@@ -502,7 +509,8 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Optional[Dict]:
         """
         Copy a single database file and its journal files.
@@ -512,16 +520,24 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         source_path = file_info["logical_path"]
         content = evidence_fs.read_file(source_path)
-        return self._copy_database_from_content(file_info, content, output_dir, callbacks)
+        return self._copy_database_from_content(
+            file_info, content, output_dir, callbacks, output_names=output_names,
+        )
 
     def _copy_database_from_content(
         self,
         file_info: Dict,
         content: bytes,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Optional[Dict]:
-        """Copy database content to output directory with collision-safe naming."""
+        """Copy database content to output directory with collision-safe naming.
+
+        The name holds a short hash of the content: ``output_names`` holds
+        the names given in this run, and a second file that would get the
+        same name gets a numbered copy.
+        """
         try:
             source_path = file_info["logical_path"]
             browser = file_info["browser"]
@@ -541,7 +557,11 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             # Format: {browser}_{profile}_{hash}_{original_name}
             filename = f"{safe_browser}_{safe_profile}_{content_hash}_{original_name}"
 
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(
+                    output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
+                )
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
             dest_path.write_bytes(content)
 
             return {

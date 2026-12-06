@@ -68,6 +68,7 @@ from .._patterns import (
 )
 from ._parsers import parse_firefox_sync
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     delete_browser_inventory_by_run,
@@ -226,6 +227,8 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             total_accounts = 0
             total_devices = 0
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index, files in files_by_partition.items():
                 if callbacks.is_cancelled():
@@ -259,6 +262,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                                     output_dir,
                                     callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -804,11 +808,14 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """Copy file from evidence to workspace and collect metadata.
 
         Includes partition_index in filename to prevent overwrites from
-        multi-partition extractions.
+        multi-partition extractions. ``output_names`` holds the names given
+        in this run: a second file that would get the same name (the hash is
+        short) gets a numbered copy.
         """
         try:
             source_path = file_info["logical_path"]
@@ -825,7 +832,9 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             else:
                 filename = f"{browser}_{safe_profile}_{path_hash}_signedInUser.json"
 
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

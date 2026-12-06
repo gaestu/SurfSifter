@@ -78,6 +78,7 @@ from ._schemas import (
     KNOWN_COLUMNS_BY_TABLE,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_media_playbacks,
     insert_media_sessions,
@@ -248,6 +249,9 @@ class MediaHistoryExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_media_files), "Copying media history files")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one.
+            # Ingestion writes the album art into the folder album_art.
+            output_names = OutputNames(output_dir, own_names=["manifest.json", "album_art"])
 
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
@@ -274,6 +278,7 @@ class MediaHistoryExtractor(BaseExtractor):
                                     output_dir,
                                     partition_index,
                                     callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 file_index += 1
@@ -743,12 +748,15 @@ class MediaHistoryExtractor(BaseExtractor):
         file_info: Dict,
         output_dir: Path,
         partition_index: int,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """Copy file from evidence to workspace and collect metadata.
 
         Filename pattern includes partition index and path hash to ensure
         uniqueness across multiple partitions (dual-boot, portable installs).
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
 
         Also copies SQLite companion files (WAL, journal, shm) if present
         for potential recovery of uncommitted transactions.
@@ -762,7 +770,10 @@ class MediaHistoryExtractor(BaseExtractor):
             safe_profile = profile.replace(' ', '_').replace('/', '_')
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_Media_History"
-            dest_path = output_dir / filename
+            # The hash is short: two paths with the same hash get numbered copies
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json", "album_art"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

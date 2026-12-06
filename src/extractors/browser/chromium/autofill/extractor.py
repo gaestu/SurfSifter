@@ -64,6 +64,7 @@ from .._embedded_discovery import (
     EmbeddedRootPathIndex,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_autofill_entries,
@@ -245,6 +246,8 @@ class ChromiumAutofillExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(autofill_files), "Copying autofill databases")
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
             for partition_index, partition_files in files_by_partition.items():
@@ -269,6 +272,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
                                     output_dir,
                                     callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -592,8 +596,13 @@ class ChromiumAutofillExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy file from evidence to workspace and collect metadata."""
+        """Copy file from evidence to workspace and collect metadata.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         try:
             source_path = file_info["logical_path"]
             browser = file_info["browser"]
@@ -606,7 +615,10 @@ class ChromiumAutofillExtractor(BaseExtractor):
             # exists under different OS users (e.g., dual-boot, multiple Windows accounts)
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             filename = f"{browser}_{safe_profile}{partition_suffix}_{path_hash}_{file_type}"
-            dest_path = output_dir / filename
+            # The hash is short: two paths with the same hash get numbered copies
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

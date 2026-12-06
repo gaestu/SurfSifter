@@ -20,6 +20,7 @@ from core.database import (
     update_inventory_ingestion_status,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, OutputPathError, safe_name
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -200,6 +201,9 @@ class SafariExtensionsExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #111).
 
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(run_dir, own_names=["manifest.json"])
+
             # --- Copy legacy extension files ---
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
@@ -220,6 +224,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                                 fs_to_use, source_path, partition_idx, run_dir, output_dir,
                                 manifest_data, callbacks, collector, evidence_id,
                                 multi=multi, artifact_type=artifact_type,
+                                output_names=output_names,
                             )
                             if file_info:
                                 if file_data.get("inode"):
@@ -257,6 +262,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                                     fs_to_use, path, partition_idx, run_dir, output_dir,
                                     manifest_data, callbacks, collector, evidence_id,
                                     multi=multi, artifact_type=artifact_type,
+                                    output_names=output_names,
                                 )
                                 if file_info:
                                     file_info["bundle_path"] = bundle["bundle_path"]
@@ -778,6 +784,7 @@ class SafariExtensionsExtractor(BaseExtractor):
         *,
         multi: bool,
         artifact_type: str,
+        output_names: Optional[OutputNames] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Copy one file that the file list gives on ``partition_idx``.
@@ -790,6 +797,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                 fs_to_use, source_path, run_dir, output_dir,
                 partition_index=partition_idx if multi else None,
                 artifact_type=artifact_type,
+                output_names=output_names,
             )
         except Exception as exc:
             record_failed_copy(manifest_data, callbacks, source_path, partition_idx, exc)
@@ -807,6 +815,7 @@ class SafariExtensionsExtractor(BaseExtractor):
         output_dir: Path,
         partition_index: Optional[int] = None,
         artifact_type: str = "extensions_unknown",
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
         content = evidence_fs.read_file(source_path)
 
@@ -821,11 +830,19 @@ class SafariExtensionsExtractor(BaseExtractor):
         else:
             base_name = f"safari_{slug}_{filename}"
 
-        dest_path = run_dir / base_name
-        if dest_path.exists():
+        # A name given in this run (``output_names``, compared without case)
+        # gets a hash of the path; a second source with that name too gets a
+        # numbered copy
+        if output_names is None:
+            output_names = OutputNames(run_dir, own_names=["manifest.json"])
+        try:
+            dest_path = output_names.claim(safe_name(base_name, 200), source_path)
+        except OutputPathError:
             suffix = hashlib.sha1(source_path.encode("utf-8", errors="ignore")).hexdigest()[:8]
-            stem = dest_path.stem
-            dest_path = run_dir / f"{stem}_{suffix}{dest_path.suffix}"
+            base_path = Path(base_name)
+            dest_path = output_names.unique(
+                safe_name(f"{base_path.stem}_{suffix}{base_path.suffix}", 200), source_path,
+            )
 
         dest_path.write_bytes(content)
 

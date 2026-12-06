@@ -77,6 +77,7 @@ from .._parsers import (
     extract_backup_timestamp,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_bookmark_row,
@@ -330,6 +331,8 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
@@ -355,7 +358,8 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
                             try:
                                 extracted_file = self._extract_file(
-                                    fs, file_info, output_dir, callbacks
+                                    fs, file_info, output_dir, callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -869,7 +873,8 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with collision-safe naming.
@@ -878,6 +883,9 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         This prevents collisions when:
         - Same browser/profile exists on multiple partitions (dual-boot)
         - Profile name sanitization produces duplicates
+
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
         """
         try:
             source_path = file_info["logical_path"]
@@ -899,7 +907,9 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             else:
                 filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_places.sqlite"
 
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

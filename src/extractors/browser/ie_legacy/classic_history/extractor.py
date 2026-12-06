@@ -54,6 +54,7 @@ from .._patterns import (
     detect_browser_from_path,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
     insert_browser_history_rows,
@@ -213,6 +214,8 @@ class IEClassicHistoryExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_files), "Extracting History.IE5 files")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
@@ -236,6 +239,7 @@ class IEClassicHistoryExtractor(BaseExtractor):
                                 result = self._extract_file(
                                     fs_to_use, file_info, output_dir, callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
                                 )
                                 result["partition_index"] = partition_index
                                 manifest_data["files"].append(result)
@@ -536,8 +540,13 @@ class IEClassicHistoryExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         partition_index: int = 0,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy a History.IE5 file from evidence to workspace."""
+        """Copy a History.IE5 file from evidence to workspace.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         source_path = file_info["logical_path"]
         user = file_info.get("user", "unknown")
         original_name = Path(source_path).name
@@ -545,7 +554,6 @@ class IEClassicHistoryExtractor(BaseExtractor):
         safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         filename = f"p{partition_index}_{safe_user}_{path_hash}_{original_name}"
-        dest_path = output_dir / filename
 
         try:
             file_content = evidence_fs.read_file(source_path)
@@ -566,6 +574,10 @@ class IEClassicHistoryExtractor(BaseExtractor):
                 "browser": file_info.get("browser", "ie"),
                 "error": str(e),
             }
+        # The hash is short: two paths with the same hash get numbered copies
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
         dest_path.write_bytes(file_content)
 
         md5 = hashlib.md5(file_content).hexdigest()

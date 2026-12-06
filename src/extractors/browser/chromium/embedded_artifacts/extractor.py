@@ -64,6 +64,7 @@ from .._embedded_discovery import (
 )
 from ._debuglog import parse_debuglog, extract_urls
 from core.logging import get_logger
+from core.output_paths import OutputNames
 from core.database.helpers.sql_utils import escape_like
 from core.database import (
     insert_urls,
@@ -281,6 +282,9 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         callbacks.on_progress(0, len(all_matches), "Copying files")
 
         copied = 0
+        # The names of the copies of this run: the hash in the name is of
+        # the content and short, two files never share one copy
+        output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
         # Every file is read from the partition the file list gives for it;
         # the files of a partition that cannot be read are skipped, with one
@@ -312,7 +316,8 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                         sha256 = hashlib.sha256(file_content).hexdigest()
 
                         safe_name = f"debug_p{partition_index}_{md5[:8]}.log"
-                        dest = output_dir / safe_name
+                        dest = output_names.unique(safe_name, match.file_path)
+                        safe_name = dest.name
                         dest.write_bytes(file_content)
                     except Exception as exc:
                         LOGGER.warning("Failed to extract %s: %s", match.file_path, exc, exc_info=True)

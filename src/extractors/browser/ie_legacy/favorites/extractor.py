@@ -51,6 +51,7 @@ from .._patterns import (
     extract_user_from_path,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_bookmark_row,
     delete_browser_inventory_by_run,
@@ -227,6 +228,8 @@ class IEFavoritesExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_files), "Extracting favorites")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
@@ -248,7 +251,8 @@ class IEFavoritesExtractor(BaseExtractor):
 
                             try:
                                 result = self._extract_file(
-                                    fs_to_use, file_info, output_dir, callbacks
+                                    fs_to_use, file_info, output_dir, callbacks,
+                                    output_names=output_names,
                                 )
                                 result["partition_index"] = partition_index
                                 manifest_data["files"].append(result)
@@ -570,9 +574,14 @@ class IEFavoritesExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy .url file from evidence to workspace."""
+        """Copy .url file from evidence to workspace.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         source_path = file_info["logical_path"]
         user = file_info.get("user", "unknown")
         name = file_info.get("name", "unknown")
@@ -585,7 +594,6 @@ class IEFavoritesExtractor(BaseExtractor):
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         partition_index = file_info.get("partition_index", 0)
         base_filename = f"p{partition_index}_{safe_user}_{safe_folder}_{path_hash}_{name}"
-        dest_path = output_dir / f"{base_filename}.url"
 
         # Get original timestamps from evidence BEFORE copying
         crtime_epoch = None
@@ -600,6 +608,10 @@ class IEFavoritesExtractor(BaseExtractor):
 
         # Read and write file
         file_content = evidence_fs.read_file(source_path)
+        # The hash is short: two paths with the same hash get numbered copies
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(f"{base_filename}.url", 200), source_path)
         dest_path.write_bytes(file_content)
 
         # Calculate hashes

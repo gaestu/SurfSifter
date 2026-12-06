@@ -81,6 +81,7 @@ from .._embedded_discovery import (
 )
 from ._parsers import parse_chromium_sync
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     delete_browser_inventory_by_run,
@@ -243,6 +244,8 @@ class ChromiumSyncDataExtractor(BaseExtractor):
             total_accounts = 0
             total_devices = 0
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index, files in files_by_partition.items():
                 if callbacks.is_cancelled():
@@ -273,6 +276,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                                     output_dir,
                                     callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -811,11 +815,14 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """Copy file from evidence to workspace and collect metadata.
 
         Uses partition-aware filename to prevent overwrites when same
-        browser+profile exists on multiple partitions.
+        browser+profile exists on multiple partitions. The hash in the name
+        is of the content and short: ``output_names`` holds the names given
+        in this run, so two files of the evidence never get the same copy.
         """
         try:
             source_path = file_info["logical_path"]
@@ -833,7 +840,9 @@ class ChromiumSyncDataExtractor(BaseExtractor):
             part_suffix = f"_p{partition_index}" if partition_index is not None else "_p0"
             hash_suffix = md5[:8]
             filename = f"{browser}_{safe_profile}{part_suffix}_{hash_suffix}_Preferences"
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

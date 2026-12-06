@@ -37,6 +37,7 @@ from core.database import (
 )
 from core.database.helpers.browser_config import delete_browser_config_by_run, insert_browser_configs
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 
 LOGGER = get_logger("extractors.browser.firefox.config")
@@ -154,6 +155,8 @@ class FirefoxConfigExtractor(BaseExtractor):
             LOGGER.info("No Firefox config files found")
         else:
             callbacks.on_progress(0, total_files, "Copying Firefox config files")
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_index in self._sorted_partitions(files_by_partition):
                 files = self._sorted_file_entries(files_by_partition[partition_index])
                 if callbacks.is_cancelled():
@@ -180,7 +183,10 @@ class FirefoxConfigExtractor(BaseExtractor):
                                 total_files,
                                 f"Copying {file_info['browser']} {file_info['file_type']}",
                             )
-                            extracted_file = self._extract_file(partition_fs, file_info, output_dir, callbacks)
+                            extracted_file = self._extract_file(
+                                partition_fs, file_info, output_dir, callbacks,
+                                output_names=output_names,
+                            )
                             manifest_data["files"].append(extracted_file)
                             if extracted_file.get("copy_status") == "error":
                                 record_failed_copy(
@@ -456,7 +462,10 @@ class FirefoxConfigExtractor(BaseExtractor):
         file_info: Dict[str, Any],
         output_dir: Path,
         callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
+        # output_names holds the names given in this run: a second file that
+        # would get the same name (the hash is short) gets a numbered copy
         source_path = file_info["logical_path"]
         browser = file_info.get("browser") or "firefox"
         profile = file_info.get("profile") or "Default"
@@ -489,7 +498,9 @@ class FirefoxConfigExtractor(BaseExtractor):
             safe_profile = re.sub(r"[^A-Za-z0-9_-]", "_", str(profile))[:40] or "Default"
             path_hash = hashlib.sha256(source_path.encode("utf-8")).hexdigest()[:10]
             filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{file_type}.js"
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
             file_content = evidence_fs.read_file(source_path)

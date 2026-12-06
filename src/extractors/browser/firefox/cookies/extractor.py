@@ -71,6 +71,7 @@ from extractors._shared.extraction_warnings import (
     track_unknown_values,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_cookie_row,
     delete_browser_inventory_by_run,
@@ -253,6 +254,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
                 if not partition_files:
@@ -277,6 +280,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
                                 extracted = self._extract_file(
                                     fs_to_use, file_info, output_dir, callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted)
 
@@ -665,12 +669,15 @@ class FirefoxCookiesExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with metadata.
 
         Uses partition index and path hash in filename to prevent overwrites
         when same browser/profile exists on multiple partitions.
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
         """
         source_path = file_info["logical_path"]
         browser = file_info["browser"]
@@ -682,7 +689,9 @@ class FirefoxCookiesExtractor(BaseExtractor):
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         partition_suffix = f"_p{partition_index}" if partition_index is not None else ""
         filename = f"{browser}_{safe_profile}{partition_suffix}_{path_hash}_cookies.sqlite"
-        dest_path = output_dir / filename
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
         callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

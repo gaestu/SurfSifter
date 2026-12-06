@@ -46,6 +46,7 @@ from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
 from core.statistics_collector import StatisticsCollector
 from core.database import insert_urls
+from core.output_paths import OutputNames, safe_name
 
 from .appid_registry import load_browser_appids, is_browser_jumplist, get_app_name
 from .ole_parser import parse_jumplist_file
@@ -337,6 +338,8 @@ class SystemJumpListsExtractor(BaseExtractor):
 
                 file_idx = 0
                 cancelled = False
+                # The names of the copies of this run: two files never share one
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
                 for partition_idx in sorted(files_by_partition):
                     partition_files = files_by_partition[partition_idx]
                     if callbacks.is_cancelled():
@@ -369,6 +372,7 @@ class SystemJumpListsExtractor(BaseExtractor):
                                         output_dir,
                                         callbacks,
                                         browser_appids=browser_appids,
+                                        output_names=output_names,
                                     )
                                     manifest_data["files"].append(extracted_file)
                                     if extracted_file.get("copy_status") == "error":
@@ -858,13 +862,17 @@ class SystemJumpListsExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         browser_appids: Optional[Dict[str, str]] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy Jump List file to workspace."""
+        """Copy Jump List file to workspace.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         dest_name = self._output_name(file_info)
         try:
             source_path = file_info["logical_path"]
             filename = file_info["filename"]
-            dest_path = output_dir / dest_name
 
             callbacks.on_log(f"Copying {source_path}", "info")
             LOGGER.info("Reading %s from evidence", source_path)
@@ -874,6 +882,10 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "Read %d bytes from %s, writing to workspace",
                 len(file_content), source_path,
             )
+            # The hash is short: two paths with the same hash get numbered copies
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(dest_name, 200), source_path)
             dest_path.write_bytes(file_content)
 
             md5 = hashlib.md5(file_content).hexdigest()
@@ -890,7 +902,7 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "md5": md5,
                 "sha256": sha256,
                 # Store relative path (filename only) for portability - absolute paths break when cases are moved
-                "extracted_path": dest_name,
+                "extracted_path": dest_path.name,
                 "filename": filename,
                 "appid": file_info["appid"],
                 "user": file_info["user"],

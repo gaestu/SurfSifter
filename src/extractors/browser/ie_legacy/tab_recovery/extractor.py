@@ -60,6 +60,7 @@ from .._patterns import (
 )
 from .._timestamps import filetime_to_datetime
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
     insert_browser_history_rows,
@@ -236,6 +237,8 @@ class IETabRecoveryExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_files), "Extracting recovery files")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
@@ -259,6 +262,7 @@ class IETabRecoveryExtractor(BaseExtractor):
                                 result = self._extract_file(
                                     fs_to_use, file_info, output_dir, callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
                                 )
                                 result["partition_index"] = partition_index
                                 manifest_data["files"].append(result)
@@ -550,8 +554,13 @@ class IETabRecoveryExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         partition_index: int = 0,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy recovery .dat file from evidence to workspace."""
+        """Copy recovery .dat file from evidence to workspace.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         source_path = file_info["logical_path"]
         user = file_info.get("user", "unknown")
         recovery_type = file_info.get("recovery_type", "unknown")
@@ -564,10 +573,13 @@ class IETabRecoveryExtractor(BaseExtractor):
         safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         filename = f"p{partition_index}_{safe_user}_{recovery_type}_{path_hash}_{original_name}"
-        dest_path = output_dir / filename
 
         # Read and write file
         file_content = evidence_fs.read_file(source_path)
+        # The hash is short: two paths with the same hash get numbered copies
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
         dest_path.write_bytes(file_content)
 
         # Calculate hashes

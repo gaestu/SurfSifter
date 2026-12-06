@@ -54,6 +54,7 @@ from ._parsers import (
     get_download_stats,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_browser_download_row,
     delete_browser_inventory_by_run,
@@ -246,6 +247,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_downloads_files), "Extracting downloads databases")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
@@ -271,7 +274,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                                 )
 
                                 extracted = self._extract_file(
-                                    fs_to_use, file_info, output_dir, run_id, callbacks
+                                    fs_to_use, file_info, output_dir, run_id, callbacks,
+                                    output_names=output_names,
                                 )
                                 extracted["partition_index"] = partition_index
                                 manifest_data["files"].append(extracted)
@@ -660,13 +664,16 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         file_info: Dict,
         output_dir: Path,
         run_id: str,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with metadata.
 
         Filename includes partition index to prevent collisions when same
         browser/profile exists on multiple partitions.
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
         """
         source_path = file_info["logical_path"]
         browser = file_info["browser"]
@@ -678,7 +685,10 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         safe_profile = profile.replace(" ", "_").replace("/", "_").replace(".", "_")
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_places_downloads.sqlite"
-        dest_path = output_dir / filename
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
+        filename = dest_path.name
 
         callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 

@@ -46,6 +46,7 @@ from ._discovery import discover_storage_files, extract_storage_file
 from ._parsers import parse_safari_localstorage, parse_safari_indexeddb
 
 from core.logging import get_logger
+from core.output_paths import OutputNames
 from core.database import (
     insert_urls,
     delete_browser_inventory_by_run,
@@ -224,6 +225,8 @@ class SafariStorageExtractor(BaseExtractor):
             callbacks.on_step(
                 f"Extracting {len(all_locations)} Safari storage files"
             )
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
@@ -242,7 +245,8 @@ class SafariStorageExtractor(BaseExtractor):
 
                             try:
                                 extracted = extract_storage_file(
-                                    fs_to_use, loc, output_dir, callbacks
+                                    fs_to_use, loc, output_dir, callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["storage_locations"].append(extracted)
                                 if extracted.get("copy_status") == "error":

@@ -22,6 +22,7 @@ from core.database import (
     update_inventory_ingestion_status,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, OutputPathError, safe_name
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.file_list_discovery import (
     FileListError,
@@ -154,6 +155,8 @@ class SafariReadingListExtractor(BaseExtractor):
             manifest_data["notes"].append("No Safari Bookmarks.plist files found")
         else:
             multi = len(files_by_partition) > 1
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(run_dir, own_names=["manifest.json"])
 
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
@@ -171,6 +174,7 @@ class SafariReadingListExtractor(BaseExtractor):
                                 file_info = self._extract_file(
                                     fs_to_use, file_data["logical_path"], run_dir, output_dir,
                                     partition_index=partition_idx if multi else None,
+                                    output_names=output_names,
                                 )
                             except Exception as e:
                                 record_failed_copy(
@@ -389,6 +393,7 @@ class SafariReadingListExtractor(BaseExtractor):
         run_dir: Path,
         output_dir: Path,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Optional[Dict[str, Any]]:
         content = evidence_fs.read_file(source_path)
 
@@ -398,10 +403,18 @@ class SafariReadingListExtractor(BaseExtractor):
             base_name = f"safari_{_safe_slug(profile)}_p{partition_index}_Bookmarks.plist"
         else:
             base_name = f"safari_{_safe_slug(profile)}_Bookmarks.plist"
-        dest_path = run_dir / base_name
-        if dest_path.exists():
+        # A name given in this run (``output_names``, compared without case)
+        # gets a hash of the path; a second source with that name too gets a
+        # numbered copy
+        if output_names is None:
+            output_names = OutputNames(run_dir, own_names=["manifest.json"])
+        try:
+            dest_path = output_names.claim(safe_name(base_name, 200), source_path)
+        except OutputPathError:
             suffix = hashlib.sha1(source_path.encode("utf-8", errors="ignore")).hexdigest()[:8]
-            dest_path = run_dir / f"safari_{_safe_slug(profile)}_{suffix}_Bookmarks.plist"
+            dest_path = output_names.unique(
+                safe_name(f"safari_{_safe_slug(profile)}_{suffix}_Bookmarks.plist", 200), source_path,
+            )
         dest_path.write_bytes(content)
 
         extracted_path = str(dest_path.relative_to(output_dir.parent))
