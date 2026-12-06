@@ -47,6 +47,7 @@ from .._patterns import (
     extract_user_from_path,
 )
 from .._ese_reader import check_ese_available
+from core.evidence_fs import escape_glob
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 
@@ -609,7 +610,7 @@ class IEWebCacheExtractor(BaseExtractor):
 
         # Extract numbered transaction log files (V0100001.log, V0100002.log, etc.)
         try:
-            for entry in evidence_fs.iter_paths(f"{source_dir}/V01*.log"):
+            for entry in evidence_fs.iter_paths(f"{escape_glob(source_dir)}/V01*.log"):
                 if entry == source_path:
                     continue
                 filename = Path(entry).name
@@ -643,7 +644,7 @@ class IEWebCacheExtractor(BaseExtractor):
         # Extract reserved journal files (V01res00001.jrs, V01res00002.jrs, etc.)
         # These are critical for ESE database recovery after crashes
         try:
-            for entry in evidence_fs.iter_paths(f"{source_dir}/V01res*.jrs"):
+            for entry in evidence_fs.iter_paths(f"{escape_glob(source_dir)}/V01res*.jrs"):
                 filename = Path(entry).name
                 if filename.startswith("V01res") and filename.endswith(".jrs"):
                     try:

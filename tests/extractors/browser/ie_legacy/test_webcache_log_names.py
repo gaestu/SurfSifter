@@ -230,3 +230,48 @@ def test_ingestion_of_one_database_opens_that_database(
 
     assert FakeWebCacheReader.opened == [database]
     callbacks.on_error.assert_not_called()
+
+
+# -- the folder of the database is not a pattern -------------------------------
+#
+# The numbered logs and the reserved journal files are searched next to the
+# database with a pattern that starts with its folder. A "*", "?" or "[" in a
+# folder name was read as a wildcard: the logs of another user's database were
+# copied as logs of this one, or (with "[") its own were not found.
+
+def user_webcache_dir(user: str) -> str:
+    return f"Users/{user}/AppData/Local/Microsoft/Windows/WebCache"
+
+
+@pytest.mark.parametrize(
+    "user, other_user",
+    [("A*", "AB"), ("A?", "AB"), ("A[BC]", "AB"), ("A [x]", "A x")],
+)
+def test_logs_are_taken_from_the_folder_of_their_database_only(
+    extractor_registry, evidence_db, case_context, config, tmp_path, monkeypatch, user, other_user
+):
+    folders = [
+        (1, user_webcache_dir(user), "user with the character"),
+        (1, user_webcache_dir(other_user), "other user"),
+    ]
+
+    manifest, _ = run(
+        extractor_registry, evidence_db, case_context, config, tmp_path, monkeypatch, folders
+    )
+
+    # Every file of both folders once (without the leading "/": the numbered
+    # logs are recorded as the search gives them, without it) ...
+    copied = Counter(entry["logical_path"].lstrip("/") for entry in manifest["files"])
+    assert copied == Counter(
+        f"{folder}/{name}" for _, folder, _ in folders for name in ("WebCacheV01.dat",) + LOG_NAMES
+    )
+    # ... and recorded for the user whose folder it is in
+    for entry in manifest["files"]:
+        assert entry["user"] == entry["logical_path"].lstrip("/").split("/")[1]
+    # Each copy holds the content of the file it is recorded for
+    for entry in manifest["files"]:
+        folder = str(Path(entry["logical_path"]).parent).lstrip("/")
+        tag = next(tag for _, f, tag in folders if f == folder)
+        name = Path(entry["logical_path"]).name
+        content = f"database {tag}" if name == "WebCacheV01.dat" else f"{name} {tag}"
+        assert Path(entry["extracted_path"]).read_bytes() == content.encode()

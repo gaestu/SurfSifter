@@ -15,6 +15,44 @@ from .logging import get_logger
 
 LOGGER = get_logger("core.evidence_fs")
 
+_GLOB_WILDCARDS = re.compile(r"([*?\[])")
+# One level of a pattern in which every wildcard character is escaped
+_ESCAPED_ONLY = re.compile(r"(?:[^*?\[]|\[[*?\[]\])*")
+_ESCAPED_WILDCARD = re.compile(r"\[([*?\[])\]")
+
+
+def escape_glob(text: str) -> str:
+    """
+    A path as a pattern of ``iter_paths`` that matches only that path.
+
+    ``*``, ``?`` and ``[`` are wildcards in a pattern, and a file or folder
+    name can hold them (``[`` on every file system, ``*`` and ``?`` on all but
+    NTFS and FAT). A path that was read from the evidence goes through this
+    function before it becomes part of a pattern::
+
+        fs.iter_paths(f"{escape_glob(folder)}/*.log")
+
+    Each of the three characters is put in brackets (``[*]``), which every
+    ``iter_paths`` reads as that one character. A folder level that holds no
+    other wildcard is then looked up like a level without any: ``MountedFS``
+    compares it as the host does, ``PyEwfTskFS`` takes the name as written
+    and, only if there is none, one name that differs in case. (``PyEwfTskFS``
+    does so in its search level by level, which every pattern with a ``/``
+    and without ``**`` gets; its walk of the whole file system compares
+    without case.)
+    """
+    return _GLOB_WILDCARDS.sub(r"[\1]", text)
+
+
+def _unescape_glob_level(level: str) -> Optional[str]:
+    """
+    The name that one level of a pattern stands for, or None if the level
+    holds a wildcard that is not escaped.
+    """
+    if _ESCAPED_ONLY.fullmatch(level) is None:
+        return None
+    return _ESCAPED_WILDCARD.sub(r"\1", level)
+
 
 @dataclass
 class EvidenceFileStat:
@@ -289,7 +327,12 @@ class EvidenceFS(ABC):
 
     @abstractmethod
     def iter_paths(self, glob_pattern: str) -> Iterator[str]:
-        """Yield normalized paths that match the provided glob pattern."""
+        """
+        Yield normalized paths that match the provided glob pattern.
+
+        A path from the evidence that is part of the pattern is passed
+        through ``escape_glob`` first.
+        """
 
     @abstractmethod
     def open_for_read(self, path: str) -> BinaryIO:
@@ -393,7 +436,7 @@ class EvidenceFS(ABC):
         """
         # Default fallback - subclasses should override for efficiency
         normalized = dir_path.strip("/")
-        pattern = f"{normalized}/**/*"
+        pattern = f"{escape_glob(normalized)}/**/*"
         for path in self.iter_paths(pattern):
             yield path
 
@@ -838,10 +881,15 @@ class PyEwfTskFS(EvidenceFS):
             is_last_part = (i == len(parts) - 1)
             next_paths = []
 
-            for base_path in current_paths:
-                # Check for any wildcard characters
-                is_wildcard = any(c in part for c in ['*', '?', '['])
+            # A level whose wildcard characters are all escaped (a folder
+            # name from the evidence, see escape_glob) names one folder: it
+            # is looked up by its name like a level without wildcards
+            literal_name = _unescape_glob_level(part)
+            is_wildcard = literal_name is None
+            if not is_wildcard:
+                part = literal_name
 
+            for base_path in current_paths:
                 if is_wildcard:
                     # Expand wildcard at current level
                     try:

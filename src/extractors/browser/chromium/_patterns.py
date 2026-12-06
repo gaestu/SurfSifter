@@ -14,7 +14,7 @@ directly under the profile root.
 
 The module also holds ``EmbeddedRootPaths``, the embedded root paths that
 ``_parsers.detect_browser_from_path`` matches a file against (#130). It is
-here because this module imports nothing: ``_embedded_discovery`` cannot
+here because this module imports no extractor module: ``_embedded_discovery`` cannot
 import ``_parsers`` without an import cycle (``_parsers`` imports the
 history, cookies and bookmarks packages, whose extractors import
 ``_embedded_discovery``).
@@ -36,6 +36,8 @@ Usage:
 from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List
+
+from core.evidence_fs import escape_glob
 
 
 def _with_absolute_variants(paths: List[str]) -> List[str]:
@@ -419,6 +421,11 @@ def get_patterns_for_root(root_path: str, artifact: str, flat_profile: bool = Fa
     is discovered dynamically from file_list records instead of static browser
     definitions.
 
+    The root is a path from the evidence, so it is escaped: a ``*``, ``?`` or
+    ``[`` in one of its folder names stands for that character, and the
+    patterns match below this root only. They are patterns for
+    ``EvidenceFS.iter_paths``, not for a file list query.
+
     Args:
         root_path: Dynamic root path (for example ".../SomeApp/User Data")
         artifact: Artifact key (history, cookies, bookmarks, etc.)
@@ -434,11 +441,12 @@ def get_patterns_for_root(root_path: str, artifact: str, flat_profile: bool = Fa
     if not normalized_root:
         return []
 
-    return [f"{normalized_root}/{pattern}" for pattern in relative_patterns]
+    escaped_root = escape_glob(normalized_root)
+    return [f"{escaped_root}/{pattern}" for pattern in relative_patterns]
 
 
 def normalize_root_path(root_path: str) -> str:
-    """Root path as the patterns of ``get_patterns_for_root`` start with it."""
+    """Root path with ``/`` only and none at its end (wildcard characters not escaped)."""
     return str(root_path).replace("\\", "/").rstrip("/")
 
 
@@ -504,8 +512,8 @@ def get_root_relative_patterns(artifact: str, flat_profile: bool = False) -> Lis
     """
     Artifact glob patterns relative to a profile root, without the root.
 
-    ``get_patterns_for_root(root, ...)`` is ``root + "/" + pattern`` for each
-    of these, in the same order. They are the same for every root, so one
+    ``get_patterns_for_root(root, ...)`` is the escaped root, ``"/"`` and the
+    pattern for each of these, in the same order. They are the same for every root, so one
     file list query with them can search many roots at once (#100).
 
     Args:

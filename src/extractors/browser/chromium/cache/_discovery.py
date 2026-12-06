@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
+from core.evidence_fs import escape_glob
 from core.logging import get_logger
 from extractors._shared.log_text import log_safe
 from .._patterns import (
@@ -201,7 +202,7 @@ def scan_cache_pattern(
             except Exception as e:
                 # Fallback: use glob pattern to enumerate files
                 LOGGER.debug("walk_directory failed for %s, trying glob: %s", cache_dir_path, e)
-                file_pattern = f"{cache_dir_path}/*"
+                file_pattern = f"{escape_glob(cache_dir_path)}/*"
                 dir_files = list(evidence_fs.iter_paths(file_pattern))
 
             all_files.extend(dir_files)
@@ -406,13 +407,16 @@ def discover_cache_storage_directories(
             for origin_dir in origin_dirs:
                 # Scan for cache files inside this origin
                 dirs_map = {}
+                # The origin folder is a path found in the evidence, not a
+                # pattern: only what follows it holds wildcards
+                origin_pattern = escape_glob(origin_dir)
 
                 for file_pattern in cache_file_patterns:
                     # Fixed depth: {origin}/*/{file_pattern} covers {origin}/{cache_id}/{file}
                     # Also check {origin}/*/*/{file_pattern} for index-dir/the-real-index
                     search_patterns = [
-                        f"{origin_dir}/*/{file_pattern}",
-                        f"{origin_dir}/*/*/{file_pattern}",
+                        f"{origin_pattern}/*/{file_pattern}",
+                        f"{origin_pattern}/*/*/{file_pattern}",
                     ]
 
                     for search_pattern in search_patterns:

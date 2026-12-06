@@ -32,7 +32,8 @@ from extractors.browser.chromium._embedded_discovery import (
 from extractors.browser.chromium._patterns import (
     CHROMIUM_ARTIFACTS,
     EmbeddedRootPaths,
-    get_patterns_for_root,
+    get_root_relative_patterns,
+    normalize_root_path,
 )
 
 
@@ -498,8 +499,14 @@ def _per_root_search(conn, roots, *, artifact, filename_patterns=None, path_patt
         partition_filter = {root.partition_index} if root.partition_index is not None else None
         patterns = []
         for flat_profile in (False, True):
-            for pattern in get_patterns_for_root(root.root_path, artifact, flat_profile=flat_profile):
-                sql_pattern = glob_to_sql_like(pattern)
+            # The root as it is, as the search of that time took it. Not
+            # get_patterns_for_root: its patterns are for iter_paths and hold
+            # the root escaped for it, which a file list query does not read.
+            root_path = normalize_root_path(root.root_path)
+            if not root_path:
+                continue
+            for relative in get_root_relative_patterns(artifact, flat_profile=flat_profile):
+                sql_pattern = glob_to_sql_like(f"{root_path}/{relative}")
                 if artifact in _DIRECTORY_ARTIFACTS and not sql_pattern.endswith('%'):
                     sql_pattern = sql_pattern.rstrip('/') + '/%'
                 patterns.append(sql_pattern)
