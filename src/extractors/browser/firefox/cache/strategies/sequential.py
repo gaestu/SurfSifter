@@ -18,7 +18,6 @@ from .base import (
     ExtractionContext,
     ExtractionResult,
     DiscoveredFile,
-    stream_copy_with_hash,
     stream_copy_with_hash_from_iterator,
     extract_profile_from_path,
     CHUNK_SIZE,
@@ -138,27 +137,10 @@ class SequentialExtractionStrategy(ExtractionStrategy):
 
             # Read file from evidence
             try:
-                # Check if it's a mounted filesystem
-                if hasattr(evidence_fs, 'is_mounted') and evidence_fs.is_mounted:
-                    # Direct file read for mounted FS
-                    full_path = Path(evidence_fs.mount_point) / file.path.lstrip('/')
-                    if not full_path.exists():
-                        return ExtractionResult(
-                            success=False,
-                            source_path=file.path,
-                            error="File not found",
-                            partition_index=file.partition_index,
-                        )
-
-                    # Copy with hashing (honor compute_hash setting)
-                    with open(full_path, 'rb') as src:
-                        file_size, md5, sha256 = stream_copy_with_hash(
-                            src, output_path,
-                            compute_hash=context.compute_hash,
-                        )
-
-                # Streaming read via iterator (partition_index handled internally by EvidenceFS)
-                elif hasattr(evidence_fs, 'open_for_stream'):
+                # Streaming read via iterator (partition_index handled internally by EvidenceFS).
+                # A folder added as evidence is read this way too: MountedFS keeps
+                # the path inside the folder and opens a regular file only.
+                if hasattr(evidence_fs, 'open_for_stream'):
                     # open_for_stream returns an iterator, not a context manager
                     chunks = evidence_fs.open_for_stream(file.path)
                     file_size, md5, sha256 = stream_copy_with_hash_from_iterator(
