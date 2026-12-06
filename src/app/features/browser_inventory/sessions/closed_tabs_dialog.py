@@ -1,8 +1,6 @@
 """Closed tab details dialog."""
 from __future__ import annotations
 
-from PySide6.QtCore import QUrl
-from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -14,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.common.screen_fit import limit_to_screen
+from app.common.web_links import connect_open_url_button
 from app.common.widgets import add_dialog_body
 
 
@@ -81,8 +80,7 @@ class ClosedTabDetailsDialog(QDialog):
         url = self.row_data.get("url", "")
 
         open_btn = QPushButton("Open URL")
-        open_btn.setEnabled(bool(url))
-        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(url)))
+        connect_open_url_button(open_btn, url)
         button_layout.addWidget(open_btn)
 
         copy_btn = QPushButton("Copy URL")

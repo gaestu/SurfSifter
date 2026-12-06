@@ -18,6 +18,7 @@ Browser/Cache Inventory tab - displays all discovered browser artifacts.
 ## Key controls
 - Subtab-specific filters (domain, browser, origin, or search fields).
 - Context menus for details, copying values, and tagging.
+- **Open URL** in a detail dialog (**Open Origin**, **Open in Browser** or **Open Homepage** in some dialogs) opens the address in the default browser of the workstation, not in the sandbox. The button is enabled only for an `http` or `https` address; any other text can be copied, not opened.
 - Inventory status view for extraction/ingestion progress.
 
 ## Outputs

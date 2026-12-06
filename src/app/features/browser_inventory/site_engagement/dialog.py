@@ -1,8 +1,6 @@
 """Site engagement details dialog."""
 from __future__ import annotations
 
-from PySide6.QtCore import QUrl
-from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -14,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.common.screen_fit import limit_to_screen
+from app.common.web_links import connect_open_url_button
 from app.common.widgets import add_dialog_body
 
 
@@ -112,8 +111,7 @@ class SiteEngagementDetailsDialog(QDialog):
         clean_origin = origin.split(",")[0] if "," in origin else origin
 
         open_btn = QPushButton("Open Origin")
-        open_btn.setEnabled(clean_origin.startswith(("http://", "https://")))
-        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(clean_origin)))
+        connect_open_url_button(open_btn, clean_origin)
         button_layout.addWidget(open_btn)
 
         copy_btn = QPushButton("Copy Origin")

@@ -5,6 +5,7 @@ Dialog windows for OS artifacts details display.
 """
 from __future__ import annotations
 
+import html
 from typing import Dict, Any, Optional
 
 from PySide6.QtCore import Qt
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.common.screen_fit import limit_to_screen
+from app.common.web_links import open_web_url, web_url
 from app.common.widgets import add_dialog_body
 
 
@@ -251,8 +253,17 @@ class SoftwareDetailsDialog(QDialog):
         # URL
         url = self.row_data.get("url") or ""
         if url:
-            url_label = QLabel(f'<a href="{url}">{url}</a>')
-            url_label.setOpenExternalLinks(True)
+            # Text from the registry of the evidence: a link only for a web
+            # address, opened through the one check; any other text is shown
+            # as plain text
+            url_label = QLabel()
+            if web_url(url) is not None:
+                url_label.setTextFormat(Qt.RichText)
+                url_label.setText(f'<a href="{html.escape(url, quote=True)}">{html.escape(url)}</a>')
+                url_label.linkActivated.connect(open_web_url)
+            else:
+                url_label.setTextFormat(Qt.PlainText)
+                url_label.setText(url)
             url_label.setWordWrap(True)
             form.addRow("Website:", url_label)
 

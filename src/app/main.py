@@ -474,7 +474,6 @@ class MainWindow(QMainWindow):
         # Overview text browser (read-only)
         overview_text = QTextBrowser()
         overview_text.setReadOnly(True)
-        overview_text.setOpenExternalLinks(True)
         overview_text.setOpenLinks(True)
         layout.addWidget(overview_text)
 

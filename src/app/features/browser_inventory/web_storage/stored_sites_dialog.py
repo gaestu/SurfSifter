@@ -1,8 +1,8 @@
 """Stored site details dialog."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.common.screen_fit import limit_to_screen
+from app.common.web_links import connect_open_url_button
 from app.common.widgets import add_dialog_body
 
 
@@ -155,7 +156,7 @@ class StoredSiteDetailsDialog(QDialog):
         button_layout.addWidget(copy_btn)
 
         open_btn = QPushButton("🌐 Open in Browser")
-        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(origin)))
+        connect_open_url_button(open_btn, origin)
         button_layout.addWidget(open_btn)
 
         # View All button (only if we have data)

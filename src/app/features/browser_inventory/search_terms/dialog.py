@@ -1,8 +1,7 @@
 """Search terms details dialog."""
 from __future__ import annotations
 
-from PySide6.QtCore import QUrl
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -14,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.common.screen_fit import limit_to_screen
+from app.common.web_links import connect_open_url_button
 from app.common.widgets import add_dialog_body
 
 
@@ -123,9 +123,7 @@ class SearchTermsDetailsDialog(QDialog):
             button_layout.addWidget(copy_url_btn)
 
             open_url_btn = QPushButton("Open URL")
-            open_url_btn.clicked.connect(
-                lambda: QDesktopServices.openUrl(QUrl(url))
-            )
+            connect_open_url_button(open_url_btn, url)
             button_layout.addWidget(open_url_btn)
 
         button_layout.addStretch()
