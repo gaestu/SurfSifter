@@ -23,6 +23,66 @@ def test_mounted_fs_iter_and_open(tmp_path: Path) -> None:
     assert fs.list_users() == ["Alice"]
 
 
+class TestMountedFSPatternLevels:
+    """A pattern with ``/`` is matched level by level, as ``PyEwfTskFS`` does it."""
+
+    FILES = [
+        "Data/App/logs/V0100001.log",
+        "Data/App/logs/V01old/V0100009.log",
+        "Data/App/logs/other.txt",
+        "Data/App/Extensions/abc/1.0_0/manifest.json",
+        "Data/App/Extensions/abc/1.0_0/node_modules/m/manifest.json",
+        "Data/Other/logs/V0100002.log",
+        "top.log",
+    ]
+
+    @pytest.fixture
+    def mount(self, tmp_path: Path) -> Path:
+        for rel in self.FILES:
+            target = tmp_path / "mount" / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"x")
+        return tmp_path / "mount"
+
+    @pytest.mark.parametrize("pattern, expected", [
+        ("Data/App/logs/V01*.log", ["Data/App/logs/V0100001.log"]),
+        ("Data/*/logs/V01*.log", ["Data/App/logs/V0100001.log", "Data/Other/logs/V0100002.log"]),
+        ("Data/App/Extensions/*/*/manifest.json", ["Data/App/Extensions/abc/1.0_0/manifest.json"]),
+        ("Data/App/logs/*", [
+            "Data/App/logs/V0100001.log", "Data/App/logs/V01old", "Data/App/logs/other.txt",
+        ]),
+        ("Data/App/logs/", ["Data/App/logs"]),
+        ("Data/App", ["Data/App"]),
+        ("Data/*/nothing", []),
+        # The only "/" is the leading one: the root of the evidence, one level
+        ("/*.log", ["top.log"]),
+        ("//top*", ["top.log"]),
+        ("/Data", ["Data"]),
+    ])
+    def test_a_star_stays_inside_one_folder_name(self, mount: Path, pattern: str, expected) -> None:
+        from tests.fixtures.tsk_stand_in import tsk_fs
+
+        assert sorted(MountedFS(mount).iter_paths(pattern)) == expected
+        # The same answer as the search of an image
+        assert sorted(tsk_fs(mount).iter_paths(pattern)) == expected
+
+    def test_a_pattern_without_a_slash_is_matched_against_the_whole_path(self, mount: Path) -> None:
+        found = sorted(MountedFS(mount).iter_paths("*.log"))
+
+        assert found == [
+            "Data/App/logs/V0100001.log", "Data/App/logs/V01old/V0100009.log",
+            "Data/Other/logs/V0100002.log", "top.log",
+        ]
+
+    def test_a_pattern_with_two_stars_is_matched_against_the_whole_path(self, mount: Path) -> None:
+        found = sorted(MountedFS(mount).iter_paths("Data/**/manifest.json"))
+
+        assert found == [
+            "Data/App/Extensions/abc/1.0_0/manifest.json",
+            "Data/App/Extensions/abc/1.0_0/node_modules/m/manifest.json",
+        ]
+
+
 def test_mounted_fs_open_rejects_path_traversal(tmp_path: Path) -> None:
     mount = tmp_path / "mount"
     mount.mkdir()
@@ -75,6 +135,17 @@ class TestMountedFSLeadingSlash:
     def test_stat(self, fs: MountedFS) -> None:
         assert fs.stat("/" + self.REL).size_bytes == len(b"cookie-db")
         assert fs.stat("/" + self.REL) == fs.stat(self.REL)
+
+    @pytest.mark.parametrize("pattern", [
+        "Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/cookies.sqlite",
+        "/Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/cookies.sqlite",
+        "//Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/cookies.sqlite",
+        REL,
+        f"/{REL}",
+    ])
+    def test_iter_paths(self, fs: MountedFS, pattern: str) -> None:
+        # The paths found have no leading slash, whatever the pattern has
+        assert list(fs.iter_paths(pattern)) == [self.REL]
 
     def test_walk_directory(self, fs: MountedFS) -> None:
         assert list(fs.walk_directory("/Users/alice")) == [self.REL]

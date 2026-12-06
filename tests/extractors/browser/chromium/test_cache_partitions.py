@@ -475,8 +475,7 @@ class TestEmbeddedRootRun:
     ):
         conn, evidence_id = evidence_db, case_context.evidence_id
         # Two signals (Cookies, History) make the folder an embedded root.
-        # Listed without the leading "/" of fls: the stand-in for the
-        # partition globs like MountedFS, which does not take it.
+        # Listed with the leading "/" that fls writes.
         for path in [
             "ProgramData/SomeApp/User Data/Local State",
             f"{EMBEDDED_PROFILE}/History",
@@ -486,7 +485,7 @@ class TestEmbeddedRootRun:
             f"{EMBEDDED_PROFILE}/Local Storage/leveldb/CURRENT",
         ] + [f"{EMBEDDED_CACHE_DIR}/{name}" for name in DISK_CACHE_FILES]:
             write_file(roots[2], path, b"content of " + path.encode())
-            add_to_file_list(conn, evidence_id, path, 2)
+            add_to_file_list(conn, evidence_id, f"/{path}", 2)
         output_dir = tmp_path / "output"
 
         ok = CacheSimpleExtractor().run_extraction(

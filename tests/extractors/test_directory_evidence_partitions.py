@@ -508,6 +508,120 @@ def test_one_folder_walk_serves_every_extractor(
     assert not_ok == []
 
 
+# The file list of a folder gives every path with a leading "/", and so do
+# the paths that are taken from it and searched below: the embedded Chromium
+# root, the folder of a WebCache database. The search of the folder did not
+# match a pattern with a leading "/", so these three found nothing.
+
+EMBEDDED_APP = "ProgramData/SomeApp/User Data"
+EMBEDDED_APP_FILES = [
+    # Two signals make the folder an embedded Chromium root
+    f"{EMBEDDED_APP}/Default/Network/Cookies",
+    f"{EMBEDDED_APP}/Default/History",
+]
+EMBEDDED_CACHE_FILES = [
+    f"{EMBEDDED_APP}/Default/Cache/Cache_Data/index",
+    f"{EMBEDDED_APP}/Default/Cache/Cache_Data/f_000002",
+]
+EMBEDDED_EXTENSION_FILES = [
+    f"{EMBEDDED_APP}/Default/Preferences",
+    f"{EMBEDDED_APP}/Default/Extensions/ppppoooonnnnmmmmllllkkkkjjjjiiii/2.0_0/manifest.json",
+]
+
+
+def test_chromium_cache_below_an_embedded_root_of_a_walked_folder(
+    case_context, evidence_conn, directory, walk_folder, run_extractor
+):
+    case = Case("cache_simple", EMBEDDED_APP_FILES + EMBEDDED_CACHE_FILES, ["chrome"])
+    write_case_files(directory.root, case, "the directory")
+    walk_folder(directory)
+
+    run = run_extractor(case, directory)
+
+    assert sorted(entry["logical_path"].lstrip("/") for entry in run.copied) == sorted(EMBEDDED_CACHE_FILES)
+    assert {entry["browser"] for entry in run.copied} == {"chromium_embedded"}
+    assert_copied_from(run, case, "the directory", -1)
+    assert run.skipped == []
+    assert run.manifest["status"] == "ok"
+
+
+def test_chromium_extensions_below_an_embedded_root_of_a_walked_folder(
+    case_context, evidence_conn, directory, walk_folder, run_extractor
+):
+    case = Case("chromium_extensions", EMBEDDED_APP_FILES + EMBEDDED_EXTENSION_FILES, ["chrome"])
+    write_case_files(directory.root, case, "the directory")
+    # A manifest.json further down in the extension is not an extension
+    nested = f"{Path(EMBEDDED_EXTENSION_FILES[1]).parent}/node_modules/part/manifest.json"
+    write_file(directory.root, nested, file_content(nested, "a nested folder"))
+    walk_folder(directory)
+
+    run = run_extractor(case, directory)
+
+    extensions = run.manifest["extensions"]
+    assert [(e["extension_id"], e["browser"], e["name"]) for e in extensions] == [
+        ("ppppoooonnnnmmmmllllkkkkjjjjiiii", "chromium_embedded", "Extension the directory"),
+    ]
+    assert [e["source_path"].lstrip("/") for e in run.manifest["preferences_files"]] == [
+        EMBEDDED_EXTENSION_FILES[0],
+    ]
+    assert run.manifest["status"] == "ok"
+
+
+def test_webcache_logs_of_a_walked_folder(
+    case_context, evidence_conn, directory, walk_folder, run_extractor
+):
+    folder = f"{MS_LOCAL}/Windows/WebCache"
+    names = ["WebCacheV01.dat", "V01.log", "V01.chk", "V0100001.log", "V0100002.log", "V01res00001.jrs"]
+    case = Case("ie_webcache", [f"{folder}/{name}" for name in names])
+    write_case_files(directory.root, case, "the directory")
+    # Files with such names in a folder below are not logs of this database
+    write_file(directory.root, f"{folder}/V01old/V0100009.log", b"not a log of the database")
+    write_file(directory.root, f"{folder}/V01res/V01res00009.jrs", b"not a journal of the database")
+    walk_folder(directory)
+
+    run = run_extractor(case, directory)
+
+    assert sorted(entry["logical_path"].lstrip("/") for entry in run.copied) == sorted(case.paths)
+    assert run.failed == []
+    assert run.manifest["status"] == "ok"
+
+
+def test_webcache_database_at_the_top_of_a_walked_folder(
+    case_context, evidence_conn, directory, walk_folder, run_extractor
+):
+    """A WebCache folder added by itself: the folder of the database is ``/``."""
+    names = ["WebCacheV01.dat", "V01.log", "V0100001.log", "V01res00001.jrs"]
+    case = Case("ie_webcache", names)
+    write_case_files(directory.root, case, "the directory")
+    write_file(directory.root, "V01old/V0100009.log", b"not a log of the database")
+    write_file(directory.root, "V01res/V01res00009.jrs", b"not a journal of the database")
+    walk_folder(directory)
+
+    run = run_extractor(case, directory)
+
+    assert sorted(entry["logical_path"].lstrip("/") for entry in run.copied) == sorted(names)
+    assert run.failed == []
+    assert run.manifest["status"] == "ok"
+
+
+def test_chromium_extensions_take_no_manifest_from_inside_an_extension(
+    case_context, evidence_conn, directory, walk_folder, run_extractor
+):
+    """The patterns end in ``Extensions/*/*/manifest.json``: id, version, file."""
+    case = next(case for case in CASES if case.name == "chromium_extensions")
+    write_case_files(directory.root, case, "the directory")
+    nested = f"{CHROME}/Extensions/aaaabbbbccccddddeeeeffffgggghhhh/1.0_0/node_modules/part/manifest.json"
+    write_file(directory.root, nested, file_content(nested, "a nested folder"))
+    walk_folder(directory)
+
+    run = run_extractor(case, directory)
+
+    assert [(e["extension_id"], e["name"]) for e in run.manifest["extensions"]] == [
+        ("aaaabbbbccccddddeeeeffffgggghhhh", "Extension the directory"),
+    ]
+    assert run.manifest["status"] == "ok"
+
+
 def test_jump_lists_skip_a_numbered_row_on_directory_evidence(
     case_context, evidence_conn, directory, run_extractor
 ):

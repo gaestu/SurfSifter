@@ -39,19 +39,6 @@ LOG_NAMES = (
 )
 
 
-class TskPartitionFS(PartitionFS):
-    """Accepts an absolute glob, as ``PyEwfTskFS`` does.
-
-    The extractor globs the numbered logs and the reserved journal files next
-    to the database path of the file list, which ``fls`` writes with a leading
-    ``/``. ``PyEwfTskFS`` skips the empty first segment; ``MountedFS`` matches
-    relative paths only, so without this the test would not see these files.
-    """
-
-    def iter_paths(self, glob_pattern: str):
-        return super().iter_paths(glob_pattern.lstrip("/"))
-
-
 @pytest.fixture
 def config(case_context, evidence_db):
     return {
@@ -75,7 +62,7 @@ def path_hash(path: str) -> str:
 def run(extractor_registry, evidence_db, case_context, config, tmp_path, monkeypatch, folders):
     """Extract; ``folders`` is a list of (partition, folder, tag)."""
     roots = make_partition_roots(tmp_path)
-    patch_open_ewf_partition(monkeypatch, roots, fs_class=TskPartitionFS)
+    patch_open_ewf_partition(monkeypatch, roots)
     for partition, folder, tag in folders:
         write_webcache_folder(roots[partition], folder, tag)
         add_to_file_list(
@@ -84,7 +71,7 @@ def run(extractor_registry, evidence_db, case_context, config, tmp_path, monkeyp
     extractor = extractor_registry.get("ie_webcache")
     output_dir = tmp_path / "output"
     ok = extractor.run_extraction(
-        TskPartitionFS(roots[1], 1, EWF_PATHS), output_dir, config, mock_callbacks()
+        PartitionFS(roots[1], 1, EWF_PATHS), output_dir, config, mock_callbacks()
     )
     assert ok
     manifest = json.loads((output_dir / "manifest.json").read_text())

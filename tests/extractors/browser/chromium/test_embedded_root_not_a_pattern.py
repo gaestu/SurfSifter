@@ -110,11 +110,8 @@ def make_fs(kind: str, base: Path):
 
 
 def listed(kind: str, root: str) -> str:
-    """The root as the file list gives it: with a leading ``/`` for an image.
-
-    ``MountedFS`` does not match a pattern with a leading ``/``.
-    """
-    return f"/{root}" if kind == "tsk" else root
+    """The root as the file list gives it: with a leading ``/``."""
+    return f"/{root}"
 
 
 def found_cache_files(dirs) -> set[str]:
@@ -199,11 +196,12 @@ class TestEmbeddedRootWithAWildcardCharacter:
 class TestRootWithoutWildcardCharacters:
     """Ordinary roots give what they gave before."""
 
-    def test_cache_extensions_and_preferences(self, kind, base, output):
+    @pytest.mark.parametrize("leading", ["/", ""], ids=["as-listed", "relative"])
+    def test_cache_extensions_and_preferences(self, kind, base, output, leading):
         root = "ProgramData/SomeApp/User Data"
         write_application(base, root)
         fs = make_fs(kind, base)
-        roots = [listed(kind, root)]
+        roots = [f"{leading}{root}"]
         seen: set = set()
 
         dirs = discover_cache_directories(fs, ["chrome"], mock_callbacks(), embedded_roots=roots)

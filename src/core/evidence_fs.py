@@ -1346,9 +1346,29 @@ class MountedFS(EvidenceFS):
 
     def iter_paths(self, glob_pattern: str) -> Iterator[str]:
         LOGGER.debug("MountedFS iterating for pattern %s", glob_pattern)
+        # A leading slash means the root of the mounted evidence, as in
+        # ``PyEwfTskFS`` and in ``_resolve_under_mount``: the file list gives
+        # every path with it, and patterns are built from those paths
+        relative_pattern = glob_pattern.lstrip("/")
+        # As in ``PyEwfTskFS``: a pattern with "/" and without "**" is matched
+        # level by level, so "*" stays inside one folder name
+        # ("Extensions/*/*/manifest.json" does not take a manifest.json
+        # further down). Any other pattern is matched against the whole path.
+        # The choice is made on the pattern as given: "/V01*.log" has a "/"
+        # and names files in the root only.
+        levels: Optional[List[str]] = None
+        if "/" in glob_pattern and "**" not in glob_pattern:
+            levels = [level for level in relative_pattern.split("/") if level]
         for path in self.mount_point.rglob("*"):
             rel = path.relative_to(self.mount_point).as_posix()
-            if fnmatch.fnmatch(rel, glob_pattern):
+            if levels is None:
+                if fnmatch.fnmatch(rel, relative_pattern):
+                    yield rel
+                continue
+            names = rel.split("/")
+            if len(names) == len(levels) and all(
+                fnmatch.fnmatch(name, level) for name, level in zip(names, levels)
+            ):
                 yield rel
 
     def open_for_read(self, path: str) -> BinaryIO:
