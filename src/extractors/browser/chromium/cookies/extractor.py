@@ -42,6 +42,12 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -329,6 +335,19 @@ class ChromiumCookiesExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", "unknown")
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("local_filename") for f in manifest_data.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"cookies": 0, "encrypted": 0, "failed_files": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -358,7 +377,13 @@ class ChromiumCookiesExtractor(BaseExtractor):
             if callbacks.is_cancelled():
                 break
 
-            local_path = output_dir / file_info.get("local_filename", "")
+            # The stored name is relative to the output folder (#174)
+            local_filename = file_info.get("local_filename")
+            if not local_filename:
+                callbacks.on_log("File not found: the manifest names no local file", level="warning")
+                failed_files += 1
+                continue
+            local_path = resolve_stored_path(local_filename, output_dir)
             if not local_path.exists():
                 callbacks.on_log(f"File not found: {local_path}", level="warning")
                 failed_files += 1
@@ -381,7 +406,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
                     stats.report_failed(evidence_id, self.metadata.name, files=1)
                 # Record file corruption in warnings
                 warning_collector.add_file_corrupt(
-                    filename=str(local_path),
+                    filename=inventory_path(local_path, output_dir),
                     error=str(e),
                     artifact_type="cookies",
                 )

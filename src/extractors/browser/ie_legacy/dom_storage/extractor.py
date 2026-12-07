@@ -33,6 +33,13 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -267,7 +274,7 @@ class IEDOMStorageExtractor(BaseExtractor):
 
                             manifest_data["files"].append({
                                 "logical_path": logical_path,
-                                "extracted_path": str(out_path.relative_to(output_dir)),
+                                "extracted_path": stored_path(out_path, output_dir),
                                 "user": user,
                                 "browser": detect_browser_from_path(logical_path),
                                 "partition_index": partition_index,
@@ -348,9 +355,28 @@ class IEDOMStorageExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+        evidence_label = config.get("evidence_label", "")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in manifest_data.get("files", [])
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"local_storage": 0}
+
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
-        evidence_label = config.get("evidence_label", "")
 
         collector = self._get_statistics_collector()
         if collector:
@@ -371,9 +397,9 @@ class IEDOMStorageExtractor(BaseExtractor):
                 callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry.get('user', 'unknown')} storage")
 
                 try:
-                    extracted_path = Path(file_entry["extracted_path"])
-                    if not extracted_path.is_absolute():
-                        extracted_path = output_dir / extracted_path
+                    # The stored path is relative to the output folder; one of
+                    # an earlier version is absolute and is mapped to it (#174)
+                    extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                     if not extracted_path.exists():
                         callbacks.on_log(f"File not found: {extracted_path}", "warning")
@@ -386,7 +412,7 @@ class IEDOMStorageExtractor(BaseExtractor):
                         browser=file_entry.get("browser", "edge_legacy"),
                         artifact_type="dom_storage",
                         run_id=run_id,
-                        extracted_path=str(extracted_path),
+                        extracted_path=inventory_path(extracted_path, output_dir),
                         extraction_status="ok",
                         extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                         logical_path=file_entry.get("logical_path", ""),
@@ -656,9 +682,10 @@ class IEDOMStorageExtractor(BaseExtractor):
         total_entries = 0
 
         for file_entry in webcache_files:
-            db_path = Path(file_entry["extracted_path"])
-            if not db_path.is_absolute():
-                db_path = webcache_dir / db_path
+            if not file_entry.get("extracted_path"):
+                continue
+            # Relative to the output folder of IE WebCache (#174)
+            db_path = resolve_stored_path(file_entry["extracted_path"], webcache_dir)
 
             if not db_path.exists():
                 continue

@@ -92,8 +92,10 @@ def _file_entry(directory: Path, index: int) -> dict:
 #   files_key: the manifest key of the file list
 #   run_dir: the manifest is in a folder named after the run
 #   absolute: extracted_path is an absolute path
+#   output_relative: extracted_path is relative to the output folder, so it
+#       holds the run folder (#174)
 MANIFESTS: dict[str, dict] = {
-    "chromium.cache": {"run_dir": True, "entry": {"artifact_type": "cache_simple"}},
+    "chromium.cache": {"run_dir": True, "output_relative": True, "entry": {"artifact_type": "cache_simple"}},
     "firefox.cache": {"run_dir": True, "entry": {"artifact_type": "cache_firefox", "browser": "firefox"}},
     "firefox.permissions": {"absolute": True},
     "safari.bookmarks": {"entry": {"browser": "safari"}},
@@ -121,6 +123,8 @@ def _generic_run(output_dir: Path, spec: dict, *, with_run_id: bool = True) -> N
         entry.update(spec.get("entry", {}))
         if spec.get("absolute"):
             entry["extracted_path"] = str(run_dir / entry["extracted_path"])
+        elif spec.get("output_relative"):
+            entry["extracted_path"] = (run_dir / entry["extracted_path"]).relative_to(output_dir).as_posix()
         files.append(entry)
     manifest = {
         "status": "ok",

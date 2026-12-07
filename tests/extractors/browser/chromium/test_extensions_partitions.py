@@ -125,13 +125,13 @@ class TestSameExtensionOnTwoPartitions:
         assert [e["name"] for e in extensions] == ["Extension 1", "Extension 2"]
 
         # Each extension has its own copy, with the content of its partition
-        folders = [Path(e["file_path"]).parent for e in extensions]
+        folders = [(output_dir / e["file_path"]).parent for e in extensions]
         assert folders[0] != folders[1]
         for ext, folder, partition_index in zip(extensions, folders, (1, 2)):
             assert folder.parent == output_dir
             assert f"_p{partition_index}_" in folder.name
             content = (roots[partition_index] / manifest_path.lstrip("/")).read_bytes()
-            assert Path(ext["file_path"]).read_bytes() == content
+            assert (output_dir / ext["file_path"]).read_bytes() == content
             assert ext["sha256"] == hashlib.sha256(content).hexdigest()
             assert (folder / "bg.js").read_bytes() == f"// script {partition_index}".encode()
 
@@ -143,7 +143,7 @@ class TestSameExtensionOnTwoPartitions:
     def test_preferences_merged_within_the_same_partition(
         self, tmp_path, roots, evidence_db, case_context, manifest_path,
     ):
-        _, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
+        output_dir, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
 
         first, second = _by_partition(manifest["extensions"])
         assert first["enabled"] == 0
@@ -157,7 +157,7 @@ class TestSameExtensionOnTwoPartitions:
         assert prefs_files[0]["dest_path"] != prefs_files[1]["dest_path"]
         for prefs_file, partition_index in zip(prefs_files, (1, 2)):
             expected = (roots[partition_index] / prefs_file["source_path"].lstrip("/")).read_bytes()
-            assert Path(prefs_file["dest_path"]).read_bytes() == expected
+            assert (output_dir / prefs_file["dest_path"]).read_bytes() == expected
 
     def test_ingested_with_the_partition_of_each(self, tmp_path, roots, evidence_db, case_context, manifest_path):
         output_dir, _, _ = _extract(tmp_path, roots, evidence_db, case_context)
@@ -181,7 +181,7 @@ class TestSameExtensionOnTwoPartitions:
     def test_extracted_files_audit_has_the_files_of_both_partitions(
         self, tmp_path, roots, evidence_db, case_context, manifest_path,
     ):
-        _, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
+        output_dir, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
 
         rows = evidence_db.execute(
             "SELECT source_path, partition_index, dest_rel_path, dest_filename, file_type,"
@@ -211,7 +211,7 @@ class TestSameExtensionOnTwoPartitions:
 
         # The Preferences copies are hashed
         for prefs_file in manifest["preferences_files"]:
-            content = Path(prefs_file["dest_path"]).read_bytes()
+            content = (output_dir / prefs_file["dest_path"]).read_bytes()
             assert prefs_file["sha256"] == hashlib.sha256(content).hexdigest()
             assert prefs_file["size_bytes"] == len(content)
         assert {row[6] for row in rows if row[4] == "chromium_preferences"} == {
@@ -255,9 +255,9 @@ def test_two_users_with_the_same_profile_name_on_one_partition(tmp_path, roots, 
     assert by_path[path_b]["install_time_utc"] == webkit_to_iso(int(_install_time(2)))
 
     # Own copies of the manifest, the script and the Preferences of each user
-    assert Path(by_path[path_a]["file_path"]).parent != Path(by_path[path_b]["file_path"]).parent
-    assert Path(by_path[path_a]["file_path"]).parent.joinpath("bg.js").read_bytes() == b"// script 1"
-    assert Path(by_path[path_b]["file_path"]).parent.joinpath("bg.js").read_bytes() == b"// script 2"
+    assert (output_dir / by_path[path_a]["file_path"]).parent != (output_dir / by_path[path_b]["file_path"]).parent
+    assert (output_dir / by_path[path_a]["file_path"]).parent.joinpath("bg.js").read_bytes() == b"// script 1"
+    assert (output_dir / by_path[path_b]["file_path"]).parent.joinpath("bg.js").read_bytes() == b"// script 2"
     dest_paths = {p["dest_path"] for p in manifest["preferences_files"]}
     assert len(dest_paths) == 2
     assert manifest["status"] == "ok"
@@ -276,15 +276,15 @@ def test_output_names_with_the_same_hash_do_not_overwrite(tmp_path, roots, evide
         evidence_db, case_context.evidence_id, roots[1], 1, "B", marker=2, prefs_state=1,
     )
 
-    _, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
+    output_dir, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
 
     by_path = {e["source_path"]: e for e in manifest["extensions"]}
-    folder_a = Path(by_path[path_a]["file_path"]).parent
-    folder_b = Path(by_path[path_b]["file_path"]).parent
+    folder_a = (output_dir / by_path[path_a]["file_path"]).parent
+    folder_b = (output_dir / by_path[path_b]["file_path"]).parent
     assert folder_a != folder_b
     assert folder_a.joinpath("bg.js").read_bytes() == b"// script 1"
     assert folder_b.joinpath("bg.js").read_bytes() == b"// script 2"
-    prefs_copies = [Path(p["dest_path"]) for p in manifest["preferences_files"]]
+    prefs_copies = [(output_dir / p["dest_path"]) for p in manifest["preferences_files"]]
     assert len(set(prefs_copies)) == 2
     assert all(p.name.endswith("_Preferences.json") for p in prefs_copies)
     assert {p.read_bytes() for p in prefs_copies} == {
@@ -455,13 +455,13 @@ def test_script_path_with_leading_slash_is_read_in_the_extension(tmp_path, roots
         {"js/content.js": b"// content"},
     )
 
-    _, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
+    output_dir, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
 
     (ext,) = manifest["extensions"]
     scripts = {s["relative_path"]: s for s in ext["extracted_scripts"]}
     assert set(scripts) == {"bg.js", "/js/content.js"}
-    folder = Path(ext["file_path"]).parent
-    assert Path(scripts["/js/content.js"]["local_path"]) == folder / "js" / "content.js"
+    folder = (output_dir / ext["file_path"]).parent
+    assert output_dir / scripts["/js/content.js"]["local_path"] == folder / "js" / "content.js"
     assert (folder / "js" / "content.js").read_bytes() == b"// content"
     assert manifest["status"] == "ok"
 
@@ -490,16 +490,16 @@ def test_script_paths_with_the_same_output_file_do_not_overwrite(tmp_path, roots
         evidence_db, case_context.evidence_id, roots[1], sorted(files), files,
     )
 
-    _, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
+    output_dir, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
 
     (ext,) = manifest["extensions"]
-    folder = Path(ext["file_path"]).parent
+    folder = (output_dir / ext["file_path"]).parent
     # The copied manifest keeps its own content
     content = (roots[1] / ext["source_path"]).read_bytes()
-    assert Path(ext["file_path"]).read_bytes() == content
+    assert (output_dir / ext["file_path"]).read_bytes() == content
     assert ext["sha256"] == hashlib.sha256(content).hexdigest()
 
-    scripts = {s["relative_path"]: Path(s["local_path"]) for s in ext["extracted_scripts"]}
+    scripts = {s["relative_path"]: (output_dir / s["local_path"]) for s in ext["extracted_scripts"]}
     local_paths = [scripts[name] for name in files]
     assert len({str(path).casefold() for path in local_paths}) == 3
     assert all(path.parent == folder for path in local_paths)

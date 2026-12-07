@@ -43,6 +43,12 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -336,7 +342,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
 
             manifest["files"].append({
                 "logical_path": match.file_path,
-                "extracted_path": str(dest),
+                "extracted_path": stored_path(dest, output_dir),
                 "filename": safe_name,
                 "artifact_type": "debug_log",
                 "partition_index": partition_index,
@@ -388,6 +394,17 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             callbacks.on_log("No successfully extracted files to ingest", "warning")
             return {"urls": 0}
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files((f.get("extracted_path") for f in files), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"urls": 0}
+
         # Clear previous ingestion for this run (idempotent re-ingestion)
         deleted = delete_urls_by_run(evidence_conn, evidence_id, run_id)
         if deleted > 0:
@@ -404,7 +421,9 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 evidence_conn.rollback()
                 return {"urls": 0}
 
-            extracted_path = Path(file_entry["extracted_path"])
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
             logical_path = file_entry["logical_path"]
             partition_index = file_entry.get("partition_index")
 
@@ -459,7 +478,8 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 command_line=f"ingestion run_id={run_id}",
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 exit_code=0,
-                output_path=str(output_dir),
+                # The output folder, below the evidence folder (#174)
+                output_path=output_dir.name,
                 run_id=run_id,
                 extractor_version=self.metadata.version,
                 record_count=total_urls,

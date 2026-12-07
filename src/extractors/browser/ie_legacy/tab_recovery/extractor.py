@@ -44,6 +44,13 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -339,11 +346,30 @@ class IETabRecoveryExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+        evidence_label = config.get("evidence_label", "")
+        files = manifest_data.get("files", [])
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"urls": 0, "tabs": 0}
+
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
         delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        evidence_label = config.get("evidence_label", "")
-        files = manifest_data.get("files", [])
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -375,9 +401,9 @@ class IETabRecoveryExtractor(BaseExtractor):
 
             inventory_id = None
             try:
-                dat_path = Path(file_entry["extracted_path"])
-                if not dat_path.is_absolute():
-                    dat_path = output_dir / dat_path
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                dat_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not dat_path.exists():
                     callbacks.on_log(f"File not found: {dat_path}", "warning")
@@ -391,7 +417,7 @@ class IETabRecoveryExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "ie"),
                     artifact_type="tab_recovery",
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    extracted_path=inventory_path(dat_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                     logical_path=file_entry.get("logical_path", ""),
@@ -591,7 +617,7 @@ class IETabRecoveryExtractor(BaseExtractor):
             "file_size_bytes": len(file_content),
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path.relative_to(output_dir)),
+            "extracted_path": stored_path(dest_path, output_dir),
             "logical_path": source_path,
             "user": user,
             "browser": file_info.get("browser", "ie"),

@@ -18,6 +18,12 @@ from core.database import (
     update_inventory_ingestion_status,
 )
 from core.logging import get_logger
+from extractors._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from extractors._shared.extraction_warnings import (
     CATEGORY_BINARY,
     SEVERITY_INFO,
@@ -87,6 +93,19 @@ class CacheIngestionHandler:
             stats["errors"].append(f"Extraction status is {manifest.get('status')!r}, cannot ingest")
             return stats
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("local_path") for f in manifest.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.extractor_name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return stats
+
         callbacks.on_step("Initializing Safari cache ingestion")
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.extractor_name,
@@ -99,11 +118,13 @@ class CacheIngestionHandler:
         cache_db_entries = [f for f in files if f.get("artifact_type") == "cache_db" and _is_cache_db_file(f)]
 
         for file_entry in cache_db_entries:
-            local_path = _resolve_local_path(file_entry, run_dir)
+            local_path = _resolve_local_path(file_entry, output_dir)
             if not local_path or not local_path.exists():
                 continue
 
             source_path = file_entry.get("source_path", "")
+            # Without an evidence path, the copy below the evidence folder (#174)
+            source_label = source_path or inventory_path(local_path, output_dir)
             profile = file_entry.get("user") or "Default"
             inventory_id = insert_browser_inventory(
                 evidence_conn,
@@ -111,14 +132,14 @@ class CacheIngestionHandler:
                 browser="safari",
                 artifact_type="cache_safari",
                 run_id=run_id,
-                extracted_path=str(local_path),
+                extracted_path=inventory_path(local_path, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
-                logical_path=source_path or str(local_path),
+                logical_path=source_label,
                 profile=profile,
                 partition_index=file_entry.get("partition_index"),
                 fs_type=file_entry.get("fs_type"),
-                forensic_path=source_path or str(local_path),
+                forensic_path=source_label,
                 extraction_tool=f"{self.extractor_name}:{self.extractor_version}",
                 file_size_bytes=file_entry.get("size_bytes"),
                 file_md5=file_entry.get("md5"),
@@ -128,7 +149,7 @@ class CacheIngestionHandler:
 
             try:
                 callbacks.on_step(f"Parsing {local_path.name}")
-                self._collect_schema_warnings(local_path, source_path or str(local_path), warning_collector)
+                self._collect_schema_warnings(local_path, source_label, warning_collector)
 
                 entries = parse_cache_db(local_path)
                 stats["entries_parsed"] += len(entries)
@@ -150,7 +171,7 @@ class CacheIngestionHandler:
                             category="database",
                             severity=SEVERITY_INFO,
                             artifact_type="cache_safari",
-                            source_file=source_path or str(local_path),
+                            source_file=source_label,
                             item_name="storage_policy",
                             item_value=str(entry.storage_policy),
                         )
@@ -162,7 +183,7 @@ class CacheIngestionHandler:
                                 category=CATEGORY_BINARY,
                                 severity=SEVERITY_INFO,
                                 artifact_type="cache_safari",
-                                source_file=source_path or str(local_path),
+                                source_file=source_label,
                                 item_name="method",
                                 item_value=request_meta.http_method,
                             )
@@ -170,7 +191,7 @@ class CacheIngestionHandler:
                     if response_meta:
                         self._collect_header_warnings(
                             response_meta.all_headers,
-                            source_path or str(local_path),
+                            source_label,
                             warning_collector,
                         )
                         if response_meta.content_type:
@@ -181,14 +202,14 @@ class CacheIngestionHandler:
                                     category=CATEGORY_BINARY,
                                     severity=SEVERITY_INFO,
                                     artifact_type="cache_safari",
-                                    source_file=source_path or str(local_path),
+                                    source_file=source_label,
                                     item_name="Content-Type",
                                     item_value=response_meta.content_type,
                                 )
 
                     url_record = _make_url_record(
                         entry=entry,
-                        source_path=source_path or str(local_path),
+                        source_path=source_label,
                         discovered_by=self.extractor_name,
                         run_id=run_id,
                         profile=profile,
@@ -248,6 +269,7 @@ class CacheIngestionHandler:
         self._ingest_webkit_cache_records(
             files=files,
             run_dir=run_dir,
+            output_dir=output_dir,
             run_id=run_id,
             manifest=manifest,
             evidence_conn=evidence_conn,
@@ -269,6 +291,7 @@ class CacheIngestionHandler:
         *,
         files: List[Dict[str, Any]],
         run_dir: Path,
+        output_dir: Path,
         run_id: str,
         manifest: Dict[str, Any],
         evidence_conn,
@@ -279,7 +302,7 @@ class CacheIngestionHandler:
     ) -> None:
         """Ingest WebKitCache / NetworkCache records from extracted directories."""
         # Find extracted group dirs that contain WebKitCache data
-        webkit_dirs = self._find_webkit_cache_dirs(files, run_dir)
+        webkit_dirs = self._find_webkit_cache_dirs(files, output_dir)
         if not webkit_dirs:
             return
 
@@ -292,14 +315,14 @@ class CacheIngestionHandler:
                 browser="safari",
                 artifact_type="cache_safari_webkit",
                 run_id=run_id,
-                extracted_path=str(cache_dir),
+                extracted_path=inventory_path(cache_dir, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
-                logical_path=source_root or str(cache_dir),
+                logical_path=source_root or inventory_path(cache_dir, output_dir),
                 profile=profile,
                 partition_index=None,
                 fs_type=None,
-                forensic_path=source_root or str(cache_dir),
+                forensic_path=source_root or inventory_path(cache_dir, output_dir),
                 extraction_tool=f"{self.extractor_name}:{self.extractor_version}",
                 file_size_bytes=None,
                 file_md5=None,
@@ -411,7 +434,7 @@ class CacheIngestionHandler:
     def _find_webkit_cache_dirs(
         self,
         files: List[Dict[str, Any]],
-        run_dir: Path,
+        output_dir: Path,
     ) -> List[tuple[Path, str, str]]:
         """Find extracted WebKitCache Version directories for ingestion.
 
@@ -425,12 +448,14 @@ class CacheIngestionHandler:
             if not artifact_type.startswith("webkit_cache"):
                 continue
 
-            local_path = file_entry.get("local_path", "")
+            local_path = _resolve_local_path(file_entry, output_dir)
             source_path = file_entry.get("source_path", "")
             profile = file_entry.get("user") or "Default"
+            if local_path is None:
+                continue
 
             # Find the "Version N" directory in the extracted path
-            version_dir = _find_version_dir(Path(local_path))
+            version_dir = _find_version_dir(local_path)
             if version_dir is None:
                 continue
 
@@ -612,21 +637,18 @@ def _is_cache_db_file(file_entry: Dict[str, Any]) -> bool:
     return source_path.endswith("Cache.db") or local_path.endswith("Cache.db")
 
 
-def _resolve_local_path(file_entry: Dict[str, Any], run_dir: Path) -> Optional[Path]:
+def _resolve_local_path(file_entry: Dict[str, Any], output_dir: Path) -> Optional[Path]:
+    """
+    The copy of a manifest entry, below the output folder (#174).
+
+    ``local_path`` is relative to the output folder; an absolute one of an
+    earlier version is mapped to it. A file outside the output folder is
+    never read.
+    """
     local = file_entry.get("local_path")
-    if local:
-        candidate = Path(local)
-        if candidate.exists():
-            return candidate
-    extracted = file_entry.get("extracted_path")
-    if extracted:
-        candidate = run_dir.parent / extracted
-        if candidate.exists():
-            return candidate
-        candidate = run_dir / extracted
-        if candidate.exists():
-            return candidate
-    return None
+    if not local:
+        return None
+    return resolve_stored_path(local, output_dir)
 
 
 def _find_version_dir(local_path: Path) -> Optional[Path]:

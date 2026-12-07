@@ -88,11 +88,3 @@ def claim_name(stem: str, used_names: Optional[Set[str]], ending: str = "") -> s
         number += 1
     used_names.add(name_key(candidate))
     return candidate
-
-
-def relative_output_path(local_path: str, output_dir: Path) -> str:
-    """Return the path of a copy relative to the output folder."""
-    try:
-        return Path(local_path).relative_to(output_dir).as_posix()
-    except ValueError:
-        return Path(local_path).name

@@ -16,6 +16,10 @@ from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files
+)
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 
@@ -200,6 +204,19 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        from ._collector import manifest_stored_paths
+
+        missing = missing_files(manifest_stored_paths(manifest_data), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return False
 
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)

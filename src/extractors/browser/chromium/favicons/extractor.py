@@ -35,6 +35,12 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -301,6 +307,21 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        named = []
+        for file_info in files:
+            named.append(file_info.get("local_path"))
+            named.extend(file_info.get("journal_files") or [])
+        missing = missing_files(named, output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"records": 0, "favicons": 0, "favicon_mappings": 0, "top_sites": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -346,7 +367,9 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 if not local_path:
                     continue
 
-                db_path = Path(local_path)
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(local_path, output_dir)
                 if not db_path.exists():
                     callbacks.on_log(f"Database not found: {db_path}", "warning")
                     continue
@@ -673,12 +696,12 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                     journal_content = evidence_fs.read_file(journal_path)
                     journal_dest = output_dir / (filename + suffix)
                     journal_dest.write_bytes(journal_content)
-                    journal_files.append(str(journal_dest))
+                    journal_files.append(stored_path(journal_dest, output_dir))
                 except Exception:
                     pass
 
             return {
-                "local_path": str(dest_path),
+                "local_path": stored_path(dest_path, output_dir),
                 "source_path": source_path,
                 "browser": browser,
                 "profile": profile,

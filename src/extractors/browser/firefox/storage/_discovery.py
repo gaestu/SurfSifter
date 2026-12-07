@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
 
 from core.output_paths import OutputNames, safe_name
+from ...._shared.extracted_paths import stored_path
 
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -378,7 +379,7 @@ def extract_storage_file(
             "storage_format": storage_format,
             "origin": loc.get("origin"),
             "logical_path": source_path,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "file_size_bytes": size,
             "md5": md5,
             "sha256": sha256,

@@ -13,7 +13,9 @@ SAFARI_DIR = "Users/alice/Library/Safari/"
 
 
 def _entry(path: Path, source: str, artifact_type=None, **extra) -> dict:
-    entry = {"local_path": str(path), "source_path": source, "profile": "alice", "user": "alice",
+    # Paths of the copies are relative to the output folder (#174); a copy
+    # in a run folder gives its path in ``extra``
+    entry = {"local_path": path.name, "source_path": source, "profile": "alice", "user": "alice",
              "partition_index": 1, "fs_type": "HFS+", "size_bytes": path.stat().st_size,
              "md5": "0" * 32, "sha256": "0" * 64}
     if artifact_type:
@@ -165,13 +167,22 @@ def cache(out: Path, mp):
     run_dir.mkdir(parents=True, exist_ok=True)
     db = run_dir / "Cache.db"
     _create_cache_db(db, add_unknown_table=True)
-    write_manifest(run_dir, [_entry(db, "Users/alice/Library/Caches/com.apple.Safari/Cache.db", "cache_db")])
+    relative = db.relative_to(out).as_posix()
+    write_manifest(run_dir, [_entry(db, "Users/alice/Library/Caches/com.apple.Safari/Cache.db", "cache_db",
+                                    local_path=relative, extracted_path=relative)])
 
 
 def favicons(out: Path, mp):
     from tests.extractors.test_favicon_counts import _png_bytes, _safari_run
 
     _safari_run(out, RUN_ID, _png_bytes())
+    # The paths of the copies as the extractor writes them: relative to the
+    # output folder (#174)
+    manifest_path = out / RUN_ID / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    for entry in manifest["files"]:
+        entry["local_path"] = Path(entry["local_path"]).relative_to(out).as_posix()
+    manifest_path.write_text(json.dumps(manifest))
 
 
 FIXTURES = {

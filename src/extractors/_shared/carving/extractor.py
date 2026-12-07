@@ -26,13 +26,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .worker import CarvingRunResult
 
-from .ingestion import run_image_ingestion
+from .ingestion import carving_stored_paths, run_image_ingestion
+from ..extracted_paths import missing_files, report_missing_files
 from .common import (
     generate_run_id,
     get_evidence_context,
     create_manifest,
     summarize_carved_files,
-    safe_rel_path,
     verify_image,
 )
 
@@ -339,6 +339,17 @@ class ImageCarvingExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(carving_stored_paths(manifest_data), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id or "",
+            )
+            return False
 
         LOGGER.info("Starting image ingestion (run_id=%s)", run_id)
 

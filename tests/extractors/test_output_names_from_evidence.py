@@ -237,7 +237,8 @@ class TestChromiumFavicons:
 
         info = self.copy(extractor_registry.get("chromium_favicons"), FakeFS({source: b"db"}), source, work)
 
-        assert Path(info["local_path"]) == work / f"chrome_Default_p1_{path_hash}_Favicons"
+        # The path is relative to the output folder (#174)
+        assert info["local_path"] == f"chrome_Default_p1_{path_hash}_Favicons"
 
     def test_two_paths_with_the_same_short_hash(self, extractor_registry, work, monkeypatch):
         """The hash in the name is 8 characters; two paths that share it keep their own copy."""
@@ -261,11 +262,11 @@ class TestChromiumFavicons:
 
         infos = [self.copy(extractor, fs, path, work, names) for path in (first, second)]
 
-        assert Path(infos[0]["local_path"]).read_bytes() == b"alice"
-        assert Path(infos[1]["local_path"]).read_bytes() == b"bob"
+        assert (work / infos[0]["local_path"]).read_bytes() == b"alice"
+        assert (work / infos[1]["local_path"]).read_bytes() == b"bob"
         assert infos[0]["local_path"] != infos[1]["local_path"]
-        assert Path(infos[0]["local_path"] + "-wal").read_bytes() == b"wal of alice"
-        assert not Path(infos[1]["local_path"] + "-wal").exists()
+        assert (work / (infos[0]["local_path"] + "-wal")).read_bytes() == b"wal of alice"
+        assert not (work / (infos[1]["local_path"] + "-wal")).exists()
 
 
 # ------------------------------------------------------------------ Firefox
@@ -287,7 +288,8 @@ class TestFirefoxPermissions:
         )
 
         assert entry["copy_status"] == "ok"
-        assert Path(entry["extracted_path"]) == work / f"firefox_abc_default_p1_{md5[:8]}_permissions.sqlite"
+        # The path is relative to the output folder (#174)
+        assert entry["extracted_path"] == f"firefox_abc_default_p1_{md5[:8]}_permissions.sqlite"
 
     def test_same_profile_name_and_content_under_two_users(self, extractor_registry, work):
         """The name has profile and content hash only: each file keeps its own -wal."""
@@ -307,7 +309,7 @@ class TestFirefoxPermissions:
 
         assert entries[0]["extracted_path"] != entries[1]["extracted_path"]
         wal_files = [
-            Path(sidecar["extracted_path"]).read_bytes()
+            (work / sidecar["extracted_path"]).read_bytes()
             for entry in entries
             for sidecar in entry["sidecar_files"]
         ]
@@ -600,7 +602,7 @@ class TestSafariFaviconsFolders:
         assert (work / "run/favicons/alice/Favicons.db").read_bytes() == b"db of partition 1"
         assert (work / "run/favicons/alice_2/Favicons.db").read_bytes() == b"db of partition 2"
         assert [info["sha256"] for info in infos] == [
-            hashlib.sha256(Path(info["local_path"]).read_bytes()).hexdigest() for info in infos
+            hashlib.sha256((work / info["local_path"]).read_bytes()).hexdigest() for info in infos
         ]
 
     def test_files_of_one_folder_stay_together(self, work):
@@ -626,7 +628,7 @@ class TestSafariFaviconsFolders:
         ])
 
         assert len({info["local_path"] for info in infos}) == 4
-        assert [Path(info["local_path"]).read_bytes() for info in infos] == [
+        assert [(work / info["local_path"]).read_bytes() for info in infos] == [
             b"named x_2", b"x of partition 1", b"x of partition 2", b"named x_2 on partition 2",
         ]
 

@@ -17,6 +17,7 @@ from core.logging import get_logger
 from .processor import ParallelImageProcessor, ImageProcessResult
 from .enrichment import ingest_with_enrichment
 from core.config import ParallelConfig
+from ..extracted_paths import resolve_stored_path
 
 LOGGER = get_logger("extractors._shared.carving.ingestion")
 LARGE_IMAGE_THRESHOLD = 20000  # Fallback to sequential when the carved set is huge
@@ -61,8 +62,10 @@ def run_image_ingestion(
 
     callbacks.on_step("Collecting carved images")
 
-    # Collect all carved files
-    carved_dir = output_dir / "carved"
+    # Collect all carved files. The folder the manifest names is relative
+    # to the output folder; an absolute one of an earlier version is mapped
+    # to it (#174)
+    carved_dir = carved_dir_of(manifest_data, output_dir)
     if not carved_dir.exists():
         LOGGER.warning("No carved directory found at %s", carved_dir)
         return {"inserted": 0, "enriched": 0, "errors": 0, "total": 0}
@@ -173,6 +176,28 @@ def run_image_ingestion(
         "errors": error_count,
         "total": total_files,
     }
+
+
+def carved_dir_of(manifest_data: Dict[str, Any], output_dir: Path) -> Path:
+    """The folder of the carved files: ``output.carved_dir`` of the manifest, or ``carved``."""
+    stored = (manifest_data.get("output") or {}).get("carved_dir")
+    if not stored:
+        return output_dir / "carved"
+    if str(stored).strip() == ".":
+        return output_dir
+    return resolve_stored_path(stored, output_dir)
+
+
+def carving_stored_paths(manifest_data: Dict[str, Any]) -> List[Optional[str]]:
+    """
+    The stored paths of a carving manifest that the ingestion reads: the
+    folder of the carved files and the carved files it lists (#174).
+    """
+    carved_dir = (manifest_data.get("output") or {}).get("carved_dir")
+    # "." is the output folder itself
+    paths: List[Optional[str]] = [carved_dir if carved_dir != "." else None]
+    paths.extend(entry.get("rel_path") for entry in manifest_data.get("carved_files") or [])
+    return paths
 
 
 def _collect_image_files(carved_dir: Path) -> List[Path]:

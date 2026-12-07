@@ -15,10 +15,11 @@ def opened(tmp_path, monkeypatch):
     extracted.parent.mkdir(parents=True)
     extracted.write_text("x")
     fake_self = SimpleNamespace(
-        model=SimpleNamespace(_get_evidence_label=lambda: "ev1"),
+        model=SimpleNamespace(_get_evidence_label=lambda: "ev1", evidence_id=1),
         ctx=SimpleNamespace(case_folder=tmp_path),
     )
-    row = {"extracted_path": "Cookies", "run_id": "run1", "artifact_type": "cookies"}
+    # Relative to the evidence folder, as the inventory holds it (#174)
+    row = {"extracted_path": "cookies/run1/Cookies", "run_id": "run1", "artifact_type": "cookies"}
     run = MagicMock()
     warning = MagicMock()
     monkeypatch.setattr(module.subprocess, "run", run)

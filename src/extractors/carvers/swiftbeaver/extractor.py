@@ -26,6 +26,7 @@ from core.manifest import validate_image_carving_manifest, ManifestValidationErr
 from extractors._shared.carving.processor import ParallelImageProcessor
 from extractors._shared.carving.enrichment import ingest_with_enrichment
 from extractors._shared.extracted_files_audit import record_carved_files
+from extractors._shared.extracted_paths import stored_path
 from core.statistics_collector import StatisticsCollector
 
 LOGGER = get_logger("extractors.swiftbeaver")
@@ -992,10 +993,13 @@ class SwiftbeaverExtractor(BaseExtractor):
                 "evidence_id": evidence_id,
                 "context": {},
             },
+            # Relative to the output folder (the folder of the run folders),
+            # so the case folder can be moved; rel_path of the carved files
+            # is relative to root (#174)
             "output": {
-                "root": str(run_dir),
-                "carved_dir": str(run_dir / CARVED_DIR),
-                "manifest_path": str(run_dir / "swiftbeaver_images_manifest.json"),
+                "root": stored_path(run_dir, run_dir.parent),
+                "carved_dir": stored_path(run_dir / CARVED_DIR, run_dir.parent),
+                "manifest_path": stored_path(run_dir / "swiftbeaver_images_manifest.json", run_dir.parent),
             },
             "file_types": None,
             "stats": {

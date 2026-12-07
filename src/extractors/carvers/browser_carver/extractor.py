@@ -40,6 +40,13 @@ from extractors._shared.gui_text import PlainLabel
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path
+)
 from core.logging import get_logger
 from core.tool_discovery import discover_tools
 from core.subprocess_env import clean_subprocess_env
@@ -390,7 +397,7 @@ class BrowserCarverExtractor(BaseExtractor):
                 sha256 = hashlib.sha256(carved_file.read_bytes()).hexdigest()
 
                 browser_files.append({
-                    "path": str(carved_file),
+                    "path": stored_path(carved_file, output_dir),
                     "filename": carved_file.name,
                     "db_type": db_type,
                     "size_bytes": carved_file.stat().st_size,
@@ -463,13 +470,25 @@ class BrowserCarverExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
+        browser_files = manifest_data.get("browser_files", [])
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files((entry.get("path") for entry in browser_files), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"urls": 0, "history": 0, "cookies": 0}
+
         # Ingesting the run again replaces its rows (#132), also the raw URLs
         # of a run without browser databases.
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
         delete_cookies_by_run(evidence_conn, evidence_id, run_id)
         delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        browser_files = manifest_data.get("browser_files", [])
 
         # Start statistics tracking for ingestion - use run_id from manifest
         evidence_label = config.get("evidence_label", "")
@@ -504,7 +523,9 @@ class BrowserCarverExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(browser_files), f"Parsing {file_entry['filename']}")
 
-            file_path = Path(file_entry["path"])
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            file_path = resolve_stored_path(file_entry["path"], output_dir)
             db_type = file_entry["db_type"]
 
             try:
@@ -514,7 +535,7 @@ class BrowserCarverExtractor(BaseExtractor):
                     browser="unknown",  # Carved from unallocated
                     artifact_type=db_type,
                     run_id=run_id,
-                    extracted_path=str(file_path),
+                    extracted_path=inventory_path(file_path, output_dir),
                     extraction_status="carved",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=f"[carved]/{file_entry['filename']}",

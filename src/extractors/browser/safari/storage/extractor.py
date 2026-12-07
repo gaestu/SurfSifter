@@ -33,6 +33,12 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -347,6 +353,20 @@ class SafariStorageExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         storage_locations = manifest_data.get("storage_locations", [])
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (loc.get("extracted_path") for loc in storage_locations if loc.get("copy_status") != "error"),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"local_storage": 0, "indexeddb": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -455,9 +475,12 @@ class SafariStorageExtractor(BaseExtractor):
                 )
 
                 try:
-                    extracted_path = Path(loc.get("extracted_path", ""))
-                    if not extracted_path.is_absolute():
-                        extracted_path = output_dir / extracted_path
+                    if not loc.get("extracted_path"):
+                        continue
+                    # The stored path is relative to the output folder; one
+                    # of an earlier version is absolute and is mapped to it
+                    # (#174)
+                    extracted_path = resolve_stored_path(loc["extracted_path"], output_dir)
 
                     if not extracted_path.exists():
                         continue
@@ -469,7 +492,7 @@ class SafariStorageExtractor(BaseExtractor):
                         browser="safari",
                         artifact_type=storage_type,
                         run_id=run_id,
-                        extracted_path=str(extracted_path),
+                        extracted_path=inventory_path(extracted_path, output_dir),
                         extraction_status="ok",
                         extraction_timestamp_utc=manifest_data.get(
                             "extraction_timestamp_utc", ""

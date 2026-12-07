@@ -97,15 +97,20 @@ def run_listed(extractor_registry, case_context, tmp_path):
         conn.close()
 
 
-def assert_own_copies(entries: list[dict], contents: dict[str, bytes], path_key: str, source_key: str) -> None:
-    """Every source has its own file, with its content and the hash the manifest records."""
+def assert_own_copies(
+    entries: list[dict], contents: dict[str, bytes], path_key: str, source_key: str, base: Path,
+) -> None:
+    """Every source has its own file, with its content and the hash the manifest records.
+
+    The paths of the manifest are relative to the output folder ``base`` (#174).
+    """
     by_source = {entry[source_key].lstrip("/"): entry for entry in entries}
     assert sorted(by_source) == sorted(contents)
     copies = [by_source[source][path_key] for source in contents]
     assert len({path.lower() for path in copies}) == len(contents)
     for source, content in contents.items():
         entry = by_source[source]
-        copy = Path(entry[path_key])
+        copy = base / entry[path_key]
         assert copy.read_bytes() == content
         assert entry["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
 
@@ -150,9 +155,10 @@ class TestHashedNames:
         info = copy_hashed(name, FakeFS({source: b"db"}), source, work)
         with_partition = copy_hashed(name, FakeFS({source: b"db"}), source, work, partition_index=2)
 
-        assert Path(info["local_path"]) == work / f"safari_alice_{path_hash}_{file_name}"
-        assert Path(with_partition["local_path"]) == work / f"safari_alice_p2_{path_hash}_{file_name}"
-        assert Path(info["local_path"]).read_bytes() == b"db"
+        # The path is relative to the output folder (#174)
+        assert info["local_path"] == f"safari_alice_{path_hash}_{file_name}"
+        assert with_partition["local_path"] == f"safari_alice_p2_{path_hash}_{file_name}"
+        assert (work / info["local_path"]).read_bytes() == b"db"
 
     def test_two_paths_with_the_same_short_hash(self, name, run_listed):
         """Before: the second copy replaced the first; both entries named one file."""
@@ -160,9 +166,9 @@ class TestHashedNames:
         first, second = colliding_paths(f"Volumes/Disk{{n}}/Users/alice/{below_user}")
         contents = {first: b"first source", second: b"second source"}
 
-        manifest, _output_dir = run_listed(name, contents)
+        manifest, output_dir = run_listed(name, contents)
 
-        assert_own_copies(manifest["files"], contents, "local_path", "source_path")
+        assert_own_copies(manifest["files"], contents, "local_path", "source_path", output_dir)
 
     def test_shared_names_in_direct_calls(self, name, work):
         below_user = HASHED[name][1]
@@ -178,7 +184,7 @@ class TestHashedNames:
             f"safari_alice_p1_{path_hash}_{file_name}",
             f"safari_alice_p1_{path_hash}_{NUMBERED[file_name]}",
         ]
-        assert [Path(info["local_path"]).read_bytes() for info in infos] == [b"first source", b"second source"]
+        assert [(work / info["local_path"]).read_bytes() for info in infos] == [b"first source", b"second source"]
 
 
 # ------------------------------------------------------------------- Storage
@@ -199,9 +205,8 @@ class TestStorage:
         result = extract_storage_file(FakeFS({self.SOURCE: b"db"}), self.loc(self.SOURCE), work)
 
         assert result["copy_status"] == "ok"
-        assert Path(result["extracted_path"]) == (
-            work / "safari_alice_p0_d22a38af_https_example.com_0.localstorage"
-        )
+        # The path is relative to the output folder (#174)
+        assert result["extracted_path"] == "safari_alice_p0_d22a38af_https_example.com_0.localstorage"
 
     def test_two_paths_with_the_same_short_hash(self, run_listed):
         first, second = colliding_paths(
@@ -209,10 +214,10 @@ class TestStorage:
         )
         contents = {first: b"first source", second: b"second source"}
 
-        manifest, _output_dir = run_listed("safari_storage", contents)
+        manifest, output_dir = run_listed("safari_storage", contents)
 
         assert [loc["copy_status"] for loc in manifest["storage_locations"]] == ["ok", "ok"]
-        assert_own_copies(manifest["storage_locations"], contents, "extracted_path", "logical_path")
+        assert_own_copies(manifest["storage_locations"], contents, "extracted_path", "logical_path", output_dir)
 
     def test_shared_names_in_direct_calls(self, work):
         names = OutputNames(work, own_names=["manifest.json"])
@@ -230,7 +235,7 @@ class TestStorage:
             f"safari_alice_p1_{short_hash(first)}_https_example.com_0.localstorage",
             f"safari_alice_p1_{short_hash(first)}_https_example.com_0.localstorage_2",
         ]
-        assert [Path(result["extracted_path"]).read_bytes() for result in results] == [
+        assert [(work / result["extracted_path"]).read_bytes() for result in results] == [
             b"first source", b"second source",
         ]
 
@@ -273,9 +278,11 @@ class TestHashOnDemand:
         info = copy_on_demand(name, FakeFS({source: b"plist"}), source, run_dir)
         with_partition = copy_on_demand(name, FakeFS({source: b"plist"}), source, run_dir, partition_index=2)
 
-        assert Path(info["local_path"]) == run_dir / f"safari_alice_{file_name}"
-        assert Path(with_partition["local_path"]) == run_dir / f"safari_alice_p2_{file_name}"
-        assert info["extracted_path"] == f"out/run/safari_alice_{file_name}"
+        # The paths are relative to the output folder, the parent of the run folder (#174)
+        assert info["local_path"] == f"run/safari_alice_{file_name}"
+        assert with_partition["local_path"] == f"run/safari_alice_p2_{file_name}"
+        assert info["extracted_path"] == f"run/safari_alice_{file_name}"
+        assert (work / info["local_path"]).read_bytes() == b"plist"
 
     def test_second_source_with_one_name_keeps_the_hashed_name(self, name, work):
         below_user = ON_DEMAND[name][1]
@@ -292,7 +299,7 @@ class TestHashOnDemand:
         assert [Path(info["local_path"]).name for info in infos] == [
             f"safari_alice_{file_name}", second_name(name, "alice", second),
         ]
-        assert [Path(info["local_path"]).read_bytes() for info in infos] == [b"first", b"second"]
+        assert [(work / info["local_path"]).read_bytes() for info in infos] == [b"first", b"second"]
 
     def test_three_sources_whose_added_hash_is_equal(self, name, run_listed):
         """Before: the hashed name was not checked; the third copy replaced the second."""
@@ -304,9 +311,9 @@ class TestHashOnDemand:
             third: b"third source",
         }
 
-        manifest, _output_dir = run_listed(name, contents)
+        manifest, output_dir = run_listed(name, contents)
 
-        assert_own_copies(manifest["files"], contents, "local_path", "source_path")
+        assert_own_copies(manifest["files"], contents, "local_path", "source_path", output_dir)
 
     def test_name_of_the_evidence_that_is_the_hashed_name_of_another(self, name, work):
         """Before: whichever came second of the two lost its copy, depending on the order."""
@@ -330,9 +337,9 @@ class TestHashOnDemand:
 
         assert Path(infos[0]["local_path"]).name == taken
         assert len({info["local_path"].lower() for info in infos}) == 3
-        assert [Path(info["local_path"]).read_bytes() for info in infos] == [b"other", b"first", b"second"]
+        assert [(work / info["local_path"]).read_bytes() for info in infos] == [b"other", b"first", b"second"]
         for info in infos:
-            assert info["sha256"] == hashlib.sha256(Path(info["local_path"]).read_bytes()).hexdigest()
+            assert info["sha256"] == hashlib.sha256((work / info["local_path"]).read_bytes()).hexdigest()
 
 
 def test_extension_names_that_differ_in_case(work):
@@ -349,4 +356,4 @@ def test_extension_names_that_differ_in_case(work):
     assert [Path(info["local_path"]).name for info in infos] == [
         "safari_alice_Tool.safariextz", f"safari_alice_tool_{short_hash(second, 'sha1')}.safariextz",
     ]
-    assert [Path(info["local_path"]).read_bytes() for info in infos] == [b"upper", b"lower"]
+    assert [(work / info["local_path"]).read_bytes() for info in infos] == [b"upper", b"lower"]

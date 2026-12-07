@@ -38,9 +38,15 @@ from ...base import BaseExtractor, ExtractorMetadata
 if TYPE_CHECKING:
     from .parallel_extractor import ExtractionTask
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from .utils import compute_preserved_rel_path
 from core.logging import get_logger
-from core.output_paths import OutputNames, OutputPathError, contained_path
+from core.output_paths import contained_path, OutputNames, OutputPathError
 from core.database import DatabaseManager, find_case_database, slugify_label
 from core.database import (
     get_image_by_sha256,
@@ -1563,8 +1569,25 @@ class FilesystemImagesExtractor(BaseExtractor):
             callbacks.on_error("Manifest missing run_id")
             return {"inserted": 0, "enriched": 0, "errors": 0, "total": 0}
 
-        # Start statistics tracking for ingestion (may be None in tests)
         evidence_label = config.get("evidence_label", "")
+        extracted_dir = output_dir / "extracted"
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174). ``rel_path`` is relative to the
+        # extracted folder of the output folder.
+        missing = missing_files(
+            (file_info.get("rel_path") for file_info in manifest_data.get("files", [])),
+            extracted_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"inserted": 0, "enriched": 0, "errors": 0, "total": 0}
+
+        # Start statistics tracking for ingestion (may be None in tests)
         stats = StatisticsCollector.instance()
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -1594,28 +1617,30 @@ class FilesystemImagesExtractor(BaseExtractor):
             enable_parallel=parallel_cfg.enable_parallel and total < 20000,
         )
 
-        extracted_dir = output_dir / "extracted"
-
         # Collect paths for processing, track missing files
         image_paths = []
-        missing_files = 0
+        not_found = 0
         for file_info in files:
             rel_path = file_info.get("rel_path")
             if rel_path:
                 try:
-                    # A path of the manifest that leaves the folder is not read
-                    full_path = contained_path(extracted_dir, rel_path)
-                except OutputPathError:
-                    missing_files += 1
+                    # A path of the manifest that leaves the folder is not
+                    # read; an absolute one of an earlier version is mapped
+                    # to the folder (#174)
+                    full_path = resolve_stored_path(rel_path, extracted_dir)
+                    # A link below the folder that leads out is not read
+                    full_path = contained_path(extracted_dir, full_path.relative_to(extracted_dir).as_posix())
+                except (OutputPathError, ValueError):
+                    not_found += 1
                     continue
                 if full_path.exists():
                     image_paths.append(full_path)
                 else:
-                    missing_files += 1
+                    not_found += 1
 
-        if missing_files > 0:
+        if not_found > 0:
             callbacks.on_log(
-                f"Warning: {missing_files} extracted files not found on disk",
+                f"Warning: {not_found} extracted files not found on disk",
                 level="warning",
             )
 
@@ -1646,7 +1671,15 @@ class FilesystemImagesExtractor(BaseExtractor):
                 return {"inserted": inserted, "enriched": enriched, "errors": errors, "total": total}
 
             rel_path = file_info.get("rel_path")
-            full_path = str(extracted_dir / rel_path) if rel_path else None
+            full_path = None
+            if rel_path:
+                try:
+                    resolved = resolve_stored_path(rel_path, extracted_dir)
+                    full_path = str(resolved)
+                    # The stored form, relative to the extracted folder (#174)
+                    rel_path = stored_path(resolved, extracted_dir)
+                except OutputPathError:
+                    pass
 
             # Get processing result
             result = result_by_path.get(full_path) if full_path else None

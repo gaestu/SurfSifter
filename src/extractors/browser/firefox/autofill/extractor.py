@@ -40,6 +40,13 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
@@ -369,6 +376,24 @@ class FirefoxAutofillExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"autofill": 0, "credentials": 0, "deleted_form_history": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -407,13 +432,17 @@ class FirefoxAutofillExtractor(BaseExtractor):
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} {file_entry['file_type']}")
 
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                file_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type=f"autofill_{file_entry['file_type']}",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(file_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -426,10 +455,6 @@ class FirefoxAutofillExtractor(BaseExtractor):
                     file_md5=file_entry.get("md5"),
                     file_sha256=file_entry.get("sha256"),
                 )
-
-                file_path = Path(file_entry["extracted_path"])
-                if not file_path.is_absolute():
-                    file_path = output_dir / file_path
 
                 counts = self._parse_autofill_file(
                     file_path, file_entry, run_id, evidence_id, evidence_conn, callbacks,
@@ -676,7 +701,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "file_type": file_type,

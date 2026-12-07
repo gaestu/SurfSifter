@@ -34,6 +34,13 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -312,6 +319,19 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("extracted_path") for f in files if f.get("copy_status") != "error"), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"records": 0, "site_engagement": 0, "media_engagement": 0}
+
         # Continue statistics tracking (same run_id from manifest)
         evidence_label = config.get("evidence_label", "")
         stats = StatisticsCollector.instance()
@@ -358,13 +378,17 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
                 callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} engagement data")
 
                 try:
+                    # The stored path is relative to the output folder; one of an
+                    # earlier version is absolute and is mapped to it (#174)
+                    db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                     inventory_id = insert_browser_inventory(
                         evidence_conn,
                         evidence_id=evidence_id,
                         browser=file_entry["browser"],
                         artifact_type="site_engagement",
                         run_id=run_id,
-                        extracted_path=file_entry["extracted_path"],
+                        extracted_path=inventory_path(db_path, output_dir),
                         extraction_status="ok",
                         extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                         logical_path=file_entry["logical_path"],
@@ -377,10 +401,6 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
                         file_md5=file_entry.get("md5"),
                         file_sha256=file_entry.get("sha256"),
                     )
-
-                    db_path = Path(file_entry["extracted_path"])
-                    if not db_path.is_absolute():
-                        db_path = output_dir / db_path
 
                     site_count, media_count, urls = self._parse_preferences_file(
                         db_path,
@@ -606,7 +626,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
 
         result = {
             "logical_path": logical_path,
-            "extracted_path": str(output_path),
+            "extracted_path": stored_path(output_path, output_dir),
             "browser": browser,
             "profile": profile,
             "partition_index": file_info.get("partition_index"),
@@ -688,7 +708,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
         browser = file_entry["browser"]
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         profile = file_entry.get("profile", "Default")
-        source_file = file_entry.get("logical_path", str(file_path))
+        source_file = file_entry.get("logical_path", file_path.name)
 
         site_records = []
         media_records = []

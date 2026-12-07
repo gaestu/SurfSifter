@@ -12,9 +12,10 @@ LOGICAL = "Users/A/AppData/Roaming/Mozilla/Firefox/Profiles/" + PROFILE + "/"
 
 
 def _entry(path: Path, artifact_type: str, **extra) -> dict:
+    # Paths relative to the output folder, as the extractors write them (#174)
     entry = {
-        "extracted_path": str(path),
-        "local_path": str(path),
+        "extracted_path": path.name,
+        "local_path": path.name,
         "logical_path": LOGICAL + path.name,
         "browser": "firefox",
         "profile": PROFILE,

@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from urllib.parse import urlparse
 
 from core.logging import get_logger
+from extractors._shared.extracted_paths import inventory_path, resolve_stored_path
 from core.database import (
     insert_image_with_discovery,
     insert_urls,
@@ -38,6 +39,19 @@ if TYPE_CHECKING:
     from ...._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.cache_simple.ingestion")
+
+
+def entry_inventory_path(file_entry: Dict[str, Any], output_dir: Path) -> str:
+    """
+    The path of a manifest entry's copy as the inventory holds it: below the
+    evidence folder (#174). The stored path is relative to the output folder
+    ``output_dir``; an absolute one of an earlier version is mapped to it.
+    An entry without a path gives "".
+    """
+    stored = file_entry.get("extracted_path")
+    if not stored:
+        return ""
+    return inventory_path(resolve_stored_path(stored, output_dir), output_dir)
 
 
 def compute_deferred_hashes(
@@ -65,11 +79,9 @@ def compute_deferred_hashes(
         if file_entry.get("sha256"):
             continue
 
-        extracted_rel_path = file_entry["extracted_path"]
-        if Path(extracted_rel_path).is_absolute():
-            extracted_path = Path(extracted_rel_path)
-        else:
-            extracted_path = output_dir / extracted_rel_path
+        # Relative to the output folder; an absolute path of an earlier
+        # version is mapped to it (#174)
+        extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
         if extracted_path.exists():
             md5 = hashlib.md5()
@@ -98,6 +110,7 @@ def register_inventory_entry(
     run_id: str,
     manifest: Dict[str, Any],
     file_entry: Dict[str, Any],
+    output_dir: Path,
 ) -> int:
     """
     Insert row into browser_cache_inventory table.
@@ -108,6 +121,8 @@ def register_inventory_entry(
         run_id: Extraction run ID
         manifest: Manifest data with extraction metadata
         file_entry: File entry from manifest
+        output_dir: Output folder of the extractor; the inventory holds the
+            path below the evidence folder (#174)
 
     Returns:
         Inventory entry ID
@@ -123,7 +138,7 @@ def register_inventory_entry(
         logical_path=file_entry["logical_path"],
         forensic_path=file_entry.get("forensic_path"),
         run_id=run_id,
-        extracted_path=file_entry["extracted_path"],
+        extracted_path=entry_inventory_path(file_entry, output_dir),
         extraction_status=manifest.get("status", "ok"),
         extraction_timestamp_utc=manifest["extraction_timestamp_utc"],
         extraction_tool=manifest.get("extraction_tool"),
@@ -162,11 +177,9 @@ def parse_and_ingest_cache_file(
     Returns:
         Dict with urls, images, records counts
     """
-    extracted_path = file_entry["extracted_path"]
-    if Path(extracted_path).is_absolute():
-        cache_file_path = Path(extracted_path)
-    else:
-        cache_file_path = extraction_dir / extracted_path
+    # Relative to the output folder; an absolute path of an earlier version
+    # is mapped to it (#174)
+    cache_file_path = resolve_stored_path(file_entry["extracted_path"], extraction_dir)
 
     stats = {"urls": 0, "images": 0, "records": 0}
 
@@ -191,7 +204,12 @@ def parse_and_ingest_cache_file(
         return stats
 
     try:
-        entry = parse_cache_entry(cache_file_path, warning_collector=warning_collector)
+        entry = parse_cache_entry(
+            cache_file_path, warning_collector=warning_collector,
+            # The warning names the copy as the inventory does, not by its
+            # absolute path (#174)
+            source_file=entry_inventory_path(file_entry, extraction_dir) or cache_file_path.name,
+        )
 
         if not entry:
             LOGGER.debug("Could not parse cache entry: %s", cache_file_path)
@@ -227,7 +245,7 @@ def parse_and_ingest_cache_file(
         source_path = (
             file_entry.get("forensic_path")
             or file_entry.get("logical_path")
-            or str(cache_file_path)
+            or inventory_path(cache_file_path, extraction_dir)
         )
 
         # Insert URL record only for entries with actual URLs.
@@ -277,7 +295,7 @@ def parse_and_ingest_cache_file(
                     stream1_bytes,
                     content_encoding,
                     warning_collector=warning_collector,
-                    source_file=str(cache_file_path),
+                    source_file=inventory_path(cache_file_path, extraction_dir),
                 )
 
                 image_info = carve_and_hash_image(
@@ -393,11 +411,9 @@ def build_index_lookup(
     ]
 
     for file_entry in index_files:
-        extracted_path = file_entry["extracted_path"]
-        if Path(extracted_path).is_absolute():
-            index_path = Path(extracted_path)
-        else:
-            index_path = output_dir / extracted_path
+        # Relative to the output folder; an absolute path of an earlier
+        # version is mapped to it (#174)
+        index_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
         if not index_path.exists():
             LOGGER.debug("Index file not found: %s", index_path)

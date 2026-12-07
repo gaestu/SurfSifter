@@ -91,7 +91,8 @@ def assert_manifest_matches_output(manifest: dict, output_dir: Path, folders) ->
 
     # ... whose content is the one recorded for it
     for entry in files:
-        content = Path(entry["extracted_path"]).read_bytes()
+        # The path is relative to the output folder (#174)
+        content = (output_dir / entry["extracted_path"]).read_bytes()
         assert hashlib.md5(content).hexdigest() == entry["md5"], entry["extracted_path"]
         assert hashlib.sha256(content).hexdigest() == entry["sha256"], entry["extracted_path"]
         assert len(content) == entry["size_bytes"]
@@ -107,7 +108,7 @@ def assert_manifest_matches_output(manifest: dict, output_dir: Path, folders) ->
         prefix = f"p{partition}_A_{path_hash('/' + folder + '/WebCacheV01.dat')}_"
         assert Path(entry["extracted_path"]).name == prefix + name
         expected = f"database {tag}" if name == "WebCacheV01.dat" else f"{name} {tag}"
-        assert Path(entry["extracted_path"]).read_bytes() == expected.encode()
+        assert (output_dir / entry["extracted_path"]).read_bytes() == expected.encode()
 
 
 def test_same_user_on_two_partitions(
@@ -242,7 +243,7 @@ def test_logs_are_taken_from_the_folder_of_their_database_only(
         (1, user_webcache_dir(other_user), "other user"),
     ]
 
-    manifest, _ = run(
+    manifest, output_dir = run(
         extractor_registry, evidence_db, case_context, config, tmp_path, monkeypatch, folders
     )
 
@@ -261,4 +262,4 @@ def test_logs_are_taken_from_the_folder_of_their_database_only(
         tag = next(tag for _, f, tag in folders if f == folder)
         name = Path(entry["logical_path"]).name
         content = f"database {tag}" if name == "WebCacheV01.dat" else f"{name} {tag}"
-        assert Path(entry["extracted_path"]).read_bytes() == content.encode()
+        assert (output_dir / entry["extracted_path"]).read_bytes() == content.encode()

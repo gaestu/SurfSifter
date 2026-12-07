@@ -55,6 +55,12 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from .._patterns import (
     FIREFOX_BROWSERS,
     extract_profile_from_path,
@@ -360,6 +366,24 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         xpi_files = manifest_data.get("xpi_files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"records": 0, "extensions": 0, "xpi_files": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -411,7 +435,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                     if file_entry.get("copy_status") == "error":
                         continue
                     addons_metadata = parse_addons_json(
-                        Path(file_entry["extracted_path"]),
+                        resolve_stored_path(file_entry["extracted_path"], output_dir),
                         callbacks,
                         warning_collector=warning_collector,
                         source_file=file_entry.get("logical_path"),
@@ -423,7 +447,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                     if file_entry.get("copy_status") == "error":
                         continue
                     extensions = parse_extensions_json(
-                        Path(file_entry["extracted_path"]),
+                        resolve_stored_path(file_entry["extracted_path"], output_dir),
                         browser,
                         profile,
                         file_entry,
@@ -806,7 +830,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "logical_path": source_path,
@@ -851,11 +875,6 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             key = (browser, profile)
             if key not in groups:
                 groups[key] = []
-
-            # Ensure extracted_path is absolute
-            extracted_path = file_entry.get("extracted_path", "")
-            if extracted_path and not Path(extracted_path).is_absolute():
-                file_entry["extracted_path"] = str(output_dir / extracted_path)
 
             groups[key].append(file_entry)
         return groups

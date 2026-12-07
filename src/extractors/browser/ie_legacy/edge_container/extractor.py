@@ -39,6 +39,13 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -393,13 +400,32 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+        evidence_label = config.get("evidence_label", "")
+        files = manifest_data.get("files", [])
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") == "ok"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"history": 0, "urls": 0, "cookies": 0, "storage": 0}
+
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
         delete_cookies_by_run(evidence_conn, evidence_id, run_id)
         delete_urls_by_run(evidence_conn, evidence_id, run_id)
         delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
-        evidence_label = config.get("evidence_label", "")
-        files = manifest_data.get("files", [])
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -449,9 +475,9 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
             inventory_id = None
             try:
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not db_path.exists():
                     callbacks.on_log(f"File not found: {db_path}", "warning")
@@ -465,7 +491,7 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                     browser="edge_legacy",
                     artifact_type=file_entry.get("container_type", "history"),
                     run_id=run_id,
-                    extracted_path=str(db_path),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                     logical_path=file_entry.get("logical_path", ""),
@@ -759,7 +785,7 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
             "size_bytes": len(file_content),
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "logical_path": source_path,
             "user": user,
             "container_type": container_type,

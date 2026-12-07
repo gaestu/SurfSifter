@@ -26,6 +26,12 @@ from core.database import (
     delete_extraction_warnings_by_run,
 )
 from core.statistics_collector import StatisticsCollector
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
     CATEGORY_BINARY,
@@ -158,6 +164,27 @@ class CacheIngestionHandler:
             return stats
 
         callbacks.on_log(f"Ingesting run_id: {run_id}")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174). The paths of this extractor are
+        # relative to the run folder (output_dir/<run id>/), where its
+        # manifest is.
+        missing = missing_files(
+            (
+                entry.get("extracted_path")
+                for entry in manifest.get("files", [])
+                if entry.get("success", True)
+            ),
+            run_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.extractor_name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            stats["errors"].extend(item.message() for item in missing)
+            return stats
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
@@ -335,8 +362,9 @@ class CacheIngestionHandler:
             if file_entry.get("sha256") and file_entry.get("md5"):
                 continue
 
-            # Use run_dir since extracted_path is just the filename
-            extracted_path = run_dir / file_entry["extracted_path"]
+            # The path is relative to run_dir; an absolute one of an earlier
+            # version is mapped to it (#174)
+            extracted_path = resolve_stored_path(file_entry["extracted_path"], run_dir)
             if extracted_path.exists():
                 md5_hash = hashlib.md5()
                 sha256_hash = hashlib.sha256()
@@ -543,8 +571,9 @@ class CacheIngestionHandler:
             result["skipped_supporting"] = True
             return result
 
-        # Use run_dir (not output_dir) since extracted_path is just the filename
-        extracted_path = run_dir / file_entry["extracted_path"]
+        # The path is relative to run_dir (not output_dir); an absolute one
+        # of an earlier version is mapped to it (#174)
+        extracted_path = resolve_stored_path(file_entry["extracted_path"], run_dir)
         cache_filename = file_entry.get(
             "cache_filename",
             Path(file_entry.get("source_path", "")).name
@@ -599,7 +628,7 @@ class CacheIngestionHandler:
             browser="firefox",
             artifact_type="cache_firefox",
             run_id=run_id,
-            extracted_path=file_entry.get("extracted_path", ""),
+            extracted_path=inventory_path(extracted_path, output_dir),
             extraction_status="ok",
             extraction_timestamp_utc=manifest.get("extraction_timestamp"),
             logical_path=file_entry.get("logical_path", file_entry.get("source_path", "")),
@@ -992,7 +1021,7 @@ class CacheIngestionHandler:
         all_db_rows: List[Dict[str, Any]] = []
 
         for idx_entry in index_files:
-            idx_path = run_dir / idx_entry["extracted_path"]
+            idx_path = resolve_stored_path(idx_entry["extracted_path"], run_dir)
             if not idx_path.exists():
                 LOGGER.warning("Index file missing: %s", idx_path)
                 continue
@@ -1074,7 +1103,7 @@ class CacheIngestionHandler:
 
         # Process journal files
         for jnl_entry in journal_files:
-            jnl_path = run_dir / jnl_entry["extracted_path"]
+            jnl_path = resolve_stored_path(jnl_entry["extracted_path"], run_dir)
             if not jnl_path.exists():
                 continue
 
@@ -1169,7 +1198,7 @@ class CacheIngestionHandler:
         if fe is None:
             return None
 
-        extracted_path = run_dir / fe["extracted_path"]
+        extracted_path = resolve_stored_path(fe["extracted_path"], run_dir)
         if not extracted_path.exists():
             return None
         try:

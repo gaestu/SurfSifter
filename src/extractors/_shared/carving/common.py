@@ -24,6 +24,7 @@ from core.hashing import hash_file
 from core.image_codecs import ensure_pillow_heif_registered
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
 from core.logging import get_logger
+from ..extracted_paths import stored_path
 
 LOGGER = get_logger("extractors._shared.carving.common")
 
@@ -38,17 +39,6 @@ def generate_run_id() -> str:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
     unique_id = str(uuid.uuid4())[:8]
     return f"{timestamp}_{unique_id}"
-
-
-def safe_rel_path(path: Path, base: Path) -> str:
-    """
-    Return path relative to base when possible, otherwise return absolute path.
-    Safe for cross-platform path handling.
-    """
-    try:
-        return path.relative_to(base).as_posix()
-    except ValueError:
-        return path.as_posix()
 
 
 def verify_image(path: Path) -> Tuple[Optional[bool], Optional[str]]:
@@ -132,7 +122,7 @@ def summarize_carved_files(
     entries: List[Dict[str, Any]] = []
 
     for carved_path in carved_files:
-        rel_path = safe_rel_path(carved_path, output_dir)
+        rel_path = stored_path(carved_path, output_dir)
         size = carved_path.stat().st_size if carved_path.exists() else 0
         file_type = carved_path.suffix.lstrip(".").lower() or None
         stats["by_type"][file_type or "unknown"] = stats["by_type"].get(file_type or "unknown", 0) + 1
@@ -234,10 +224,11 @@ def create_manifest(
         "started_at": start_time.isoformat(),
         "completed_at": end_time.isoformat(),
         "input": input_info,
+        # Relative to the output folder: the case folder can be moved (#174)
         "output": {
-            "root": str(output_dir),
-            "carved_dir": str(output_dir / "carved"),
-            "manifest_path": str(output_dir / "manifest.json"),
+            "root": ".",
+            "carved_dir": stored_path(output_dir / "carved", output_dir),
+            "manifest_path": stored_path(output_dir / "manifest.json", output_dir),
         },
         "file_types": file_types,
         "stats": stats,

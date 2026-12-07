@@ -35,6 +35,12 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from .._patterns import (
     IE_BROWSERS,
     get_browser_display_name,
@@ -187,6 +193,25 @@ class IEDownloadsExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in manifest_data.get("files", [])
+                if (f.get("file_type") == "database" or f.get("artifact_type") == "webcache")
+                and f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"downloads": 0}
         # The WebCache extractors share this run id: delete only this extractor's rows.
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("downloads",))
         delete_browser_downloads_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
@@ -224,9 +249,10 @@ class IEDownloadsExtractor(BaseExtractor):
 
             try:
                 # Parse WebCache and insert downloads
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
+                # The stored path is relative to the output folder of IE
+                # WebCache; one of an earlier version is absolute and is
+                # mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not db_path.exists():
                     callbacks.on_log(f"WebCache file not found: {db_path}", "warning")
@@ -240,7 +266,7 @@ class IEDownloadsExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "ie"),
                     artifact_type="downloads",
                     run_id=run_id,
-                    extracted_path=str(db_path),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                     logical_path=file_entry.get("logical_path", ""),

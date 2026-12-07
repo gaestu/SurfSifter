@@ -42,6 +42,12 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from .._patterns import (
     FIREFOX_BROWSERS,
     FIREFOX_ARTIFACTS,
@@ -312,6 +318,17 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files((f.get("local_path") for f in files), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"favicons": 0, "favicon_mappings": 0, "urls": 0, "images": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -359,7 +376,9 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             if not local_path:
                 continue
 
-            db_path = Path(local_path)
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            db_path = resolve_stored_path(local_path, output_dir)
             if not db_path.exists():
                 callbacks.on_log(f"Database not found: {db_path}", "warning")
                 failed_files += 1
@@ -565,7 +584,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             dest_path.write_bytes(content)
 
             return {
-                "local_path": str(dest_path),
+                "local_path": stored_path(dest_path, output_dir),
                 "source_path": source_path,
                 "logical_path": source_path,
                 "browser": browser,

@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from core.output_paths import OutputNames, safe_name
 
+from ...._shared.extracted_paths import stored_path
 from ...._shared.file_list_discovery import require_file_list
 from .._discovery import discover_safari_files
 
@@ -209,7 +210,8 @@ def extract_storage_file(
         md5 = hashlib.md5(content).hexdigest()
         sha256 = hashlib.sha256(content).hexdigest()
 
-        result["extracted_path"] = str(dest_path)
+        # Relative to the output folder (#174)
+        result["extracted_path"] = stored_path(dest_path, output_dir)
         result["md5"] = md5
         result["sha256"] = sha256
         result["size_bytes"] = len(content)

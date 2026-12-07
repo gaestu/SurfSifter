@@ -35,6 +35,13 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
@@ -369,6 +376,24 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         files = manifest.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"records": 0, "permissions": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -407,10 +432,12 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 )
                 continue
 
-            extracted_path = file_entry.get("extracted_path")
-            if not extracted_path or not Path(extracted_path).exists():
-                callbacks.on_log(f"Skipping missing file: {extracted_path}", "warn")
+            if not file_entry.get("extracted_path"):
+                callbacks.on_log("Skipping an entry without a file", "warn")
                 continue
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
             inventory_id = None
             try:
@@ -425,7 +452,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                     file_entry.get("browser", "firefox"),
                     artifact_type,
                     run_id,
-                    extracted_path,
+                    inventory_path(extracted_path, output_dir),
                     "ok",  # extraction_status
                     manifest.get("extraction_timestamp_utc", datetime.now(timezone.utc).isoformat()),
                     logical_path,
@@ -446,7 +473,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 # Parse permissions based on file type using modular parsers
                 if file_type == "content_prefs_sqlite":
                     records = parse_content_prefs_file(
-                        Path(extracted_path),
+                        extracted_path,
                         file_entry,
                         run_id,
                         discovered_by,
@@ -454,7 +481,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                     )
                 else:
                     records = parse_permissions_file(
-                        Path(extracted_path),
+                        extracted_path,
                         file_entry,
                         run_id,
                         discovered_by,
@@ -736,7 +763,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                         "file_type": "sqlite_sidecar",
                         "suffix": sidecar_suffix,
                         "logical_path": sidecar_logical,
-                        "extracted_path": str(sidecar_path),
+                        "extracted_path": stored_path(sidecar_path, output_dir),
                         "file_size_bytes": len(sidecar_content),
                         "md5": sidecar_md5,
                         "sha256": sidecar_sha256,
@@ -749,7 +776,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 "file_size_bytes": len(content),
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(output_path),
+                "extracted_path": stored_path(output_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "file_type": file_type,

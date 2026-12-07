@@ -35,6 +35,13 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ....widgets import BrowserConfigWidget
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
@@ -365,6 +372,17 @@ class FirefoxCookiesExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files((f.get("extracted_path") for f in files), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"cookies": 0, "records": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -402,6 +420,10 @@ class FirefoxCookiesExtractor(BaseExtractor):
             )
 
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 # Register in inventory
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
@@ -409,7 +431,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "unknown"),
                     artifact_type="cookies",
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry.get("logical_path", ""),
@@ -424,10 +446,6 @@ class FirefoxCookiesExtractor(BaseExtractor):
                 )
 
                 # Parse and insert records with schema warnings
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
-
                 records = self._parse_and_insert(
                     db_path,
                     file_entry,
@@ -726,7 +744,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
             "file_size_bytes": size,
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "browser": browser,
             "profile": profile,
             "logical_path": source_path,

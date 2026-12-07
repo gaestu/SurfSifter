@@ -43,7 +43,7 @@ Several extractors name a copy after its file in the evidence (a file name, the 
 - Two files of the evidence do not share one copy. The second file that would get a name gets a number: `name_2.ext`, or `name_2` for a name without a short extension; Firefox Cache adds a counter at the end (`name_1`). Chromium Browser Storage and Safari Favicons number the folder of the second source instead (`alice_2`), so that a database stays with its journal files. Names are compared without case: of two files whose paths differ only in case, the second gets a number, and the case folder can be moved to a file system that ignores case.
 - A copy does not get the name of a file the extractor writes itself (for example `manifest.json`).
 
-The `manifest.json` of the run gives the path in the evidence and the path of the copy for every file, so a changed or numbered name can always be traced to its source. The other extractors build the name of a copy from the partition, the user or profile and a short hash of the path.
+The `manifest.json` of the run gives the path in the evidence and the path of the copy for every file (relative to the output folder of the extractor; runs of earlier versions hold absolute paths, which are read as described in Evidence and Cases → Case directories), so a changed or numbered name can always be traced to its source. The other extractors build the name of a copy from the partition, the user or profile and a short hash of the path.
 
 ## When a run is ingested again
 
@@ -57,6 +57,7 @@ A run is ingested again by **Ingest Results** on output that was ingested before
   - Matches of a replaced URL against reference lists are deleted with the URL. Run **Match Against Reference Lists** again.
   - A download keeps its URL text and its own tag, but loses its link to the URL row.
   - The timeline points at the old rows until it is built again.
+- A file that `manifest.json` names and that is missing stops the ingestion before the delete: the missing files are named as errors, the run is shown as `failed`, and the rows of the run stay (see Evidence and Cases → Case directories).
 - The delete and the insert are not one transaction (except for Sync Data): an ingestion that fails after its delete leaves the run with fewer rows until it is ingested again.
 - A case from before this was fixed (#132) can hold a run's rows several times. They stay until that extractor's run is ingested again; then every copy of the run is removed and one set is written. This does not repair IE/Edge Legacy output whose manifest has no run id, or rows from earlier Bulk Extractor ingestions with **Append**.
 

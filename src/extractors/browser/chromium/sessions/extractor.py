@@ -58,6 +58,13 @@ from ....base import BaseExtractor, ExtractorMetadata
 from .snss_parser import parse_snss_data, SNSSParseResult
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -399,6 +406,19 @@ class ChromiumSessionsExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("extracted_path") for f in files if f.get("copy_status") != "error"), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"windows": 0, "tabs": 0}
+
         if manifest_data.get("status") == "error":
             # Nothing was extracted; keep the run's error status and reason
             reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"
@@ -457,13 +477,17 @@ class ChromiumSessionsExtractor(BaseExtractor):
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} session")
 
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type="sessions",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -476,15 +500,6 @@ class ChromiumSessionsExtractor(BaseExtractor):
                     file_md5=file_entry.get("md5"),
                     file_sha256=file_entry.get("sha256"),
                 )
-
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    # Try local_filename first (new format), then extracted_path
-                    local_filename = file_entry.get("local_filename")
-                    if local_filename:
-                        db_path = output_dir / local_filename
-                    else:
-                        db_path = output_dir / db_path.name
 
                 counts, file_url_data = self._parse_snss_file(
                     db_path,
@@ -793,7 +808,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "local_filename": filename,
                 "browser": browser,
                 "profile": profile,
@@ -852,7 +867,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
         """
         counts = {"windows": 0, "tabs": 0}
         url_data_for_aggregation: List[Dict] = []
-        source_file = file_entry.get("logical_path", str(file_path))
+        source_file = file_entry.get("logical_path", file_path.name)
 
         try:
             data = file_path.read_bytes()

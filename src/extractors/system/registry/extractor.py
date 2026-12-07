@@ -16,6 +16,10 @@ from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+)
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 
@@ -238,6 +242,24 @@ class SystemRegistryExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
+
+        # A hive the manifest names and that is not there stops the run
+        # before anything is purged, deleted or written (#174)
+        missing = missing_files(
+            (
+                hive.get("local_path")
+                for hive in manifest_data.get("extracted_hives", [])
+                if hive.get("copy_status", "ok") == "ok"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return False
 
         # Continue statistics tracking from extraction phase (same extractor name)
         if stats:

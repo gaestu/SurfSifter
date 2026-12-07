@@ -28,6 +28,11 @@ from extractors._shared.gui_text import PlainLabel
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path
+)
 from ..._shared.file_list_discovery import (
     FileListError,
     abort_extraction,
@@ -363,6 +368,25 @@ class SystemMacosPlistExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", self._generate_run_id())
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174). ``local_path`` is relative to
+        # the plists folder of the output folder.
+        missing = missing_files(
+            (
+                entry.get("local_path")
+                for entry in manifest_data.get("files", [])
+                if entry.get("copy_status", "ok") == "ok"
+            ),
+            output_dir / "plists",
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return False
+
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
@@ -415,7 +439,9 @@ class SystemMacosPlistExtractor(BaseExtractor):
                 # Partition the plist was read from; None in a manifest
                 # written before the partition was recorded (#93)
                 partition_index = file_info.get("partition_index")
-                local_path = plists_dir / local_rel
+                # Relative to the plists folder; an absolute path is mapped
+                # to it as well (#174)
+                local_path = resolve_stored_path(local_rel, plists_dir)
 
                 callbacks.on_progress(idx, len(files_list), f"Parsing: {Path(local_rel).name}")
 

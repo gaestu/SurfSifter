@@ -48,6 +48,8 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import stored_path
+from core.output_paths import OutputPathError
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -88,7 +90,6 @@ from ._schemas import (
     WEB_REQUEST_PERMISSIONS,
 )
 from ._discovery import discover_extensions
-from ._output_names import relative_output_path
 from ._preferences import parse_all_preferences, merge_preferences_data
 from ._scripts import (
     extract_extension_manifest,
@@ -136,8 +137,12 @@ def _record_failed_script(
         "error": error,
     }
     if local_path:
-        entry["path"] = local_path
-        entry["local_filename"] = relative_output_path(local_path, output_dir)
+        # Relative to the output folder (#174)
+        try:
+            entry["path"] = stored_path(local_path, output_dir)
+            entry["local_filename"] = entry["path"]
+        except OutputPathError:
+            pass
     manifest_data["files"].append(entry)
 
 
@@ -368,9 +373,11 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         manifest_data["preferences_files"] = list(preferences_data.get("files_parsed", []))
         # The Preferences copies are audited like the other copies (#115)
         for prefs_file in manifest_data["preferences_files"]:
+            # Paths of copies are relative to the output folder (#174)
+            prefs_file["dest_path"] = stored_path(prefs_file["dest_path"], output_dir)
             manifest_data["files"].append({
                 "path": prefs_file["dest_path"],
-                "local_filename": relative_output_path(prefs_file["dest_path"], output_dir),
+                "local_filename": prefs_file["dest_path"],
                 "source_path": prefs_file["source_path"],
                 "logical_path": prefs_file["source_path"],
                 "partition_index": prefs_file.get("partition_index"),
@@ -471,15 +478,19 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         skipped_extensions[ext_partition_index] = [ext_info.get("source_path")]
                         continue
 
+                    # Paths of copies are relative to the output folder (#174)
+                    if ext_info.get("file_path"):
+                        ext_info["file_path"] = stored_path(ext_info["file_path"], output_dir)
+                    for script in ext_info.get("extracted_scripts", []):
+                        script["local_path"] = stored_path(script["local_path"], output_dir)
+
                     manifest_data["extensions"].append(ext_info)
                     # Each file entry names the evidence path and partition of
                     # the copy, for the extracted files audit (#115)
                     if ext_info.get("file_path"):
                         manifest_data["files"].append({
                             "path": ext_info["file_path"],
-                            "local_filename": relative_output_path(
-                                ext_info["file_path"], output_dir
-                            ),
+                            "local_filename": ext_info["file_path"],
                             "source_path": ext_info.get("source_path"),
                             "logical_path": ext_info.get("source_path"),
                             "partition_index": ext_partition_index,
@@ -494,9 +505,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     for script in ext_info.get("extracted_scripts", []):
                         manifest_data["files"].append({
                             "path": script["local_path"],
-                            "local_filename": relative_output_path(
-                                script["local_path"], output_dir
-                            ),
+                            "local_filename": script["local_path"],
                             "source_path": script.get("source_path"),
                             "logical_path": script.get("source_path"),
                             "partition_index": ext_partition_index,

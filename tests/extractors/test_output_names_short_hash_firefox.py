@@ -96,15 +96,18 @@ def run_listed(extractor_registry, case_context, tmp_path):
         conn.close()
 
 
-def assert_own_copies(entries: list[dict], contents: dict[str, bytes], path_key: str) -> None:
-    """Every source has its own file, with its content and the hash the manifest records."""
+def assert_own_copies(entries: list[dict], contents: dict[str, bytes], path_key: str, base: Path) -> None:
+    """Every source has its own file, with its content and the hash the manifest records.
+
+    The paths of the manifest are relative to the output folder ``base`` (#174).
+    """
     by_source = {entry["logical_path"].lstrip("/"): entry for entry in entries}
     assert sorted(by_source) == sorted(contents)
     copies = [by_source[source][path_key] for source in contents]
     assert len({path.lower() for path in copies}) == len(contents)
     for source, content in contents.items():
         entry = by_source[source]
-        copy = Path(entry[path_key])
+        copy = base / entry[path_key]
         assert copy.read_bytes() == content
         assert entry["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
 
@@ -277,9 +280,9 @@ class TestShortHashNames:
 
         entry = copy(FakeFS({source: b"db"}), source, work, 1)
 
-        path = Path(entry[PATH_KEY.get(case, "extracted_path")])
-        assert path == work / name
-        assert path.read_bytes() == b"db"
+        # The path is relative to the output folder (#174)
+        assert entry[PATH_KEY.get(case, "extracted_path")] == name
+        assert (work / name).read_bytes() == b"db"
 
     def test_two_sources_in_one_run(self, case, work):
         """Before: the second copy replaced the first; both entries named one file."""
@@ -296,7 +299,7 @@ class TestShortHashNames:
         assert [Path(entry[path_key]).name for entry in entries] == [
             second_name.replace("_2", "").format(h=path_hash), second_name.format(h=path_hash),
         ]
-        assert_own_copies(entries, contents, path_key)
+        assert_own_copies(entries, contents, path_key, work)
 
 
 # --------------------------------------------------------- companion files
@@ -324,7 +327,7 @@ def test_companion_files_stay_with_their_database(case, work):
 
     for number, entry in enumerate(entries):
         for suffix in COMPANIONS[case]:
-            companion = Path(entry["extracted_path"] + suffix)
+            companion = work / (entry["extracted_path"] + suffix)
             assert companion.read_bytes() == f"{suffix} of source {number}".encode()
     assert len([p for p in work.iterdir() if p.is_file()]) == 2 * (1 + len(COMPANIONS[case]))
 
@@ -348,11 +351,13 @@ RUNS = {
 
 
 @pytest.mark.parametrize("name", sorted(RUNS))
-def test_two_paths_with_the_same_short_hash_in_a_run(name, run_listed):
+def test_two_paths_with_the_same_short_hash_in_a_run(name, run_listed, tmp_path):
     """Before: the second copy replaced the first; both entries named one file."""
     case, list_key = RUNS[name]
     contents, _path_hash = two_sources(case)
 
     manifest = run_listed(name, contents)
 
-    assert_own_copies(manifest[list_key], contents, PATH_KEY.get(case, "extracted_path"))
+    assert_own_copies(
+        manifest[list_key], contents, PATH_KEY.get(case, "extracted_path"), tmp_path / "output" / name,
+    )

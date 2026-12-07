@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QWidget
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_relative_path
 from extractors._shared.extracted_files_audit import record_browser_files
+from extractors._shared.extracted_paths import stored_path
 from extractors._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -345,9 +346,10 @@ class SafariCacheExtractor(BaseExtractor):
         md5 = hashlib.md5(content).hexdigest()
         sha256 = hashlib.sha256(content).hexdigest()
         user = extract_user_from_path(source_path) or "unknown"
-        extracted_path = str(dest_path.relative_to(run_dir.parent))
+        # Relative to the output folder, the folder of the runs (#174)
+        extracted_path = stored_path(dest_path, run_dir.parent)
         return {
-            "local_path": str(dest_path),
+            "local_path": extracted_path,
             "extracted_path": extracted_path,
             "source_path": source_path,
             "artifact_type": artifact_type,

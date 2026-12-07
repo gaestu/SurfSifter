@@ -633,7 +633,7 @@ class TestChromiumFaviconsSamePathOnTwoPartitions:
             tmp_path, roots, evidence_db, case_context, file_name, build
         )
 
-        _, _, callbacks, manifest = self._run(tmp_path, roots, evidence_db, case_context)
+        output_dir, _, callbacks, manifest = self._run(tmp_path, roots, evidence_db, case_context)
 
         copies = sorted(
             (f for f in manifest["files"] if f["artifact_type"] == artifact_type),
@@ -643,11 +643,12 @@ class TestChromiumFaviconsSamePathOnTwoPartitions:
         assert all(f["source_path"] == source_path for f in copies)
 
         # Each copy is a file of its own, with the content of its own partition
-        local_paths = [Path(f["local_path"]) for f in copies]
+        # Paths of the copies are relative to the output folder (#174)
+        local_paths = [output_dir / f["local_path"] for f in copies]
         assert local_paths[0] != local_paths[1]
         for copy, partition_index in zip(copies, (1, 2)):
             expected = contents[partition_index]
-            assert Path(copy["local_path"]).read_bytes() == expected
+            assert (output_dir / copy["local_path"]).read_bytes() == expected
             assert copy["sha256"] == hashlib.sha256(expected).hexdigest()
             assert f"_p{partition_index}_" in Path(copy["local_path"]).name
 

@@ -62,6 +62,11 @@ from extractors._shared.gui_text import PlainLabel, PlainMessageBox
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
     discover_from_file_list,
@@ -1372,7 +1377,8 @@ class CacheSimpleExtractor(BaseExtractor):
                     "forensic_path": forensic_path,
                     "partition_index": partition_index,
                     "fs_type": e01_context.get("fs_type", "unknown"),
-                    "extracted_path": str(dest_path.relative_to(run_output.parent)),
+                    # Relative to the output folder, the folder of the runs (#174)
+                    "extracted_path": stored_path(dest_path, run_output.parent),
                     "size_bytes": size_bytes,
                     "md5": md5,
                     "sha256": sha256,
@@ -1466,6 +1472,21 @@ class CacheSimpleExtractor(BaseExtractor):
         manifest_path = manifests[-1]
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174). Paths are relative to the
+        # output folder (the run folder is part of them).
+        missing = missing_files(
+            (fe.get("extracted_path") for fe in manifest_data.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"urls": 0, "images": 0, "records": 0}
+
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
         # Ingesting the run again replaces its URLs (Simple, Blockfile and
         # AppCache) and warnings too (#132).
@@ -1635,6 +1656,7 @@ class CacheSimpleExtractor(BaseExtractor):
                     run_id,
                     manifest_data,
                     file_entry,
+                    output_dir,
                 )
                 stats["inventory_entries"] += 1
 
@@ -1742,10 +1764,11 @@ class CacheSimpleExtractor(BaseExtractor):
         run_id: str,
         manifest: Dict[str, Any],
         file_entry: Dict[str, Any],
+        output_dir: Path,
     ) -> int:
         """Insert row into browser_cache_inventory table."""
         return register_inventory_entry(
-            evidence_conn, evidence_id, run_id, manifest, file_entry
+            evidence_conn, evidence_id, run_id, manifest, file_entry, output_dir
         )
 
     def _parse_and_ingest_cache_file(

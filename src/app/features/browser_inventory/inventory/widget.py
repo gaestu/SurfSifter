@@ -7,6 +7,9 @@ import sys
 from pathlib import Path
 
 from core import executable_lookup
+from core.database import slugify_label
+from core.extracted_paths import extracted_file_location
+from core.output_paths import OutputPathError
 from core.subprocess_env import clean_subprocess_env
 
 from PySide6.QtCore import Qt
@@ -210,21 +213,18 @@ class InventorySubtab(QWidget):
         if not extracted_path:
             return
 
-        evidence_label = self.model._get_evidence_label()
-        run_id = row_data.get("run_id", "")
-        artifact_type = row_data.get("artifact_type", "")
-
-        extractor_name_map = {
-            "history": "browser_history",
-            "cache_simple": "cache_simple",
-            "cache_firefox": "cache_firefox",
-        }
-        extractor_name = extractor_name_map.get(artifact_type, artifact_type)
-
-        full_path = (
-            self.ctx.case_folder / "evidences" / evidence_label
-            / extractor_name / run_id / extracted_path
+        evidence_dir = (
+            self.ctx.case_folder / "evidences"
+            / slugify_label(self.model._get_evidence_label(), self.model.evidence_id)
         )
+        try:
+            full_path = extracted_file_location(evidence_dir, extracted_path, row_data.get("run_id"))
+        except OutputPathError:
+            QMessageBox.warning(
+                self, "File Not Found",
+                plain_text(f"The stored path does not lead into the evidence folder:\n\n{extracted_path}"),
+            )
+            return
 
         if not full_path.exists():
             QMessageBox.warning(self, "File Not Found", plain_text(f"Extracted file not found:\n\n{full_path}"))

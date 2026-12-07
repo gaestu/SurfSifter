@@ -24,6 +24,13 @@ from core.database import (
 from core.logging import get_logger
 from core.output_paths import OutputNames, OutputPathError, safe_name
 from extractors._shared.extracted_files_audit import record_browser_files
+from extractors._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from extractors._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -240,6 +247,19 @@ class SafariTopSitesExtractor(BaseExtractor):
             callbacks.on_error("Manifest missing run_id", str(manifest_path))
             return counts
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("local_path") for f in manifest.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return counts
+
         evidence_label = config.get("evidence_label", "")
         collector = StatisticsCollector.get_instance()
         if collector:
@@ -268,19 +288,21 @@ class SafariTopSitesExtractor(BaseExtractor):
             local_path = file_info.get("local_path")
             if not local_path:
                 continue
-            local_path_obj = Path(local_path)
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            local_path_obj = resolve_stored_path(local_path, output_dir)
             if not local_path_obj.exists():
                 continue
 
             profile = file_info.get("profile") or file_info.get("user") or "Default"
-            source_path = file_info.get("source_path") or str(local_path_obj)
+            source_path = file_info.get("source_path") or inventory_path(local_path_obj, output_dir)
             inventory_id = insert_browser_inventory(
                 evidence_conn,
                 evidence_id=evidence_id,
                 browser="safari",
                 artifact_type="top_sites",
                 run_id=run_id,
-                extracted_path=str(local_path_obj),
+                extracted_path=inventory_path(local_path_obj, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
                 logical_path=source_path,
@@ -415,9 +437,10 @@ class SafariTopSitesExtractor(BaseExtractor):
             )
         dest_path.write_bytes(content)
 
-        extracted_path = str(dest_path.relative_to(output_dir.parent))
+        # Relative to the output folder (#174)
+        extracted_path = stored_path(dest_path, output_dir)
         return {
-            "local_path": str(dest_path),
+            "local_path": extracted_path,
             "extracted_path": extracted_path,
             "source_path": source_path,
             "artifact_type": "top_sites_plist",

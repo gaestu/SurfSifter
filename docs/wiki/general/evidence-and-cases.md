@@ -31,6 +31,8 @@ What a folder cannot give:
 ## Case directories
 - When you create a case, you select a directory to store all outputs.
 - The case directory contains extracted artifacts, analysis databases, reports, and logs.
+- The case directory can be moved, renamed, copied or opened on another workstation. Every extractor names the files it copied relative to its output folder (`evidences/<evidence>/<output folder>/`) in its `manifest.json`, and the inventory of the Browser Inventory names them relative to the evidence folder (`evidences/<evidence>/`). An ingestion reads the files of the case folder it runs in, and never files of another one: in a copy of a case it reads the files of the copy. Runs of a version before this rule hold absolute paths; they are read the same way (the part of the path below the output folder is taken, or the file name if the path does not show the output folder), so they need no new extraction after a move. Existing manifests and inventory rows are not rewritten.
+- A file that `manifest.json` names and that is not in the output folder stops the ingestion before it changes anything: each missing file is named as an error in the log of the evidence, the run is shown as `failed`, and the rows of an earlier ingestion of the run stay as they were.
 
 ## Preserved context
 - Extracted artifacts retain source context such as paths and timestamps **when available**.

@@ -45,6 +45,11 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -373,6 +378,20 @@ class ChromiumStorageExtractor(BaseExtractor):
         storage_locations = manifest_data.get("storage_locations", [])
         manifest_config = manifest_data.get("config", {})
 
+        # A folder the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (loc.get("extracted_path") for loc in storage_locations if loc.get("copy_status") != "error"),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
+
         # Create warning collector
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -486,7 +505,9 @@ class ChromiumStorageExtractor(BaseExtractor):
                 # the output folder itself must not be parsed in its place
                 if loc.get("copy_status") == "error" or not loc.get("extracted_path"):
                     continue
-                extracted_path = output_dir / loc["extracted_path"]
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                extracted_path = resolve_stored_path(loc["extracted_path"], output_dir)
 
                 if not extracted_path.exists():
                     continue

@@ -14,10 +14,12 @@ PROFILE_DIR = "C:/Users/A/AppData/Local/Google/Chrome/User Data/Default"
 
 
 def _entry(path: Path, logical=None, **extra) -> dict:
+    # Paths of the copies are relative to the output folder (#174); a copy
+    # in a run folder gives them in ``extra``
     entry = {
         "extracted_path": path.name,
         "local_filename": path.name,
-        "local_path": str(path),
+        "local_path": path.name,
         "logical_path": logical or f"{PROFILE_DIR}/{path.name}",
         "source_path": logical or f"{PROFILE_DIR}/{path.name}",
         "browser": "chrome",
@@ -187,8 +189,19 @@ def media_history(out: Path, mp):
     CREATE TABLE playbackSession (id INTEGER PRIMARY KEY, origin_id INTEGER, url TEXT, duration_ms INTEGER,
         position_ms INTEGER, title TEXT, artist TEXT, album TEXT, source_title TEXT, last_updated_time_s INTEGER);
     INSERT INTO playbackSession VALUES (1,7,'https://video.example/s',1000,10,'T','A','Al','S',13300000000);
-    """)
+    CREATE TABLE mediaImage (id INTEGER PRIMARY KEY, url TEXT, src_url TEXT, mime_type TEXT, data BLOB);
+    """, ("INSERT INTO mediaImage VALUES (1,'https://video.example/art.png','https://video.example/art.png',"
+          "'image/png',?)", (_png(),)))
     write_manifest(out, [_entry(db, artifact_type="media_history")])
+
+
+def _png() -> bytes:
+    """A 2x2 PNG: album art of Media History, stored as a file and an images row."""
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), (200, 10, 10)).save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 PREFERENCES = {
@@ -387,7 +400,7 @@ def embedded_artifacts(out: Path, mp):
         "source: https://emb2.example/main.js (1)\n"
         "[0607/155419:WARNING:net.cc(9)] request to https://emb3.example/x failed\n"
     )
-    write_manifest(out, [{"extracted_path": str(path), "logical_path": "C:/App/debug.log",
+    write_manifest(out, [{"extracted_path": path.name, "logical_path": "C:/App/debug.log",
                           "partition_index": 1, "copy_status": "ok"}])
 
 
@@ -442,7 +455,8 @@ def cache(out: Path, mp):
         name = f"{index:016x}_0"
         path = simple_dir / name
         path.write_bytes(_simple_cache_entry(url, body, headers))
-        files.append(_entry(path, extracted_path=str(path.relative_to(out)), file_type="entry",
+        relative = path.relative_to(out).as_posix()
+        files.append(_entry(path, extracted_path=relative, local_path=relative, file_type="entry",
                             entry_hash=f"{index:016x}", artifact_type="cache_simple",
                             logical_path=f"{PROFILE_DIR}/Cache/Cache_Data/{name}", forensic_path="",
                             partition_index=0))
@@ -450,7 +464,8 @@ def cache(out: Path, mp):
     _blockfile_cache(blockfile_dir, ["https://blk1.example/p1", "https://blk2.example/p2"])
     for name in ("index", "data_0", "data_1"):
         path = blockfile_dir / name
-        files.append(_entry(path, extracted_path=str(path.relative_to(out)), file_type="block", entry_hash=None,
+        relative = path.relative_to(out).as_posix()
+        files.append(_entry(path, extracted_path=relative, local_path=relative, file_type="block", entry_hash=None,
                             artifact_type="cache_simple", logical_path=f"{PROFILE_DIR}/Cache/Cache_Data/{name}",
                             forensic_path="", partition_index=0))
     (run_dir / "manifest.json").write_text(json.dumps({
@@ -467,7 +482,7 @@ FIXTURES = {
     "chromium_cookies": ReingestFixture(cookies, ("cookies",)),
     "chromium_autofill": ReingestFixture(autofill, ("autofill", "credentials")),
     "chromium_favicons": ReingestFixture(favicons, ("favicons", "top_sites", "urls")),
-    "media_history": ReingestFixture(media_history, ("media_playback", "urls")),
+    "media_history": ReingestFixture(media_history, ("media_playback", "urls", "images")),
     "chromium_permissions": ReingestFixture(_preferences_run("permissions"), ("site_permissions", "urls")),
     "chromium_site_engagement": ReingestFixture(_preferences_run("site_engagement"), ("site_engagement", "urls")),
     "chromium_sync_data": ReingestFixture(_preferences_run("sync_data"), ("sync_data",)),

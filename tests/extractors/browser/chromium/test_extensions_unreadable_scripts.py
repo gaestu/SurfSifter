@@ -346,10 +346,10 @@ class TestScriptNotOnTheEvidence:
                          scripts=("A.js", "a.js"),
                          files={"bg.js": b"// background", "a.js": b"// a"})
 
-        _, _, manifest = _run(PartitionFS(roots[1], 1, EWF_PATHS), tmp_path, evidence_db, case_context)
+        output_dir, _, manifest = _run(PartitionFS(roots[1], 1, EWF_PATHS), tmp_path, evidence_db, case_context)
 
         (ext,) = manifest["extensions"]
-        scripts = {s["relative_path"]: Path(s["local_path"]) for s in ext["extracted_scripts"]}
+        scripts = {s["relative_path"]: (output_dir / s["local_path"]) for s in ext["extracted_scripts"]}
         assert scripts["a.js"].name == "a.js"
         assert [m["relative_path"] for m in ext["missing_scripts"]] == ["A.js"]
 
@@ -465,7 +465,7 @@ class TestCopyThatCannotBeWritten:
         (entry,) = _entries_for(manifest, BG)
         assert entry["copy_status"] == "error"
         assert entry["error"].endswith("; the partly written copy could not be removed")
-        assert Path(entry["path"]) == left
+        assert (output_dir / entry["path"]) == left
         assert entry["local_filename"] == left.relative_to(output_dir).as_posix()
         assert manifest["status"] == "partial"
 
@@ -513,7 +513,7 @@ def _records(manifest, ext):
 
 def _copies_without_entry(output_dir, manifest):
     """Script copies in the output folder that no ``files`` entry names."""
-    named = {Path(f["path"]) for f in manifest["files"] if f.get("path")}
+    named = {(output_dir / f["path"]) for f in manifest["files"] if f.get("path")}
     return [
         p for p in output_dir.rglob("*")
         if p.is_file() and p.name != "manifest.json" and p not in named
@@ -546,7 +546,7 @@ class TestOutputPathTakenByAnotherScript:
         (ext,) = manifest["extensions"]
         (copied,) = ext["extracted_scripts"]
         assert copied["relative_path"] == first
-        assert Path(copied["local_path"]).read_bytes() == b"// first"
+        assert (output_dir / copied["local_path"]).read_bytes() == b"// first"
         (entry,) = _entries_for(manifest, f"{EXT_DIR}/{second}")
         assert entry["copy_status"] == "error"
         assert entry["error"].startswith("the copy could not be written: ")
@@ -556,7 +556,7 @@ class TestOutputPathTakenByAnotherScript:
         assert _copies_without_entry(output_dir, manifest) == []
         # The folder of the first script and its copy are still there
         if not file_first:
-            assert Path(copied["local_path"]).is_file()
+            assert (output_dir / copied["local_path"]).is_file()
 
 
 class TestManifestValuesOfAnotherType:
@@ -649,7 +649,7 @@ def test_an_error_after_a_copy_that_cannot_be_removed(
     assert entry["error"] == (
         "the script could not be processed: unexpected; the copy could not be removed"
     )
-    assert Path(entry["path"]) == left
+    assert (output_dir / entry["path"]) == left
     assert manifest["status"] == "partial"
     (warning,) = [
         c for c in logger.warning.call_args_list
@@ -669,7 +669,7 @@ def _rerun_into_same_folder(tmp_path, monkeypatch, evidence_db, case_context, ch
     output_dir, _, first = _run(PartitionFS(roots[1], 1, EWF_PATHS), tmp_path, evidence_db, case_context)
     assert first["status"] == "ok"
     (ext,) = first["extensions"]
-    ext_folder = Path(ext["file_path"]).parent
+    ext_folder = (output_dir / ext["file_path"]).parent
     (output_dir / "manifest.json").unlink()
     if change is not None:
         change(roots[1], ext_folder)
@@ -692,7 +692,7 @@ class TestOutputFolderOfAnEarlierRun:
 
         assert manifest["status"] == "ok"
         (ext,) = manifest["extensions"]
-        copies = {s["relative_path"]: Path(s["local_path"]) for s in ext["extracted_scripts"]}
+        copies = {s["relative_path"]: (output_dir / s["local_path"]) for s in ext["extracted_scripts"]}
         assert sorted(copies) == ["bg.js", "content.js"]
         assert copies["bg.js"].read_bytes() == b"// background, second run"
         assert copies["content.js"].read_bytes() == b"// content"
@@ -715,7 +715,7 @@ class TestOutputFolderOfAnEarlierRun:
         (entry,) = _entries_for(manifest, BG)
         assert entry["copy_status"] == "error"
         assert "path" not in entry
-        folder = Path(ext["file_path"]).parent / "bg.js"
+        folder = (output_dir / ext["file_path"]).parent / "bg.js"
         assert (folder / "kept.txt").read_bytes() == b"kept"
         assert manifest["status"] == "partial"
 
@@ -805,7 +805,7 @@ def test_two_scripts_in_one_output_file(
     output_dir, _, manifest = _run(PartitionFS(roots[1], 1, EWF_PATHS), tmp_path, evidence_db, case_context)
 
     (ext,) = manifest["extensions"]
-    folder = Path(ext["file_path"]).parent
+    folder = (output_dir / ext["file_path"]).parent
     copied, missing, errors = _records(manifest, ext)
     if target == "same.js":
         assert copied == [BG] and errors == [CONTENT]

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 from core.logging import get_logger
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import resolve_stored_path, stored_path
 from .parser import process_hive_file
 from .rules_util import load_registry_rules
 
@@ -112,7 +113,9 @@ def run_registry_ingestion(
         # the partition was recorded (#93)
         hive_partition = hive_info.get("partition_index")
 
-        hive_full_path = output_dir / local_path
+        # The stored path is relative to the output folder; one of an
+        # earlier version is absolute and is mapped to it (#174)
+        hive_full_path = resolve_stored_path(local_path, output_dir)
         if not hive_full_path.exists():
             LOGGER.warning("Hive file not found: %s", hive_full_path)
             summary["errors"].append(f"Hive file not found: {local_path}")
@@ -169,7 +172,7 @@ def run_registry_ingestion(
                         source_hive_path = (
                             hive_info.get("original_path")
                             or hive_info.get("source_path")
-                            or str(hive_full_path)
+                            or stored_path(hive_full_path, output_dir)
                         )
                         for finding in findings:
                             # The parser must open the exported case-workspace

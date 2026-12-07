@@ -31,6 +31,7 @@ from core.manifest import validate_image_carving_manifest, ManifestValidationErr
 from extractors._shared.carving.processor import ParallelImageProcessor
 from extractors._shared.carving.enrichment import ingest_with_enrichment
 from extractors._shared.extracted_files_audit import record_carved_files
+from extractors._shared.extracted_paths import stored_path
 from core.statistics_collector import StatisticsCollector
 
 LOGGER = get_logger("extractors.bulk_extractor")
@@ -792,10 +793,11 @@ class BulkExtractorExtractor(BaseExtractor):
                 "evidence_id": None,
                 "context": {},
             },
+            # Relative to the output folder: the case folder can be moved (#174)
             "output": {
-                "root": str(output_dir),
-                "carved_dir": str(output_dir),
-                "manifest_path": str(output_dir / "bulk_extractor_images_manifest.json"),
+                "root": ".",
+                "carved_dir": ".",
+                "manifest_path": stored_path(output_dir / "bulk_extractor_images_manifest.json", output_dir),
             },
             "file_types": None,
             "stats": {
@@ -814,7 +816,7 @@ class BulkExtractorExtractor(BaseExtractor):
             },
             "carved_files": [
                 {
-                    "rel_path": f.relative_to(output_dir).as_posix() if output_dir in f.parents else f.as_posix(),
+                    "rel_path": stored_path(f, output_dir) if output_dir in f.parents else f.name,
                     "size": f.stat().st_size,
                     "md5": None,
                     "sha256": None,

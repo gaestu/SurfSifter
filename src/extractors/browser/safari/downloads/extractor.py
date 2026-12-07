@@ -20,6 +20,13 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -190,6 +197,8 @@ class SafariDownloadsExtractor(BaseExtractor):
                                     fs_to_use, path_str, files_dir, run_id,
                                     partition_index=partition_idx if multi else None,
                                     output_names=output_names,
+                                    # Relative to the output folder, not the run folder (#174)
+                                    stored_base=output_dir,
                                 )
                                 if file_info:
                                     file_info["partition_index"] = partition_idx
@@ -257,6 +266,20 @@ class SafariDownloadsExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("local_path") for f in manifest_data.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"downloads": 0, "total_bytes": 0}
+
         # The run id falls back to "unknown": delete only this extractor's rows.
         delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("downloads",))
         delete_browser_downloads_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
@@ -295,7 +318,9 @@ class SafariDownloadsExtractor(BaseExtractor):
             if not local_path:
                 continue
 
-            local_path = Path(local_path)
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            local_path = resolve_stored_path(local_path, output_dir)
             if not local_path.exists():
                 continue
 
@@ -310,7 +335,7 @@ class SafariDownloadsExtractor(BaseExtractor):
                 browser="safari",
                 artifact_type="downloads",
                 run_id=run_id,
-                extracted_path=str(local_path),
+                extracted_path=inventory_path(local_path, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc", ""),
                 logical_path=source_path,
@@ -453,6 +478,7 @@ class SafariDownloadsExtractor(BaseExtractor):
         run_id: str,
         partition_index: Optional[int] = None,
         output_names: Optional[OutputNames] = None,
+        stored_base: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """Extract a single file from evidence."""
         content = evidence_fs.read_file(path_str)
@@ -477,7 +503,7 @@ class SafariDownloadsExtractor(BaseExtractor):
         sha256 = hashlib.sha256(content).hexdigest()
 
         return {
-            "local_path": str(dest_path),
+            "local_path": stored_path(dest_path, stored_base or output_dir),
             "source_path": path_str,
             "artifact_type": "downloads",
             "browser": "safari",

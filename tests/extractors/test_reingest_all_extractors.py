@@ -59,6 +59,8 @@ REFERENCE_COLUMNS = {
 # a column default, which _compared_columns finds in the schema)
 INGESTION_TIME_COLUMNS = {
     "browser_cache_inventory": {"ingestion_timestamp_utc"},
+    # set by core.database.helpers.images for every extractor that writes images
+    "images": {"first_discovered_at"},
 }
 
 MODES = ALL_MODES

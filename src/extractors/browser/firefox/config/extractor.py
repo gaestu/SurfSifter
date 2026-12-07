@@ -26,6 +26,13 @@ from ...._shared.file_list_discovery import (
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ....widgets import BrowserConfigWidget
 from .._patterns import FIREFOX_BROWSERS, detect_browser_from_path, extract_profile_from_path, get_artifact_patterns
 from ._parser import parse_firefox_pref_file
@@ -249,6 +256,24 @@ class FirefoxConfigExtractor(BaseExtractor):
         files = self._sorted_file_entries(manifest_data.get("files", []))
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"records": 0, "config_records": 0}
+
         stats = StatisticsCollector.instance()
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -285,13 +310,17 @@ class FirefoxConfigExtractor(BaseExtractor):
                     )
                     continue
 
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type="config",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(extracted_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -304,10 +333,6 @@ class FirefoxConfigExtractor(BaseExtractor):
                     file_md5=file_entry.get("md5"),
                     file_sha256=file_entry.get("sha256"),
                 )
-
-                extracted_path = Path(file_entry["extracted_path"])
-                if not extracted_path.is_absolute():
-                    extracted_path = output_dir / extracted_path
 
                 try:
                     self._validate_config_file_size(extracted_path, file_entry)
@@ -512,7 +537,7 @@ class FirefoxConfigExtractor(BaseExtractor):
                 "file_size_bytes": len(file_content),
                 "md5": hashlib.md5(file_content).hexdigest(),
                 "sha256": hashlib.sha256(file_content).hexdigest(),
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": file_info.get("profile"),
                 "file_type": file_type,

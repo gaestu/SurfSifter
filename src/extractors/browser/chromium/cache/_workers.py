@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.logging import get_logger
+from extractors._shared.extracted_paths import stored_path
 from extractors._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 
 LOGGER = get_logger("extractors.cache_simple.workers")
@@ -272,7 +273,7 @@ def extraction_worker(
                 # Create result
                 result = ExtractionResult(
                     source_path=source_path,
-                    extracted_path=str(dest_path.relative_to(output_dir)),
+                    extracted_path=stored_path(dest_path, output_dir),
                     size_bytes=size_bytes,
                     md5=md5,
                     sha256=sha256,

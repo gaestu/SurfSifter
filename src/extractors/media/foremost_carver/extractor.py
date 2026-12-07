@@ -30,7 +30,12 @@ from extractors._shared.carving.worker import (
     parse_foremost_audit,
 )
 from extractors._shared.carving.enrichment import parse_foremost_audit_with_bytes
-from extractors._shared.carving.ingestion import run_image_ingestion
+from extractors._shared.carving.ingestion import (
+    carved_dir_of,
+    carving_stored_paths,
+    run_image_ingestion,
+)
+from extractors._shared.extracted_paths import missing_files, report_missing_files
 from extractors._shared.carving.common import (
     generate_run_id,
     get_evidence_context,
@@ -380,6 +385,17 @@ class ForemostCarverExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(carving_stored_paths(manifest_data), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return False
+
         # Start statistics tracking for ingestion - use run_id from manifest
         evidence_label = config.get("evidence_label", "")
         stats = StatisticsCollector.instance()
@@ -394,7 +410,7 @@ class ForemostCarverExtractor(BaseExtractor):
             return False
 
         # Parse audit.txt to build offset map for enrichment
-        audit_path = output_dir / "carved" / "audit.txt"
+        audit_path = carved_dir_of(manifest_data, output_dir) / "audit.txt"
         offset_map = {}
         if audit_path.exists():
             offset_map = parse_foremost_audit_with_bytes(audit_path)

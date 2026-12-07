@@ -23,6 +23,12 @@ from core.database import (
     update_inventory_ingestion_status,
 )
 from core.logging import get_logger
+from extractors._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 from .._parsers import cocoa_to_iso
@@ -66,7 +72,6 @@ class FaviconsIngestionHandler:
             return stats
 
         manifest = json.loads(manifest_path.read_text())
-        run_dir = manifest_path.parent
         run_id = manifest.get("run_id", "")
         if not run_id:
             stats["errors"].append("Manifest missing run_id")
@@ -74,6 +79,19 @@ class FaviconsIngestionHandler:
         # The copied files of a partial run are ingested (#79)
         if manifest.get("status", "ok") not in ("ok", "partial"):
             stats["errors"].append(f"Extraction status is {manifest.get('status')!r}, cannot ingest")
+            return stats
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("local_path") for f in manifest.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.extractor_name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
             return stats
 
         callbacks.on_step("Initializing Safari favicons ingestion")
@@ -95,19 +113,19 @@ class FaviconsIngestionHandler:
 
         db_entries = [f for f in files if f.get("artifact_type") == "favicons_db"]
         for file_entry in db_entries:
-            local_path = _resolve_local_path(file_entry, run_dir)
+            local_path = _resolve_local_path(file_entry, output_dir)
             if not local_path or not local_path.exists():
                 continue
 
             profile = _profile_from_entry(file_entry)
-            source_path = file_entry.get("source_path") or str(local_path)
+            source_path = file_entry.get("source_path") or inventory_path(local_path, output_dir)
             inventory_id = insert_browser_inventory(
                 evidence_conn,
                 evidence_id=evidence_id,
                 browser="safari",
                 artifact_type="favicons_safari",
                 run_id=run_id,
-                extracted_path=str(local_path),
+                extracted_path=inventory_path(local_path, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
                 logical_path=source_path,
@@ -138,7 +156,7 @@ class FaviconsIngestionHandler:
                         icon=icon,
                         profile=profile,
                         cache_index=cache_index,
-                        run_dir=run_dir,
+                        output_dir=output_dir,
                     )
                     favicon_id, inserted = self._insert_db_icon(
                         evidence_conn=evidence_conn,
@@ -204,7 +222,7 @@ class FaviconsIngestionHandler:
                             icon_url=icon.icon_url,
                             profile=profile,
                             source_path=cache_file_entry.get("source_path") if cache_file_entry else source_path,
-                            extracted_path=cache_file_entry.get("extracted_path") if cache_file_entry else None,
+                            extracted_path=_image_path(cache_file_entry, parsed_file, output_dir),
                             icon_label="favicon",
                         ):
                             stats["images_inserted"] += 1
@@ -231,7 +249,7 @@ class FaviconsIngestionHandler:
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             files=files,
-            run_dir=run_dir,
+            output_dir=output_dir,
             run_id=run_id,
             icon_type=ICON_TYPE_TOUCH_ICON,
             artifact_type="touch_icon_file",
@@ -244,7 +262,7 @@ class FaviconsIngestionHandler:
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             files=files,
-            run_dir=run_dir,
+            output_dir=output_dir,
             run_id=run_id,
             icon_type=ICON_TYPE_MASK_ICON,
             artifact_type="template_icon_file",
@@ -287,11 +305,11 @@ class FaviconsIngestionHandler:
         icon: SafariIconRecord,
         profile: str,
         cache_index: Dict[tuple[str, str], List[Dict[str, Any]]],
-        run_dir: Path,
+        output_dir: Path,
     ) -> tuple[Optional[ParsedIconFile], Optional[Dict[str, Any]]]:
         candidates = cache_index.get((profile, icon.uuid), [])
         for entry in candidates:
-            local = _resolve_local_path(entry, run_dir)
+            local = _resolve_local_path(entry, output_dir)
             if not local or not local.exists():
                 continue
             parsed = parse_icon_file(local, ICON_TYPE_FAVICON, icon_url=icon.icon_url)
@@ -344,7 +362,7 @@ class FaviconsIngestionHandler:
         evidence_conn,
         evidence_id: int,
         files: List[Dict[str, Any]],
-        run_dir: Path,
+        output_dir: Path,
         run_id: str,
         icon_type: int,
         artifact_type: str,
@@ -357,11 +375,11 @@ class FaviconsIngestionHandler:
         for file_entry in files:
             if file_entry.get("artifact_type") != artifact_type:
                 continue
-            local_path = _resolve_local_path(file_entry, run_dir)
+            local_path = _resolve_local_path(file_entry, output_dir)
             if not local_path or not local_path.exists():
                 continue
 
-            source_path = file_entry.get("source_path") or str(local_path)
+            source_path = file_entry.get("source_path") or inventory_path(local_path, output_dir)
             parsed = parse_icon_file(local_path, icon_type)
             if not parsed:
                 continue
@@ -424,7 +442,7 @@ class FaviconsIngestionHandler:
                     icon_url=None,
                     profile=profile,
                     source_path=source_path,
-                    extracted_path=file_entry.get("extracted_path"),
+                    extracted_path=_image_path(file_entry, parsed, output_dir),
                     icon_label=icon_label,
                 ):
                     image_counter["images_inserted"] += 1
@@ -515,21 +533,31 @@ def _profile_from_entry(file_entry: Dict[str, Any]) -> str:
     return user or "Default"
 
 
-def _resolve_local_path(file_entry: Dict[str, Any], run_dir: Path) -> Optional[Path]:
+def _resolve_local_path(file_entry: Dict[str, Any], output_dir: Path) -> Optional[Path]:
+    """
+    The copy of a manifest entry, below the output folder (#174).
+
+    ``local_path`` is relative to the output folder; an absolute one of an
+    earlier version is mapped to it. A file outside the output folder is
+    never read.
+    """
     local = file_entry.get("local_path")
-    if local:
-        candidate = Path(local)
-        if candidate.exists():
-            return candidate
-    extracted = file_entry.get("extracted_path")
-    if extracted:
-        candidate = run_dir.parent / extracted
-        if candidate.exists():
-            return candidate
-        candidate = run_dir / extracted
-        if candidate.exists():
-            return candidate
-    return None
+    if not local:
+        return None
+    return resolve_stored_path(local, output_dir)
+
+
+def _image_path(
+    file_entry: Optional[Dict[str, Any]], parsed_file: ParsedIconFile, output_dir: Path,
+) -> Optional[str]:
+    """
+    The path of an icon's copy for its image row: below the evidence folder,
+    as an earlier version stored ``extracted_path`` (#174). None for an
+    entry without one.
+    """
+    if not file_entry or not file_entry.get("extracted_path"):
+        return None
+    return inventory_path(parsed_file.path, output_dir)
 
 
 def _source_path_to_file_url(source_path: str) -> str:

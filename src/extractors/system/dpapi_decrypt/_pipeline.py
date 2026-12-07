@@ -58,6 +58,7 @@ from core.dpapi import (
     IntegrityError,
 )
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import resolve_stored_path
 from ..._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from ._collector import manifest_partitions
 
@@ -307,7 +308,7 @@ def _process_partition(
 
     system_info = hives.get("SYSTEM")
     if system_info:
-        system_path = output_dir / system_info["local_path"]
+        system_path = resolve_stored_path(system_info["local_path"], output_dir)
         if system_path.exists():
             try:
                 system_bytes = system_path.read_bytes()
@@ -331,7 +332,7 @@ def _process_partition(
 
     sam_info = hives.get("SAM")
     if sam_info and boot_key:
-        sam_path = output_dir / sam_info["local_path"]
+        sam_path = resolve_stored_path(sam_info["local_path"], output_dir)
         if sam_path.exists():
             try:
                 sam_bytes = sam_path.read_bytes()
@@ -359,7 +360,7 @@ def _process_partition(
 
     security_info = hives.get("SECURITY")
     if security_info and boot_key:
-        security_path = output_dir / security_info["local_path"]
+        security_path = resolve_stored_path(security_info["local_path"], output_dir)
         if security_path.exists():
             try:
                 security_bytes = security_path.read_bytes()
@@ -451,7 +452,7 @@ def _process_partition(
                 break
 
             guid = mk_info["guid"]
-            mk_local_path = output_dir / mk_info["local_path"]
+            mk_local_path = resolve_stored_path(mk_info["local_path"], output_dir)
 
             if not mk_local_path.exists():
                 callbacks.on_log(f"Master key file missing: {mk_local_path}", "warning")
@@ -602,7 +603,7 @@ def _process_partition(
 
         for cp_info in user_info.get("chromium_profiles", []):
             browser = cp_info["browser"]
-            ls_local_path = output_dir / cp_info["local_state_path"]
+            ls_local_path = resolve_stored_path(cp_info["local_state_path"], output_dir)
             # Path of the Local State file in the evidence. A manifest
             # written before #93 has only the path of the copy.
             ls_source_path = (

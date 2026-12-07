@@ -192,8 +192,9 @@ def test_ingesting_a_run_again_replaces_its_warnings(tmp_path: Path, case_contex
     extractor = SafariExtensionsExtractor()
     config = {"evidence_id": evidence_id, "evidence_label": "test", "evidence_conn": evidence_db}
     assert extractor.run_extraction(evidence_fs, tmp_path / "safari_extensions", config, _Callbacks()) is True
-    output_dir = next((tmp_path / "safari_extensions").glob("*/manifest.json")).parent
-    run_id = json.loads((output_dir / "manifest.json").read_text())["run_id"]
+    # The output folder of the extractor; the run's manifest is in a run folder
+    output_dir = tmp_path / "safari_extensions"
+    run_id = json.loads(next(output_dir.glob("*/manifest.json")).read_text())["run_id"]
 
     # Warnings of another extractor with the same run id, and of another run, must stay.
     insert_extraction_warning(evidence_db, evidence_id, run_id, "safari_history", "unknown_column", "other_extractor")

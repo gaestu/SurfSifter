@@ -44,6 +44,12 @@ from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path
+)
 from core.statistics_collector import StatisticsCollector
 from core.database import insert_urls
 from core.output_paths import OutputNames, safe_name
@@ -490,6 +496,29 @@ class SystemJumpListsExtractor(BaseExtractor):
         if not run_id:
             run_id = self._generate_run_id()
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        if manifest_path.exists():
+            try:
+                listed = json.loads(manifest_path.read_text()).get("files", [])
+            except (json.JSONDecodeError, IOError):
+                listed = []
+            missing = missing_files(
+                (
+                    entry.get("extracted_path", entry.get("filename"))
+                    for entry in listed
+                    if entry.get("copy_status") != "error"
+                ),
+                output_dir,
+            )
+            if missing:
+                report_missing_files(
+                    callbacks, missing,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    evidence_label=evidence_label, run_id=run_id,
+                )
+                return {"jump_list_entries": 0, "urls": 0}
+
         # Continue statistics tracking from extraction phase (same extractor name)
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -535,9 +564,10 @@ class SystemJumpListsExtractor(BaseExtractor):
                 callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['filename']}")
 
                 try:
-                    # Always resolve path relative to output_dir (fixes portability when cases are moved)
+                    # The stored path is relative to the output folder; one of an
+                    # earlier version is absolute and is mapped to it (#174)
                     extracted_path = file_entry.get("extracted_path", file_entry.get("filename", ""))
-                    file_path = output_dir / Path(extracted_path).name
+                    file_path = resolve_stored_path(extracted_path, output_dir)
 
                     # Check if this is a browser Jump List
                     appid = file_entry.get("appid", "")
@@ -901,8 +931,8 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "size_bytes": len(file_content),
                 "md5": md5,
                 "sha256": sha256,
-                # Store relative path (filename only) for portability - absolute paths break when cases are moved
-                "extracted_path": dest_path.name,
+                # Relative to the output folder: the case folder can be moved (#174)
+                "extracted_path": stored_path(dest_path, output_dir),
                 "filename": filename,
                 "appid": file_info["appid"],
                 "user": file_info["user"],

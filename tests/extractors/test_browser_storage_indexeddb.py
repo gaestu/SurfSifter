@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import struct
 from datetime import datetime
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -338,7 +337,8 @@ def test_firefox_extraction_copies_indexeddb_files(
     assert location["copy_status"] == "ok"
     assert location["storage_type"] == "indexeddb"
     assert location["origin"] == "https://a.example:8443"
-    assert Path(location["extracted_path"]).is_file()
+    # The path is relative to the output folder (#174)
+    assert (tmp_path / "output" / location["extracted_path"]).is_file()
     assert manifest["status"] == "ok"
 
 

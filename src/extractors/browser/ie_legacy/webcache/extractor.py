@@ -32,6 +32,11 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -338,7 +343,33 @@ class IEWebCacheExtractor(BaseExtractor):
     ) -> Dict[str, int]:
         """
         Ingestion is handled by artifact-specific extractors.
+
+        Only checks that the files the manifest names are in the output
+        folder: a missing one is reported as an error (#174).
         """
+        manifest_path = output_dir / "manifest.json"
+        if manifest_path.exists():
+            try:
+                manifest_data = json.loads(manifest_path.read_text())
+            except (OSError, ValueError) as exc:
+                callbacks.on_error("Could not read the manifest", str(exc))
+                return {}
+            missing = missing_files(
+                (
+                    entry.get("extracted_path")
+                    for entry in manifest_data.get("files", [])
+                    if entry.get("copy_status") != "error"
+                ),
+                output_dir,
+            )
+            if missing:
+                report_missing_files(
+                    callbacks, missing,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    evidence_label=config.get("evidence_label", ""),
+                    run_id=manifest_data.get("run_id", ""),
+                )
+                return {}
         callbacks.on_log(
             "WebCache extractor only handles extraction. "
             "Use IEHistoryExtractor for history ingestion.",
@@ -524,7 +555,7 @@ class IEWebCacheExtractor(BaseExtractor):
             "file_size_bytes": size,
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "logical_path": source_path,
             "artifact_type": "webcache",
             "file_type": "database",
@@ -596,7 +627,7 @@ class IEWebCacheExtractor(BaseExtractor):
                     "size_bytes": len(log_content),
                     "md5": hashlib.md5(log_content).hexdigest(),
                     "sha256": hashlib.sha256(log_content).hexdigest(),
-                    "extracted_path": str(dest_path),
+                    "extracted_path": stored_path(dest_path, output_dir),
                     "logical_path": log_path,
                     "artifact_type": "webcache_log",
                     "user": user,
@@ -629,7 +660,7 @@ class IEWebCacheExtractor(BaseExtractor):
                             "size_bytes": len(log_content),
                             "md5": hashlib.md5(log_content).hexdigest(),
                             "sha256": hashlib.sha256(log_content).hexdigest(),
-                            "extracted_path": str(dest_path),
+                            "extracted_path": stored_path(dest_path, output_dir),
                             "logical_path": entry,
                             "artifact_type": "webcache_log",
                             "user": user,
@@ -658,7 +689,7 @@ class IEWebCacheExtractor(BaseExtractor):
                             "size_bytes": len(log_content),
                             "md5": hashlib.md5(log_content).hexdigest(),
                             "sha256": hashlib.sha256(log_content).hexdigest(),
-                            "extracted_path": str(dest_path),
+                            "extracted_path": stored_path(dest_path, output_dir),
                             "logical_path": entry,
                             "artifact_type": "webcache_reserved_log",
                             "user": user,

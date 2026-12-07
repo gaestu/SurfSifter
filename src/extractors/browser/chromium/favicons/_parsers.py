@@ -273,7 +273,7 @@ def parse_favicons_database(
     mapping_count = 0
     url_list: List[Dict[str, Any]] = []
 
-    source_file = file_info.get("source_path", str(db_path))
+    source_file = file_info.get("source_path", db_path.name)
 
     try:
         conn = sqlite3.connect(str(db_path))
@@ -513,7 +513,7 @@ def parse_top_sites_database(
     count = 0
     url_list: List[Dict[str, Any]] = []
 
-    source_file = file_info.get("source_path", str(db_path))
+    source_file = file_info.get("source_path", db_path.name)
 
     try:
         conn = sqlite3.connect(str(db_path))

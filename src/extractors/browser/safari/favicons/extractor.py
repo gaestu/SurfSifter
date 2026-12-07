@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QWidget
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name, safe_relative_path
 from extractors._shared.extracted_files_audit import record_browser_files
+from extractors._shared.extracted_paths import stored_path
 from extractors._shared.file_list_discovery import (
     FileListError,
     abort_on_file_list_error,
@@ -279,9 +280,10 @@ class SafariFaviconsExtractor(BaseExtractor):
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         dest_path.write_bytes(content)
 
-        extracted_path = str(dest_path.relative_to(output_dir.parent))
+        # Relative to the output folder (#174)
+        extracted_path = stored_path(dest_path, output_dir)
         return {
-            "local_path": str(dest_path),
+            "local_path": extracted_path,
             "extracted_path": extracted_path,
             "source_path": source_path,
             "artifact_type": artifact_type,

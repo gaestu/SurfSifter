@@ -24,6 +24,8 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from urllib.parse import urlparse
 
 from core.logging import get_logger
+from extractors._shared.extracted_paths import inventory_path, resolve_stored_path
+from ._ingestion import entry_inventory_path
 from core.database import (
     insert_image_with_discovery,
     insert_urls,
@@ -100,11 +102,10 @@ def find_appcache_directories(
     dir_files: Dict[str, List[Dict[str, Any]]] = {}
 
     for file_entry in files:
+        # Relative to the output folder; an absolute path of an earlier
+        # version is mapped to it (#174)
         extracted_path = file_entry.get("extracted_path", "")
-        if Path(extracted_path).is_absolute():
-            file_path = Path(extracted_path)
-        else:
-            file_path = output_dir / extracted_path
+        file_path = resolve_stored_path(extracted_path, output_dir) if extracted_path else output_dir
 
         parent_dir = str(file_path.parent)
         if parent_dir not in dir_files:
@@ -359,7 +360,8 @@ def ingest_appcache_directory(
                     logical_path=file_entry.get("logical_path", ""),
                     forensic_path=file_entry.get("forensic_path"),
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    # Below the evidence folder (#174)
+                    extracted_path=entry_inventory_path(file_entry, extraction_dir),
                     extraction_status=manifest_data.get("status", "ok"),
                     extraction_timestamp_utc=extraction_timestamp,
                     extraction_tool=manifest_data.get("extraction_tool"),
@@ -463,7 +465,7 @@ def ingest_appcache_directory(
             timestamp_str = group_time.isoformat() if group_time else datetime.now(timezone.utc).isoformat()
 
             has_body = response_id in blockfile_response_ids
-            source_path = str(index_path) if not base_forensic_path else base_forensic_path
+            source_path = inventory_path(index_path, extraction_dir) if not base_forensic_path else base_forensic_path
 
             url_record = {
                 "url": url,
@@ -632,7 +634,7 @@ def _process_appcache_blockfile_entry(
                 stream1_data,
                 content_encoding,
                 warning_collector=warning_collector,
-                source_file=str(cache_dir / entry.source_file),
+                source_file=inventory_path(cache_dir / entry.source_file, extraction_dir),
             )
 
             if body and len(body) >= 8:
