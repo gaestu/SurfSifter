@@ -1290,6 +1290,32 @@ class ExtractAndIngestWorker(QThread):
             )
             return False
 
+    def _make_callbacks(self, extractor_name: str):
+        """
+        Callbacks for the extraction and for the ingestion of an extractor.
+
+        Both phases build them here, so that they are wired alike (#154):
+        ``WorkerCallbacks`` writes a message (``on_log``) and an error
+        (``on_error``) to the evidence log, and the signals bring them to the
+        log box of the run, each once.
+        """
+        from extractors.workers import WorkerCallbacks
+
+        callbacks = WorkerCallbacks(
+            evidence_logger=self.evidence_logger,
+            extractor_name=extractor_name
+        )
+        callbacks.log_message.connect(
+            lambda msg, level: self.log_message.emit(f"[{extractor_name}] {msg}")
+        )
+        # Also connect error signal to make errors visible in batch runs
+        callbacks.error.connect(
+            lambda err, details: self.log_message.emit(
+                f"[{extractor_name}] ❌ {err}: {details}" if details else f"[{extractor_name}] ❌ {err}"
+            )
+        )
+        return callbacks
+
     def _run_single_extraction(self, extractor, evidence_slug: str, run_id: str) -> tuple:
         """
         Run extraction phase for a single extractor.
@@ -1305,7 +1331,6 @@ class ExtractAndIngestWorker(QThread):
         import time
         from core.logging import get_logger
         from extractors._shared.output_reuse import has_reusable_output, not_reused_message
-        from extractors.workers import WorkerCallbacks
 
         logger = get_logger("app.services.workers")
         meta = extractor.metadata
@@ -1406,18 +1431,7 @@ class ExtractAndIngestWorker(QThread):
                         meta.name, f"{not_reused}; it was deleted and the extractor runs again"
                     )
 
-        # Create callbacks
-        callbacks = WorkerCallbacks(
-            evidence_logger=self.evidence_logger,
-            extractor_name=meta.name
-        )
-        callbacks.log_message.connect(
-            lambda msg, level: self.log_message.emit(f"[{meta.name}] {msg}")
-        )
-        # Also connect error signal to make errors visible in batch runs
-        callbacks.error.connect(
-            lambda err, details: self.log_message.emit(f"[{meta.name}] ❌ {err}: {details}" if details else f"[{meta.name}] ❌ {err}")
-        )
+        callbacks = self._make_callbacks(meta.name)
 
         evidence_conn = None
         try:
@@ -1589,14 +1603,15 @@ class ExtractAndIngestWorker(QThread):
 
         Returns:
             (True, "") - Success
-            (False, error_message) - Failed
+            (False, error_message) - Failed; when the ingestion returned
+                failure, the message is the error it reported with
+                ``on_error`` ("" if it reported none)
             (None, reason) - Skipped
         """
         import inspect
         import time
         from core.logging import get_logger
         from extractors._shared.output_reuse import unusable_output_message, unusable_run_status
-        from extractors.workers import WorkerCallbacks
 
         logger = get_logger("app.services.workers")
         meta = extractor.metadata
@@ -1656,17 +1671,9 @@ class ExtractAndIngestWorker(QThread):
         config['evidence_id'] = self.evidence_id
         config['evidence_label'] = self.evidence_label
 
-        # Create callbacks
-        callbacks = WorkerCallbacks()
-        callbacks.log_message.connect(
-            lambda msg, level: self.log_message.emit(f"[{meta.name}] {msg}")
-        )
-
-        # Add evidence logger if available
-        if self.evidence_logger:
-            callbacks.on_log = lambda msg, level="info": self.evidence_logger.log_message(
-                msg, level=level, extractor=meta.name
-            )
+        # Wired as for the extraction (#154): a message and an error of the
+        # ingestion reach the evidence log and the log box of the run
+        callbacks = self._make_callbacks(meta.name)
 
         start_time = time.time()
         evidence_conn = None
@@ -1726,10 +1733,30 @@ class ExtractAndIngestWorker(QThread):
                 except Exception as e:
                     logger.warning(f"Failed to log ingestion result: {e}")
 
+            # A failed ingestion names the error it reported (#154). Not for
+            # None: run() reads it as skipped and its message as a reason.
+            if not success and success is not None:
+                return (success, callbacks.reported_error())
             return (success, "")
         except Exception as e:
             logger.exception(f"Ingestion failed for {meta.name}")
             elapsed_sec = time.time() - start_time
+
+            # Worked out before the report below: it names what the
+            # ingestion reported itself when the exception has no text
+            text = str(e)
+            message = text or callbacks.reported_error() or type(e).__name__
+            # The reason goes to the evidence log and the log box as a
+            # reported error does (#154), unless the ingestion reported it
+            # already; the traceback is in processing.log (logger.exception)
+            already_reported = callbacks.has_reported(text) if text else bool(callbacks.reported_error())
+            if not already_reported:
+                try:
+                    callbacks.on_error(
+                        "Ingestion failed", f"{type(e).__name__}: {text}" if text else type(e).__name__
+                    )
+                except Exception as ex:
+                    logger.warning(f"Failed to report ingestion error: {ex}")
 
             # Log failed ingestion
             if self.evidence_logger and run_id:
@@ -1744,7 +1771,7 @@ class ExtractAndIngestWorker(QThread):
                     )
                 except Exception as ex:
                     logger.warning(f"Failed to log ingestion error: {ex}")
-            return (False, str(e))
+            return (False, message)
         finally:
             if evidence_conn:
                 try:

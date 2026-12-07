@@ -55,6 +55,11 @@ class WorkerCallbacks(QObject):
         self._cancelled = False
         self._evidence_logger = evidence_logger
         self._extractor_name = extractor_name
+        # Errors reported with on_error, for the message of a failed run
+        # (reported_error). Kept here, not in a slot of the error signal: a
+        # signal emitted in another thread is queued and can come too late.
+        self._errors_reported = 0
+        self._last_error = ""
 
     def on_progress(self, current: int, total: int, message: str = ""):
         """Emit progress signal."""
@@ -73,10 +78,27 @@ class WorkerCallbacks(QObject):
 
     def on_error(self, error: str, details: str = ""):
         """Emit error signal AND write to persistent log."""
+        text = f"{error}: {details}" if details else error
+        self._errors_reported += 1
+        self._last_error = text
         # Write to file/DB first (persistent)
         if self._evidence_logger:
-            self._evidence_logger.log_error(self._extractor_name, f"{error}: {details}" if details else error)
+            self._evidence_logger.log_error(self._extractor_name, text)
         self.error.emit(error, details)
+
+    def reported_error(self) -> str:
+        """
+        The error last reported with ``on_error`` (``error: details``), for
+        the message of a run that failed; "" when none was reported. When
+        more were reported, it says how many: all of them are in the log.
+        """
+        if self._errors_reported > 1:
+            return f"{self._last_error} (last of {self._errors_reported} errors)"
+        return self._last_error
+
+    def has_reported(self, text: str) -> bool:
+        """Whether the error last reported with ``on_error`` holds ``text``."""
+        return bool(text) and text in self._last_error
 
     def on_step(self, step_name: str):
         """Emit step signal AND write to persistent log."""
