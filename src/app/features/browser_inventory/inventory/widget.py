@@ -1,7 +1,6 @@
 """Inventory subtab widget — browser artifact files with extraction status."""
 from __future__ import annotations
 
-import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -30,8 +29,9 @@ from app.common.gui_text import PlainLabel, plain_text
 from app.features.browser_inventory._base import SubtabContext
 from .model import BrowserInventoryModel
 from .dialog import BrowserInventoryDetailsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class InventorySubtab(QWidget):

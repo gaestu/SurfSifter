@@ -5,7 +5,6 @@ Displays authentication tokens extracted from browser web storage.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -14,8 +13,9 @@ from PySide6.QtGui import QColor
 from app.common.gui_text import plain_tooltips
 
 from core.database import get_storage_tokens, get_storage_token_stats
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AuthTokensTableModel(QAbstractTableModel):

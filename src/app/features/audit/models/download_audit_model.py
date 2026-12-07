@@ -5,7 +5,6 @@ Displays investigator download audit rows for the Audit tab.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -18,8 +17,9 @@ from core.database import (
     get_download_audit_count,
     get_download_audit_summary,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DownloadAuditTableModel(QAbstractTableModel):

@@ -11,7 +11,6 @@ Extracted from case_data.py for modular repository pattern.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 import time
 import threading
@@ -22,6 +21,7 @@ from typing import Any, Callable, Dict, Hashable, Iterable, Iterator, List, Opti
 from core.database import DatabaseManager, find_case_database
 
 from ._stats_cache import CaseStatsCache, Categories, StatsWriteScope, _cache_for_key, _registry_key
+from core.logging import get_logger
 
 T = TypeVar("T")
 
@@ -72,7 +72,7 @@ class BaseDataAccess:
         Raises:
             FileNotFoundError: If no case database found or db_path doesn't exist
         """
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
 
         self.case_folder = case_folder
         self._owns_db_manager = False  # Track if we created the manager

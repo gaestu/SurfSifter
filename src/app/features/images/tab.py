@@ -1502,8 +1502,7 @@ class ImagesTab(QWidget):
                 self._hash_check_worker.requestInterruption()
                 self._hash_check_worker.quit()
                 if not self._hash_check_worker.wait(1000):
-                    import logging
-                    logging.getLogger(__name__).warning("HashCheckWorker did not stop on cancel, terminating")
+                    get_logger(__name__).warning("HashCheckWorker did not stop on cancel, terminating")
                     self._hash_check_worker.terminate()
                     self._hash_check_worker.wait(500)
             self._hash_check_worker = None
@@ -1914,8 +1913,7 @@ class ImagesTab(QWidget):
         Called by MainWindow.closeEvent() and _on_close_evidence_tab() to prevent
         Qt abort from destroying QThread while still running.
         """
-        import logging
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
 
         # Stop filter worker
         if self._filter_worker is not None:

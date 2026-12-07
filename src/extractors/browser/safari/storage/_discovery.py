@@ -13,7 +13,6 @@ mirroring the Firefox storage ``extract_storage_file()`` pattern.
 from __future__ import annotations
 
 import hashlib
-import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -22,8 +21,9 @@ from core.output_paths import OutputNames, safe_name
 from ...._shared.extracted_paths import stored_path
 from ...._shared.file_list_discovery import require_file_list
 from .._discovery import discover_safari_files
+from core.logging import get_logger
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────

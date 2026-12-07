@@ -5,7 +5,6 @@ Qt model for displaying screenshots in a table view.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -14,8 +13,9 @@ from PySide6.QtGui import QIcon, QPixmap
 from app.common.gui_text import plain_tooltips
 
 from core.database.manager import slugify_label
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ScreenshotsTableModel(QAbstractTableModel):

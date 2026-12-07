@@ -19,6 +19,7 @@ from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
 from app.common.widgets import add_dialog_body
+from core.logging import get_logger
 
 
 class SessionDetailsDialog(QDialog):
@@ -81,8 +82,7 @@ class SessionDetailsDialog(QDialog):
                         conn, self.evidence_id, window_id
                     )
         except Exception as e:
-            import logging
-            logging.getLogger(__name__).warning(f"Failed to load session details: {e}")
+            get_logger(__name__).warning(f"Failed to load session details: {e}")
 
     def _setup_ui(self) -> None:
         layout = add_dialog_body(self, read_only=True)

@@ -11,7 +11,6 @@ Added file_extension column backfill for optimized queries.
 """
 from __future__ import annotations
 
-import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,8 +24,9 @@ from core.file_classifier import (
 )
 
 from ._base import BaseDataAccess
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DownloadQueryMixin(BaseDataAccess):

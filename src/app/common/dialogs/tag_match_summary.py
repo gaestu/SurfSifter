@@ -8,7 +8,6 @@ at a glance what has been tagged and matched before building a report.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -27,8 +26,9 @@ from app.common.gui_text import PlainLabel, plain_text
 
 from app.common.constants import ARTIFACT_DISPLAY_NAMES
 from core.database.helpers.tags import get_tag_artifact_summary, get_match_summary
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class TagMatchSummaryDialog(QDialog):

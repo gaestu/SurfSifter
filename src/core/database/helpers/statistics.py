@@ -7,15 +7,15 @@ Moved to database/helpers/ during refactor
 from __future__ import annotations
 
 import json
-import logging
 from typing import Any, Dict, List, TYPE_CHECKING
 
 from .sql_utils import escape_like
+from core.logging import get_logger
 
 if TYPE_CHECKING:
     from core.statistics_collector import ExtractorRunStats
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 def _compute_json_total(

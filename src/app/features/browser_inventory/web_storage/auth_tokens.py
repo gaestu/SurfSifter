@@ -1,8 +1,6 @@
 """Auth tokens subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -16,8 +14,9 @@ from app.common.gui_text import PlainLabel
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .auth_tokens_dialog import StorageTokenDetailsDialog
 from .auth_tokens_model import AuthTokensTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AuthTokensSubtab(BaseArtifactSubtab):

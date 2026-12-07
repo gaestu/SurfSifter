@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -55,8 +54,9 @@ from app.services.query_loader import (
 )
 from app.services.url_search_index_worker import UrlSearchIndexWorker
 from app.common import add_sandbox_url_actions
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class FilterLoadWorker(QThread):

@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import enum
 import html
-import logging
 import os
 import re
 import shlex
@@ -50,8 +49,9 @@ from .appendix import AppendixRegistry
 from .database import get_custom_sections, get_section_modules, get_appendix_modules
 from .locales import get_translations, DEFAULT_LOCALE, TranslationDict
 from .paths import get_templates_dir
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 # Template directory

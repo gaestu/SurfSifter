@@ -16,7 +16,6 @@ Initial implementation with multi-partition support
 from __future__ import annotations
 
 import hashlib
-import logging
 import re
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
@@ -30,11 +29,12 @@ from .._patterns import (
     extract_profile_from_path as patterns_extract_profile,
     detect_browser_from_path as patterns_detect_browser,
 )
+from core.logging import get_logger
 
 if TYPE_CHECKING:
     from extractors.callbacks import ExtractorCallbacks
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 def extract_profile_from_path(path: str) -> str:

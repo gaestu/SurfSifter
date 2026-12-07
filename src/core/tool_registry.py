@@ -10,12 +10,12 @@ from typing import Optional, List, Dict
 from pathlib import Path
 import subprocess
 import json
-import logging
 
 from . import executable_lookup
 from .subprocess_env import clean_subprocess_env
+from core.logging import get_logger
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 @dataclass

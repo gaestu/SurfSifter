@@ -8,7 +8,6 @@ Initial implementation.
 """
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -35,8 +34,9 @@ from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
 from core.database.helpers import get_sequences, insert_screenshot
 from app.features.screenshots.storage import ScreenshotMetadata, save_screenshot
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 __all__ = ["ScreenshotCaptureDialog"]
 

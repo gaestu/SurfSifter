@@ -10,7 +10,7 @@ import inspect
 import time
 import uuid
 
-from core.logging import one_line
+from core.logging import get_logger, one_line
 
 from .base import BaseExtractor
 
@@ -166,8 +166,7 @@ class ExtractionWorker(QThread):
 
     def run(self):
         """Run extraction in background thread."""
-        import logging
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         logger.info(f"ExtractionWorker.run() started for {self.extractor.metadata.name}")
 
         # Ensure config includes evidence_id and evidence_label for statistics tracking
@@ -360,8 +359,7 @@ class IngestionWorker(QThread):
 
     def run(self):
         """Run ingestion in background thread."""
-        import logging
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
 
         # Ensure config includes evidence_id and evidence_label for statistics tracking
         # Make a copy to avoid modifying the original

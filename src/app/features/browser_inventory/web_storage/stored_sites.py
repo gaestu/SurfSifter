@@ -1,8 +1,6 @@
 """Stored sites subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QApplication,
@@ -17,8 +15,9 @@ from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .stored_sites_dialog import StoredSiteDetailsDialog
 from .stored_sites_model import StoredSitesTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class StoredSitesSubtab(BaseArtifactSubtab):

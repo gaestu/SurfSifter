@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Type
 
 from .base import BaseAppendixModule
 from ..paths import get_appendix_dir
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AppendixRegistry:

@@ -7,7 +7,6 @@ cached files.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -21,8 +20,9 @@ from core.database.helpers.firefox_cache_index import (
     get_firefox_cache_index_entries,
     get_firefox_cache_index_stats,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CacheIndexTableModel(QAbstractTableModel):

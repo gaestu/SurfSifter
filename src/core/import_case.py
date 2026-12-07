@@ -30,7 +30,6 @@ Example:
 from __future__ import annotations
 
 import json
-import logging
 import os
 import shutil
 import sqlite3
@@ -45,8 +44,9 @@ from typing import Callable, List, Optional
 from core.database import DatabaseManager
 from core.export import EXPORT_FORMAT_VERSION, FileEntry, _calculate_file_sha256
 from core.output_paths import contained_path, safe_name
+from core.logging import get_logger
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 # Schema versions we can import
 # Version 1: Consolidated schema

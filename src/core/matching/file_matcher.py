@@ -8,17 +8,17 @@ Matches file_list database entries against:
 from __future__ import annotations
 
 import fnmatch
-import logging
 import re
 import sqlite3
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from .manager import ReferenceListManager
+from core.logging import get_logger
 
 __all__ = ["ReferenceListMatcher"]
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ReferenceListMatcher:

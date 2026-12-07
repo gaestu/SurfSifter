@@ -11,7 +11,6 @@ Supports three types of reference lists:
 """
 from __future__ import annotations
 
-import logging
 import hashlib
 import os
 import re
@@ -25,6 +24,7 @@ from pathlib import Path
 from typing import Callable, Dict, IO, List, Optional, Set, Tuple
 
 from core.app_paths import app_root
+from core.logging import get_logger
 
 __all__ = [
     "ReferenceListManager",
@@ -35,7 +35,7 @@ __all__ = [
     "MAX_URLLIST_SIZE",
 ]
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Maximum file size for hash list import (100 MB)
 MAX_HASHLIST_SIZE = 100 * 1024 * 1024

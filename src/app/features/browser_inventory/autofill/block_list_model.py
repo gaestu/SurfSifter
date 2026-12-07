@@ -9,7 +9,6 @@ autofill is disabled. This has forensic value as it reveals:
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List
 
@@ -20,8 +19,9 @@ from core.database.helpers.autofill_block_list import (
     get_autofill_block_list,
     get_block_type_name,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AutofillBlockListModel(QAbstractTableModel):

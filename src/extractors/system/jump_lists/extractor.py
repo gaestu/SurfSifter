@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,8 +68,9 @@ from extractors._shared.file_list_discovery import (
     record_failed_copy,
     record_skipped_partition,
 )
+from core.logging import get_logger
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 # Source types for forensic categorization (used in pin_status)

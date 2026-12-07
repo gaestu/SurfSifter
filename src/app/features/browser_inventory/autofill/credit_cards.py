@@ -1,7 +1,6 @@
 """Credit Cards subtab widget."""
 from __future__ import annotations
 
-import logging
 import sqlite3
 
 from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu
@@ -10,8 +9,9 @@ from app.common.gui_text import PlainLabel
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .credit_cards_model import CreditCardsTableModel
 from .credit_card_dialog import CreditCardDetailsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CreditCardsSubtab(BaseArtifactSubtab):

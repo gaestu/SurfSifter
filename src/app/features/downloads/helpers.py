@@ -8,14 +8,14 @@ Extracted from downloads/tab.py
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 from pathlib import Path
 from typing import Optional
 
 from core.database import slugify_label
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def get_downloads_folder(

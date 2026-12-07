@@ -8,15 +8,12 @@ write.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Iterable, Sequence
 
-try:
-    from core.logging import get_logger
-    logger = get_logger("extractors.system.file_list.table_writer")
-except Exception:
-    logger = logging.getLogger(__name__)
+from core.logging import get_logger
+
+logger = get_logger("extractors.system.file_list.table_writer")
 
 __all__ = [
     "GenerationCancelled",

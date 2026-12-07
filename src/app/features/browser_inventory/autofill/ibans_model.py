@@ -6,7 +6,6 @@ masked_ibans tables.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List
 
@@ -14,8 +13,9 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from app.common.gui_text import plain_tooltips
 
 from core.database import get_autofill_ibans
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AutofillIbansTableModel(QAbstractTableModel):

@@ -16,10 +16,11 @@ Extracted from extractor.py, added form data extraction
 from __future__ import annotations
 
 import json
-import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from urllib.parse import urlparse
+
+from core.logging import get_logger
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -34,7 +35,7 @@ from ._schemas import (
     IGNORED_KEY_PATTERNS,
 )
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 # =============================================================================

@@ -9,15 +9,15 @@ Added backfill of file_extension column for optimized queries.
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QThread, Signal
 
 from app.data.case_data import CaseDataAccess
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AvailableUrlsWorker(QThread):

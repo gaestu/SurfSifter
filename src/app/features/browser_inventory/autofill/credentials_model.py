@@ -5,7 +5,6 @@ Displays parsed credentials with filtering by browser and origin.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -13,8 +12,9 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from app.common.gui_text import plain_tooltips
 
 from core.database import get_credentials
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CredentialsTableModel(QAbstractTableModel):

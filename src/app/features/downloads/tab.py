@@ -8,7 +8,6 @@ Subtabs extracted to separate modules.
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -34,8 +33,9 @@ from app.features.downloads.workers import (
     DownloadsListWorker,
 )
 from app.features.downloads.helpers import get_downloads_folder
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 __all__ = ["DownloadTab"]
 

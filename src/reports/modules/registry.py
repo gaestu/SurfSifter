@@ -10,15 +10,15 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-import logging
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Type
 
 from .base import BaseReportModule, ModuleMetadata
 from ..paths import get_modules_dir
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ModuleRegistry:

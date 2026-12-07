@@ -4,7 +4,6 @@ File List Tab - UI for viewing and managing file list entries.
 from __future__ import annotations
 
 import csv
-import logging
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -44,8 +43,9 @@ from app.data.case_data import CaseDataAccess
 from app.services.matching_workers import FileListMatchWorker as MatchWorker
 from app.services.evidence_access import evidence_has_source
 from app.services.file_export_worker import FileExportRequest, FileExportTask
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 # MatchWorker imported from app.services.matching_workers

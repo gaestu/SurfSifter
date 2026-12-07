@@ -1,8 +1,6 @@
 """Session Form Data subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -15,8 +13,9 @@ from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .form_data_dialog import SessionFormDataDetailsDialog
 from .form_data_model import SessionFormDataTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SessionFormDataSubtab(BaseArtifactSubtab):

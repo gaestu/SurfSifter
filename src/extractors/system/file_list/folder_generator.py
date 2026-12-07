@@ -29,7 +29,6 @@ be missing from the list: the result says so, and the run is partial.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -46,12 +45,9 @@ from .table_writer import (
     insert_rows,
 )
 from ..._shared.log_text import log_safe
+from core.logging import get_logger
 
-try:
-    from core.logging import get_logger
-    logger = get_logger("extractors.system.file_list.folder_generator")
-except Exception:
-    logger = logging.getLogger(__name__)
+logger = get_logger("extractors.system.file_list.folder_generator")
 
 __all__ = [
     "FOLDER_IMPORT_SOURCE",

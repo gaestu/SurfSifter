@@ -20,7 +20,6 @@ For new code, consider importing directly from core.appid_loader.
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Dict, Set, Optional
 
@@ -36,8 +35,9 @@ from core.appid_loader import (
     is_forensically_interesting,
     get_all_browser_appids,
 )
+from core.logging import get_logger
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 def load_browser_appids(config_path: Optional[Path] = None) -> Dict[str, str]:

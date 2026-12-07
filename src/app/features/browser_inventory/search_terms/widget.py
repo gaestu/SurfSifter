@@ -1,7 +1,6 @@
 """Search terms subtab widget."""
 from __future__ import annotations
 
-import logging
 import sqlite3
 
 from PySide6.QtWidgets import (
@@ -18,8 +17,9 @@ from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabConte
 from .dialog import SearchTermsDetailsDialog
 from .model import SearchTermsTableModel
 from core.database.helpers.browser_search_terms import get_search_term_by_id
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SearchTermsSubtab(BaseArtifactSubtab):

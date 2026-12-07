@@ -1,8 +1,6 @@
 """IBANs subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -17,8 +15,9 @@ from app.common.gui_text import PlainLabel, markup
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .ibans_model import AutofillIbansTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class IbansSubtab(BaseArtifactSubtab):

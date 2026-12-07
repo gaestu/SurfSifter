@@ -8,12 +8,13 @@ Extracts target paths, arguments (may contain URLs), and timestamps.
 from __future__ import annotations
 
 import io
-import logging
 import re
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
-LOGGER = logging.getLogger(__name__)
+from core.logging import get_logger
+
+LOGGER = get_logger(__name__)
 
 
 # URL pattern for extraction

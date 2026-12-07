@@ -1,8 +1,6 @@
 """Firefox cache index subtab widget with filtering and pagination."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
@@ -23,8 +21,9 @@ from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import SubtabContext
 from .index_model import CacheIndexTableModel
 from .index_dialog import CacheIndexDetailsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Content type enum → display name (matches Firefox cache2 spec)
 CONTENT_TYPE_MAP = {

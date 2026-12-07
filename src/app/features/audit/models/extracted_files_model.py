@@ -5,7 +5,6 @@ Displays all files extracted by any extractor with forensic provenance.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -18,8 +17,9 @@ from core.database import (
     get_distinct_extractors,
     get_extraction_stats,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ExtractedFilesTableModel(QAbstractTableModel):

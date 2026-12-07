@@ -10,16 +10,17 @@ Reference lists stored in: ~/.config/surfsifter/reference_lists/urllists/
 from __future__ import annotations
 
 import fnmatch
-import logging
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+from core.logging import get_logger
+
 __all__ = ["URLMatcher"]
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class URLMatcher:

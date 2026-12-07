@@ -9,7 +9,6 @@ Added ForensicContext for screenshot integration.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,8 +18,9 @@ from PySide6.QtWidgets import QMenu, QMessageBox, QWidget
 from app.common.gui_text import plain_text
 
 from app.common.web_links import NOT_A_WEB_ADDRESS, web_url
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass

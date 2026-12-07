@@ -1,7 +1,6 @@
 """Browser Config subtab widget."""
 from __future__ import annotations
 
-import logging
 from typing import cast
 
 from PySide6.QtWidgets import (
@@ -16,8 +15,9 @@ from app.common.gui_text import PlainLabel
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import BrowserConfigDetailsDialog
 from .model import BrowserConfigTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class BrowserConfigSubtab(BaseArtifactSubtab):

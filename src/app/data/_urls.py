@@ -12,7 +12,6 @@ Extracted from case_data.py for modular repository pattern.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 import string
 import time
@@ -31,6 +30,7 @@ from core.database.helpers.url_search_index import (
 
 from ._base import BaseDataAccess
 from ._stats_cache import STATS_URL_MATCHES, STATS_URLS
+from core.logging import get_logger
 
 
 # Shared statistics cache categories of the cached URL filter readers (#63).
@@ -506,7 +506,7 @@ class UrlQueryMixin(BaseDataAccess):
         Returns:
             Total count of matching URLs
         """
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         start_time = time.time()
 
         spec = self._legacy_url_filter_spec(filters, domain_like, url_like, tag_like, discovered_by, match_filter)
@@ -566,7 +566,7 @@ class UrlQueryMixin(BaseDataAccess):
         Returns:
             List of URL dictionaries in ``URL_ORDER_BY`` order
         """
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         start_time = time.time()
 
         spec = self._legacy_url_filter_spec(filters, domain_like, url_like, tag_like, discovered_by, match_filter)
@@ -635,7 +635,7 @@ class UrlQueryMixin(BaseDataAccess):
         extra_where: Tuple[str, ...] = (),
     ) -> List[Dict[str, Any]]:
         """``fetch_url_rows_after`` with additional parameterless WHERE terms."""
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         start_time = time.time()
         if limit <= 0:
             return []
@@ -769,7 +769,7 @@ class UrlQueryMixin(BaseDataAccess):
         Returns:
             UrlDomainGroupPage with up to ``page_size`` named groups
         """
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         start_time = time.time()
         page_size = max(1, query.page_size)
         where, params = build_url_filter_predicates(query.evidence_id, query.filters)
@@ -890,7 +890,7 @@ class UrlQueryMixin(BaseDataAccess):
         import json
         from core.database.helpers import create_process_log, finalize_process_log
 
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         status = self.get_url_search_index_status(evidence_id)
         if status.state != UrlSearchIndexStatus.BUILDING or is_cancelled():
             return status

@@ -5,7 +5,6 @@ Top-level tab for managing investigator-captured screenshots for forensic docume
 """
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -40,8 +39,9 @@ from core.database.helpers import (
 )
 from core.database.manager import slugify_label, DatabaseManager
 from app.features.screenshots.storage import import_screenshot
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ScreenshotsTab(QWidget):

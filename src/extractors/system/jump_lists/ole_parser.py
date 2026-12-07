@@ -9,11 +9,12 @@ These files contain:
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import List, Dict, Any
 
-LOGGER = logging.getLogger(__name__)
+from core.logging import get_logger
+
+LOGGER = get_logger(__name__)
 
 
 def parse_jumplist_ole(filepath: Path) -> List[Dict[str, Any]]:

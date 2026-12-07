@@ -5,7 +5,6 @@ Displays browser download history with state/danger info and filtering.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -16,8 +15,9 @@ from app.common.gui_text import plain_tooltips
 
 from core.database import get_browser_downloads, get_distinct_download_browsers, get_browser_download_stats
 from core.database import DatabaseManager
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class BrowserDownloadsTableModel(QAbstractTableModel):

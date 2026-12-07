@@ -6,13 +6,13 @@ ExtractionTab.mount_evidence_filesystem() and CaseWideExtractionTask._mount_evid
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from core.evidence_fs import EvidenceFS, MountedFS, PyEwfTskFS, find_ewf_segments
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class EvidenceAccessError(Exception):

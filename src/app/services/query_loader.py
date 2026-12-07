@@ -15,7 +15,6 @@ Contract (issue #60):
 """
 from __future__ import annotations
 
-import logging
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,8 +23,9 @@ from typing import Any, Callable, Optional, Set
 from PySide6.QtCore import QThread, Signal
 
 from app.data import CaseDataAccess, QueryCancelledError
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ReadLimiter:

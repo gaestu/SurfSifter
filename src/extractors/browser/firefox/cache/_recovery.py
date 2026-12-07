@@ -11,13 +11,13 @@ may contain browsing artifacts the user attempted to clear.
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from ._index import CacheIndexEntry
+from core.logging import get_logger
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 def discover_all_cache_entries(

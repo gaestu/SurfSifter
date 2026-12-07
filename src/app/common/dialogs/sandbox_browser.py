@@ -19,7 +19,6 @@ Initial implementation.
 """
 from __future__ import annotations
 
-import logging
 import platform
 import subprocess
 import tempfile
@@ -44,8 +43,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Check for QtWebEngine availability
 try:

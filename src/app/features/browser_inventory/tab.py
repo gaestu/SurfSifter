@@ -6,7 +6,6 @@ Each subtab is self-contained with its own widget, model, and dialog.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Optional
 
@@ -35,8 +34,9 @@ from app.features.browser_inventory.web_storage import WebStorageContainer
 
 # Cache (container with nested tabs: Entries + Index)
 from app.features.browser_inventory.cache import CacheContainer
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class BrowserInventoryTab(QWidget):

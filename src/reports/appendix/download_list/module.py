@@ -14,7 +14,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
-import logging
 import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -37,8 +36,9 @@ from core.safe_io import (
     ensure_dir_no_follow,
     write_bytes_no_follow,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 _MD5_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 HAS_PIL = PIL_AVAILABLE

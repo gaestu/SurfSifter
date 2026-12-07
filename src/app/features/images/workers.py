@@ -9,17 +9,17 @@ ClusterLoadWorker now uses clustering module instead of CaseDataAccess.cluster_i
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, Signal
 
 from app.features.images.clustering import cluster_images
+from core.logging import get_logger
 
 if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ClusterLoadWorker(QThread):

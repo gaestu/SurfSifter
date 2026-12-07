@@ -1,8 +1,6 @@
 """Storage keys subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -18,8 +16,9 @@ from app.common.dialogs import TagArtifactsDialog
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .storage_keys_dialog import StorageKeyDetailsDialog
 from .storage_keys_model import StorageKeysTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class StorageKeysSubtab(BaseArtifactSubtab):

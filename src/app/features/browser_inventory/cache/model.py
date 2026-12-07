@@ -6,7 +6,6 @@ Displays URLs extracted from browser caches with HTTP metadata.
 from __future__ import annotations
 
 import json
-import logging
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -15,8 +14,9 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def get_cache_entry_count(

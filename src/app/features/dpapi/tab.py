@@ -5,7 +5,6 @@ application-bound encryption keys, and an overall decryption summary.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, Optional
 
@@ -23,8 +22,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from app.common.gui_text import PlainLabel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DPAPITab(QWidget):

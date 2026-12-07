@@ -8,7 +8,6 @@ Added source and partition_index columns.
 """
 from __future__ import annotations
 
-import logging
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
@@ -16,8 +15,9 @@ from PySide6.QtGui import QColor, QFont
 from app.common.gui_text import plain_tooltips
 
 from core.database import get_indexeddb_databases, get_indexeddb_entries
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class IndexedDBTableModel(QAbstractTableModel):

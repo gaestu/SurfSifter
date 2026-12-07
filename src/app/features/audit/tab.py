@@ -18,7 +18,6 @@ Subtabs:
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -39,6 +38,7 @@ from PySide6.QtWidgets import (
 )
 from app.common.gui_text import PlainLabel
 from app.common.log_box import append_log_record, show_log_lines
+from core.logging import get_logger
 
 if TYPE_CHECKING:
     from core.audit_logging import AuditLogger
@@ -51,7 +51,7 @@ from app.features.audit.models import (
 )
 from app.features.audit.statistics_subtab import StatisticsSubtab
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ExtractionSubtab(QWidget):

@@ -1,16 +1,15 @@
 """Form Data subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu
 from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .model import AutofillTableModel
 from .dialog import AutofillDetailsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class FormDataSubtab(BaseArtifactSubtab):

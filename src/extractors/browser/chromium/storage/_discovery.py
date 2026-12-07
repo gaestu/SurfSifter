@@ -10,7 +10,6 @@ Added path hash to prevent overwrites, use _patterns.py for discovery
 from __future__ import annotations
 
 import hashlib
-import logging
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
 
@@ -23,11 +22,12 @@ from .._embedded_discovery import (
 )
 from core.output_paths import OutputNames, safe_name, safe_relative_path
 from extractors._shared.file_list_discovery import glob_to_sql_like, require_file_list
+from core.logging import get_logger
 
 if TYPE_CHECKING:
     from extractors.callbacks import ExtractorCallbacks
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 def discover_storage_multi_partition(

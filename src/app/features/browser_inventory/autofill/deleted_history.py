@@ -1,8 +1,6 @@
 """Deleted Form History subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -15,8 +13,9 @@ from PySide6.QtWidgets import (
 from app.common.gui_text import markup
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .deleted_form_history_model import DeletedFormHistoryTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DeletedHistorySubtab(BaseArtifactSubtab):

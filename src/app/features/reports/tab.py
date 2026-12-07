@@ -1,7 +1,6 @@
 """Reports tab shim - integrates self-contained reports module into main app."""
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -26,8 +25,9 @@ from reports.tag_summary_service import (
     export_tag_summary,
 )
 from reports.ui import ReportTabWidget
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess

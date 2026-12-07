@@ -18,15 +18,16 @@ Reference:
 from __future__ import annotations
 
 import struct
-import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 from dataclasses import dataclass
 
+from core.logging import get_logger
+
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Index version constants (CacheIndex.cpp: ``#define kIndexVersion``)

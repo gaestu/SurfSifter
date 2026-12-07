@@ -25,7 +25,6 @@ Usage::
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..._shared.file_list_discovery import (
@@ -38,6 +37,7 @@ from ._patterns import (
     SAFARI_BROWSERS,
     extract_user_from_path,
 )
+from core.logging import get_logger
 
 __all__ = [
     "discover_safari_files",
@@ -45,7 +45,7 @@ __all__ = [
     "get_safari_path_patterns",
 ]
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 # ---------------------------------------------------------------------------

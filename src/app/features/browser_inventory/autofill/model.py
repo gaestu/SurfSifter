@@ -7,7 +7,6 @@ Added Domain column to show related URLs from Edge autofill data.
 """
 from __future__ import annotations
 
-import logging
 import re
 import sqlite3
 from typing import Any, Dict, List
@@ -16,8 +15,9 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from app.common.gui_text import plain_tooltips
 
 from core.database import get_autofill_entries
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AutofillTableModel(QAbstractTableModel):

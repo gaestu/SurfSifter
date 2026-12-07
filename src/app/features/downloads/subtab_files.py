@@ -6,7 +6,6 @@ Extracted from downloads/tab.py
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -37,8 +36,9 @@ from app.data.case_data import CaseDataAccess
 from core.file_classifier import FILE_TYPE_LABELS
 from app.features.downloads.workers import DownloadsListWorker
 from app.features.downloads.helpers import get_downloads_folder
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DownloadedFilesPanel(QWidget):

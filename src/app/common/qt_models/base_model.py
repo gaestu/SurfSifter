@@ -6,7 +6,6 @@ duplication across cookies, bookmarks, downloads, autofill, etc. models.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from abc import abstractmethod
 from pathlib import Path
@@ -16,8 +15,9 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class BaseArtifactTableModel(QAbstractTableModel):

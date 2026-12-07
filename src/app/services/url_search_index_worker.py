@@ -12,7 +12,6 @@ connection is created, used, and closed on the worker thread only).
 """
 from __future__ import annotations
 
-import logging
 import threading
 import time
 import weakref
@@ -23,8 +22,9 @@ from PySide6.QtCore import QThread, Signal
 
 from app.data import CaseDataAccess, UrlSearchIndexStatus
 from app.services.query_loader import wait_or_retire
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Workers whose run() has not returned (weak: lifetime is owned elsewhere).
 _running_workers: "weakref.WeakSet[UrlSearchIndexWorker]" = weakref.WeakSet()

@@ -5,7 +5,6 @@ lazy loading, status label, context menu, and tagging integration.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -26,8 +25,9 @@ from PySide6.QtWidgets import (
 from app.common.gui_text import PlainLabel
 
 from app.common.dialogs import TagArtifactsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SubtabContext:

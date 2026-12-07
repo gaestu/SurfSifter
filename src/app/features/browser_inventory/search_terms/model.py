@@ -8,7 +8,6 @@ Initial implementation for Chromium keyword_search_terms.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -20,8 +19,9 @@ from core.database.helpers.browser_search_terms import (
     get_search_terms,
     get_search_terms_stats,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SearchTermsTableModel(QAbstractTableModel):

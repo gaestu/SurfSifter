@@ -1,7 +1,6 @@
 """Cookies subtab widget."""
 from __future__ import annotations
 
-import logging
 import sqlite3
 
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QMenu
@@ -12,8 +11,9 @@ from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabConte
 from .model import CookiesTableModel
 from .dialog import CookieDetailsDialog
 from core.database import get_cookie_by_id
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CookiesSubtab(BaseArtifactSubtab):

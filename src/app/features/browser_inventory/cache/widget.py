@@ -1,8 +1,6 @@
 """Cache entries subtab widget with pagination."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,8 +20,9 @@ from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import SubtabContext
 from .model import CacheEntriesTableModel
 from .dialog import CacheEntryDetailsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CacheSubtab(QWidget):

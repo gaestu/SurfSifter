@@ -19,7 +19,6 @@ See Also:
 """
 from __future__ import annotations
 
-import logging
 import shlex
 import sqlite3
 import subprocess
@@ -48,12 +47,9 @@ from ..._shared.file_list_marks import REALLOC_METADATA  # "(deleted-realloc)" r
 from ..._shared.log_text import log_safe
 from core.evidence_fs import list_ewf_partitions, pytsk3_sleuthkit_version
 from core.subprocess_env import clean_subprocess_env
+from core.logging import get_logger
 
-try:
-    from core.logging import get_logger
-    logger = get_logger("extractors.system.file_list.sleuthkit_generator")
-except Exception:
-    logger = logging.getLogger(__name__)
+logger = get_logger("extractors.system.file_list.sleuthkit_generator")
 
 
 # How the partitions of the image are detected. The partition number of a
