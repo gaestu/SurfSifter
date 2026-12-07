@@ -30,8 +30,8 @@ from PySide6.QtWidgets import (
     QStyle,
     QFileDialog,
 )
-from PySide6.QtGui import QDesktopServices, QPainter, QPixmap, QIcon
-from PySide6.QtCore import QUrl
+from PySide6.QtGui import QPainter, QPixmap, QIcon
+from app.common.local_files import open_file_or_explain, open_folder
 from app.common.gui_text import PlainLabel, plain_text
 
 from app.data.case_data import CaseDataAccess
@@ -429,14 +429,8 @@ class DownloadedImagesPanel(QWidget):
             return
 
         download = item.data(Qt.UserRole)
-        if not download or not self.case_folder:
-            return
-
-        dest_path = download.get("dest_path")
-        if dest_path:
-            full_path = self.case_folder / dest_path
-            if full_path.exists():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(full_path)))
+        if download:
+            self._open_download(download)
 
     def _show_context_menu(self, pos):
         """Show context menu for image."""
@@ -473,14 +467,14 @@ class DownloadedImagesPanel(QWidget):
         menu.exec_(self.list_view.mapToGlobal(pos))
 
     def _open_download(self, download: Dict[str, Any]):
-        """Open downloaded file."""
+        """Open a downloaded image, if its type is one that is shown or played."""
         if not self.case_folder:
             return
         dest_path = download.get("dest_path")
         if dest_path:
             full_path = self.case_folder / dest_path
             if full_path.exists():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(full_path)))
+                open_file_or_explain(self, full_path, "Open Image")
 
     def _open_containing_folder(self, download: Dict[str, Any]):
         """Open folder containing the file."""
@@ -489,8 +483,7 @@ class DownloadedImagesPanel(QWidget):
         dest_path = download.get("dest_path")
         if dest_path:
             full_path = self.case_folder / dest_path
-            if full_path.parent.exists():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(full_path.parent)))
+            open_folder(full_path.parent)
 
     def _on_tag_clicked(self):
         """Tag selected downloaded images."""
@@ -703,7 +696,7 @@ class DownloadedImagesPanel(QWidget):
             self.case_folder, self.evidence_id, self.case_db_path
         )
         if downloads_folder and downloads_folder.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(downloads_folder)))
+            open_folder(downloads_folder)
         else:
             QMessageBox.information(self, "No Downloads", "Downloads folder does not exist yet.")
 

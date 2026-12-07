@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import Qt, QSize, Signal, QPoint, QUrl, QModelIndex, QRect, QTimer
+from PySide6.QtCore import Qt, QSize, Signal, QPoint, QModelIndex, QRect, QTimer
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -37,8 +37,9 @@ from PySide6.QtWidgets import (
     QApplication,
     QMenu,
 )
-from PySide6.QtGui import QDesktopServices, QPainter, QPalette, QPen
+from PySide6.QtGui import QPainter, QPalette, QPen
 from app.common.gui_text import PlainLabel, markup, plain_text
+from app.common.local_files import open_folder
 
 from app.common.dialogs import TagArtifactsDialog, HashListSelectorDialog, ImagePreviewDialog
 from app.data import STATS_IMAGES, STATS_PROCESS_LOG
@@ -1695,7 +1696,7 @@ class ImagesTab(QWidget):
                 "Unable to locate image on disk.",
             )
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.parent)))
+        open_folder(target.parent)
 
     def _load_tags(self) -> None:
         """Load tags into the filter combo box."""

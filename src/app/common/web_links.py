@@ -8,8 +8,8 @@ and for some schemes that is not a browser (a file, a network share, a
 settings or search handler). So only ``http`` and ``https`` addresses with a
 host are handed over; every other text is not opened.
 
-Every "Open URL" button for evidence text goes through this module. A file of
-the case folder is opened with ``QUrl.fromLocalFile`` at its call site.
+Every "Open URL" button for evidence text goes through this module. A file or
+a folder of the workstation is opened through ``app.common.local_files``.
 """
 from __future__ import annotations
 

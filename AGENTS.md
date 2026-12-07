@@ -44,6 +44,7 @@ Used in legal proceedings — integrity violations can invalidate evidence.
 - Use `QLabel`, `QMessageBox(...)` or `setTextFormat` directly, or hand `setHtml` a text built from data
 - Create a `logging.Formatter` or call `logging.basicConfig`, or put a traceback into a log message (see "Log Text")
 - Create a `FileHandler` or `RotatingFileHandler` for a log file: a handler with a `backupCount` deletes the oldest file (see "Log Text")
+- Hand a file, a folder or an address to the operating system yourself (`QDesktopServices.openUrl`, `QUrl.fromLocalFile`, `QUrl.fromUserInput`, `os.startfile`): use `app.common.local_files` for a file or folder (a file is opened only if its type is one that is shown or played) and `app.common.web_links` for an address (only `http` and `https`)
 - Add timestamps or randomness to `core/`
 
 ---

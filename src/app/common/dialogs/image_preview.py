@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal, QSize
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtCore import Qt, QThread, Signal, QSize
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.local_files import open_file_or_explain
 
 from app.common.screen_fit import limit_to_screen
 
@@ -558,7 +559,7 @@ class ImagePreviewDialog(QDialog):
             )
             return
 
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.full_image_path)))
+        open_file_or_explain(self, self.full_image_path, "Open Image")
 
     def _copy_to_clipboard(self, hash_type: str) -> None:
         """Copy hash value to clipboard."""

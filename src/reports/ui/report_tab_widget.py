@@ -27,9 +27,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QProgressDialog,
 )
-from PySide6.QtCore import Qt, QDate, QUrl, Signal, QThreadPool
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import Qt, QDate, Signal, QThreadPool
 from app.common.gui_text import PlainLabel, plain_text
+from app.common.local_files import open_viewable_file
 
 from .collapsible_group import CollapsibleGroupBox
 from .section_editor import SectionEditorDialog
@@ -967,7 +967,7 @@ class ReportTabWidget(QWidget):
             msg += "\n\nAppendix renderer note:\n" + data["appendix_note"]
         QMessageBox.information(self, "PDF Created", plain_text(msg))
         for p in paths:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+            open_viewable_file(p)
 
     def _on_pdf_error(self, error: str, tb: str) -> None:
         QMessageBox.critical(self, "PDF Error", plain_text(f"Failed to create PDF:\n{error}"))

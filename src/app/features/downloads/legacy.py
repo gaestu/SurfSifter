@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from PySide6.QtWidgets import QApplication
-from PySide6.QtGui import QDesktopServices
+from app.common.local_files import open_folder
 from app.common.gui_text import PlainLabel
 
 
@@ -226,8 +226,8 @@ class DownloadManagerDialog(QDialog):
             target = Path(item.dest_path).parent
         elif self._download_root:
             target = self._download_root
-        if target and target.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        if target:
+            open_folder(target)
 
     def _update_action_states(self) -> None:
         item = self._selected_item()

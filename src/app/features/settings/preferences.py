@@ -3,8 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional, TYPE_CHECKING
 
-from PySide6.QtCore import QUrl
-from PySide6.QtGui import QDesktopServices
+from app.common.local_files import open_folder
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -1368,7 +1367,7 @@ class PreferencesDialog(QDialog):
     def _open_config_dir(self) -> None:
         if not self._config_dir:
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._config_dir)))
+        open_folder(self._config_dir)
 
     def _test_tool_path(self, tool_name: str, line_edit: QLineEdit) -> None:
         path_text = line_edit.text().strip()

@@ -10,8 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QThread, Signal, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QThread, Signal, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -34,6 +33,7 @@ from PySide6.QtWidgets import (
 
 from PySide6.QtCore import QThreadPool
 from app.common.gui_text import PlainLabel, plain_text
+from app.common.local_files import open_folder
 
 from core.database import DatabaseManager
 from core.matching import ReferenceListManager, ReferenceListMatcher
@@ -1189,7 +1189,7 @@ class FileListTab(QWidget):
                 QMessageBox.Open,
             )
             if answer == QMessageBox.Open:
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest_path)))
+                open_folder(dest_path)
             self._export_task = None
 
         def _on_error(error: str, _tb: str) -> None:
