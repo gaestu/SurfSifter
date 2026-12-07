@@ -140,6 +140,9 @@ from ._workers import (
     stream_copy_hash as _stream_copy_hash,
     extraction_worker as _extraction_worker,
     cache_dir_id as _cache_dir_id,
+    resumed_run_has_short_cache_dir_ids as _resumed_run_has_short_cache_dir_ids,
+    CACHE_DIR_ID_LENGTH,
+    SHORT_CACHE_DIR_ID_LENGTH,
     CHUNK_SIZE,
 )
 from ._discovery import (
@@ -553,12 +556,23 @@ class CacheSimpleExtractor(BaseExtractor):
             hash_mode = incomplete.get("hash_mode", hash_mode)
             LOGGER.info("Resuming extraction run_id=%s, %d files already copied", run_id, len(already_copied))
             callbacks.on_log(f"Resuming extraction: {len(already_copied)} files already copied")
+            # The files of one cache folder stay in one output folder
+            short_dir_ids = _resumed_run_has_short_cache_dir_ids(
+                incomplete.get("cache_dir_id_length"), manifest_files
+            )
+            if short_dir_ids:
+                callbacks.on_log(
+                    "This run was started by an earlier version: it keeps the short "
+                    "names of its cache folders",
+                    "info",
+                )
         else:
             run_id = self._generate_run_id()
             run_output = output_dir / run_id
             run_output.mkdir(parents=True, exist_ok=True)
             already_copied = set()
             manifest_files = []
+            short_dir_ids = False
             extraction_stats = {
                 "cache_files_discovered": 0,
                 "cache_files_copied": 0,
@@ -738,12 +752,19 @@ class CacheSimpleExtractor(BaseExtractor):
             )
             return True
 
+        # Recorded in the partial manifest, for a later resume of this run
+        cache_dir_id_length = SHORT_CACHE_DIR_ID_LENGTH if short_dir_ids else CACHE_DIR_ID_LENGTH
+
         # Build extraction work grouped by partition.
         all_files_by_partition: Dict[Optional[int], List[Tuple[Dict, Dict]]] = {}
         total_pending = 0
         for partition_index, cache_dirs in discovered_by_partition.items():
             partition_files: List[Tuple[Dict, Dict]] = []
             for cache_dir_info in cache_dirs:
+                # The name of its output folder, the same for every worker
+                cache_dir_info["output_dir_id"] = _cache_dir_id(
+                    cache_dir_info.get("path", ""), short=short_dir_ids
+                )
                 for file_info in cache_dir_info["files"]:
                     key = (partition_index, file_info["path"])
                     if key in already_copied or (None, file_info["path"]) in already_copied:
@@ -810,6 +831,7 @@ class CacheSimpleExtractor(BaseExtractor):
                     extraction_stats,
                     callbacks,
                     failed_copies=failed_copies,
+                    cache_dir_id_length=cache_dir_id_length,
                 )
                 if unavailable:
                     # No worker could open the partition: the files that
@@ -837,6 +859,7 @@ class CacheSimpleExtractor(BaseExtractor):
                             extraction_stats,
                             callbacks,
                             failed_copies=failed_copies,
+                            cache_dir_id_length=cache_dir_id_length,
                         )
                 except PartitionUnavailable as exc:
                     record_skipped_partition(
@@ -1047,9 +1070,13 @@ class CacheSimpleExtractor(BaseExtractor):
         manifest_files: List[Dict],
         stats: Dict[str, Any],
         hash_mode: str,
+        cache_dir_id_length: int = CACHE_DIR_ID_LENGTH,
     ) -> None:
         """Write incremental partial manifest for crash recovery."""
-        write_partial_manifest(run_dir, run_id, evidence_id, manifest_files, stats, hash_mode)
+        write_partial_manifest(
+            run_dir, run_id, evidence_id, manifest_files, stats, hash_mode,
+            cache_dir_id_length=cache_dir_id_length,
+        )
 
     @staticmethod
     def _record_failed_cache_copies(
@@ -1089,6 +1116,7 @@ class CacheSimpleExtractor(BaseExtractor):
         stats: Dict[str, Any],
         callbacks: ExtractorCallbacks,
         failed_copies: Optional[List[Tuple[str, str]]] = None,
+        cache_dir_id_length: int = CACHE_DIR_ID_LENGTH,
     ) -> Optional[Tuple[str, List[str]]]:
         """
         Run concurrent extraction with worker threads.
@@ -1227,7 +1255,8 @@ class CacheSimpleExtractor(BaseExtractor):
 
                 if files_since_flush >= FLUSH_INTERVAL_FILES or bytes_since_flush >= FLUSH_INTERVAL_BYTES:
                     self._write_partial_manifest(
-                        run_output, run_id, evidence_id, manifest_files, stats, hash_mode
+                        run_output, run_id, evidence_id, manifest_files, stats, hash_mode,
+                        cache_dir_id_length=cache_dir_id_length,
                     )
                     files_since_flush = 0
                     bytes_since_flush = 0
@@ -1289,6 +1318,7 @@ class CacheSimpleExtractor(BaseExtractor):
         stats: Dict[str, Any],
         callbacks: ExtractorCallbacks,
         failed_copies: Optional[List[Tuple[str, str]]] = None,
+        cache_dir_id_length: int = CACHE_DIR_ID_LENGTH,
     ) -> None:
         """
         Run sequential extraction for non-E01 evidence (MountedFS).
@@ -1322,7 +1352,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
             try:
                 source_cache_path = cache_dir_info.get("path", "")
-                subdir_id = _cache_dir_id(source_cache_path)
+                subdir_id = cache_dir_info.get("output_dir_id") or _cache_dir_id(source_cache_path)
                 profile_dir = run_output / f"p{partition_index}_{browser}_{profile}" / subdir_id
                 profile_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1384,7 +1414,8 @@ class CacheSimpleExtractor(BaseExtractor):
 
             if files_since_flush >= FLUSH_INTERVAL_FILES or bytes_since_flush >= FLUSH_INTERVAL_BYTES:
                 self._write_partial_manifest(
-                    run_output, run_id, evidence_id, manifest_files, stats, hash_mode
+                    run_output, run_id, evidence_id, manifest_files, stats, hash_mode,
+                    cache_dir_id_length=cache_dir_id_length,
                 )
                 files_since_flush = 0
                 bytes_since_flush = 0

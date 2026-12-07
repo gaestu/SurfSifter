@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from core.logging import get_logger
+from ._workers import CACHE_DIR_ID_LENGTH
 
 LOGGER = get_logger("extractors.cache_simple.manifest")
 
@@ -27,6 +28,7 @@ def write_partial_manifest(
     manifest_files: List[Dict],
     stats: Dict[str, Any],
     hash_mode: str,
+    cache_dir_id_length: int = CACHE_DIR_ID_LENGTH,
 ) -> None:
     """
     Write incremental partial manifest for crash recovery.
@@ -40,6 +42,8 @@ def write_partial_manifest(
         manifest_files: List of file entries already extracted
         stats: Current extraction statistics
         hash_mode: Hash computation mode ("extraction", "ingestion", "disabled")
+        cache_dir_id_length: Length of the ids that name the output folders
+            of the cache folders in this run; a resumed run goes on with it
     """
     partial_manifest = {
         "version": "1.0",
@@ -48,6 +52,7 @@ def write_partial_manifest(
         "run_id": run_id,
         "evidence_id": evidence_id,
         "hash_mode": hash_mode,
+        "cache_dir_id_length": cache_dir_id_length,
         "status": "in_progress",
         "files": manifest_files,
         "statistics": stats,
@@ -130,7 +135,8 @@ def find_incomplete_extraction(output_dir: Path) -> Optional[Dict[str, Any]]:
         output_dir: Base output directory containing run subdirectories
 
     Returns:
-        Dict with run_id, run_dir, files, stats, hash_mode, evidence_id
+        Dict with run_id, run_dir, files, stats, hash_mode, evidence_id,
+        cache_dir_id_length (None in a run of a version up to 0.5.0-beta)
         or None if no incomplete extraction found
     """
     if not output_dir.exists():
@@ -153,6 +159,7 @@ def find_incomplete_extraction(output_dir: Path) -> Optional[Dict[str, Any]]:
                     "stats": data.get("statistics", {}),
                     "hash_mode": data.get("hash_mode", "extraction"),
                     "evidence_id": data.get("evidence_id", 0),
+                    "cache_dir_id_length": data.get("cache_dir_id_length"),
                 }
             except Exception as e:
                 LOGGER.warning("Failed to load partial manifest %s: %s", partial_path, e)

@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.logging import get_logger
 from extractors._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
@@ -126,26 +126,65 @@ def stream_copy_hash(
     return size, (md5.hexdigest() if md5 else None), (sha256.hexdigest() if sha256 else None)
 
 
-def cache_dir_id(source_cache_path: str) -> str:
-    """
-    Derive a short, deterministic subdirectory name from a source cache path.
+# Characters of the folder id of a cache folder (hex, from SHA-256)
+CACHE_DIR_ID_LENGTH = 32
+# The id of versions up to 0.5.0-beta: 8 hex characters of MD5. A run that
+# was started with it keeps it when it is resumed.
+SHORT_CACHE_DIR_ID_LENGTH = 8
 
-    Different source cache directories that share the same (partition,
-    browser, profile) tuple need distinct output subdirectories to avoid
-    file-name collisions (e.g. multiple blockfile caches each containing
-    ``index``, ``data_0``, etc.).
+
+def cache_dir_id(source_cache_path: str, short: bool = False) -> str:
+    """
+    The name of the output folder of one cache folder of the evidence.
+
+    Cache folders that share the same (partition, browser, profile) need
+    output folders of their own, because their files have the same names
+    (``index``, ``data_0``, ...). The name is made from the path of the
+    cache folder alone, so every worker thread and a resumed run get the
+    same one without asking each other.
+
+    The id is long enough that two paths with the same id cannot be made:
+    with the 8 characters of earlier versions two cache folders of a
+    prepared evidence could share one output folder, where their files
+    replaced each other. A path is hashed as the text it is, also when it
+    holds a character that is not valid Unicode.
 
     Args:
         source_cache_path: The ``cache_dir_info["path"]`` value, i.e.
             the logical path on the evidence filesystem to the cache
             directory (e.g. ``"APPLICATION/cache"`` or
             ``"Users/PC/.../Cache/Cache_Data"``).
+        short: The id of earlier versions, for a run that was started
+            with it (see ``resumed_run_has_short_cache_dir_ids``).
 
     Returns:
-        An 8-character lowercase hex string (MD5 digest prefix) that
-        is safe for use as a directory name.
+        32 lowercase hex characters (8 with ``short``), safe as a
+        directory name.
     """
-    return hashlib.md5(source_cache_path.encode("utf-8", errors="replace")).hexdigest()[:8]
+    if short:
+        data = source_cache_path.encode("utf-8", errors="replace")
+        return hashlib.md5(data).hexdigest()[:SHORT_CACHE_DIR_ID_LENGTH]
+    data = source_cache_path.encode("utf-8", errors="surrogatepass")
+    return hashlib.sha256(data).hexdigest()[:CACHE_DIR_ID_LENGTH]
+
+
+def resumed_run_has_short_cache_dir_ids(recorded_length: Any, manifest_files: List[Dict[str, Any]]) -> bool:
+    """
+    True if a resumed run names its cache folders by the short id.
+
+    The files of one cache folder must stay together in one output folder,
+    so a run goes on with the ids it started with. A run records the length
+    of its ids in the partial manifest (``cache_dir_id_length``, here
+    ``recorded_length``). A partial manifest without it was written by a
+    version up to 0.5.0-beta, which had the short id only: if that run has
+    copied a file (``manifest_files``), it keeps the short id.
+
+    Nothing is read from the paths of the copied files: their names come
+    from the evidence.
+    """
+    if recorded_length is None:
+        return bool(manifest_files)
+    return recorded_length == SHORT_CACHE_DIR_ID_LENGTH
 
 
 def extraction_worker(
@@ -216,8 +255,10 @@ def extraction_worker(
                 entry_hash = get_entry_hash_from_filename(filename)
 
                 # Create profile-specific subdirectory per source cache dir
+                # The run decides the form of the id (a resumed run of an
+                # earlier version keeps the short one) and hands it over
                 source_cache_path = cache_dir_info.get("path", "")
-                subdir_id = cache_dir_id(source_cache_path)
+                subdir_id = cache_dir_info.get("output_dir_id") or cache_dir_id(source_cache_path)
                 profile_dir = output_dir / run_id / f"p{partition_index}_{browser}_{profile}" / subdir_id
                 profile_dir.mkdir(parents=True, exist_ok=True)
 
