@@ -76,7 +76,7 @@ jobs:
         run: poetry install --no-interaction
 
       - name: Run tests before build
-        run: poetry run pytest -k "not gui and not e01" -q --tb=short
+        run: poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat and not e01" -q --tb=short
         env:
           QT_QPA_PLATFORM: offscreen
 

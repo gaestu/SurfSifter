@@ -964,6 +964,20 @@ class TestSchemaMigration:
         conn.close()
 
 
+def _create_released_baseline_without_file_list(conn: sqlite3.Connection) -> None:
+    """Create the evidence baseline (0001) as every released version wrote it, without `file_list`.
+
+    The baseline has not changed since the first public release. The later
+    migrations change its tables, so the stand-in database needs all of them;
+    the test then creates `file_list` in its old form.
+    """
+    from core.database import EVIDENCE_MIGRATIONS_DIR
+
+    baseline = EVIDENCE_MIGRATIONS_DIR / "0001_evidence_schema.sql"
+    conn.executescript(baseline.read_text(encoding="utf-8"))
+    conn.execute("DROP TABLE file_list")
+
+
 @pytest.mark.compat
 class TestV18xUpgradePath:
     """Regression tests for v1.8.x →  evidence database upgrade."""
@@ -1074,6 +1088,7 @@ class TestV18xUpgradePath:
             )
         """)
         conn.execute("INSERT INTO schema_version (version, applied_at_utc) VALUES (1, '2024-01-01T00:00:00Z')")
+        _create_released_baseline_without_file_list(conn)
 
         # Create old file_list schema
         conn.execute("""
@@ -1098,21 +1113,6 @@ class TestV18xUpgradePath:
                 UNIQUE(evidence_id, file_path)
             )
         """)
-        conn.execute("""
-            CREATE TABLE urls (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url TEXT NOT NULL,
-                domain TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE url_matches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url_id INTEGER NOT NULL
-            )
-        """)
         # Create the old unique index (v1.8.x style, without partition_index)
         conn.execute("CREATE UNIQUE INDEX idx_file_list_unique_path ON file_list(evidence_id, file_path)")
 
@@ -1127,12 +1127,12 @@ class TestV18xUpgradePath:
         # Now re-open as  would (migrate + ensure columns)
         conn = sqlite3.connect(db_path)
 
-        # Run migrations (0002 is a no-op marker, 0003 adds extractor_statistics)
         migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
 
-        # Verify all migrations were recorded (update when new migrations are added)
+        # Every migration of the folder is recorded
+        expected = sorted(int(path.name.split("_", 1)[0]) for path in EVIDENCE_MIGRATIONS_DIR.glob("*.sql"))
         versions = [row[0] for row in conn.execute("SELECT version FROM schema_version ORDER BY version")]
-        assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert versions == expected
 
         # Run column fixup (this is the critical step)
         _ensure_file_list_partition_columns(conn)
@@ -1185,6 +1185,7 @@ class TestV18xUpgradePath:
             )
         """)
         conn.execute("INSERT INTO schema_version (version, applied_at_utc) VALUES (1, '2024-01-01T00:00:00Z')")
+        _create_released_baseline_without_file_list(conn)
 
         conn.execute("""
             CREATE TABLE file_list (
@@ -1193,21 +1194,6 @@ class TestV18xUpgradePath:
                 file_path TEXT NOT NULL,
                 file_name TEXT NOT NULL,
                 import_timestamp TEXT NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE urls (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url TEXT NOT NULL,
-                domain TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE url_matches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url_id INTEGER NOT NULL
             )
         """)
         # This is the OLD unique index that doesn't include partition_index
@@ -1306,6 +1292,7 @@ class TestV18xUpgradePath:
             )
         """)
         conn.execute("INSERT INTO schema_version (version, applied_at_utc) VALUES (1, '2024-01-01T00:00:00Z')")
+        _create_released_baseline_without_file_list(conn)
 
         # This creates an auto-index (sqlite_autoindex_file_list_1)
         conn.execute("""
@@ -1316,21 +1303,6 @@ class TestV18xUpgradePath:
                 file_name TEXT NOT NULL,
                 import_timestamp TEXT NOT NULL,
                 UNIQUE(evidence_id, file_path)
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE urls (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url TEXT NOT NULL,
-                domain TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE url_matches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url_id INTEGER NOT NULL
             )
         """)
 

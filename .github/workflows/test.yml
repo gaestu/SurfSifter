@@ -57,8 +57,10 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-interaction
 
+      # Which job runs which marker: tests/README.md ("Test Selection in CI").
+      # scripts/check_test_selection.py (compat job) fails on a test no job selects.
       - name: Run fast test suite
-        run: poetry run pytest -k "not gui and not e01" -q
+        run: poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat and not e01" -q
         env:
           QT_QPA_PLATFORM: offscreen
 
@@ -95,9 +97,14 @@ jobs:
         run: poetry install --no-interaction
 
       - name: Run compatibility tests
-        run: poetry run pytest tests/compat -m compat --override-ini addopts= -q
+        run: poetry run pytest -m compat --override-ini addopts= -q
 
-  slow-smoke:
+      - name: Check that every test is selected by a job
+        run: poetry run python scripts/check_test_selection.py
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+  slow:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
@@ -129,25 +136,14 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-interaction
 
-      - name: Run slow smoke subset
-        run: |
-          poetry run pytest \
-            tests/integration/test_url_discovery_integration.py \
-            tests/integration/test_image_extraction_enhancements.py \
-            --override-ini addopts= -q
+      - name: Run slow tests
+        run: poetry run pytest -m "slow and not gui_offscreen" --override-ini addopts= -q
 
-  gui-smoke:
+  gui:
     runs-on: ubuntu-24.04
     # A blocked test (for example a modal dialog) must not hold the job for
     # the 6 h default (issue #80).
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        test_file:
-          - tests/gui/app/test_text_blocks_feature.py
-          - tests/reports/test_collapsible_group.py
-
+    timeout-minutes: 40
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -178,9 +174,9 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-interaction
 
-      - name: Run GUI smoke test file
+      - name: Run GUI tests
         # faulthandler_timeout prints the stack of a test that runs longer than 5 min.
-        run: poetry run pytest ${{ matrix.test_file }} -m gui_offscreen --override-ini addopts= -o faulthandler_timeout=300 -q
+        run: poetry run pytest -m gui_offscreen --override-ini addopts= -o faulthandler_timeout=300 -q
         env:
           QT_QPA_PLATFORM: offscreen
 

@@ -172,11 +172,11 @@ Key evidence table groups: `urls`, `browser_*`, `cookies`, `bookmarks`, `session
 ## Testing
 
 ```bash
-# Default (CI)
+# Default (the CI job `test` also leaves out `e01`)
 poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q
 
-# GUI (needs display or Xvfb)
-poetry run pytest tests/gui -m gui_offscreen -q
+# GUI (Qt on the offscreen platform; a marker selects in the whole tree, not only tests/gui)
+QT_QPA_PLATFORM=offscreen poetry run pytest -m gui_offscreen --override-ini addopts= -q
 
 # Specific
 poetry run pytest tests/path/to/test.py -v
@@ -184,7 +184,9 @@ poetry run pytest tests/path/to/test.py -v
 
 **Markers:** `gui_offscreen`, `gui_live`, `integration`, `e2e`, `slow`, `compat`, `e01`, `pyewf`.
 
-**Known issue:** PyEWF/PyTSK3 C libs have threading bugs → E01 tests excluded by default. Mark new E01-dependent tests with `@pytest.mark.e01`.
+**CI selection:** every test runs in at least one job of `.github/workflows/test.yml`, or carries a marker of the "Run by hand" list in `tests/README.md`. `scripts/check_test_selection.py` (compat job) fails otherwise. A new marker needs a job or a line on that list.
+
+**Known issue:** PyEWF/PyTSK3 C libs have threading bugs → no CI job runs E01 tests (`e01` is on the "Run by hand" list). Mark new E01-dependent tests with `@pytest.mark.e01`.
 
 ---
 

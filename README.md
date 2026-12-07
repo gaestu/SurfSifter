@@ -249,17 +249,16 @@ Tool status visible in **Tools tab** (application GUI).
 
 ### Testing
 ```bash
-# Fast test suite (excludes GUI/E01 tests)
-poetry run pytest -k "not gui and not e01" -q
+# Fast test suite (excludes GUI, slow and compat tests)
+poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q
 
-# GUI tests (requires display server or Xvfb)
-poetry run pytest -m gui_offscreen
-
-# Full test suite
-poetry run pytest
+# GUI tests (Qt on the offscreen platform)
+QT_QPA_PLATFORM=offscreen poetry run pytest -m gui_offscreen --override-ini addopts= -q
 ```
 
-**Note:** E01 tests may segfault due to PyEWF/PyTSK3 threading issues. Use `-k "not e01"` for CI pipelines.
+Which CI job runs which marker, and the tests that are run by hand: [tests/README.md](tests/README.md).
+
+**Note:** E01 tests may segfault due to PyEWF/PyTSK3 threading issues. No CI job runs them (`-m "not e01"`).
 
 ### Building Executables
 
