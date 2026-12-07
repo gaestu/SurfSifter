@@ -65,6 +65,7 @@ from ...._shared.file_list_discovery import (
     FileListError,
     abort_extraction,
     abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
@@ -229,10 +230,10 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         # The file list is the only source for discovery.
         try:
             file_count = require_file_list(evidence_conn, evidence_id)
-        except FileListError as exc:
-            # No file list, or a database error (which is not reported as a
-            # missing file list)
-            return abort_on_file_list_error(
+        except Exception as exc:
+            # No file list, a database error (which is not reported as a
+            # missing file list), or another error (#153)
+            return abort_on_discovery_error(
                 exc, f"{HSTS_FILENAME} files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,

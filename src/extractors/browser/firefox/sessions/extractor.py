@@ -65,8 +65,7 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -210,8 +209,8 @@ class FirefoxSessionsExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "session files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,

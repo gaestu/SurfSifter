@@ -57,10 +57,9 @@ from core.database import (
 )
 from extractors._shared.carving.processor import ParallelImageProcessor
 from extractors._shared.file_list_discovery import (
-    FileListError,
     FileListQueryError,
     PartitionUnavailable,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     get_open_partition_index,
     open_listed_partition,
     record_skipped_partition,
@@ -715,8 +714,9 @@ class FilesystemImagesExtractor(BaseExtractor):
         Workflow:
         1. Query file_list table for image candidates (requires pre-populated file_list)
            - The file list is the only source; it is not generated here
-             (#123). Without one, or when it cannot be read, the run ends
-             with status ``error`` through ``abort_on_file_list_error``.
+             (#123). Without one, when it cannot be read, or on any other
+             error of the discovery, the run ends with status ``error``
+             through ``abort_on_discovery_error`` (#153).
            - A cancel during discovery ends the run with ``cancelled``.
         2. For each image (parallel extraction phase):
            - Compute MD5/SHA256 via streaming
@@ -898,11 +898,12 @@ class FilesystemImagesExtractor(BaseExtractor):
             # query with no matching row would otherwise end "No images found"
             if not discovery_cancelled and callbacks.is_cancelled():
                 discovery_cancelled = True
-        except FileListError as exc:
-            # No file list, a database error in a file list query, or an
-            # evidence database that cannot be opened: status error, manifest,
-            # statistics finished (#97, #123)
-            return abort_on_file_list_error(
+        except Exception as exc:
+            # No file list, a database error in a file list query, an
+            # evidence database that cannot be opened, or another error of
+            # the discovery: status error, manifest, statistics finished
+            # (#97, #123, #153)
+            return abort_on_discovery_error(
                 exc, "images", discovery_manifest(False), output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,

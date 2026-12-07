@@ -61,8 +61,7 @@ from .lnk_parser import extract_url_from_lnk, parse_lnk_data
 from extractors._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
@@ -293,9 +292,9 @@ class SystemJumpListsExtractor(BaseExtractor):
         success = False
         status = "failed"
         file_count = 0
-        # Set when the evidence has no file list or a file_list query failed:
-        # the run is then ended by abort_on_file_list_error, not by the
-        # finally block below
+        # Set when the discovery failed (no file list, a file_list query
+        # failed, or another error): the run is then ended by
+        # abort_on_discovery_error, not by the finally block below
         file_list_failed = False
 
         try:
@@ -310,11 +309,12 @@ class SystemJumpListsExtractor(BaseExtractor):
                     evidence_conn=evidence_conn,
                     evidence_id=evidence_id,
                 )
-            except FileListError as exc:
-                # No file list, or a file list query failed: no filesystem
-                # search in its place (#91, #97)
+            except Exception as exc:
+                # No file list, a file list query failed, or another error
+                # of the discovery: no filesystem search in its place (#91,
+                # #97, #153)
                 file_list_failed = True
-                return abort_on_file_list_error(
+                return abort_on_discovery_error(
                     exc, "Jump List files", manifest_data, output_dir, callbacks,
                     extractor_name=self.metadata.name, evidence_id=evidence_id,
                     collector=stats,
@@ -436,8 +436,8 @@ class SystemJumpListsExtractor(BaseExtractor):
             raise
 
         finally:
-            # After a failed file_list query the manifest is written and the
-            # statistics run is finished already (abort_on_file_list_error)
+            # After a failed discovery the manifest is written and the
+            # statistics run is finished already (abort_on_discovery_error)
             if not file_list_failed:
                 # Always write manifest
                 callbacks.on_step("Writing manifest")

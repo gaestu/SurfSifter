@@ -49,8 +49,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
 )
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     require_file_list,
     glob_to_sql_like,
@@ -225,8 +224,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
                 evidence_conn, evidence_id, browsers, callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "cookie databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,

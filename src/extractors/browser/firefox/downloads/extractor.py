@@ -45,8 +45,7 @@ from ...._shared.file_list_discovery import (
     open_listed_partition,
     PartitionUnavailable,
     record_skipped_partition,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
@@ -220,8 +219,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "downloads databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,

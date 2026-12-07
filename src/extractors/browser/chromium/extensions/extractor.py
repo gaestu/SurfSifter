@@ -51,8 +51,7 @@ from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import stored_path
 from core.output_paths import OutputPathError
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     require_file_list,
     glob_to_sql_like,
     get_ewf_paths_from_evidence_fs,
@@ -275,8 +274,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 embedded_roots_found=embedded_roots_all,
                 callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "extension files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,

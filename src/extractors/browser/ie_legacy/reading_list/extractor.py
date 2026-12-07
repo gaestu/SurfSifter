@@ -46,8 +46,7 @@ from ...._shared.log_text import log_safe
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
@@ -183,8 +182,8 @@ class EdgeReadingListExtractor(BaseExtractor):
         # Discover files via file_list only (fail-fast when unavailable).
         try:
             count = require_file_list(evidence_conn, evidence_id)
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Reading List files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -197,8 +196,8 @@ class EdgeReadingListExtractor(BaseExtractor):
                 evidence_conn, evidence_id,
                 path_patterns=patterns,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Reading List files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,

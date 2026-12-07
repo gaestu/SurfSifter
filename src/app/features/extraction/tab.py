@@ -1296,6 +1296,11 @@ class ExtractionTab(QWidget):
         # Create worker
         worker = self._create_extraction_worker(extractor, prepared, config)
 
+        # What the extractor reports with on_error (the reason of a run that
+        # ends with an error, #153), and whether the exception of the worker
+        # has been shown already: one message box per run
+        run_errors: Dict[str, Any] = {"reported": [], "shown": False}
+
         # Connect signals
         worker.callbacks.progress.connect(
             lambda cur, tot, msg: self._on_extraction_progress(progress, cur, tot, msg)
@@ -1306,11 +1311,14 @@ class ExtractionTab(QWidget):
         worker.callbacks.step.connect(
             lambda step: progress.setLabelText(plain_text(f"{extractor.metadata.display_name}\n\n{step}"))
         )
+        worker.callbacks.error.connect(
+            lambda error, details: run_errors["reported"].append((error, details))
+        )
         worker.finished.connect(
-            lambda success: self._on_extraction_finished(extractor, progress, worker, success)
+            lambda success: self._on_extraction_finished(extractor, progress, worker, success, run_errors)
         )
         worker.error.connect(
-            lambda err: self._on_extraction_error(extractor, progress, worker, err)
+            lambda err: self._on_extraction_error(extractor, progress, worker, err, run_errors)
         )
 
         # Handle cancel
@@ -1797,10 +1805,26 @@ class ExtractionTab(QWidget):
         extractor: BaseExtractor,
         progress: QProgressDialog,
         worker: ExtractionWorker,
-        success: bool
+        success: bool,
+        run_errors: Optional[Dict[str, Any]] = None,
     ):
-        """Handle extraction completion."""
+        """Handle extraction completion.
+
+        A run that failed with the errors the extractor reported (on_error,
+        collected in ``run_errors``) shows them in the log panel and in one
+        message box, unless the worker's exception was shown already. A run
+        that reported none (a cancel) shows no message box.
+        """
         progress.close()
+
+        reasons: List[str] = []
+        if not success and run_errors:
+            reasons = [
+                f"{error}: {details}" if details else str(error)
+                for error, details in run_errors["reported"]
+            ]
+            for reason in reasons:
+                self.log_message.emit(self.evidence_id, f"[{extractor.metadata.name}] {reason}")
 
         if success:
             message = f"{extractor.metadata.display_name} extraction completed successfully."
@@ -1816,15 +1840,26 @@ class ExtractionTab(QWidget):
                 "Output files have been written. "
                 "Click 'Ingest Results' to load data into the database.")
             )
+        elif reasons and not run_errors["shown"]:
+            run_errors["shown"] = True
+            QMessageBox.critical(
+                self,
+                "Extraction Failed",
+                plain_text(f"{extractor.metadata.display_name} failed:\n\n" + "\n\n".join(reasons))
+            )
 
     def _on_extraction_error(
         self,
         extractor: BaseExtractor,
         progress: QProgressDialog,
         worker: ExtractionWorker,
-        error: str
+        error: str,
+        run_errors: Optional[Dict[str, Any]] = None,
     ):
-        """Handle extraction error."""
+        """Handle extraction error (an exception of the extractor)."""
+        if run_errors is not None:
+            # The finished signal that follows shows no second message box
+            run_errors["shown"] = True
         progress.close()
 
         # Remove worker

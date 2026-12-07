@@ -30,8 +30,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     record_skipped_partition,
     open_listed_partition,
     PartitionUnavailable,
@@ -164,8 +163,8 @@ class SafariHistoryExtractor(BaseExtractor):
                 artifact_names=["history"],
                 callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Safari history databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,

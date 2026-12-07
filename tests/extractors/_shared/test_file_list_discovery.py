@@ -34,7 +34,9 @@ from extractors._shared.file_list_discovery import (
     FileListMissingError,
     FileListQueryError,
     abort_extraction,
+    abort_on_discovery_error,
     abort_on_file_list_error,
+    discovery_error_message,
     file_list_error_message,
     file_list_error_title,
     discover_from_file_list,
@@ -1460,6 +1462,97 @@ class TestAbortExtraction:
         assert file_list_error_title(failed) == FILE_LIST_ERROR_TITLE
         assert "database error" not in file_list_error_message(missing, "cache files")
         assert "database error" in file_list_error_message(failed, "cache files")
+
+    def test_traceback_goes_to_the_log_not_into_the_message(self, tmp_path, caplog):
+        try:
+            {}["browser"]
+        except KeyError as exc:
+            error = exc
+        callbacks = mock_callbacks()
+
+        with caplog.at_level(logging.ERROR):
+            abort_extraction(
+                self._manifest(), tmp_path, callbacks,
+                extractor_name="x", evidence_id=1, error="Title", message="what failed",
+                exc_info=error,
+            )
+
+        callbacks.on_error.assert_called_once_with("Title", "what failed")
+        records = [record for record in caplog.records if record.getMessage() == "x: what failed"]
+        assert len(records) == 1
+        assert records[0].exc_info[1] is error
+
+    def test_without_exc_info_no_traceback_is_logged(self, tmp_path, caplog):
+        with caplog.at_level(logging.ERROR):
+            abort_extraction(
+                self._manifest(), tmp_path, mock_callbacks(),
+                extractor_name="x", evidence_id=1, error="Title", message="what failed",
+            )
+
+        assert [record.exc_info for record in caplog.records if record.getMessage() == "x: what failed"] == [None]
+
+
+class TestAbortOnDiscoveryError:
+    """Every exception of a discovery step ends the run with an error (#153)."""
+
+    def _manifest(self):
+        return {"extractor": "x", "run_id": "run-1", "status": "ok", "notes": [], "files": []}
+
+    def _run(self, exc, tmp_path, collector=None, manifest_path=None):
+        manifest = self._manifest()
+        callbacks = mock_callbacks()
+        result = abort_on_discovery_error(
+            exc, "history databases", manifest, tmp_path, callbacks,
+            extractor_name="x", evidence_id=7, collector=collector, manifest_path=manifest_path,
+        )
+        return result, manifest, callbacks
+
+    def test_unexpected_error_names_its_type_and_text(self, tmp_path, caplog):
+        try:
+            {}["browser"]
+        except KeyError as exc:
+            error = exc
+        collector = MagicMock()
+
+        with caplog.at_level(logging.ERROR):
+            result, manifest, callbacks = self._run(error, tmp_path, collector)
+
+        message = "File list discovery for history databases failed (KeyError): 'browser'"
+        assert result is False
+        assert discovery_error_message(error, "history databases") == message
+        callbacks.on_error.assert_called_once_with(FILE_LIST_ERROR_TITLE, message)
+        assert manifest["notes"] == [message]
+        written = json.loads((tmp_path / "manifest.json").read_text())
+        assert written["status"] == "error"
+        assert written["notes"] == [message]
+        collector.finish_run.assert_called_once_with(7, "x", status="error")
+        # The traceback is in the record of the message, not in the message
+        records = [record for record in caplog.records if message in record.getMessage()]
+        assert len(records) == 1
+        assert records[0].exc_info[1] is error
+        assert "Traceback" not in records[0].getMessage()
+
+    @pytest.mark.parametrize("error", [FileListMissingError(), FileListQueryError("database is locked")])
+    def test_file_list_error_keeps_its_message(self, error, tmp_path, caplog):
+        """As abort_on_file_list_error: no traceback for an error of the file list."""
+        with caplog.at_level(logging.ERROR):
+            result, manifest, callbacks = self._run(error, tmp_path)
+
+        message = file_list_error_message(error, "history databases")
+        assert result is False
+        assert discovery_error_message(error, "history databases") == message
+        callbacks.on_error.assert_called_once_with(file_list_error_title(error), message)
+        assert manifest["notes"] == [message]
+        assert json.loads((tmp_path / "manifest.json").read_text())["status"] == "error"
+        assert not [record for record in caplog.records if record.exc_info]
+
+    def test_manifest_in_a_run_folder(self, tmp_path):
+        manifest_path = tmp_path / "run-1" / "manifest.json"
+
+        self._run(ValueError("bad pattern"), tmp_path, manifest_path=manifest_path)
+
+        assert json.loads(manifest_path.read_text())["status"] == "error"
+        assert not (tmp_path / "manifest.json").exists()
 
 
 class TestRecordFailedCopy:

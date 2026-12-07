@@ -12,15 +12,16 @@ Usage::
 
     # Queries the file_list table. Without a file list, or when a query
     # fails, it raises FileListError; the caller ends the run with an error
-    # (abort_on_file_list_error). An empty result means "no match".
+    # for that and for any other exception (abort_on_discovery_error). An
+    # empty result means "no match".
     try:
         files_by_partition = discover_safari_files(
             evidence_conn, evidence_id,
             artifact_names=["history"],
             callbacks=callbacks,
         )
-    except FileListError as exc:
-        return abort_on_file_list_error(exc, ...)
+    except Exception as exc:
+        return abort_on_discovery_error(exc, ...)
 """
 
 from __future__ import annotations
@@ -156,7 +157,7 @@ def discover_safari_files(
             no rows for this evidence.
         FileListQueryError: If a ``file_list`` query fails (database error).
             In both cases the caller must end the run with an error
-            (``abort_on_file_list_error``) and must not search a filesystem.
+            (``abort_on_discovery_error``) and must not search a filesystem.
     """
     require_file_list(evidence_conn, evidence_id)
 

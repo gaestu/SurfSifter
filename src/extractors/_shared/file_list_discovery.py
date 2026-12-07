@@ -14,7 +14,8 @@ The file list is the only source for discovery (#91). An extractor that uses
 it calls ``require_file_list`` first and never searches a filesystem in its
 place: not when the evidence has no file list (the run ends with an error
 through ``abort_on_file_list_error``), and not when the file list has no
-match (nothing was found).
+match (nothing was found). Any exception of the discovery step ends the run
+with an error (``abort_on_discovery_error``, #153).
 
 Usage:
     from extractors._shared.file_list_discovery import (
@@ -99,6 +100,8 @@ __all__ = [
     "require_file_list",
     "abort_extraction",
     "abort_on_file_list_error",
+    "abort_on_discovery_error",
+    "discovery_error_message",
     "file_list_error_message",
     "file_list_error_title",
     "FILE_LIST_ERROR_TITLE",
@@ -1200,6 +1203,7 @@ def abort_extraction(
     message: str,
     collector=None,
     manifest_path: Optional[Path] = None,
+    exc_info: Optional[BaseException] = None,
 ) -> bool:
     """
     End an extraction run with status ``error``.
@@ -1219,12 +1223,15 @@ def abort_extraction(
         collector: Statistics collector the run was started on, or None
         manifest_path: Where the manifest is written; default
             ``output_dir / "manifest.json"``
+        exc_info: The exception that ended the run, if its traceback is
+            wanted: it goes to the application log with the message, not
+            into the message (``processing.log``)
 
     Returns:
         False, the result of a failed ``run_extraction``
     """
     callbacks.on_error(error, message)
-    LOGGER.error("%s: %s", extractor_name, message)
+    LOGGER.error("%s: %s", extractor_name, message, exc_info=exc_info)
 
     manifest_data["status"] = "error"
     manifest_data.setdefault("notes", []).append(message)
@@ -1272,15 +1279,8 @@ def abort_on_file_list_error(
     Returns:
         False, the result of a failed ``run_extraction``
 
-    Example:
-        try:
-            files = self._discover_files_multi_partition(...)
-        except FileListError as exc:
-            return abort_on_file_list_error(
-                exc, "history databases", manifest_data, output_dir, callbacks,
-                extractor_name=self.metadata.name, evidence_id=evidence_id,
-                collector=collector,
-            )
+    An extractor ends a run whose discovery raised with
+    ``abort_on_discovery_error``, which calls this for a ``FileListError``.
     """
     return abort_extraction(
         manifest_data,
@@ -1293,6 +1293,97 @@ def abort_on_file_list_error(
         collector=collector,
         manifest_path=manifest_path,
     )
+
+
+def abort_on_discovery_error(
+    exc: Exception,
+    artifact: str,
+    manifest_data: Dict[str, Any],
+    output_dir: Path,
+    callbacks,
+    *,
+    extractor_name: str,
+    evidence_id: int,
+    collector=None,
+    manifest_path: Optional[Path] = None,
+) -> bool:
+    """
+    End an extraction run because its discovery step raised (#153).
+
+    Which files exist is unknown, so the run ends with status ``error``,
+    whatever the exception: a manifest of this run, the statistics run
+    finished. Without it an exception that is not a ``FileListError`` (an
+    error of the program) left ``run_extraction`` without a manifest, with
+    the statistics run ``running`` and the manifest of an earlier run taken
+    for this one.
+
+    - A ``FileListError`` ends the run as ``abort_on_file_list_error`` does,
+      with its own message (no file list, or the database error).
+    - Any other exception ends it with ``discovery_error_message`` (its type
+      and text, in the run log and the manifest); the traceback goes to the
+      application log with ``exc_info``, not into the message.
+
+    Catch ``Exception`` around the discovery step only, not around the copy
+    of the files: a file that cannot be copied makes the run ``partial``
+    (``record_failed_copy``), a partition that cannot be read is skipped
+    (``record_skipped_partition``). A cancel is no exception: the discovery
+    returns, and the run ends ``cancelled``.
+
+    Args:
+        exc: The exception the discovery step raised
+        artifact: What was searched, for the message (e.g.
+            "history databases")
+
+    See ``abort_extraction`` for the other arguments and what is written.
+
+    Returns:
+        False, the result of a failed ``run_extraction``
+
+    Example:
+        try:
+            files = self._discover_files_multi_partition(...)
+        except Exception as exc:
+            return abort_on_discovery_error(
+                exc, "history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
+    """
+    if isinstance(exc, FileListError):
+        return abort_on_file_list_error(
+            exc, artifact, manifest_data, output_dir, callbacks,
+            extractor_name=extractor_name, evidence_id=evidence_id,
+            collector=collector, manifest_path=manifest_path,
+        )
+    return abort_extraction(
+        manifest_data,
+        output_dir,
+        callbacks,
+        extractor_name=extractor_name,
+        evidence_id=evidence_id,
+        error=FILE_LIST_ERROR_TITLE,
+        message=discovery_error_message(exc, artifact),
+        collector=collector,
+        manifest_path=manifest_path,
+        exc_info=exc,
+    )
+
+
+def discovery_error_message(exc: BaseException, artifact: str) -> str:
+    """
+    Message for a run that ends because its discovery step raised.
+
+    A ``FileListError`` gets ``file_list_error_message``. Any other exception
+    is named with its type and text, for example ``File list discovery for
+    cookie databases failed (KeyError): 'browser'``; its traceback is not
+    part of the message.
+
+    For extractors that write their manifest in their own way and cannot use
+    ``abort_on_discovery_error``; their title is ``file_list_error_title``.
+    """
+    if isinstance(exc, FileListError):
+        return file_list_error_message(exc, artifact)
+    return f"File list discovery for {artifact} failed ({type(exc).__name__}): {exc}"
 
 
 def file_list_error_title(exc: BaseException) -> str:
@@ -1583,8 +1674,8 @@ def require_file_list(evidence_conn, evidence_id: int) -> int:
         try:
             count = require_file_list(evidence_conn, evidence_id)
             result = discover_from_file_list(evidence_conn, evidence_id, ...)
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "history databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,

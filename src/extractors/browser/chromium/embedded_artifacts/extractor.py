@@ -50,8 +50,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     require_file_list,
     open_listed_partition,
@@ -181,8 +180,8 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         # with an error
         try:
             count = require_file_list(evidence_conn, evidence_id)
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "embedded Chromium roots", manifest, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
             )
@@ -194,8 +193,8 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             embedded_roots = discover_embedded_roots(
                 evidence_conn, evidence_id, callbacks=callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "embedded Chromium roots", manifest, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
             )
@@ -266,8 +265,8 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                     # Escaped literal paths: a * in a folder name is no glob
                     path_patterns_are_like=True,
                 )
-            except FileListError as exc:
-                return abort_on_file_list_error(
+            except Exception as exc:
+                return abort_on_discovery_error(
                     exc, "debug.log files", manifest, output_dir, callbacks,
                     extractor_name=self.metadata.name, evidence_id=evidence_id,
                 )

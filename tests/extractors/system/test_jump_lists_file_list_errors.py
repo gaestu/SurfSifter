@@ -13,8 +13,9 @@ other source types, no exception out of ``run_extraction``, and the statistics
 run finished once.
 
 An empty file list ends the run with "File list required" and no
-filesystem scan (#91, #110). Any other exception is still recorded and
-re-raised.
+filesystem scan (#91, #110). Any other exception of the discovery ends the
+run with an error too (#153); an exception after the discovery is still
+recorded and re-raised.
 """
 from __future__ import annotations
 
@@ -177,14 +178,50 @@ def test_empty_file_list_ends_the_run_without_a_filesystem_scan(
     )
 
 
-def test_other_exception_is_still_recorded_and_raised(
+def test_other_exception_in_discovery_ends_the_run_with_error(
     case_context, evidence_db, tmp_path, partition, collector, record_browser_files, monkeypatch,
 ):
-    """An exception that is not a file list error takes the unchanged path."""
+    """An exception of the discovery that is not a file list error (#153).
+
+    It ends the run as a file list error does, with its type and text as the
+    reason. It used to be recorded in the manifest and raised.
+    """
     extractor = SystemJumpListsExtractor()
     monkeypatch.setattr(
         extractor, "_discover_jumplist_files", Mock(side_effect=RuntimeError("boom")),
     )
+    output_dir = tmp_path / "output"
+    callbacks = mock_callbacks()
+    config = {
+        "evidence_id": case_context.evidence_id,
+        "evidence_label": case_context.evidence_label,
+        "evidence_conn": evidence_db,
+    }
+
+    ok = extractor.run_extraction(partition, output_dir, config, callbacks)
+
+    message = "File list discovery for Jump List files failed (RuntimeError): boom"
+    assert ok is False
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["status"] == "error"
+    assert manifest["notes"] == [message]
+    callbacks.on_error.assert_called_once_with(FILE_LIST_ERROR_TITLE, message)
+    record_browser_files.assert_not_called()
+    collector.finish_run.assert_called_once_with(
+        case_context.evidence_id, "system_jump_lists", status="error",
+    )
+
+
+def test_other_exception_after_discovery_is_still_recorded_and_raised(
+    case_context, evidence_db, tmp_path, partition, collector, record_browser_files, monkeypatch,
+):
+    """An exception after the discovery takes the unchanged path."""
+    add_to_file_list(evidence_db, case_context.evidence_id, "/" + AUTOMATIC, 1)
+    monkeypatch.setattr(
+        "extractors.system.jump_lists.extractor.load_browser_appids",
+        Mock(side_effect=RuntimeError("boom")),
+    )
+    extractor = SystemJumpListsExtractor()
     output_dir = tmp_path / "output"
     callbacks = mock_callbacks()
     config = {

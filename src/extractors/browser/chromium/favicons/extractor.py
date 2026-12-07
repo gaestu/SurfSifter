@@ -42,8 +42,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     require_file_list,
     glob_to_sql_like,
     open_listed_partition,
@@ -215,7 +214,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             )
             manifest_data["files"].extend(top_sites_dbs)
             top_sites_db_count = len(top_sites_dbs)
-        except FileListError as exc:
+        except Exception as exc:
             # Databases copied before the error stay in the manifest, and
             # they get their audit rows like the files of a complete run
             if manifest_data["files"]:
@@ -229,7 +228,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                     manifest_data=manifest_data,
                     callbacks=callbacks,
                 )
-            return abort_on_file_list_error(
+            return abort_on_discovery_error(
                 exc, "favicon and top sites databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,

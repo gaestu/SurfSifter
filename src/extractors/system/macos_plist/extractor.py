@@ -34,9 +34,8 @@ from ..._shared.extracted_paths import (
     resolve_stored_path
 )
 from ..._shared.file_list_discovery import (
-    FileListError,
     abort_extraction,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_root_globs,
     require_file_list,
 )
@@ -231,10 +230,10 @@ class SystemMacosPlistExtractor(BaseExtractor):
             found = discover_root_globs(
                 evidence_conn, evidence_id, [p[0] for p in PLIST_SEARCH_PATTERNS]
             )
-        except FileListError as exc:
-            # No file list, or a file list query failed: no filesystem search
-            # in its place (#91, #97)
-            return abort_on_file_list_error(
+        except Exception as exc:
+            # No file list, a file list query failed, or another error of the
+            # discovery: no filesystem search in its place (#91, #97, #153)
+            return abort_on_discovery_error(
                 exc, "plist files", manifest, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,

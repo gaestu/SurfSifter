@@ -49,7 +49,7 @@ from ....callbacks import ExtractorCallbacks
 from ...._shared.file_list_discovery import (
     FileListError,
     FileListQueryError,
-    file_list_error_message,
+    discovery_error_message,
     file_list_error_title,
     PartitionUnavailable,
     get_ewf_paths_from_evidence_fs,
@@ -277,12 +277,14 @@ class CacheFirefoxExtractor(BaseExtractor):
             discovered_files, discovery_cancelled = self._discover_cache_files(
                 evidence_fs, output_dir, merged_config, callbacks
             )
-        except FileListError as e:
-            # No file list, or a database error. Neither is "nothing found":
-            # which cache files exist is unknown, and no filesystem is
-            # searched in place of the file list.
-            error_msg = file_list_error_message(e, "cache files")
-            LOGGER.error(error_msg)
+        except Exception as e:
+            # No file list, a database error, or another error of the
+            # discovery (#153). None is "nothing found": which cache files
+            # exist is unknown, and no filesystem is searched in place of the
+            # file list. The traceback of an error that is not a
+            # FileListError goes to the application log.
+            error_msg = discovery_error_message(e, "cache files")
+            LOGGER.error(error_msg, exc_info=None if isinstance(e, FileListError) else e)
             callbacks.on_error(file_list_error_title(e), error_msg)
             manifest_writer.write_partial("error", notes=[error_msg])
             if stats_collector:

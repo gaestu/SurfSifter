@@ -49,8 +49,7 @@ from ...._shared.extracted_paths import (
 )
 from ...._shared.file_list_discovery import (
     FileListDiscoveryResult,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     glob_to_sql_like,
     open_listed_partition,
@@ -216,8 +215,8 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                 evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "TransportSecurity files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,

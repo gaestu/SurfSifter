@@ -51,8 +51,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
     require_file_list,
     FileListDiscoveryResult,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -212,8 +211,8 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_fs, evidence_conn, evidence_id, browsers, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "permissions databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
