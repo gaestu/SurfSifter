@@ -41,7 +41,7 @@ from app.common.gui_text import PlainLabel
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
-from core.database import slugify_label
+from core.database import evidence_label_slug, evidence_with_same_slug
 from core.evidence_fs import on_read_only_file_system as _on_read_only_file_system
 from core.evidence_fs import resolved_folder_path
 
@@ -164,8 +164,10 @@ def label_problem(label_text: str, existing_labels: Iterable[str]) -> Optional[s
 
     The name is turned into the name of the evidence's folder in the case
     (letters, digits and dashes). Two evidences whose names give the same
-    folder name would share one database, and some names cannot be a folder
-    name on Windows.
+    folder name would share one database (compared with
+    ``evidence_with_same_slug``, as for an image), and some names cannot be
+    a folder name on Windows. Used by the form for a folder and by the
+    dialog that asks for the name of an image.
     """
     label = (label_text or "").strip()
     if not label:
@@ -174,18 +176,13 @@ def label_problem(label_text: str, existing_labels: Iterable[str]) -> Optional[s
         return f"The evidence name is longer than {MAX_LABEL_LENGTH} characters."
     if not label.isprintable():
         return "The evidence name has a character that cannot be shown (for example a line break)."
-    try:
-        slug = slugify_label(label, 0)
-    except ValueError:
+    slug = evidence_label_slug(label)
+    if slug is None:
         return "The evidence name needs at least one letter or digit (a-z, 0-9)."
     if slug in _RESERVED_NAMES:
         return f"The evidence name cannot be {slug.upper()}: Windows reserves this name."
-    for existing in existing_labels:
-        try:
-            if slugify_label(existing, 0) == slug:
-                return "The case already has an evidence with this name. Give this one another name."
-        except ValueError:
-            continue
+    if evidence_with_same_slug(label, existing_labels) is not None:
+        return "The case already has an evidence with this name. Give this one another name."
     return None
 
 

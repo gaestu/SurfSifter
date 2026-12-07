@@ -57,7 +57,15 @@ from core.config import AppConfig, load_app_config
 from core.validation import validate_case_full, ValidationReport
 from core.audit_logging import AuditLogger
 from core.database import create_process_log, finalize_process_log, init_db
-from core.database import DatabaseManager, find_case_database, slugify_label
+from core.database import (
+    DatabaseManager,
+    evidence_label_slug,
+    evidence_with_same_slug,
+    find_case_database,
+    free_evidence_label,
+    insert_evidence,
+    slugify_label,
+)
 from core.evidence_fs import MountedFS, PyEwfTskFS, find_ewf_segments, list_ewf_partitions
 from core.logging import configure_logging, get_logger, log_traceback_text
 
@@ -72,7 +80,9 @@ from .features.os_artifacts import OSArtifactsTab
 from .features.timeline import TimelineTab
 from .features.tags import TagsTab
 from .features.settings import PreferencesDialog
-from .common.dialogs import show_error_dialog, CreateCaseDialog, ValidationDialog, ExportDialog, ImportDialog, RemoveEvidenceDialog, AddFolderEvidenceDialog
+from .common.dialogs import show_error_dialog, CreateCaseDialog, ValidationDialog, ExportDialog, ImportDialog, RemoveEvidenceDialog, AddFolderEvidenceDialog, EvidenceNameDialog
+from .common.dialogs.add_folder_evidence import MAX_LABEL_LENGTH
+from .common.dialogs.evidence_name import is_same_image
 from .services.workers import (
     ExecutorTask,
     ExecutorTaskConfig,
@@ -1432,24 +1442,17 @@ class MainWindow(QMainWindow):
             if partition_index is not None:
                 label = f"{base_name} [Partition {partition_index}]"
 
-        with self.conn:
-            cur = self.conn.execute(
-                """
-                INSERT INTO evidences(case_id, label, source_path, size, added_at_utc, read_only,
-                                     partition_index, partition_info)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-                """,
-                (
-                    self.case_db_id,
-                    label,
-                    str(source_path),
-                    size,
-                    utc_now,
-                    partition_index,
-                    partition_info,
-                ),
-            )
-        evidence_id = int(cur.lastrowid)
+        # Refuses a name whose folder another evidence of the case uses (#157)
+        evidence_id = insert_evidence(
+            self.conn,
+            case_id=self.case_db_id,
+            label=label,
+            source_path=str(source_path),
+            size=size,
+            added_at_utc=utc_now,
+            partition_index=partition_index,
+            partition_info=partition_info,
+        )
         self.logger.info("Registered evidence %s (id=%s, partition=%s)",
                         source_path, evidence_id, partition_index)
 
@@ -1698,8 +1701,16 @@ class MainWindow(QMainWindow):
         if not files:
             return
 
+        added = 0
         for path_str in files:
             path = Path(path_str)
+
+            # The name of the evidence; asked for when the case cannot take
+            # the file name or has this image already (issue #157)
+            label = self._image_evidence_label(path)
+            if label is None:
+                continue
+            tab_title = label if label != path.stem else None
 
             # Check if E01 file - show partition selection
             is_ewf = path.suffix.lower() in {'.e01', '.e02', '.e03', '.e04', '.e05',
@@ -1776,9 +1787,10 @@ class MainWindow(QMainWindow):
 
                 # Add evidence with all partition data (None after a failed
                 # detection). No specific partition: partition_index=None.
-                evidence_id = self._record_new_evidence(path, partition_info_json)
+                evidence_id = self._record_new_evidence(path, partition_info_json, label=label)
                 if evidence_id is None:
                     continue
+                added += 1
 
                 auto_file_list = self.app_config.extraction.auto_generate_file_list
                 extraction_tab = self._open_new_evidence_tab(
@@ -1789,6 +1801,7 @@ class MainWindow(QMainWindow):
                         "Extractors tab after opening the case again."
                         if auto_file_list else ""
                     ),
+                    tab_title=tab_title,
                 )
                 if extraction_tab is None:
                     continue
@@ -1806,19 +1819,20 @@ class MainWindow(QMainWindow):
                     self._auto_generate_file_list(extraction_tab)
             else:
                 # Non-E01 file - add directly
-                evidence_id = self._record_new_evidence(path, None)
+                evidence_id = self._record_new_evidence(path, None, label=label)
                 if evidence_id is None:
                     continue
-                self._open_new_evidence_tab(evidence_id, path)
+                added += 1
+                self._open_new_evidence_tab(evidence_id, path, tab_title=tab_title)
 
-        self.logger.info("Added %d evidence file(s).", len(files))
+        self.logger.info("Added %d evidence file(s).", added)
 
         # Refresh Case Info tab evidence list
         if self.case_data:
             self.case_info_tab.load_evidences(self.case_data.list_evidences())
 
         # Switch to the newly added evidence tab if one was added
-        if len(files) > 0 and self.main_tabs.count() > 1:
+        if added > 0 and self.main_tabs.count() > 1:
             self.main_tabs.setCurrentIndex(self.main_tabs.count() - 1)
             # Load its Overview even if the index did not change (issue #63).
             self._refresh_counts()
@@ -1956,6 +1970,56 @@ class MainWindow(QMainWindow):
                 self.logger.warning(f"Failed to log folder options to case audit: {e}")
         return stored
 
+    def _image_evidence_label(self, image_path: Path) -> Optional[str]:
+        """
+        The evidence name for an image that is added, or None to skip it.
+
+        An image is named after its file (``suspect.E01``: ``suspect``). The
+        name gives the folder of the evidence in the case, so it must not
+        give the folder of an evidence the case has (issue #157). When it
+        does, or when the image is already an evidence of the case, the
+        Evidence Name dialog asks for a name and proposes a free one;
+        nothing is named without asking. A file name without a letter or
+        digit (a-z, 0-9) names no folder: the dialog shows it as it is and
+        asks for a name. Cancel skips the image.
+        """
+        label = image_path.stem
+        try:
+            evidences = self.case_data.list_evidences() if self.case_data else []
+        except Exception:
+            # The write of the row compares the names again and reports it
+            self.logger.exception("Could not read the evidences of the case")
+            evidences = []
+        labels = [evidence.get("label") or "" for evidence in evidences]
+        same_image_as = next(
+            (
+                evidence.get("label") or ""
+                for evidence in evidences
+                if evidence.get("source_path")
+                and is_same_image(image_path, Path(evidence["source_path"]))
+            ),
+            None,
+        )
+        no_slug = evidence_label_slug(label) is None
+        taken_by = evidence_with_same_slug(label, labels)
+        if same_image_as is None and taken_by is None and not no_slug:
+            return label
+
+        dialog = EvidenceNameDialog(
+            image_path,
+            # No proposal is made up for a name without a letter or digit
+            label if no_slug else free_evidence_label(label, labels, max_length=MAX_LABEL_LENGTH),
+            labels,
+            taken_by=taken_by,
+            same_image_as=same_image_as,
+            no_slug=no_slug,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            self.logger.info("Image not added (no other evidence name given): %s", image_path)
+            return None
+        return dialog.evidence_label()
+
     def _record_new_evidence(
         self,
         source_path: Path,
@@ -1969,7 +2033,7 @@ class MainWindow(QMainWindow):
         Args:
             source_path: The image file or the folder
             partition_info: Partitions of the image as JSON
-            label: Evidence name of a folder (an image is named after its file)
+            label: Evidence name (default: the file name of the image)
 
         Returns:
             The evidence id, or None if recording failed (the user is told).

@@ -182,6 +182,8 @@ def test_label_problem():
         assert "already has an evidence with this name" in label_problem(name, existing), name
     assert slugify_label("4dell latitude cpi", 0) == slugify_label("4Dell Latitude CPi", 0)
     assert "already has an evidence" in label_problem("4dell latitude cpi", existing)
+    # The comparison of adding an image (issue #157): two names, one folder
+    assert "already has an evidence" in label_problem("pc-a", ["PC_A"])
 
 
 @posix_only
@@ -698,6 +700,20 @@ def test_the_same_folder_can_be_added_only_under_another_name(env):
     env.choice["label"] = "Mounted Image second"
     env.window._add_folder_evidence_dialog()
     assert [row[1] for row in new_evidences(env)] == ["Mounted Image", "Mounted Image second"]
+
+
+def test_the_write_refuses_a_taken_name_that_passed_the_form(env):
+    """The check where the row is written (issue #157), for a way that skips the form's check."""
+    env.monkeypatch.setattr(dialog_module, "label_problem", lambda label, existing: None)
+    env.choice["label"] = "bench_evidence_1"  # the folder of the evidence of the fixture case
+
+    env.window._add_folder_evidence_dialog()
+
+    assert new_evidences(env) == []
+    [(title, text)] = env.warnings
+    assert title == "Adding Evidence Failed"
+    assert "already has an evidence named 'Bench Evidence 1'" in text
+    assert env.window.main_tabs.count() == 2
 
 
 def test_without_the_automatic_file_list_nothing_is_listed(env):

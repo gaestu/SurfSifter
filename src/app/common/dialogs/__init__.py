@@ -21,6 +21,9 @@ from .remove_evidence import RemoveEvidenceDialog
 # Add Folder dialog (directory evidence)
 from .add_folder_evidence import AddFolderEvidenceDialog
 
+# Evidence Name dialog (an image whose name the case has)
+from .evidence_name import EvidenceNameDialog
+
 # Progress and validation dialogs
 from .progress import (
     EnhancedProgressDialog,
@@ -97,6 +100,7 @@ __all__ = [
     "RemoveEvidenceDialog",
     # Folder evidence
     "AddFolderEvidenceDialog",
+    "EvidenceNameDialog",
     # Progress
     "EnhancedProgressDialog",
     "ValidationDialog",

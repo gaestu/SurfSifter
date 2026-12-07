@@ -345,6 +345,20 @@ def _add_folder():
     return dialog
 
 
+def _evidence_name():
+    from app.common.dialogs.evidence_name import EvidenceNameDialog
+
+    # A long path, and a name the case has: the error text is shown
+    dialog = EvidenceNameDialog(
+        Path("/mnt") / ("long_folder_name_" * 12) / "suspect.E01",
+        "suspect_2",
+        [f"ev{index}" for index in range(30)] + ["suspect"],
+        taken_by="suspect",
+    )
+    dialog.label_edit.setText("suspect")
+    return dialog
+
+
 def _remove_evidence():
     from app.common.dialogs.remove_evidence import RemoveEvidenceDialog
 
@@ -457,6 +471,7 @@ DIALOGS: Dict[str, Callable[[], QDialog]] = {
     "CreateTagDialog": lambda: _tag_dialog("CreateTagDialog"),
     "DeduplicateUrlsDialog": _deduplicate,
     "DownloadManagerDialog": _download_manager,
+    "EvidenceNameDialog": _evidence_name,
     "ExportDialog": _export,
     "ExtractAndIngestDialog": _extract_and_ingest,
     "HashListSelectorDialog": _hash_list,
@@ -705,6 +720,7 @@ def test_configuration_dialogs_open_without_scrolling(qtbot, large_screen, monke
         ("AddUrlListDialog", 600, 500),
         ("BatchHashListImportDialog", 600, 500),
         ("CaseWideExtractIngestDialog", 700, 600),
+        ("EvidenceNameDialog", 560, 260),
         ("ExtractAndIngestDialog", 800, 600),
         ("ImagePreviewDialog", 1100, 750),
         ("ModulePickerDialog", 700, 500),

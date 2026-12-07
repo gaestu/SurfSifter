@@ -113,6 +113,15 @@ from .manager import (
     LEGACY_CASE_DB_GLOB,
 )
 
+# Evidence names: one slug per evidence of a case (issue #157)
+from .evidence_names import (
+    EvidenceNameTaken,
+    evidence_label_slug,
+    evidence_with_same_slug,
+    free_evidence_label,
+    insert_evidence,
+)
+
 # Generic CRUD helpers
 from .helpers import (
     insert_row,
@@ -612,6 +621,12 @@ __all__ = [
     "LEGACY_CASE_DB_SUFFIX",
     "CASE_DB_GLOB",
     "LEGACY_CASE_DB_GLOB",
+    # Evidence names
+    "EvidenceNameTaken",
+    "evidence_label_slug",
+    "evidence_with_same_slug",
+    "free_evidence_label",
+    "insert_evidence",
     # Generic CRUD helpers
     "insert_row",
     "insert_rows",
