@@ -17,7 +17,7 @@ Downloaded Images subtab - view downloaded image files with thumbnails.
 - Actions: Tag Selected, Export, Check Hashes, Find Similar, Open Folder.
 
 ## Outputs
-- Exported image copies to a chosen folder.
+- Exported image copies to a chosen folder (**Export**), named and reported as on the Downloaded Files page: no file in the folder is replaced, and a name that is taken gets a number.
 - Tags written to the case database for selected downloads.
 - Hash check and similarity results shown in dialogs; thumbnails cached on disk.
 

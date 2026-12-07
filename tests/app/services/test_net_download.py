@@ -121,3 +121,77 @@ def test_download_retries(monkeypatch, tmp_path: Path) -> None:
     assert results[0].ok
     assert results[0].attempts == 2
     assert calls["count"] == 2
+
+
+def _unlink_refused(monkeypatch, refused: Path) -> None:
+    real_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):  # noqa: ANN001
+        if self == refused:
+            raise PermissionError(13, "Permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+class _BrokenResponse(MockResponse):
+    def iter_content(self, chunk_size=8192):
+        yield b"part"
+        raise requests.exceptions.ConnectionError("reset in the stream")
+
+
+def test_a_part_that_cannot_be_removed_ends_the_download_without_a_retry(monkeypatch, tmp_path: Path) -> None:
+    """The retry would find the name taken by the part (#156)."""
+    calls = []
+
+    def broken(url, stream=True, timeout=10):  # noqa: ANN001
+        calls.append(url)
+        return _BrokenResponse(200, b"")
+
+    monkeypatch.setattr(requests, "get", broken)
+    monkeypatch.setattr("app.services.net_download.time.sleep", lambda _: None)
+    dest = tmp_path / "file.bin"
+    _unlink_refused(monkeypatch, dest)
+
+    results = download_items(
+        [DownloadRequest(item_id=1, url="http://example.com/file", dest_path=dest, domain="example")],
+        concurrency=1,
+        timeout_s=5,
+        retries=2,
+        max_bytes=1024 * 1024,
+        allowed_content_types=["image/"],
+    )
+
+    assert len(calls) == 1
+    assert not results[0].ok and results[0].attempts == 1
+    assert results[0].error == (
+        "reset in the stream; the part file file.bin could not be removed: [Errno 13] Permission denied"
+    )
+    assert dest.read_bytes() == b"part"
+
+
+def test_a_part_that_cannot_be_removed_at_the_size_limit_is_named(monkeypatch, tmp_path: Path) -> None:
+    calls = []
+
+    def large(url, stream=True, timeout=10):  # noqa: ANN001
+        calls.append(url)
+        return MockResponse(200, b"a" * (1024 * 1024 + 1))
+
+    monkeypatch.setattr(requests, "get", large)
+    dest = tmp_path / "file.bin"
+    _unlink_refused(monkeypatch, dest)
+
+    results = download_items(
+        [DownloadRequest(item_id=1, url="http://example.com/file", dest_path=dest, domain="example")],
+        concurrency=1,
+        timeout_s=5,
+        retries=2,
+        max_bytes=1024 * 1024,
+        allowed_content_types=["image/"],
+    )
+
+    assert len(calls) == 1
+    assert results[0].error == (
+        "size limit exceeded (1048576 bytes); the part file file.bin could not be removed: "
+        "[Errno 13] Permission denied"
+    )

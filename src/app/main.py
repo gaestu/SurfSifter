@@ -2766,6 +2766,23 @@ class MainWindow(QMainWindow):
         # Prepare download items with database records
         urls_for_download: List[Dict[str, Any]] = []
 
+        def insert_pending_download(url: str, domain: str, filename: str, url_id: Any) -> int:
+            """A new pending row of the downloads table; 0 if it could not be written."""
+            try:
+                return self.case_data.insert_download(
+                    int(evidence_id),
+                    url=url,
+                    domain=domain,
+                    file_type=classify_file_type(filename),
+                    file_extension=get_extension(filename),
+                    url_id=url_id,
+                    status="pending",
+                    filename=filename,
+                )
+            except Exception as e:
+                self.logger.warning("Failed to insert download record: %s", e)
+                return 0
+
         for item in selected_items:
             url = item.get("url")
             if not url:
@@ -2774,25 +2791,10 @@ class MainWindow(QMainWindow):
             parsed = urlparse(url)
             domain = item.get("domain") or (parsed.hostname or "unknown")
             filename = Path(parsed.path).name or "download.bin"
-            file_type = classify_file_type(filename)
-            file_ext = get_extension(filename)
             url_id = item.get("id")  # From urls table
 
             # Insert pending download record
-            try:
-                download_id = self.case_data.insert_download(
-                    int(evidence_id),
-                    url=url,
-                    domain=domain,
-                    file_type=file_type,
-                    file_extension=file_ext,
-                    url_id=url_id,
-                    status="pending",
-                    filename=filename,
-                )
-            except Exception as e:
-                self.logger.warning("Failed to insert download record: %s", e)
-                download_id = 0
+            download_id = insert_pending_download(url, domain, filename, url_id)
 
             urls_for_download.append({
                 "url": url,
@@ -2841,6 +2843,7 @@ class MainWindow(QMainWindow):
 
         # Track successful image downloads for post-processing
         images_to_process: List[Tuple[int, int, Path]] = []  # (item_id, download_id, path)
+        runs_started = [0]
 
         def start_download() -> None:
             if self._download_task is not None:
@@ -2852,6 +2855,15 @@ class MainWindow(QMainWindow):
             if self.case_path is None or self.case_db_path is None:
                 self.logger.error("Cannot start download: case_path or case_db_path is None")
                 return
+            if runs_started[0]:
+                # Start again in the same dialog: every download of this run
+                # gets a row of its own. The rows of the earlier run keep
+                # the files they recorded (a new file gets a new name).
+                for row in urls_for_download:
+                    row["download_id"] = insert_pending_download(
+                        row["url"], row["domain"], row["filename"], row.get("url_id")
+                    )
+            runs_started[0] += 1
             config = DownloadTaskConfig(
                 case_root=self.case_path,
                 case_db_path=self.case_db_path,

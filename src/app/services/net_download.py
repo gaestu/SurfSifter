@@ -48,6 +48,19 @@ def sanitize_filename(name: str) -> str:
     return safe_name("".join(safe) or "download", 200)
 
 
+def _remove_part(path: Path) -> Optional[str]:
+    """Remove the file a failed try created; None, or why it is still there."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        return f"the part file {path.name} could not be removed: {exc}"
+    return None
+
+
+def _with_part(error: str, part_left: Optional[str]) -> str:
+    return error if part_left is None else f"{error}; {part_left}"
+
+
 def _normalize_content_type(raw: Optional[str]) -> str:
     if not raw:
         return ""
@@ -135,6 +148,7 @@ def download_items(
             attempt += 1
             report(req.item_id, 5, f"Connecting (attempt {attempt})")
             start_time = time.perf_counter()
+            created = False  # this try created the file at dest_path
             try:
                 with requests.get(req.url, stream=True, timeout=timeout_s) as resp:
                     status_code = resp.status_code
@@ -180,11 +194,31 @@ def download_items(
                     hasher_sha256 = hashlib.sha256()
                     hasher_md5 = hashlib.md5()
                     bytes_written = 0
-                    with req.dest_path.open("wb") as fh:
+                    # The file is created, never opened over one that is
+                    # there: a file of another download keeps its content
+                    try:
+                        fh = req.dest_path.open("xb")
+                    except FileExistsError:
+                        return DownloadResult(
+                            item_id=req.item_id,
+                            url=req.url,
+                            dest_path=None,
+                            ok=False,
+                            status_code=status_code,
+                            bytes_written=0,
+                            sha256=None,
+                            md5=None,
+                            error=f"not written: the file {req.dest_path.name} exists already",
+                            duration_s=time.perf_counter() - start_time,
+                            attempts=attempt,
+                            content_type=content_type or None,
+                        )
+                    created = True
+                    with fh:
                         for chunk in resp.iter_content(chunk_size=8192):
                             if cancelled():
                                 fh.close()
-                                req.dest_path.unlink(missing_ok=True)
+                                part_left = _remove_part(req.dest_path)
                                 duration = time.perf_counter() - start_time
                                 return DownloadResult(
                                     item_id=req.item_id,
@@ -195,7 +229,7 @@ def download_items(
                                     bytes_written=bytes_written,
                                     sha256=None,
                                     md5=None,
-                                    error="cancelled",
+                                    error=_with_part("cancelled", part_left),
                                     duration_s=duration,
                                     attempts=attempt,
                                     content_type=content_type or None,
@@ -205,7 +239,7 @@ def download_items(
                             bytes_written += len(chunk)
                             if bytes_written > max_bytes:
                                 fh.close()
-                                req.dest_path.unlink(missing_ok=True)
+                                part_left = _remove_part(req.dest_path)
                                 duration = time.perf_counter() - start_time
                                 return DownloadResult(
                                     item_id=req.item_id,
@@ -216,7 +250,7 @@ def download_items(
                                     bytes_written=bytes_written,
                                     sha256=None,
                                     md5=None,
-                                    error=f"size limit exceeded ({max_bytes} bytes)",
+                                    error=_with_part(f"size limit exceeded ({max_bytes} bytes)", part_left),
                                     duration_s=duration,
                                     attempts=attempt,
                                     content_type=content_type or None,
@@ -228,7 +262,7 @@ def download_items(
                             report(req.item_id, pct, "Downloading")
                     duration = time.perf_counter() - start_time
                     if cancelled():
-                        req.dest_path.unlink(missing_ok=True)
+                        part_left = _remove_part(req.dest_path)
                         return DownloadResult(
                             item_id=req.item_id,
                             url=req.url,
@@ -238,7 +272,7 @@ def download_items(
                             bytes_written=bytes_written,
                             sha256=None,
                             md5=None,
-                            error="cancelled",
+                            error=_with_part("cancelled", part_left),
                             duration_s=duration,
                             attempts=attempt,
                             content_type=content_type or None,
@@ -260,6 +294,26 @@ def download_items(
             except Exception as exc:  # noqa: BLE001
                 last_error = str(exc)
                 last_duration = time.perf_counter() - start_time
+                if created:
+                    # A try that failed in the stream leaves no part of a
+                    # file. A part that cannot be removed ends the download:
+                    # a retry would find the name taken by it.
+                    part_left = _remove_part(req.dest_path)
+                    if part_left is not None:
+                        return DownloadResult(
+                            item_id=req.item_id,
+                            url=req.url,
+                            dest_path=None,
+                            ok=False,
+                            status_code=last_status,
+                            bytes_written=0,
+                            sha256=None,
+                            md5=None,
+                            error=_with_part(last_error, part_left),
+                            duration_s=last_duration,
+                            attempts=attempt,
+                            content_type=None,
+                        )
                 if cancelled():
                     return DownloadResult(
                         item_id=req.item_id,

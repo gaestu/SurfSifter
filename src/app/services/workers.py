@@ -22,6 +22,7 @@ from core.extraction_orchestrator import run_extraction_pipeline
 from core.database import (
     create_process_log,
     finalize_process_log,
+    get_download_dest_paths,
     insert_download_audit,
 )
 from core.database import DatabaseManager, slugify_label
@@ -448,7 +449,7 @@ class DownloadTask(BaseTask):
         reason = (error or "").strip() or None
         lower_reason = (reason or "").lower()
 
-        if lower_reason == "cancelled":
+        if lower_reason == "cancelled" or lower_reason.startswith("cancelled;"):
             return ("cancelled", False, reason)
 
         if lower_reason.startswith("blocked content-type"):
@@ -461,6 +462,28 @@ class DownloadTask(BaseTask):
             return ("failed", False, reason)
 
         return ("error", False, reason or "unknown error")
+
+    def _reserve_recorded_paths(
+        self, conn: sqlite3.Connection, output_names: OutputNames, base_dir: Path
+    ) -> None:
+        """
+        Reserve the paths that rows of earlier downloads record, also where
+        the file is gone: a row keeps pointing at the content it recorded.
+
+        A row stores its path relative to the case folder (absolute where it
+        did not lie below it), with the separator of the system that wrote
+        it. A path outside the downloads folder, or one that cannot be
+        reserved, is left out.
+        """
+        for recorded in get_download_dest_paths(conn, self.config.evidence_id):
+            # A case written on Windows has "\\" between the parts
+            path = Path(recorded.replace("\\", "/"))
+            if not path.is_absolute():
+                path = self.config.case_root / path
+            try:
+                output_names.claim(path.relative_to(base_dir).as_posix(), recorded)
+            except (ValueError, OutputPathError):
+                continue
 
     def run_task(self) -> Dict[str, Any]:
         manager = self.config.db_manager or DatabaseManager(
@@ -497,18 +520,20 @@ class DownloadTask(BaseTask):
             requests_list: List[DownloadRequest] = []
             # Map item_id to download_id for database updates
             download_id_map: Dict[int, int] = {}
-            # Host and file name come from the URL. Every download of this
-            # run gets its own file below the downloads folder: two URLs
-            # with the same host and file name do not share one, and no host
-            # gets the folder of the thumbnails.
+            # Host and file name come from the URL. Every download gets its
+            # own file below the downloads folder: two URLs with the same
+            # host and file name do not share one, a name that a file in the
+            # folder (on_disk) or a row of an earlier download has is not
+            # given again, and no host gets the folder of the thumbnails.
             output_names = OutputNames(base_dir, own_names=["thumbnails"])
+            self._reserve_recorded_paths(conn, output_names, base_dir)
 
             for idx, item in enumerate(self.config.items, start=1):
                 domain = item.get("domain") or "misc"
                 domain_safe = sanitize_filename(domain)
                 filename = sanitize_filename(item.get("filename") or f"download-{idx}")
                 try:
-                    dest = output_names.unique(f"{domain_safe}/{filename}", item["url"])
+                    dest = output_names.unique(f"{domain_safe}/{filename}", item["url"], on_disk=True)
                 except OutputPathError as exc:
                     # No file can be written for this URL (its folder leads
                     # out of the downloads folder): it is reported as

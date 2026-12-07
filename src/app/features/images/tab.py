@@ -5,7 +5,6 @@ Workers extracted to separate module.
 
 from __future__ import annotations
 
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -42,6 +41,7 @@ from app.common.gui_text import PlainLabel, markup, plain_text
 from app.common.local_files import open_folder
 
 from app.common.dialogs import TagArtifactsDialog, HashListSelectorDialog, ImagePreviewDialog
+from app.common.file_export import ExportItem, export_files, show_export_result
 from app.data import STATS_IMAGES, STATS_PROCESS_LOG
 from app.data.case_data import CaseDataAccess
 from app.features.images.models import ImagesListModel, ImageClustersModel, ImagesTableModel
@@ -1368,15 +1368,15 @@ class ImagesTab(QWidget):
         )
         if not dest_dir:
             return
-        dest = Path(dest_dir)
-        dest.mkdir(parents=True, exist_ok=True)
-        exported = 0
+        items: List[ExportItem] = []
         for index in indexes:
             row = self.model.get_row(index)
             if not row:
                 continue
             rel_path = row.get("rel_path")
             if not rel_path:
+                name = row.get("filename") or f"image {row.get('id')}"
+                items.append(ExportItem(None, name, name))
                 continue
             # Support both aliased discovered_by and raw first_discovered_by
             discovered_by = row.get("discovered_by") or row.get("first_discovered_by")
@@ -1385,17 +1385,9 @@ class ImagesTab(QWidget):
                 evidence_id=self.evidence_id,
                 discovered_by=discovered_by,
             )
-            if source_path is None or not source_path.exists():
-                continue
-            target_path = dest / Path(rel_path).name
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, target_path)
-            exported += 1
-        QMessageBox.information(
-            self,
-            "Export complete",
-            plain_text(f"Exported {exported} images to {dest}"),
-        )
+            items.append(ExportItem(source_path, Path(rel_path).name, rel_path))
+        result = export_files(items, Path(dest_dir))
+        show_export_result(self, result, "image", "images")
 
     def _export_clusters(self) -> None:
         """Export clusters to CSV."""

@@ -18,6 +18,7 @@ __all__ = [
     "update_download_image_metadata",
     "get_download",
     "get_download_by_path",
+    "get_download_dest_paths",
     "get_downloads",
     "get_download_count",
     "get_download_stats",
@@ -252,6 +253,23 @@ def get_download_by_path(
         (evidence_id, dest_path),
     ).fetchone()
     return dict(row) if row else None
+
+
+def get_download_dest_paths(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+) -> List[str]:
+    """
+    The destination paths that rows of the downloads table record, in the order of the rows.
+
+    A path is stored as written by the Download tab: relative to the case
+    folder, or absolute where it did not lie below it.
+    """
+    rows = conn.execute(
+        "SELECT dest_path FROM downloads WHERE evidence_id = ? AND dest_path IS NOT NULL ORDER BY id",
+        (evidence_id,),
+    ).fetchall()
+    return [row[0] for row in rows]
 
 
 def get_downloads(

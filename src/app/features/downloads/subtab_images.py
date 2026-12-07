@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
 )
 from PySide6.QtGui import QPainter, QPixmap, QIcon
+from app.common.file_export import ExportItem, export_files, show_export_result
 from app.common.local_files import open_file_or_explain, open_folder
 from app.common.gui_text import PlainLabel, plain_text
 
@@ -522,20 +523,17 @@ class DownloadedImagesPanel(QWidget):
         if not folder:
             return
 
-        import shutil
-        exported = 0
+        items = []
         for download in selected:
             dest_path = download.get("dest_path")
             if dest_path and self.case_folder:
                 src = self.case_folder / dest_path
-                if src.exists():
-                    try:
-                        shutil.copy2(src, Path(folder) / src.name)
-                        exported += 1
-                    except Exception as e:
-                        logger.warning("Failed to export %s: %s", src, e)
-
-        QMessageBox.information(self, "Export Complete", plain_text(f"Exported {exported} images."))
+                items.append(ExportItem(src, src.name, dest_path))
+            else:
+                label = download.get("filename") or download.get("url") or "download"
+                items.append(ExportItem(None, label, label))
+        result = export_files(items, Path(folder))
+        show_export_result(self, result, "image", "images")
 
     def _on_hash_check_clicked(self):
         """Check selected downloaded images against hash lists."""

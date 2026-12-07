@@ -21,7 +21,7 @@ Downloaded Files subtab - view downloaded non-image files.
 
 ## Outputs
 
-- Exported file copies to a chosen folder.
+- Exported file copies to a chosen folder (**Export to Folder**). A copy keeps the name of the file; a name that a file in the folder or another selected file has already gets a number (`photo.jpg`, `photo_2.jpg`), and a name that is not usable as a file name is changed. No file in the folder is replaced. The file in the case folder is only read, and the copy keeps its modification time; where the target folder does not take it, the copy stays, and the message says for how many copies the file times could not be set. The message after the export names how many files were written, how many of them under another name, and which files were not found, by the path the case stores for them (by the file name or URL of a row that has no path; the first 10, then the number of the others). An error while copying (a folder that cannot be written, a full disk) stops the export: the message names the file and the error, and the copies written before it stay in the folder.
 - Tags written to the case database for selected downloads.
 - Properties dialog for quick review of a file's metadata.
 
