@@ -980,7 +980,7 @@ def _create_released_baseline_without_file_list(conn: sqlite3.Connection) -> Non
 
 @pytest.mark.compat
 class TestV18xUpgradePath:
-    """Regression tests for v1.8.x →  evidence database upgrade."""
+    """Regression tests for the upgrade of a v1.8.x evidence database to the current schema."""
 
     def test_ensure_file_list_partition_columns_adds_missing(self):
         """Test that _ensure_file_list_partition_columns adds columns when missing."""
@@ -1038,7 +1038,7 @@ class TestV18xUpgradePath:
 
         conn = sqlite3.connect(":memory:")
 
-        # Create  schema (already has the columns)
+        # Create the current schema (already has the columns)
         conn.execute("""
             CREATE TABLE file_list (
                 id INTEGER PRIMARY KEY,
@@ -1069,7 +1069,7 @@ class TestV18xUpgradePath:
         conn.close()
 
     def test_v18x_database_upgrade_full_flow(self, tmp_path):
-        """Integration test: simulate opening a v1.8.x evidence database in."""
+        """Integration test: simulate opening a v1.8.x evidence database in the current version."""
         from core.database import migrate
         from core.database import _ensure_file_list_partition_columns, EVIDENCE_MIGRATIONS_DIR
 
@@ -1124,7 +1124,7 @@ class TestV18xUpgradePath:
         conn.commit()
         conn.close()
 
-        # Now re-open as  would (migrate + ensure columns)
+        # Now re-open as the current version would (migrate + ensure columns)
         conn = sqlite3.connect(db_path)
 
         migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
