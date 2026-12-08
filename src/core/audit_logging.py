@@ -79,6 +79,36 @@ def evidence_log_files(case_path: Path, evidence_id: int) -> List[Path]:
     return files
 
 
+def removal_failure_text(
+    step: str, error: BaseException, evidence_folder: Optional[str], folder_deleted: bool
+) -> str:
+    """
+    What a failed removal of an evidence had done, for the evidence log and
+    the case audit log: the text after "Removal of ... failed ".
+
+    Args:
+        step: ``"folder"`` (deleting the evidence folder failed) or
+            ``"record"`` (deleting the row in the case database failed)
+        error: The error
+        evidence_folder: The folder, relative to the case folder; None if the
+            name of the evidence gives no folder name
+        folder_deleted: For ``"record"``: True if the folder was deleted
+            before, False if it was not there
+    """
+    failure = f"({type(error).__name__}: {error})"
+    if step == "folder":
+        return (
+            f"while deleting its folder in the case {failure}. "
+            f"Part of the folder {evidence_folder} may be deleted; the evidence is still in the case."
+        )
+    head = f"while deleting its record in the case database {failure}. "
+    if evidence_folder is None:
+        return head + "It has no evidence folder; the evidence is still in the case."
+    if folder_deleted:
+        return head + f"Its folder {evidence_folder} was deleted; the evidence is still in the case without it."
+    return head + f"Its folder {evidence_folder} was not there; the evidence is still in the case."
+
+
 class AuditLogger:
     """
     Central audit logging coordinator.
@@ -180,7 +210,7 @@ class AuditLogger:
         evidence_id: int,
         label: str,
         source_path: Optional[str],
-        evidence_folder: str,
+        evidence_folder: Optional[str],
         folder_deleted: bool,
     ) -> List[Path]:
         """
@@ -198,7 +228,7 @@ class AuditLogger:
             label: Its name
             source_path: Its image or folder, None if not known
             evidence_folder: Its folder, relative to the case folder
-                (``evidences/<name>``)
+                (``evidences/<name>``); None if its name gives no folder name
             folder_deleted: True if the folder was deleted, False if it was
                 not there
 
@@ -394,6 +424,34 @@ class CaseLogger:
             details["log_files"] = list(log_files)
         self._logger.info(msg)
         self._write_to_db("INFO", "evidence", "removed", "evidence", evidence_id, details)
+
+    def log_evidence_removal_failed(
+        self,
+        evidence_id: int,
+        label: str,
+        step: str,
+        error: BaseException,
+        evidence_folder: Optional[str],
+        folder_deleted: bool,
+    ):
+        """
+        Log a removal of an evidence that failed, naming the step and what
+        was already deleted (see ``removal_failure_text``).
+        """
+        msg = f"Removal of evidence failed: {label} (id={evidence_id}), " + removal_failure_text(
+            step, error, evidence_folder, folder_deleted
+        )
+        self._logger.warning(msg)
+        self._write_to_db(
+            "WARNING", "evidence", "removal_failed", "evidence", evidence_id,
+            {
+                "label": label,
+                "step": step,
+                "error": f"{type(error).__name__}: {error}",
+                "evidence_folder": evidence_folder,
+                "folder_deleted": folder_deleted,
+            },
+        )
 
     def log_case_opened(self):
         msg = f"Case opened: {self.case_number}"
@@ -751,16 +809,20 @@ class EvidenceLogger:
         self._logger.info(f"Download acquired: {url} -> {local_path}{hash_str}", extra=extra)
 
     def log_evidence_removed(
-        self, label: str, source_path: Optional[str], evidence_folder: str, folder_deleted: bool
+        self, label: str, source_path: Optional[str], evidence_folder: Optional[str], folder_deleted: bool
     ):
         """
         Log the removal of this evidence from the case: the last line of its log.
 
         Written by ``AuditLogger.end_removed_evidence_log``, which closes the
-        log after it.
+        log after it. ``evidence_folder`` is None when the name of the
+        evidence gives no folder name.
         """
         extra = {"extractor": "removal"}
-        folder = f"Its folder {evidence_folder} was {'deleted' if folder_deleted else 'not there'}"
+        if evidence_folder is None:
+            folder = "It had no evidence folder (its name gives no folder name)"
+        else:
+            folder = f"Its folder {evidence_folder} was {'deleted' if folder_deleted else 'not there'}"
         self._logger.info(
             f"Evidence removed from the case: {label} "
             f"(id={self.evidence_id}, path={source_path if source_path is not None else 'unknown'}). "
@@ -769,7 +831,7 @@ class EvidenceLogger:
         )
 
     def log_removal_failed(
-        self, step: str, error: BaseException, evidence_folder: str, folder_deleted: bool = False
+        self, step: str, error: BaseException, evidence_folder: Optional[str], folder_deleted: bool = False
     ):
         """
         Log that a removal of this evidence failed, and what it had deleted.
@@ -780,28 +842,16 @@ class EvidenceLogger:
                 case database failed, after the folder)
             error: The error
             evidence_folder: The folder, relative to the case folder
-                (``evidences/<name>``)
+                (``evidences/<name>``); None if the name of the evidence
+                gives no folder name
             folder_deleted: For ``"record"``: True if the folder was deleted
                 before, False if it was not there
         """
         extra = {"extractor": "removal"}
-        failure = f"({type(error).__name__}: {error})"
-        if step == "folder":
-            text = (
-                f"Removal of the evidence failed while deleting its folder in the case {failure}. "
-                f"Part of the folder {evidence_folder} may be deleted; the evidence is still in the case."
-            )
-        elif folder_deleted:
-            text = (
-                f"Removal of the evidence failed while deleting its record in the case database {failure}. "
-                f"Its folder {evidence_folder} was deleted; the evidence is still in the case without it."
-            )
-        else:
-            text = (
-                f"Removal of the evidence failed while deleting its record in the case database {failure}. "
-                f"Its folder {evidence_folder} was not there; the evidence is still in the case."
-            )
-        self._logger.warning(text, extra=extra)
+        self._logger.warning(
+            "Removal of the evidence failed " + removal_failure_text(step, error, evidence_folder, folder_deleted),
+            extra=extra,
+        )
 
     def tail(self, lines: int = 100) -> List[str]:
         """

@@ -16,11 +16,12 @@ Contract (issue #60):
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Set
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import SIGNAL, QObject, QThread, Signal
 
 from app.data import CaseDataAccess, QueryCancelledError
 from core.logging import get_logger
@@ -106,12 +107,28 @@ def wait_or_retire(thread: QThread, timeout_ms: int, name: str) -> bool:
     if timeout_ms > 0:
         logger.warning("%s still stopping after %dms; keeping it alive until it ends", name, timeout_ms)
     _retiring_threads.add(thread)
-    thread.finished.connect(lambda t=thread: _retiring_threads.discard(t))
+    # The native finished() by its signature: a worker may shadow
+    # ``finished`` with a result signal of its own (ClusterLoadWorker)
+    QObject.connect(thread, SIGNAL("finished()"), lambda t=thread: _retiring_threads.discard(t))
     if thread.isFinished():
         # Finished between wait() and connect(): finished was already emitted.
         _retiring_threads.discard(thread)
         return True
     return False
+
+
+def wait_for_retiring_threads(timeout_ms: int) -> bool:
+    """Wait up to ``timeout_ms`` for the threads that were stopped but are still ending.
+
+    Returns:
+        True if none of them runs anymore.
+    """
+    deadline = time.monotonic() + max(0, timeout_ms) / 1000
+    for thread in list(_retiring_threads):
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms > 0:
+            thread.wait(remaining_ms)
+    return not any(thread.isRunning() for thread in list(_retiring_threads))
 
 
 class CancellableQueryWorker(QThread):
@@ -182,6 +199,23 @@ class CancellableQueryWorker(QThread):
             self._cond.notify_all()
         return wait_or_retire(self, timeout_ms, self._name)
 
+    def wait_idle(self, timeout_ms: int) -> bool:
+        """Wait up to ``timeout_ms`` until no request is queued or running.
+
+        Call ``cancel()`` first to make a running request end soon. Returns
+        True if the worker is idle (also when its thread has ended).
+        """
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000
+        with self._cond:
+            while self._pending is not None or self._active_cancel is not None:
+                if not self.isRunning():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+            return True
+
     # Worker thread -----------------------------------------------------
 
     def run(self) -> None:
@@ -208,6 +242,7 @@ class CancellableQueryWorker(QThread):
                 finally:
                     with self._cond:
                         self._active_cancel = None
+                        self._cond.notify_all()
         finally:
             if data_access is not None:
                 try:

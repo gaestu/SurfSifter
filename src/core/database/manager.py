@@ -11,14 +11,17 @@ Extracted from db_manager.py during database refactor.
 """
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import threading
+import weakref
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Set, Tuple
 
 from .connection import init_db, migrate
 from .helpers.url_search_index import ensure_url_search_index
+from core.audit_logging import EvidenceRemovedError
 from core.logging import get_logger
 
 __all__ = [
@@ -32,6 +35,8 @@ __all__ = [
     "LEGACY_CASE_DB_SUFFIX",
     "CASE_DB_GLOB",
     "LEGACY_CASE_DB_GLOB",
+    "EvidenceRemovedError",
+    "clear_refused_evidences",
 ]
 
 LOGGER = get_logger("core.database.manager")
@@ -159,6 +164,39 @@ def _open_lock(path_key: str) -> threading.Lock:
         return lock
 
 
+# Every DatabaseManager of the process, and the evidence ids that are refused
+# per case database (issue #175). Loaders and workers open managers of their
+# own, so closing the connections of a removed evidence and refusing its id
+# must reach all of them, not only the manager of the main window.
+_MANAGERS: "weakref.WeakSet[DatabaseManager]" = weakref.WeakSet()
+_REFUSED_EVIDENCES: Dict[str, Set[int]] = {}
+_REGISTRY_LOCK = threading.Lock()
+
+# Identity of a database file: (device, inode); None when there is no file
+_FileId = Optional[Tuple[int, int]]
+
+
+def _file_id(path: str) -> _FileId:
+    """Device and inode of the file at ``path``, None if it is not there."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_dev, stat.st_ino)
+
+
+def clear_refused_evidences(case_db_path: Path) -> None:
+    """
+    Admit every evidence id of a case database again (a case was opened).
+
+    A refused id belongs to one session of a case: within one case database
+    an evidence id is not given out again, but **Import Case** with
+    **Overwrite** can put a database whose ids start over at the same path.
+    """
+    with _REGISTRY_LOCK:
+        _REFUSED_EVIDENCES.pop(str(Path(case_db_path).resolve()), None)
+
+
 class DatabaseManager:
     """
     Helper responsible for resolving and opening case/evidence databases.
@@ -189,8 +227,12 @@ class DatabaseManager:
         # Thread-safe connection cache
         # Key: (thread_id, db_path_str), Value: sqlite3.Connection
         self._conn_cache: Dict[tuple, sqlite3.Connection] = {}
+        # The file each cached connection was opened on (same key; issue #175)
+        self._conn_file_ids: Dict[tuple, _FileId] = {}
         self._cache_lock = threading.Lock()
         ensure_case_structure(self.case_folder)
+        with _REGISTRY_LOCK:
+            _MANAGERS.add(self)
 
     def __enter__(self) -> "DatabaseManager":
         return self
@@ -217,10 +259,16 @@ class DatabaseManager:
 
         Evidence-local databases are not enabled yet; the case connection is returned
         as a temporary measure to preserve existing behaviour.
+
+        Raises:
+            EvidenceRemovedError: The evidence was removed from the case (or
+                is being removed, see ``refuse_evidence``); no folder and no
+                file is made for it
         """
         if not self.enable_split:
             return self.get_case_conn()
 
+        self._check_not_refused(evidence_id)
         db_path = self.evidence_db_path(evidence_id, label)
         return self._get_or_create_conn(db_path, init_case=False, evidence_id=evidence_id)
 
@@ -235,7 +283,14 @@ class DatabaseManager:
         Resolve the on-disk path for the evidence database.
 
         Directories are created by default so callers can immediately persist files.
+
+        Raises:
+            EvidenceRemovedError: ``create_dirs`` is True and the evidence was
+                removed from the case (``refuse_evidence``); its folder is
+                not made again
         """
+        if create_dirs:
+            self._check_not_refused(evidence_id)
         slug = slugify_label(label, evidence_id)
         evidences_dir = ensure_case_structure(self.case_folder)
         evidence_dir = evidences_dir / slug
@@ -293,6 +348,7 @@ class DatabaseManager:
                     LOGGER.warning("Error closing connection %s: %s", key[1], e)
             for key in keys_to_remove:
                 self._conn_cache.pop(key, None)
+                self._conn_file_ids.pop(key, None)
 
     def close_thread_connections(self) -> None:
         """
@@ -306,11 +362,90 @@ class DatabaseManager:
             keys_to_remove = [k for k in self._conn_cache if k[0] == thread_id]
             for key in keys_to_remove:
                 conn = self._conn_cache.pop(key)
+                self._conn_file_ids.pop(key, None)
                 try:
                     conn.close()
                     LOGGER.debug("Closed thread connection: %s", key[1])
                 except Exception as e:
                     LOGGER.warning("Error closing thread connection %s: %s", key[1], e)
+
+    # Removed evidences (issue #175) ------------------------------------
+
+    def refuse_evidence(self, evidence_id: int) -> None:
+        """
+        Refuse the evidence from now on, in every manager of this case.
+
+        ``get_evidence_conn`` and ``evidence_db_path`` (with ``create_dirs``)
+        raise ``EvidenceRemovedError`` for it, so a late request (a worker
+        that is still ending) does not make its folder and database again.
+        Lasts until ``admit_evidence`` or ``clear_refused_evidences``.
+        """
+        with _REGISTRY_LOCK:
+            _REFUSED_EVIDENCES.setdefault(str(self._case_db_path), set()).add(int(evidence_id))
+
+    def admit_evidence(self, evidence_id: int) -> None:
+        """Take back ``refuse_evidence`` (the removal did not happen)."""
+        with _REGISTRY_LOCK:
+            refused = _REFUSED_EVIDENCES.get(str(self._case_db_path))
+            if refused is not None:
+                refused.discard(int(evidence_id))
+
+    def is_evidence_refused(self, evidence_id: int) -> bool:
+        """True if the evidence is refused (``refuse_evidence``)."""
+        with _REGISTRY_LOCK:
+            return int(evidence_id) in _REFUSED_EVIDENCES.get(str(self._case_db_path), ())
+
+    def close_evidence_connections(self, evidence_id: int, label: Optional[str]) -> int:
+        """
+        Close and forget every cached connection to the database of one
+        evidence: of all threads, in every ``DatabaseManager`` of this case
+        in the process.
+
+        The caller makes sure that no thread is working on the evidence (no
+        run, no load): closing a connection while another thread runs a
+        statement on it ends the process. A thread that still holds such a
+        connection gets ``sqlite3.ProgrammingError`` when it uses it.
+
+        Returns:
+            The number of connections closed (0 for a name that gives no
+            folder name: such an evidence has no database)
+        """
+        try:
+            db_path = self.evidence_db_path(evidence_id, label, create_dirs=False)
+        except ValueError:
+            return 0
+        path_key = str(db_path.resolve())
+        with _REGISTRY_LOCK:
+            managers = [
+                manager for manager in list(_MANAGERS)
+                if manager._case_db_path == self._case_db_path
+            ]
+        closed = 0
+        for manager in managers:
+            closed += manager._close_path_connections(path_key)
+        if closed:
+            LOGGER.info("Closed %d cached connection(s) of evidence id=%s", closed, evidence_id)
+        return closed
+
+    def _close_path_connections(self, path_key: str) -> int:
+        """Close and forget the cached connections to ``path_key``, of all threads."""
+        with self._cache_lock:
+            keys = [key for key in self._conn_cache if key[1] == path_key]
+            conns = [self._conn_cache.pop(key) for key in keys]
+            for key in keys:
+                self._conn_file_ids.pop(key, None)
+        for key, conn in zip(keys, conns):
+            try:
+                conn.close()
+            except Exception as exc:
+                LOGGER.warning("Error closing connection %s: %s", key[1], exc)
+        return len(conns)
+
+    def _check_not_refused(self, evidence_id: int) -> None:
+        if self.is_evidence_refused(evidence_id):
+            raise EvidenceRemovedError(
+                f"Evidence id={evidence_id} was removed from the case; its database is not opened again"
+            )
 
     # Internal helpers -------------------------------------------------
 
@@ -335,18 +470,30 @@ class DatabaseManager:
             # Check if we have a cached connection for this thread+path
             if cache_key in self._conn_cache:
                 conn = self._conn_cache[cache_key]
-                # Verify connection is still valid
-                try:
-                    conn.execute("SELECT 1")
-                    return conn
-                except sqlite3.Error:
-                    # Connection is broken, remove from cache
-                    LOGGER.debug("Removing stale connection from cache: %s", cache_key)
+                # A connection whose file was deleted or replaced still
+                # answers, and writes to the old file (issue #175)
+                if _file_id(cache_key[1]) != self._conn_file_ids.get(cache_key):
+                    LOGGER.warning(
+                        "Database file was deleted or replaced, opening it again: %s", cache_key[1]
+                    )
+                    reusable = False
+                else:
+                    # Verify connection is still valid
                     try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    del self._conn_cache[cache_key]
+                        conn.execute("SELECT 1")
+                        reusable = True
+                    except sqlite3.Error:
+                        LOGGER.debug("Removing stale connection from cache: %s", cache_key)
+                        reusable = False
+                if reusable:
+                    return conn
+                # This thread's own connection: closing it here is safe
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                del self._conn_cache[cache_key]
+                self._conn_file_ids.pop(cache_key, None)
 
         # Create the new connection outside the cache lock, but one thread at a
         # time per database file (issue #106): the existence check, baseline
@@ -361,6 +508,8 @@ class DatabaseManager:
             else:
                 conn = _open_evidence_conn(real_path)
 
+        file_id = _file_id(str(real_path))
+
         # Cache the connection
         with self._cache_lock:
             # Double-check another thread didn't create one while we were connecting
@@ -372,6 +521,7 @@ class DatabaseManager:
                     pass
                 return self._conn_cache[cache_key]
             self._conn_cache[cache_key] = conn
+            self._conn_file_ids[cache_key] = file_id
             LOGGER.debug("Cached new connection: %s (total: %d)", cache_key, len(self._conn_cache))
 
         return conn

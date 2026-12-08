@@ -66,6 +66,7 @@ from core.database import (
     insert_evidence,
     slugify_label,
 )
+from core.database.manager import clear_refused_evidences
 from core.evidence_fs import MountedFS, PyEwfTskFS, find_ewf_segments, list_ewf_partitions
 from core.logging import configure_logging, get_logger, log_traceback_text
 
@@ -74,6 +75,7 @@ from .data.case_data import CaseDataAccess, EvidenceCounts
 from .features.urls import UrlsTab
 from .services.batch_summary import case_wide_summary
 from .services.overview_stats import OverviewStatsLoader
+from .services.query_loader import wait_for_retiring_threads
 from .services.url_search_index_worker import wait_for_url_search_index_builds
 from .features.images import ImagesTab
 from .features.os_artifacts import OSArtifactsTab
@@ -107,6 +109,14 @@ _MAX_COORDINATE = 2**20  # far larger than any desktop
 
 FILE_LIST_GENERATION_FAILED_TITLE = "File list generation failed"
 FILE_LIST_INCOMPLETE_TITLE = "File list incomplete"
+
+# How long Remove Evidence waits for background work that may still read the
+# evidence before it stops without deleting anything (issue #175)
+REMOVAL_WAIT_MS = 10000
+
+
+class EvidenceRemovalRefused(Exception):
+    """Remove Evidence did not delete anything; the text says why (issue #175)."""
 
 
 def _show_plain_warning(parent, title: str, text: str) -> None:
@@ -1214,6 +1224,9 @@ class MainWindow(QMainWindow):
 
     def _apply_loaded_case(self, result: CaseLoadResult) -> None:
         """Apply loaded case data to the UI (runs on main thread)."""
+        # Evidences removed in an earlier session of this case are not
+        # refused any more (issue #175): a new session of the case starts
+        clear_refused_evidences(result.db_path)
         self.db_manager = result.db_manager
         self.conn = self.db_manager.get_case_conn() if self.db_manager else None
         self.case_path = result.case_path
@@ -2148,9 +2161,10 @@ class MainWindow(QMainWindow):
 
         Added evidence removal functionality.
 
-        This will:
-        1. Cancel any running tasks on the evidence
-        2. Close the evidence tab
+        This will (see ``_remove_evidence``):
+        1. Refuse while a write to the evidence is open; cancel the other
+           tasks on the evidence and wait for background work
+        2. Close the evidence tab and every connection to its database
         3. Delete the evidence folder (database, artifacts, downloads, thumbnails)
         4. Remove the evidence record from the case database
         5. End the evidence log with a line about the removal and close it;
@@ -2184,11 +2198,11 @@ class MainWindow(QMainWindow):
 
             label = evidence.get("label", f"Evidence {evidence_id}")
 
-            # Check if evidence DB exists
-            if not self.db_manager or not self.db_manager.evidence_db_exists(evidence_id, label):
-                return {}
-
             try:
+                # Check if evidence DB exists (a name that gives no folder
+                # name has none: ValueError)
+                if not self.db_manager or not self.db_manager.evidence_db_exists(evidence_id, label):
+                    return {}
                 from core.database.helpers.batch import get_evidence_table_counts
                 conn = self.db_manager.get_evidence_conn(evidence_id, label)
                 return get_evidence_table_counts(conn, evidence_id)
@@ -2220,6 +2234,9 @@ class MainWindow(QMainWindow):
                 plain_text(f"Evidence '{evidence_label}' has been removed successfully."),
             )
 
+        except EvidenceRemovalRefused as e:
+            self.logger.info("Evidence not removed: %s", e)
+            _show_plain_warning(self, "Evidence Not Removed", str(e))
         except Exception as e:
             self.logger.exception("Failed to remove evidence: %s", e)
             QMessageBox.critical(
@@ -2239,49 +2256,106 @@ class MainWindow(QMainWindow):
         The log files of the evidence (``logs/evidence_<id>.log`` and the
         full files beside it) stay: the log gets a last line about the
         removal and is closed. If deleting the folder or the record fails,
-        the evidence log gets a line about the failure and what was already
-        deleted instead, and stays open, because the evidence is still in
-        the case.
+        the evidence log and the case audit log get a line about the failure
+        and what was already deleted, and the evidence log stays open,
+        because the evidence is still in the case.
+
+        Before anything is deleted (issue #175): the removal is refused while
+        a write to the evidence is open; the evidence tab is closed; the id
+        is refused by every ``DatabaseManager`` of the case, so a late
+        request does not make the folder and database again; background work
+        that may still read the evidence is waited for; then every cached
+        connection to its database is closed, of all threads. An evidence
+        whose name gives no folder name has no folder: only its row goes.
 
         Raises:
+            EvidenceRemovalRefused: Nothing was deleted (a run of the
+                evidence is open, or background work did not end in time)
             Exception: If removal fails
         """
         import shutil
 
-        # 1. Cancel any running tasks and close the evidence tab
-        self._close_evidence_tab_by_id(evidence_id)
-        # Forget its cached statistics and drop a pending Overview load (#63)
-        if self._overview_loader is not None and self._overview_loader.pending_evidence_id == int(evidence_id):
-            self._overview_loader.cancel()
-        if self.case_data is not None:
-            self.case_data.drop_evidence_stats(int(evidence_id))
-
-        # Note: the cached database connection of this evidence is not
-        # closed here (it cannot be closed alone); it is orphaned when the
-        # file is deleted
-
-        # Its image or folder, for the last line of its log (read before the
-        # record is deleted)
-        source_path = None
-        if self.case_data is not None:
-            try:
-                evidence = self.case_data.get_evidence(int(evidence_id))
-                source_path = evidence.get("source_path") if evidence else None
-            except Exception as exc:
-                self.logger.warning("Could not read the source of evidence id=%s: %s", evidence_id, exc)
-
-        slug = slugify_label(evidence_label, evidence_id)
-        folder_deleted = False
-        step = "folder"
+        evidence_id = int(evidence_id)
         try:
-            # 3. Delete the evidence folder
-            evidence_folder = self.case_path / "evidences" / slug
-            if evidence_folder.exists():
-                self.logger.info("Deleting evidence folder: %s", evidence_folder)
-                shutil.rmtree(evidence_folder)
-                folder_deleted = True
+            slug: Optional[str] = slugify_label(evidence_label, evidence_id)
+        except ValueError:
+            slug = None  # its name gives no folder name: it has no folder
+        evidence_folder = f"evidences/{slug}" if slug else None
+        # Rows of versions up to 0.5.0-beta can share the folder: their
+        # connections to it are closed too
+        sharing = self._evidences_sharing_folder(evidence_id, slug)
 
-            # 4. Remove from case database (cascades to report_sections)
+        # 0. A run that writes to the evidence (or to another evidence of its
+        # folder) cannot be stopped safely: closing a connection that another
+        # thread uses ends the process
+        if self.case_data is not None:
+            if self.case_data.stats_cache.writes_open(evidence_id):
+                raise EvidenceRemovalRefused(
+                    f"Evidence '{evidence_label}' is being extracted or ingested. Cancel the run or "
+                    "wait until it has ended, then remove the evidence again. Nothing was changed."
+                )
+            for other_id, other_label in sharing:
+                if self.case_data.stats_cache.writes_open(other_id):
+                    raise EvidenceRemovalRefused(
+                        f"Evidence '{other_label}' uses the same evidence folder as '{evidence_label}' "
+                        "and is being extracted or ingested. Cancel the run or wait until it has ended, "
+                        "then remove the evidence again. Nothing was changed."
+                    )
+
+        # 1. Stop the background work of its tab (and of the tabs of the
+        # evidences of its folder) and close the tabs
+        for tab_evidence_id in (evidence_id, *(other_id for other_id, _ in sharing)):
+            self._close_evidence_tab_by_id(tab_evidence_id)
+        # Forget its cached statistics (#63), and those of the evidences of
+        # its folder, whose database goes with it
+        if self.case_data is not None:
+            for stats_evidence_id in (evidence_id, *(other_id for other_id, _ in sharing)):
+                self.case_data.drop_evidence_stats(stats_evidence_id)
+
+        # 2. From here on a late request for its database raises instead of
+        # making the folder and the database again
+        if self.db_manager is not None:
+            self.db_manager.refuse_evidence(evidence_id)
+
+        removed = False
+        folder_deleted = False
+        step: Optional[str] = None
+        try:
+            # 3. Nothing may read it any more when its connections are closed
+            if not self._wait_for_background_work(evidence_id, REMOVAL_WAIT_MS, any_evidence=bool(sharing)):
+                self.logger.warning(
+                    "Background work did not end in time; evidence id=%s not removed", evidence_id
+                )
+                raise EvidenceRemovalRefused(
+                    f"Background work of the case is still running and may still read evidence "
+                    f"'{evidence_label}'. Nothing was deleted; the evidence is still in the case. "
+                    "Try again in a moment. Its tab was closed: close and open the case to get it back."
+                )
+
+            # 4. Close every cached connection to its database, of all threads
+            if self.db_manager is not None:
+                self.db_manager.close_evidence_connections(evidence_id, evidence_label)
+
+            # Its image or folder, for the last line of its log (read before
+            # the record is deleted)
+            source_path = None
+            if self.case_data is not None:
+                try:
+                    evidence = self.case_data.get_evidence(evidence_id)
+                    source_path = evidence.get("source_path") if evidence else None
+                except Exception as exc:
+                    self.logger.warning("Could not read the source of evidence id=%s: %s", evidence_id, exc)
+
+            # 5. Delete the evidence folder
+            step = "folder"
+            if slug:
+                folder_path = self.case_path / "evidences" / slug
+                if folder_path.exists():
+                    self.logger.info("Deleting evidence folder: %s", folder_path)
+                    shutil.rmtree(folder_path)
+                    folder_deleted = True
+
+            # 6. Remove from case database (cascades to report_sections)
             step = "record"
             if self.conn:
                 with self.conn:
@@ -2290,19 +2364,32 @@ class MainWindow(QMainWindow):
                         (evidence_id,)
                     )
                 self.logger.info("Removed evidence record from database")
-        except Exception as exc:
-            self._log_failed_evidence_removal(
-                evidence_id, evidence_label, step, exc, f"evidences/{slug}", folder_deleted
-            )
+            removed = True
+        except BaseException as exc:
+            # The evidence is still in the case
+            if self.db_manager is not None:
+                self.db_manager.admit_evidence(evidence_id)
+            if step is not None and isinstance(exc, Exception):
+                self._log_failed_evidence_removal(
+                    evidence_id, evidence_label, step, exc, evidence_folder, folder_deleted
+                )
             raise
+        finally:
+            if not removed:
+                # The Overview load of the tab now shown was cancelled in step 3;
+                # an error here must not hide the error of the removal
+                try:
+                    self._refresh_counts()
+                except Exception as exc:
+                    self.logger.warning("Could not refresh the Overview: %s", exc)
 
-        # 5. End the evidence log: a last line, then the file is closed; the
+        # 7. End the evidence log: a last line, then the file is closed; the
         # log files stay (audit logs are kept). The removal is done, so a
         # failure here is only logged.
         log_files: Optional[List[str]] = None
         try:
             kept = self.audit_logger.end_removed_evidence_log(
-                evidence_id, evidence_label, source_path, f"evidences/{slug}", folder_deleted
+                evidence_id, evidence_label, source_path, evidence_folder, folder_deleted
             )
             log_files = [f"logs/{path.name}" for path in kept]
         except Exception as exc:
@@ -2310,19 +2397,68 @@ class MainWindow(QMainWindow):
                 "Could not write the last line of the log of evidence id=%s: %s", evidence_id, exc
             )
 
-        # 6. Log to case audit
+        # 8. Log to case audit
         if self.audit_logger.case_logger:
             self.audit_logger.case_logger.log_evidence_removed(evidence_id, evidence_label, log_files)
 
-        # 7. Clean up in-memory state
+        # 9. Clean up in-memory state
         if evidence_id in self._evidence_log_widgets:
             del self._evidence_log_widgets[evidence_id]
 
-        # 8. Refresh Case Info tab
+        # 10. Refresh Case Info tab, and the Overview of the tab now shown
+        # (its load was cancelled in step 3)
         if self.case_data:
             self.case_info_tab.load_evidences(self.case_data.list_evidences())
+        self._refresh_counts()
 
         self.logger.info("Evidence removal complete: %s (id=%d)", evidence_label, evidence_id)
+
+    def _wait_for_background_work(self, evidence_id: int, timeout_ms: int, *, any_evidence: bool = False) -> bool:
+        """
+        Wait until no background work can still use the evidence (issue #175).
+
+        Covers the work that closing its tab does not end: the Overview
+        loader (its load is cancelled), the URL search index builds of the
+        evidence (of every evidence with ``any_evidence``, for evidences that
+        share its folder), query threads that were stopped and are still
+        ending, and the tasks of the thread pool. Returns False if one of
+        them still runs after ``timeout_ms`` in all.
+        """
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000
+
+        def remaining_ms() -> int:
+            return max(0, int((deadline - time.monotonic()) * 1000))
+
+        loader = self._overview_loader
+        if loader is not None:
+            loader.cancel()
+        done = loader is None or loader.wait_idle(remaining_ms())
+        done = done and wait_for_url_search_index_builds(
+            remaining_ms(), None if any_evidence else evidence_id
+        )
+        done = done and wait_for_retiring_threads(remaining_ms())
+        done = done and self.thread_pool.waitForDone(remaining_ms())
+        return done
+
+    def _evidences_sharing_folder(self, evidence_id: int, slug: Optional[str]) -> List[Tuple[int, str]]:
+        """
+        The other evidences of the case whose name gives the same folder
+        (rows of versions up to 0.5.0-beta), as (id, name).
+        """
+        if not slug or self.case_data is None:
+            return []
+        sharing = []
+        for evidence in self.case_data.list_evidences():
+            other_id = int(evidence["id"])
+            if other_id == evidence_id:
+                continue
+            label = evidence.get("label") or ""
+            try:
+                if slugify_label(label, other_id) == slug:
+                    sharing.append((other_id, label))
+            except ValueError:
+                continue
+        return sharing
 
     def _log_failed_evidence_removal(
         self,
@@ -2330,18 +2466,33 @@ class MainWindow(QMainWindow):
         evidence_label: str,
         step: str,
         error: Exception,
-        evidence_folder: str,
+        evidence_folder: Optional[str],
         folder_deleted: bool,
     ) -> None:
         """
         Write a failed removal to the log of the evidence, which is still in
-        the case, with what was already deleted (see
-        ``EvidenceLogger.log_removal_failed``).
+        the case, and to the case audit log, with what was already deleted
+        (see ``removal_failure_text`` in ``core.audit_logging``).
         """
+        if self.audit_logger.case_logger:
+            try:
+                self.audit_logger.case_logger.log_evidence_removal_failed(
+                    evidence_id, evidence_label, step, error, evidence_folder, folder_deleted
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Could not write the failed removal of evidence id=%s to the case audit log: %s",
+                    evidence_id, exc,
+                )
         if not self.db_manager:
             return
         try:
-            evidence_db_path = self.db_manager.evidence_db_path(evidence_id, evidence_label, create_dirs=False)
+            try:
+                evidence_db_path: Optional[Path] = self.db_manager.evidence_db_path(
+                    evidence_id, evidence_label, create_dirs=False
+                )
+            except ValueError:
+                evidence_db_path = None  # no folder name, no database
             evidence_logger = self.audit_logger.get_evidence_logger(evidence_id, evidence_db_path)
             evidence_logger.log_removal_failed(step, error, evidence_folder, folder_deleted)
         except Exception as exc:

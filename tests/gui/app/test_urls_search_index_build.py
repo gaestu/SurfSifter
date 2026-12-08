@@ -558,6 +558,9 @@ def test_wait_for_builds_covers_builds_of_closed_tabs(qtbot, make_tab, url_case,
     assert entered.wait(10)
     tab.shutdown()  # closed evidence tab: its build is cancelled but still in its batch
     assert not wait_for_url_search_index_builds(100)
+    # Remove Evidence waits only for the builds of its evidence (#175)
+    assert wait_for_url_search_index_builds(100, evidence_id + 1000)
+    assert not wait_for_url_search_index_builds(100, evidence_id)
     threading.Timer(0.3, gate.set).start()
     assert wait_for_url_search_index_builds(10000)
     assert evidence_id in ended_runs

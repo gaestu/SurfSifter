@@ -31,24 +31,28 @@ _running_workers: "weakref.WeakSet[UrlSearchIndexWorker]" = weakref.WeakSet()
 _running_lock = threading.Lock()
 
 
-def wait_for_url_search_index_builds(timeout_ms: int) -> bool:
+def wait_for_url_search_index_builds(timeout_ms: int, evidence_id: Optional[int] = None) -> bool:
     """Wait up to ``timeout_ms`` for every running build, including stopped ones.
 
     Callers cancel the builds first (e.g. ``UrlsTab.pause_search_index_build``);
-    this also covers builds of tabs that were already closed.
+    this also covers builds of tabs that were already closed. With
+    ``evidence_id`` only the builds of that evidence are waited for.
 
     Returns:
-        True if no build is running anymore.
+        True if no build (of that evidence) is running anymore.
     """
+    def selected(worker: "UrlSearchIndexWorker") -> bool:
+        return evidence_id is None or worker.evidence_id == evidence_id
+
     deadline = time.monotonic() + timeout_ms / 1000
     with _running_lock:
-        workers = list(_running_workers)
+        workers = [worker for worker in _running_workers if selected(worker)]
     for worker in workers:
         remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
         if remaining_ms:
             worker.wait(remaining_ms)
     with _running_lock:
-        return not any(worker.isRunning() for worker in _running_workers)
+        return not any(worker.isRunning() for worker in _running_workers if selected(worker))
 
 
 class UrlSearchIndexWorker(QThread):

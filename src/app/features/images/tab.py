@@ -53,6 +53,7 @@ from core.enums import BROWSER_IMAGE_SOURCES
 
 from app.features.images.workers import ClusterLoadWorker, ImageFilterLoadWorker
 from app.services.matching_workers import HashCheckWorker
+from app.services.query_loader import wait_or_retire
 
 LOGGER = get_logger("app.features.images")
 
@@ -1938,6 +1939,18 @@ class ImagesTab(QWidget):
                     self._filter_worker.terminate()
                     self._filter_worker.wait(500)
             self._filter_worker = None
+
+        # Stop the cluster worker: it cannot be interrupted, so it is waited
+        # for and otherwise kept alive until it ends (``wait_or_retire``),
+        # where Remove Evidence waits for it (issue #175)
+        if self._cluster_worker is not None:
+            try:
+                self._cluster_worker.finished.disconnect()
+                self._cluster_worker.error.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            wait_or_retire(self._cluster_worker, 2000, "ClusterLoadWorker")
+            self._cluster_worker = None
 
         # Stop hash check worker
         if hasattr(self, '_hash_check_worker') and self._hash_check_worker is not None:

@@ -129,6 +129,23 @@ def test_stop_interrupts_running_request_without_late_results(qtbot):
     assert "closed_on" in log
 
 
+def test_wait_idle_waits_for_the_running_request(qtbot):
+    """Remove Evidence cancels and waits until no request runs (#175)."""
+    log: dict = {}
+    worker = _make_worker(log, duration_s=30)
+    assert worker.wait_idle(0)  # nothing submitted
+    worker.submit(QueryRequest(1, 1, "x"))
+    qtbot.waitUntil(lambda: log.get("started") == [1], timeout=2000)
+
+    assert not worker.wait_idle(100)  # still running
+    worker.cancel()
+    start = time.perf_counter()
+    assert worker.wait_idle(5000)
+    assert time.perf_counter() - start < 2.0
+    assert log["running"] == 0
+    assert worker.stop()
+
+
 def test_cancellation_interrupts_long_running_sqlite_query(qtbot, tmp_path):
     case = build_url_fixture_case(tmp_path / "case", rows_per_evidence=10)
     evidence_id = case.evidence_ids[0]

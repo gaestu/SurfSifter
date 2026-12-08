@@ -406,3 +406,33 @@ def test_tagging_with_untagged_active_drops_images_from_both_views(make_tab, ima
     assert tab.tag_combo.currentData() is tab_module._UNTAGGED_TAG
     assert tab.tag_combo.findData("Reviewed") > 1
     assert tab.filters.untagged is True
+
+
+def test_shutdown_leaves_a_running_cluster_load_to_be_waited_for(qtbot, make_tab, monkeypatch):
+    """Remove Evidence waits for a cluster load that is still running (#175)."""
+    import threading
+
+    import app.features.images.workers as workers_module
+    from app.services.query_loader import wait_for_retiring_threads
+
+    started, release = threading.Event(), threading.Event()
+
+    def slow_clusters(case_data, evidence_id, threshold=10):
+        started.set()
+        release.wait(10)
+        return []
+
+    monkeypatch.setattr(workers_module, "cluster_images", slow_clusters)
+    tab = make_tab()
+    tab._load_clusters_async()
+    worker = tab._cluster_worker
+    assert started.wait(10)
+
+    tab.shutdown()
+
+    assert tab._cluster_worker is None
+    assert worker.isRunning()
+    assert not wait_for_retiring_threads(100)
+    release.set()
+    assert wait_for_retiring_threads(10000)
+    assert worker.isFinished()

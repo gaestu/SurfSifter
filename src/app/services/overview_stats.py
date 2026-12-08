@@ -136,6 +136,13 @@ class OverviewStatsLoader(QObject):
         if not self._shut_down:
             self._worker.cancel()
 
+    def wait_idle(self, timeout_ms: int) -> bool:
+        """Wait up to ``timeout_ms`` until the worker runs no load.
+
+        Call ``cancel()`` first. Returns True if no load is running.
+        """
+        return self._worker.wait_idle(timeout_ms)
+
     def shutdown(self, timeout_ms: int = 2000) -> bool:
         """Stop the worker; later results are ignored.
 
