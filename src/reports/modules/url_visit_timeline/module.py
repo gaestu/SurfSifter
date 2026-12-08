@@ -477,6 +477,16 @@ class UrlVisitTimelineModule(BaseReportModule):
             ),
             # ── Display options ─────────────────────────────────────
             FilterField(
+                key="show_chart",
+                label="Show Bar Chart",
+                filter_type=FilterType.CHECKBOX,
+                default=True,
+                help_text=(
+                    "Show the bar chart of each URL or domain, with the strip "
+                    "that marks every interval with records"
+                ),
+            ),
+            FilterField(
                 key="period_gap",
                 label="Periods of Activity",
                 filter_type=FilterType.DROPDOWN,
@@ -645,6 +655,7 @@ class UrlVisitTimelineModule(BaseReportModule):
         gap_text = str(config.get("period_gap", "30"))
         period_gap = int(gap_text) if gap_text in self.PERIOD_GAPS else None
         show_calendar = bool(config.get("show_calendar", False))
+        show_chart = bool(config.get("show_chart", True))
         limit_text = str(config.get("limit", "10"))
         limit = int(limit_text) if limit_text in self.LIMITS else 10
         show_filter_info = bool(config.get("show_filter_info", False))
@@ -661,6 +672,7 @@ class UrlVisitTimelineModule(BaseReportModule):
             "domain_mode": grouping == self.GROUP_DOMAIN,
             "include_traces": include_traces,
             "show_records": show_records,
+            "show_chart": show_chart,
             "hidden_by_limit": 0,
             "without_records": 0,
             "limit": limit,
@@ -730,7 +742,7 @@ class UrlVisitTimelineModule(BaseReportModule):
         context["blocks"] = [
             self._build_block(key, records_by_key[key], interval_setting,
                               include_traces, show_records, period_gap, show_calendar,
-                              grouping, date_format, t)
+                              show_chart, grouping, date_format, t)
             for key in shown
         ]
         if not context["blocks"]:
@@ -947,6 +959,7 @@ class UrlVisitTimelineModule(BaseReportModule):
         show_records: bool,
         period_gap: Optional[int],
         show_calendar: bool,
+        show_chart: bool,
         grouping: str,
         date_format: str,
         t: Dict[str, str],
@@ -974,7 +987,7 @@ class UrlVisitTimelineModule(BaseReportModule):
         bars: List[Dict[str, Any]] = []
         max_count = 0
         chart_notes: List[str] = []
-        if timed:
+        if timed and show_chart:
             first, last = timed[0].time.date(), timed[-1].time.date()
             wanted = (
                 choose_interval(first, last) if interval_setting == "auto" else interval_setting

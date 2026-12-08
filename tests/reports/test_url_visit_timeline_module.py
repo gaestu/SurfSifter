@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import re
 import sqlite3
+from pathlib import Path
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Generator, Optional
 
@@ -262,8 +263,8 @@ class TestCounting:
             assert block["has_traces"] is False
 
         html = module.render(db, EV, config(url_contains="casino", include_traces=False))
-        assert 'legend-swatch swatch-visits' in html
-        assert 'legend-swatch swatch-traces' not in html
+        assert 'uvt-swatch uvt-swatch-visits' in html
+        assert 'uvt-swatch uvt-swatch-traces' not in html
         assert "not counted" in html
 
     def test_a_visit_in_two_sources_is_counted_twice(self, db, module):
@@ -323,7 +324,7 @@ class TestSelection:
         assert "No URLs chosen" in context["message"]
         html = module.render(db, EV, config(url_contains=" , "))
         assert "No URLs chosen" in html
-        assert 'class="chart-bar"' not in html
+        assert 'class="uvt-bar"' not in html
         assert module.validate_config(config())
 
     def test_criteria_combine_with_or(self, db, module):
@@ -465,7 +466,7 @@ class TestIntervals:
         assert any("One bar per day would give more than" in note for note in day["chart_notes"])
         html = module.render(db, EV, config(url_contains="example", grouping="domain",
                                             interval="day"))
-        assert html.count('class="chart-bar"') <= MAX_BARS
+        assert html.count('class="uvt-bar"') <= MAX_BARS
         assert "the chart uses one bar per year" in html
 
     def test_fixed_interval_too_fine_is_made_coarser_with_a_note(self, db, module):
@@ -486,7 +487,7 @@ class TestIntervals:
         assert block["visits"] == 2
         assert "no chart is drawn" in block["chart_notes"][0]
         html = module.render(db, EV, config(url_contains="casino"))
-        assert 'class="chart-bar"' not in html
+        assert 'class="uvt-bar"' not in html
         assert "no chart is drawn" in html
 
     def test_a_time_outside_the_range_in_utc_is_a_record_without_a_time(self, db, module):
@@ -566,8 +567,8 @@ class TestDistributionViews:
         [block] = blocks_of(module, db, url_contains="grandx", grouping="domain")
         assert block["interval"] == "month"
         html = module.render(db, EV, config(url_contains="grandx", grouping="domain"))
-        assert html.count('class="presence-cell presence-on"') == 7
-        assert html.count('class="presence-cell') == len(block["bars"]) == 68
+        assert html.count('class="uvt-presence-cell uvt-presence-on"') == 7
+        assert html.count('class="uvt-presence-cell') == len(block["bars"]) == 68
         assert "Interval with at least one record" in html
 
     def test_periods_of_activity(self, db, module):
@@ -609,7 +610,7 @@ class TestDistributionViews:
             visit(db, URL, f"{date(2024, 1, 1) + timedelta(days=day)}T10:00:00Z")
         [off] = blocks_of(module, db, url_contains="casino", period_gap="off")
         assert off["periods"] == []
-        assert "Periods of activity" not in module.render(
+        assert 'class="uvt-periods"' not in module.render(
             db, EV, config(url_contains="casino", period_gap="off"))
         [capped] = blocks_of(module, db, url_contains="casino", period_gap="1")
         assert len(capped["periods"]) == module.MAX_PERIODS
@@ -665,6 +666,66 @@ class TestDistributionViews:
                                             show_calendar=True))
         assert "Records per day" in html
         assert "52 months without records" in html
+
+
+class TestLayout:
+    def test_chart_and_calendar_can_be_chosen_each(self, db, module):
+        grandx(db)
+        base = dict(url_contains="grandx", grouping="domain")
+        for chart in (True, False):
+            for calendar in (True, False):
+                html = module.render(db, EV, config(show_chart=chart, show_calendar=calendar, **base))
+                assert ('class="uvt-plot"' in html) is chart
+                assert ('class="uvt-presence-strip"' in html) is chart
+                assert ('class="uvt-calendar-table"' in html) is calendar
+                # Summary and periods are shown either way
+                assert 'class="uvt-summary"' in html
+                assert 'class="uvt-periods-table"' in html
+        [block] = blocks_of(module, db, show_chart=False, **base)
+        assert block["bars"] == [] and block["chart_notes"] == []
+        assert module.get_default_config()["show_chart"] is True
+
+    def test_periods_come_before_the_chart_and_the_calendar(self, db, module):
+        grandx(db)
+        html = module.render(db, EV, config(url_contains="grandx", grouping="domain",
+                                            show_calendar=True, show_records=True))
+        order = [html.index(f'class="{name}"') for name in (
+            "uvt-summary", "uvt-periods-table", "uvt-plot", "uvt-calendar-table",
+            "uvt-records-table")]
+        assert order == sorted(order)
+
+    def test_every_class_has_the_module_prefix(self):
+        """A report holds the CSS of all its modules; some style general class
+        names without a scope (Activity Summary: .chart-bar, a full-height
+        blue bar). Before the prefix, every bar of this chart was drawn full."""
+        from pathlib import Path
+
+        import reports.modules.url_visit_timeline as package
+
+        template = (Path(package.__file__).parent / "template.html").read_text(encoding="utf-8")
+        standard = {"module-url-visit-timeline", "module-title", "module-description",
+                    "empty-message", "truncation-info", "filter-info"}
+        classes = set()
+        for attribute in re.findall(r'class="([^"]*)"', template):
+            # A tag inside the attribute adds a class or a number to one
+            attribute = re.sub(r"\{%.*?%\}", " ", attribute)
+            attribute = re.sub(r"\{\{.*?\}\}", "", attribute)
+            classes.update(attribute.split())
+        assert classes
+        stray = sorted(c for c in classes if c and c not in standard and not c.startswith("uvt-"))
+        assert stray == []
+
+    def test_bars_keep_their_heights_next_to_activity_summary(self, db, module):
+        """With the Activity Summary module in the same report its global
+        .chart-bar rule does not reach the bars of this chart."""
+        activity_css = (Path(__file__).resolve().parents[2] / "src/reports/modules/activity_summary/template.html").read_text(encoding="utf-8")
+        assert ".chart-bar {" in activity_css  # the rule this guards against
+        visit(db, URL, "2024-01-01T10:00:00Z")
+        visit(db, URL, "2024-01-03T10:00:00Z")
+        visit(db, URL, "2024-01-03T11:00:00Z")
+        html = module.render(db, EV, config(url_contains="casino"))
+        assert 'class="chart-bar"' not in html
+        assert 'class="uvt-bar-visits" style="height: 50.000%;"' in html
 
 
 class TestDatabaseReads:
@@ -753,9 +814,9 @@ class TestRendering:
         visit(db, URL, "2024-01-01T11:00:00Z")
         bookmark(db, URL, "2024-01-03T10:00:00Z")
         html = module.render(db, EV, config(url_contains="casino", show_filter_info=True))
-        assert html.count('class="chart-bar"') == 3
-        assert 'class="bar-visits" style="height: 100.000%;"' in html
-        assert 'class="bar-traces" style="height: 50.000%;"' in html
+        assert html.count('class="uvt-bar"') == 3
+        assert 'class="uvt-bar-visits" style="height: 100.000%;"' in html
+        assert 'class="uvt-bar-traces" style="height: 50.000%;"' in html
         assert "Highest count per interval: 2" in html
         assert "Interval: day" in html
         assert "01.01.2024" in html and "03.01.2024" in html
@@ -802,7 +863,7 @@ def test_bars_in_the_pdf(db, module):
     document = weasyprint.HTML(string=builder.render_report_html(),
                                base_url=str(TEMPLATES_DIR)).render()
 
-    boxes: Dict[str, list] = {"chart-plot": [], "bar-visits": [], "bar-traces": []}
+    boxes: Dict[str, list] = {"uvt-plot": [], "uvt-bar-visits": [], "uvt-bar-traces": []}
 
     def walk(box):
         classes = (getattr(box, "element", None) is not None
@@ -816,13 +877,13 @@ def test_bars_in_the_pdf(db, module):
     for page in document.pages:
         walk(page._page_box)
 
-    [plot] = boxes["chart-plot"]
+    [plot] = boxes["uvt-plot"]
     plot_height = plot.height
     assert plot_height > 0
-    visits = [round(b.height / plot_height * 4, 1) for b in boxes["bar-visits"]]
-    traces = [round(b.height / plot_height * 4, 1) for b in boxes["bar-traces"]]
+    visits = [round(b.height / plot_height * 4, 1) for b in boxes["uvt-bar-visits"]]
+    traces = [round(b.height / plot_height * 4, 1) for b in boxes["uvt-bar-traces"]]
     assert visits == [4.0, 1.0, 1.0]
     assert traces == [1.0]
     # The visit bars stand on the bottom line of the plot
-    for bar in boxes["bar-visits"]:
+    for bar in boxes["uvt-bar-visits"]:
         assert abs((bar.position_y + bar.height) - (plot.content_box_y() + plot_height)) < 0.5

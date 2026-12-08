@@ -79,8 +79,8 @@
                     {% if mini %}
                     <td class="col-distribution">
                         {% if domain.mini_bars %}
-                        <div class="mini-chart">
-                            {% for bar in domain.mini_bars %}<div class="mini-bar">{% if bar.count %}<div class="mini-fill" style="height: {{ bar.height }}%;"></div>{% endif %}</div>{% endfor %}
+                        <div class="uat-mini-chart">
+                            {% for bar in domain.mini_bars %}<div class="uat-mini-bar">{% if bar.count %}<div class="uat-mini-fill" style="height: {{ bar.height }}%;"></div>{% endif %}</div>{% endfor %}
                         </div>
                         {% endif %}
                     </td>
@@ -112,12 +112,12 @@
         </table>
 
         {% if mini %}
-        <p class="distribution-note">{{ t.url_activity_distribution_note | default('Distribution: one bar per {interval}, from {first} to {last}, the same time axis for every row. Every {interval} with events has a bar; its height grows with the number of events, relative to the busiest {interval} of the row. Small counts are drawn larger than to scale, so that a single event stays visible.') | replace('{interval}', distribution.interval_name) | replace('{first}', distribution.first) | replace('{last}', distribution.last) }}</p>
+        <p class="uat-distribution-note">{{ t.url_activity_distribution_note | default('Distribution: one bar per {interval}, from {first} to {last}, the same time axis for every row. Every {interval} with events has a bar; its height grows with the number of events, relative to the busiest {interval} of the row. Small counts are drawn larger than to scale, so that a single event stays visible.') | replace('{interval}', distribution.interval_name) | replace('{first}', distribution.first) | replace('{last}', distribution.last) }}</p>
         {% if distribution.rows_limited and shown_domains > distribution.rows %}
-        <p class="distribution-note">{{ t.url_activity_distribution_limited | default('The small charts are drawn for the first {count} domains.') | replace('{count}', distribution.rows | string) }}</p>
+        <p class="uat-distribution-note">{{ t.url_activity_distribution_limited | default('The small charts are drawn for the first {count} domains.') | replace('{count}', distribution.rows | string) }}</p>
         {% endif %}
         {% elif distribution and distribution.too_long %}
-        <p class="distribution-note">{{ t.url_activity_distribution_too_long | default('No distribution is drawn: the events span {first} to {last}, too long for the small charts. Use the module URL Visit Timeline, or limit the period with From Date and To Date.') | replace('{first}', distribution.first) | replace('{last}', distribution.last) }}</p>
+        <p class="uat-distribution-note">{{ t.url_activity_distribution_too_long | default('No distribution is drawn: the events span {first} to {last}, too long for the small charts. Use the module URL Visit Timeline, or limit the period with From Date and To Date.') | replace('{first}', distribution.first) | replace('{last}', distribution.last) }}</p>
         {% endif %}
 
         {% if shown_domains < total_domains %}
@@ -235,7 +235,7 @@
     overflow-wrap: anywhere;
 }
 
-.domains-table .mini-chart {
+.domains-table .uat-mini-chart {
     display: flex;
     align-items: flex-end;
     height: 18px;
@@ -244,7 +244,7 @@
     border-bottom: 1px solid #999;
 }
 
-.domains-table .mini-bar {
+.domains-table .uat-mini-bar {
     flex: 1 1 0;
     min-width: 0;
     height: 100%;
@@ -253,14 +253,14 @@
     justify-content: flex-end;
 }
 
-.domains-table .mini-fill {
+.domains-table .uat-mini-fill {
     width: 100%;
     background: #357abd;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
 }
 
-.distribution-note {
+.uat-distribution-note {
     color: #666;
     font-size: 0.8em;
     font-style: italic;

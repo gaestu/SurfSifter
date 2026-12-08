@@ -100,11 +100,11 @@ class TestDistribution:
             add_visits(db, f"https://site{n:03d}.example/", ["2024-01-01T10:00:00"])
         module, config = render(db, max_domains="all")
         html = module.render(db, 1, config)
-        assert html.count('class="mini-chart"') == module.MINI_ROWS
+        assert html.count('class="uat-mini-chart"') == module.MINI_ROWS
         assert html.count('<td class="col-distribution">') == module.MINI_ROWS + 5
         assert f"drawn for the first {module.MINI_ROWS} domains" in html
         # No tooltip per bar: it is not shown in the PDF and made the HTML large
-        assert 'class="mini-bar" title' not in html
+        assert 'class="uat-mini-bar" title' not in html
         module, config = render(db, max_domains="50")
         assert "drawn for the first" not in module.render(db, 1, config)
 

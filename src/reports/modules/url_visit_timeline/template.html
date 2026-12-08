@@ -1,4 +1,7 @@
 {# URL Visit Timeline Module Template #}
+{# Every class of this module starts with "uvt-" (except the standard module
+   classes): a report holds the CSS of all its modules, and some of them style
+   general class names such as .chart-bar without a scope. #}
 <div class="module-url-visit-timeline">
 
     {# ===== TITLE ===== #}
@@ -17,23 +20,23 @@
 
     {# ===== ONE BLOCK PER URL OR DOMAIN ===== #}
     {% for block in blocks %}
-    <div class="visit-block">
-        <div class="visit-block-head">
-            <h4 class="visit-key">{{ block.key }}</h4>
+    <div class="uvt-block">
+        <div class="uvt-head">
+            <h4 class="uvt-key">{{ block.key }}</h4>
 
-            <table class="visit-summary">
+            <table class="uvt-summary">
                 <tbody>
                     <tr>
                         <th>{{ t.first_seen | default('First Seen') }}</th>
-                        <td class="col-time">{{ block.first_seen or '—' }}</td>
+                        <td class="uvt-time">{{ block.first_seen or '—' }}</td>
                         <th>{{ t.last_seen | default('Last Seen') }}</th>
-                        <td class="col-time">{{ block.last_seen or '—' }}</td>
+                        <td class="uvt-time">{{ block.last_seen or '—' }}</td>
                     </tr>
                     <tr>
                         <th>{{ t.url_visit_timeline_visits | default('Visits') }}</th>
-                        <td class="col-visits">{{ "{:,}".format(block.visits) }}</td>
+                        <td class="uvt-visits">{{ "{:,}".format(block.visits) }}</td>
                         <th>{{ t.url_visit_timeline_other_traces | default('Other traces') }}</th>
-                        <td class="col-traces">
+                        <td class="uvt-traces">
                             {% if not include_traces %}
                             {{ t.url_visit_timeline_traces_not_counted | default('not counted') }}
                             {% elif block.traces %}
@@ -46,115 +49,118 @@
                 </tbody>
             </table>
 
-            {% if block.bars %}
-            <div class="visit-chart">
-                <div class="chart-row">
-                    <div class="chart-axis">
-                        <span class="axis-max">{{ block.max_count }}</span>
-                        <span class="axis-zero">0</span>
-                    </div>
-                    <div class="chart-plot">
-                        {% for bar in block.bars %}
-                        <div class="chart-bar" title="{{ bar.label }}: {{ bar.visits }} {{ t.url_visit_timeline_visits | default('Visits') }}{% if include_traces %}, {{ bar.traces }} {{ t.url_visit_timeline_other_traces | default('Other traces') }}{% endif %}">
-                            {% if bar.traces %}<div class="bar-traces" style="height: {{ bar.trace_pct }}%;"></div>{% endif %}
-                            {% if bar.visits %}<div class="bar-visits" style="height: {{ bar.visit_pct }}%;"></div>{% endif %}
-                        </div>
-                        {% endfor %}
-                    </div>
-                </div>
-                <div class="presence-row">
-                    <div class="presence-axis">&ge;1</div>
-                    <div class="presence-strip">
-                        {% for bar in block.bars %}
-                        <div class="presence-cell{% if bar.visits or bar.traces %} presence-on{% endif %}"></div>
-                        {% endfor %}
-                    </div>
-                </div>
-                <div class="chart-labels">
-                    <span class="chart-label-start">{{ block.first_label }}</span>
-                    <span class="chart-label-end">{{ block.last_label }}</span>
-                </div>
-                <p class="chart-legend">
-                    <span class="legend-item"><span class="legend-swatch swatch-visits"></span>{{ t.url_visit_timeline_visits | default('Visits') }}</span>
-                    {% if block.has_traces %}
-                    <span class="legend-item"><span class="legend-swatch swatch-traces"></span>{{ t.url_visit_timeline_other_traces | default('Other traces') }}</span>
-                    {% endif %}
-                    <span class="legend-item"><span class="legend-swatch swatch-presence"></span>{{ t.url_visit_timeline_presence | default('Interval with at least one record') }}</span>
-                    <span class="legend-interval">{{ t.url_visit_timeline_interval | default('Interval: {interval}') | replace('{interval}', block.interval_label) }}</span>
-                    <span class="legend-interval">{{ t.url_visit_timeline_axis | default('Highest count per interval: {count}') | replace('{count}', block.max_count | string) }}</span>
-                </p>
-            </div>
-            {% endif %}
-
-            {% for note in block.chart_notes %}
-            <p class="chart-warning">{{ note }}</p>
-            {% endfor %}
-
             {% if block.untimed %}
-            <p class="untimed-note">{{ t.url_visit_timeline_untimed | default('Records without a time (not in the chart): {count}') | replace('{count}', block.untimed | string) }}</p>
+            <p class="uvt-note">{{ t.url_visit_timeline_untimed | default('Records without a time (not in the chart): {count}') | replace('{count}', block.untimed | string) }}</p>
             {% endif %}
-
-            <p class="chart-note">{{ t.url_visit_timeline_note | default('Times are UTC. The chart counts the records the evidence still holds. Browsers delete old history (Chromium after about 90 days), so a stretch without records is not proof that the URL was not visited.') }}</p>
         </div>
 
+        {# ===== PERIODS OF ACTIVITY ===== #}
         {% if block.periods %}
-        <div class="periods-section">
-            <h5 class="sub-title">{{ t.url_visit_timeline_periods | default('Periods of activity') }}</h5>
-            <table class="periods-table">
+        <div class="uvt-periods">
+            <h5 class="uvt-subtitle">{{ t.url_visit_timeline_periods | default('Periods of activity') }}</h5>
+            <table class="uvt-periods-table">
                 <thead>
                     <tr>
-                        <th class="col-time">{{ t.url_visit_timeline_period_from | default('From') }}</th>
-                        <th class="col-time">{{ t.url_visit_timeline_period_to | default('To') }}</th>
-                        <th class="col-num">{{ t.url_visit_timeline_period_records | default('Records') }}</th>
-                        <th class="col-num">{{ t.url_visit_timeline_visits | default('Visits') }}</th>
-                        <th class="col-num">{{ t.url_visit_timeline_period_days | default('Days with records') }}</th>
-                        <th class="col-num">{{ t.url_visit_timeline_period_gap | default('Days without records before') }}</th>
+                        <th class="uvt-time">{{ t.url_visit_timeline_period_from | default('From') }}</th>
+                        <th class="uvt-time">{{ t.url_visit_timeline_period_to | default('To') }}</th>
+                        <th class="uvt-num">{{ t.url_visit_timeline_period_records | default('Records') }}</th>
+                        <th class="uvt-num">{{ t.url_visit_timeline_visits | default('Visits') }}</th>
+                        <th class="uvt-num">{{ t.url_visit_timeline_period_days | default('Days with records') }}</th>
+                        <th class="uvt-num">{{ t.url_visit_timeline_period_gap | default('Days without records before') }}</th>
                     </tr>
                 </thead>
                 <tbody>
                     {% for period in block.periods %}
                     <tr>
-                        <td class="col-time">{{ period.first }}</td>
-                        <td class="col-time">{{ period.last }}</td>
-                        <td class="col-num">{{ "{:,}".format(period.records) }}</td>
-                        <td class="col-num">{{ "{:,}".format(period.visits) }}</td>
-                        <td class="col-num">{{ "{:,}".format(period.days) }}</td>
-                        <td class="col-num">{% if period.gap_before is not none %}{{ "{:,}".format(period.gap_before) }}{% else %}&mdash;{% endif %}</td>
+                        <td class="uvt-time">{{ period.first }}</td>
+                        <td class="uvt-time">{{ period.last }}</td>
+                        <td class="uvt-num">{{ "{:,}".format(period.records) }}</td>
+                        <td class="uvt-num">{{ "{:,}".format(period.visits) }}</td>
+                        <td class="uvt-num">{{ "{:,}".format(period.days) }}</td>
+                        <td class="uvt-num">{% if period.gap_before is not none %}{{ "{:,}".format(period.gap_before) }}{% else %}&mdash;{% endif %}</td>
                     </tr>
                     {% endfor %}
                 </tbody>
             </table>
-            <p class="chart-note">{{ t.url_visit_timeline_periods_note | default('A stretch of more than {days} days without records starts a new period. The days are calendar days (UTC).') | replace('{days}', block.period_gap | string) }}</p>
+            <p class="uvt-note">{{ t.url_visit_timeline_periods_note | default('A stretch of more than {days} days without records starts a new period. The days are calendar days (UTC).') | replace('{days}', block.period_gap | string) }}</p>
             {% if block.hidden_periods %}
             <p class="truncation-info">{{ t.url_visit_timeline_periods_hidden | default('{count} more periods are not listed.') | replace('{count}', block.hidden_periods | string) }}</p>
             {% endif %}
         </div>
         {% endif %}
 
+        {# ===== BAR CHART ===== #}
+        {% if show_chart %}
+        <div class="uvt-chart">
+            {% if block.bars %}
+            <div class="uvt-chart-row">
+                <div class="uvt-axis">
+                    <span>{{ block.max_count }}</span>
+                    <span>0</span>
+                </div>
+                <div class="uvt-plot">
+                    {% for bar in block.bars %}
+                    <div class="uvt-bar" title="{{ bar.label }}: {{ bar.visits }} {{ t.url_visit_timeline_visits | default('Visits') }}{% if include_traces %}, {{ bar.traces }} {{ t.url_visit_timeline_other_traces | default('Other traces') }}{% endif %}">
+                        {% if bar.traces %}<div class="uvt-bar-traces" style="height: {{ bar.trace_pct }}%;"></div>{% endif %}
+                        {% if bar.visits %}<div class="uvt-bar-visits" style="height: {{ bar.visit_pct }}%;"></div>{% endif %}
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+            <div class="uvt-presence-row">
+                <div class="uvt-presence-axis">&ge;1</div>
+                <div class="uvt-presence-strip">
+                    {% for bar in block.bars %}
+                    <div class="uvt-presence-cell{% if bar.visits or bar.traces %} uvt-presence-on{% endif %}"></div>
+                    {% endfor %}
+                </div>
+            </div>
+            <div class="uvt-labels">
+                <span>{{ block.first_label }}</span>
+                <span>{{ block.last_label }}</span>
+            </div>
+            <div class="uvt-legend">
+                <span class="uvt-legend-item"><span class="uvt-swatch uvt-swatch-visits"></span>{{ t.url_visit_timeline_visits | default('Visits') }}</span>
+                {% if block.has_traces %}
+                <span class="uvt-legend-item"><span class="uvt-swatch uvt-swatch-traces"></span>{{ t.url_visit_timeline_other_traces | default('Other traces') }}</span>
+                {% endif %}
+                <span class="uvt-legend-item"><span class="uvt-swatch uvt-swatch-presence"></span>{{ t.url_visit_timeline_presence | default('Interval with at least one record') }}</span>
+                <span class="uvt-legend-item">{{ t.url_visit_timeline_interval | default('Interval: {interval}') | replace('{interval}', block.interval_label) }}</span>
+                <span class="uvt-legend-item">{{ t.url_visit_timeline_axis | default('Highest count per interval: {count}') | replace('{count}', block.max_count | string) }}</span>
+            </div>
+            {% endif %}
+
+            {% for note in block.chart_notes %}
+            <p class="uvt-warning">{{ note }}</p>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        {# ===== DAY CALENDAR ===== #}
         {% if block.calendar %}
-        <div class="calendar-section">
-            <h5 class="sub-title">{{ t.url_visit_timeline_calendar | default('Records per day') }}</h5>
-            <table class="calendar-table">
+        <div class="uvt-calendar">
+            <h5 class="uvt-subtitle">{{ t.url_visit_timeline_calendar | default('Records per day') }}</h5>
+            <table class="uvt-calendar-table">
                 <thead>
                     <tr>
-                        <th class="cal-month">{{ t.url_visit_timeline_calendar_month | default('Month') }}</th>
-                        {% for number in range(1, 32) %}<th class="cal-day">{{ number }}</th>{% endfor %}
-                        <th class="cal-total">{{ t.url_visit_timeline_calendar_total | default('Total') }}</th>
+                        <th class="uvt-cal-month">{{ t.url_visit_timeline_calendar_month | default('Month') }}</th>
+                        {% for number in range(1, 32) %}<th class="uvt-cal-day">{{ number }}</th>{% endfor %}
+                        <th class="uvt-cal-total">{{ t.url_visit_timeline_calendar_total | default('Total') }}</th>
                     </tr>
                 </thead>
                 <tbody>
                     {% for row in block.calendar %}
                     {% if row.kind == 'gap' %}
-                    <tr class="cal-gap">
+                    <tr class="uvt-cal-gap">
                         <td colspan="33">{{ t.url_visit_timeline_calendar_gap | default('{count} months without records') | replace('{count}', row.months | string) }}</td>
                     </tr>
                     {% else %}
                     <tr>
-                        <th class="cal-month">{{ row.label }}</th>
+                        <th class="uvt-cal-month">{{ row.label }}</th>
                         {% for cell in row.cells %}
-                        {% if cell.count is none %}<td class="cal-day cal-none"></td>{% elif cell.count %}<td class="cal-day cal-level-{{ cell.level }}">{{ cell.count }}</td>{% else %}<td class="cal-day"></td>{% endif %}
+                        {% if cell.count is none %}<td class="uvt-cal-day uvt-cal-none"></td>{% elif cell.count %}<td class="uvt-cal-day uvt-cal-level-{{ cell.level }}">{{ cell.count }}</td>{% else %}<td class="uvt-cal-day"></td>{% endif %}
                         {% endfor %}
-                        <td class="cal-total">{{ "{:,}".format(row.total) }}</td>
+                        <td class="uvt-cal-total">{{ "{:,}".format(row.total) }}</td>
                     </tr>
                     {% endif %}
                     {% endfor %}
@@ -163,35 +169,38 @@
             {% if block.hidden_months %}
             <p class="truncation-info">{{ t.url_visit_timeline_calendar_hidden | default('{count} more months with records are not shown.') | replace('{count}', block.hidden_months | string) }}</p>
             {% endif %}
-            <p class="chart-note">{{ t.url_visit_timeline_calendar_note | default('Each cell is one day (UTC) with its number of records; the darker the cell, the closer to the busiest day. Runs of months without records are one line.') }}</p>
+            <p class="uvt-note">{{ t.url_visit_timeline_calendar_note | default('Each cell is one day (UTC) with its number of records; the darker the cell, the closer to the busiest day. Runs of months without records are one line.') }}</p>
         </div>
         {% endif %}
 
+        <p class="uvt-note">{{ t.url_visit_timeline_note | default('Times are UTC. The chart counts the records the evidence still holds. Browsers delete old history (Chromium after about 90 days), so a stretch without records is not proof that the URL was not visited.') }}</p>
+
+        {# ===== RECORDS ===== #}
         {% if show_records and block.records %}
-        <table class="records-table">
+        <table class="uvt-records-table">
             <thead>
                 <tr>
-                    <th class="col-time">{{ t.url_visit_timeline_time | default('Time (UTC)') }}</th>
-                    <th class="col-kind">{{ t.url_visit_timeline_kind | default('Kind') }}</th>
+                    <th class="uvt-time">{{ t.url_visit_timeline_time | default('Time (UTC)') }}</th>
+                    <th>{{ t.url_visit_timeline_kind | default('Kind') }}</th>
                     {% if block.domain_mode %}
-                    <th class="col-value">{{ t.url_visit_timeline_url_or_host | default('URL / host') }}</th>
+                    <th class="uvt-wrap">{{ t.url_visit_timeline_url_or_host | default('URL / host') }}</th>
                     {% endif %}
-                    <th class="col-browser">{{ t.browser | default('Browser') }}</th>
-                    <th class="col-profile">{{ t.profile | default('Profile') }}</th>
-                    <th class="col-source">{{ t.url_visit_timeline_source | default('Source file') }}</th>
+                    <th>{{ t.browser | default('Browser') }}</th>
+                    <th>{{ t.profile | default('Profile') }}</th>
+                    <th class="uvt-wrap">{{ t.url_visit_timeline_source | default('Source file') }}</th>
                 </tr>
             </thead>
             <tbody>
                 {% for record in block.records %}
                 <tr>
-                    <td class="col-time">{{ record.time or (t.url_visit_timeline_no_time | default('no time')) }}</td>
-                    <td class="col-kind">{{ record.kind }}</td>
+                    <td class="uvt-time">{{ record.time or (t.url_visit_timeline_no_time | default('no time')) }}</td>
+                    <td>{{ record.kind }}</td>
                     {% if block.domain_mode %}
-                    <td class="col-value">{{ record.value }}</td>
+                    <td class="uvt-wrap">{{ record.value }}</td>
                     {% endif %}
-                    <td class="col-browser">{{ record.browser }}</td>
-                    <td class="col-profile">{{ record.profile }}</td>
-                    <td class="col-source">{{ record.source_path }}</td>
+                    <td>{{ record.browser }}</td>
+                    <td>{{ record.profile }}</td>
+                    <td class="uvt-wrap">{{ record.source_path }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -232,16 +241,16 @@
     line-height: 1.4;
 }
 
-.module-url-visit-timeline .visit-block {
+.module-url-visit-timeline .uvt-block {
     margin: 0 0 1.5em 0;
 }
 
-.module-url-visit-timeline .visit-block-head {
+.module-url-visit-timeline .uvt-head {
     break-inside: avoid;
     page-break-inside: avoid;
 }
 
-.module-url-visit-timeline .visit-key {
+.module-url-visit-timeline .uvt-key {
     margin: 0 0 0.4em 0;
     padding-bottom: 0.2em;
     border-bottom: 1px solid #ddd;
@@ -250,38 +259,73 @@
     overflow-wrap: anywhere;
 }
 
-.module-url-visit-timeline .visit-summary {
+.module-url-visit-timeline .uvt-summary {
     width: 100%;
     border-collapse: collapse;
     font-size: 0.9em;
     margin-bottom: 0.5em;
 }
 
-.module-url-visit-timeline .visit-summary th,
-.module-url-visit-timeline .visit-summary td {
+.module-url-visit-timeline .uvt-summary th,
+.module-url-visit-timeline .uvt-summary td {
     padding: 0.25em 0.5em;
     text-align: left;
     border-bottom: 1px solid #eee;
     vertical-align: top;
 }
 
-.module-url-visit-timeline .visit-summary th {
+.module-url-visit-timeline .uvt-summary th {
     background: #f5f5f5;
     font-weight: 500;
     width: 18%;
 }
 
-.module-url-visit-timeline .visit-summary .col-time {
+.module-url-visit-timeline .uvt-time {
     white-space: nowrap;
 }
 
+.module-url-visit-timeline .uvt-subtitle {
+    margin: 0.6em 0 0.3em 0;
+    font-size: 0.9em;
+    color: #333;
+}
+
+/* Periods of activity */
+.module-url-visit-timeline .uvt-periods-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8em;
+}
+
+.module-url-visit-timeline .uvt-periods-table th,
+.module-url-visit-timeline .uvt-periods-table td {
+    padding: 0.25em 0.4em;
+    text-align: left;
+    border-bottom: 1px solid #eee;
+}
+
+.module-url-visit-timeline .uvt-periods-table th {
+    background: #f5f5f5;
+    font-weight: 500;
+}
+
+.module-url-visit-timeline .uvt-periods-table .uvt-num {
+    text-align: right;
+}
+
 /* Chart: HTML bars, the same in the browser preview and in the PDF */
-.module-url-visit-timeline .chart-row {
+.module-url-visit-timeline .uvt-chart {
+    margin-top: 0.6em;
+    break-inside: avoid;
+    page-break-inside: avoid;
+}
+
+.module-url-visit-timeline .uvt-chart-row {
     display: flex;
     align-items: stretch;
 }
 
-.module-url-visit-timeline .chart-axis {
+.module-url-visit-timeline .uvt-axis {
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -293,7 +337,7 @@
     color: #555;
 }
 
-.module-url-visit-timeline .chart-plot {
+.module-url-visit-timeline .uvt-plot {
     flex: 1;
     display: flex;
     align-items: flex-end;
@@ -304,38 +348,39 @@
     border-bottom: 1px solid #999;
 }
 
-.module-url-visit-timeline .chart-bar {
+.module-url-visit-timeline .uvt-bar {
     flex: 1 1 0;
     min-width: 0;
     height: 100%;
     display: flex;
     flex-direction: column;
     justify-content: flex-end;
+    background: transparent;
 }
 
-.module-url-visit-timeline .bar-visits,
-.module-url-visit-timeline .bar-traces {
+.module-url-visit-timeline .uvt-bar-visits,
+.module-url-visit-timeline .uvt-bar-traces {
     width: 100%;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
 }
 
-.module-url-visit-timeline .bar-visits,
-.module-url-visit-timeline .swatch-visits {
+.module-url-visit-timeline .uvt-bar-visits,
+.module-url-visit-timeline .uvt-swatch-visits {
     background: #357abd;
 }
 
-.module-url-visit-timeline .bar-traces,
-.module-url-visit-timeline .swatch-traces {
+.module-url-visit-timeline .uvt-bar-traces,
+.module-url-visit-timeline .uvt-swatch-traces {
     background: #e8a33d;
 }
 
-.module-url-visit-timeline .presence-row {
+.module-url-visit-timeline .uvt-presence-row {
     display: flex;
     margin-top: 2px;
 }
 
-.module-url-visit-timeline .presence-axis {
+.module-url-visit-timeline .uvt-presence-axis {
     width: 3em;
     padding-right: 4px;
     text-align: right;
@@ -344,7 +389,7 @@
     color: #555;
 }
 
-.module-url-visit-timeline .presence-strip {
+.module-url-visit-timeline .uvt-presence-strip {
     flex: 1;
     display: flex;
     gap: 1px;
@@ -352,103 +397,21 @@
     border-left: 1px solid #999;
 }
 
-.module-url-visit-timeline .presence-cell {
+.module-url-visit-timeline .uvt-presence-cell {
     flex: 1 1 0;
     min-width: 0;
     height: 100%;
     background: #eee;
 }
 
-.module-url-visit-timeline .presence-cell.presence-on,
-.module-url-visit-timeline .swatch-presence {
+.module-url-visit-timeline .uvt-presence-cell.uvt-presence-on,
+.module-url-visit-timeline .uvt-swatch-presence {
     background: #222;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
 }
 
-.module-url-visit-timeline .sub-title {
-    margin: 0.6em 0 0.3em 0;
-    font-size: 0.9em;
-    color: #333;
-}
-
-.module-url-visit-timeline .periods-table,
-.module-url-visit-timeline .calendar-table {
-    border-collapse: collapse;
-    font-size: 0.8em;
-}
-
-.module-url-visit-timeline .periods-table {
-    width: 100%;
-}
-
-.module-url-visit-timeline .periods-table th,
-.module-url-visit-timeline .periods-table td {
-    padding: 0.25em 0.4em;
-    text-align: left;
-    border-bottom: 1px solid #eee;
-}
-
-.module-url-visit-timeline .periods-table th {
-    background: #f5f5f5;
-    font-weight: 500;
-}
-
-.module-url-visit-timeline .periods-table .col-num {
-    text-align: right;
-}
-
-.module-url-visit-timeline .periods-table .col-time {
-    white-space: nowrap;
-}
-
-.module-url-visit-timeline .calendar-table {
-    width: 100%;
-    table-layout: fixed;
-    font-size: 0.65em;
-}
-
-.module-url-visit-timeline .calendar-table th,
-.module-url-visit-timeline .calendar-table td {
-    border: 1px solid #e3e3e3;
-    padding: 1px 0;
-    text-align: center;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-}
-
-.module-url-visit-timeline .calendar-table .cal-month {
-    width: 4.2em;
-    text-align: left;
-    padding-left: 2px;
-    font-weight: 500;
-    white-space: nowrap;
-}
-
-.module-url-visit-timeline .calendar-table .cal-total {
-    width: 3.6em;
-    text-align: right;
-    padding-right: 2px;
-}
-
-.module-url-visit-timeline .calendar-table .cal-none {
-    background: #f3f3f3;
-}
-
-.module-url-visit-timeline .calendar-table .cal-level-1 { background: #c6dbef; }
-.module-url-visit-timeline .calendar-table .cal-level-2 { background: #6baed6; }
-.module-url-visit-timeline .calendar-table .cal-level-3 { background: #3182bd; color: #fff; }
-.module-url-visit-timeline .calendar-table .cal-level-4 { background: #08519c; color: #fff; }
-
-.module-url-visit-timeline .calendar-table .cal-gap td {
-    text-align: left;
-    padding-left: 0.5em;
-    font-style: italic;
-    color: #666;
-    background: #fafafa;
-}
-
-.module-url-visit-timeline .chart-labels {
+.module-url-visit-timeline .uvt-labels {
     display: flex;
     justify-content: space-between;
     margin-left: 3em;
@@ -457,68 +420,112 @@
     color: #555;
 }
 
-.module-url-visit-timeline .chart-legend {
+.module-url-visit-timeline .uvt-legend {
     margin: 0.3em 0 0 0;
     font-size: 0.8em;
+    line-height: 1.5;
     color: #444;
 }
 
-.module-url-visit-timeline .legend-item,
-.module-url-visit-timeline .legend-interval {
+.module-url-visit-timeline .uvt-legend-item {
+    display: inline-block;
     margin-right: 1.2em;
+    white-space: nowrap;
 }
 
-.module-url-visit-timeline .legend-swatch {
+.module-url-visit-timeline .uvt-swatch {
     display: inline-block;
     width: 0.8em;
     height: 0.8em;
     margin-right: 0.3em;
-    vertical-align: middle;
+    vertical-align: -0.1em;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
 }
 
-.module-url-visit-timeline .chart-warning {
+.module-url-visit-timeline .uvt-warning {
     margin: 0.3em 0;
     font-size: 0.85em;
     color: #8a4b00;
 }
 
-.module-url-visit-timeline .chart-note,
-.module-url-visit-timeline .untimed-note {
+.module-url-visit-timeline .uvt-note {
     margin: 0.3em 0 0.5em 0;
     font-size: 0.8em;
     color: #666;
     font-style: italic;
 }
 
+/* Day calendar */
+.module-url-visit-timeline .uvt-calendar-table {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    font-size: 0.65em;
+}
+
+.module-url-visit-timeline .uvt-calendar-table th,
+.module-url-visit-timeline .uvt-calendar-table td {
+    border: 1px solid #e3e3e3;
+    padding: 1px 0;
+    text-align: center;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+
+.module-url-visit-timeline .uvt-calendar-table .uvt-cal-month {
+    width: 4.2em;
+    text-align: left;
+    padding-left: 2px;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.module-url-visit-timeline .uvt-calendar-table .uvt-cal-total {
+    width: 3.6em;
+    text-align: right;
+    padding-right: 2px;
+}
+
+.module-url-visit-timeline .uvt-calendar-table .uvt-cal-none {
+    background: #f3f3f3;
+}
+
+.module-url-visit-timeline .uvt-calendar-table .uvt-cal-level-1 { background: #c6dbef; }
+.module-url-visit-timeline .uvt-calendar-table .uvt-cal-level-2 { background: #6baed6; }
+.module-url-visit-timeline .uvt-calendar-table .uvt-cal-level-3 { background: #3182bd; color: #fff; }
+.module-url-visit-timeline .uvt-calendar-table .uvt-cal-level-4 { background: #08519c; color: #fff; }
+
+.module-url-visit-timeline .uvt-calendar-table .uvt-cal-gap td {
+    text-align: left;
+    padding-left: 0.5em;
+    font-style: italic;
+    color: #666;
+    background: #fafafa;
+}
+
 /* Records table */
-.module-url-visit-timeline .records-table {
+.module-url-visit-timeline .uvt-records-table {
     width: 100%;
     border-collapse: collapse;
     font-size: 0.8em;
     margin-top: 0.3em;
 }
 
-.module-url-visit-timeline .records-table th,
-.module-url-visit-timeline .records-table td {
+.module-url-visit-timeline .uvt-records-table th,
+.module-url-visit-timeline .uvt-records-table td {
     padding: 0.25em 0.4em;
     text-align: left;
     border-bottom: 1px solid #eee;
     vertical-align: top;
 }
 
-.module-url-visit-timeline .records-table th {
+.module-url-visit-timeline .uvt-records-table th {
     background: #f5f5f5;
     font-weight: 500;
 }
 
-.module-url-visit-timeline .records-table .col-time {
-    white-space: nowrap;
-}
-
-.module-url-visit-timeline .records-table .col-value,
-.module-url-visit-timeline .records-table .col-source {
+.module-url-visit-timeline .uvt-records-table .uvt-wrap {
     overflow-wrap: anywhere;
 }
 
