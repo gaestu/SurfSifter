@@ -29,9 +29,9 @@ see:
   (``Path.unlink(path)``);
 - an external program (``subprocess``);
 - a log that is emptied by opening it for writing or by ``truncate``;
-- a delete of a folder that holds the logs where no log name appears:
-  Import Case with Overwrite removes the whole case folder of an existing
-  case.
+- a delete of a folder that holds the logs where no log name appears (no
+  such place is known: Import Case with Overwrite renames the case folder
+  it replaces and keeps it, since #179).
 
 ``test_the_delete_scan_does_not_see_its_limits`` holds these cases.
 """
@@ -726,9 +726,9 @@ def test_no_code_deletes_a_log_file():
       (``Path.unlink(path)``);
     - an external program (``subprocess``);
     - a log that is emptied by opening it for writing or by ``truncate``;
-    - a delete of a folder that holds the logs where no log name appears:
-      Import Case with Overwrite removes the whole case folder of an existing
-      case.
+    - a delete of a folder that holds the logs where no log name appears (no
+      such place is known: Import Case with Overwrite renames the case folder
+      it replaces and keeps it, since #179).
 
     ``test_the_delete_scan_does_not_see_its_limits`` holds these cases.
     """

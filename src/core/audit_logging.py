@@ -453,6 +453,25 @@ class CaseLogger:
             },
         )
 
+    def log_case_replaced_by_import(self, package_path: str, replaced_case_folder: str):
+        """
+        Log that this case was imported with Overwrite in place of a case.
+
+        Args:
+            package_path: The export package the case was imported from
+            replaced_case_folder: The folder the replaced case was moved to
+                (it is kept as it was)
+        """
+        msg = (
+            f"Case imported from {package_path}; it replaced the case that was "
+            f"in this folder, which is kept in {replaced_case_folder}"
+        )
+        self._logger.warning(msg)
+        self._write_to_db("WARNING", "case", "replaced_by_import", "case", None,
+                          {"case_number": self.case_number,
+                           "package_path": package_path,
+                           "replaced_case_folder": replaced_case_folder})
+
     def log_case_opened(self):
         msg = f"Case opened: {self.case_number}"
         self._logger.info(msg)

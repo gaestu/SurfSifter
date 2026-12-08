@@ -394,7 +394,12 @@ def test_import_case_collision_overwrite_success(valid_export_package: Path, tmp
     assert result.success is True
     assert result.imported_case_id == "CASE-TEST-001"
 
-    # Verify case was replaced (old data is gone, new DB exists and is valid)
+    # The old case is kept beside the imported one (#179)
+    assert result.replaced_case_path is not None
+    assert result.replaced_case_path.parent == cases_dir
+    assert (result.replaced_case_path / "test_surfsifter.sqlite").read_bytes() == b"old data"
+
+    # Verify case was replaced (new DB exists and is valid)
     case_db = case_folder / "test_surfsifter.sqlite"
     assert case_db.exists()
     # Verify it's a valid SQLite database
@@ -980,7 +985,7 @@ def test_import_case_id_that_is_not_a_folder_name(case_id, valid_export_package:
 
 
 def test_import_overwrite_never_removes_a_folder_outside(valid_export_package: Path, tmp_path: Path):
-    """OVERWRITE removes the case folder it replaces: only one in the cases folder."""
+    """OVERWRITE moves away only a case folder in the cases folder, never one outside."""
     cases_dir = tmp_path / "work" / "cases"
     other = tmp_path / "work" / "other"
     other.mkdir(parents=True)
@@ -1093,3 +1098,235 @@ def test_detect_case_collision_of_a_changed_case_id(valid_export_package: Path, 
 
     assert detect_case_collision(crafted, cases_dir) is True
 
+
+
+# ---------------------------------------------------------------------------
+# OVERWRITE keeps the case it replaces (#179)
+# ---------------------------------------------------------------------------
+
+import os
+import sqlite3
+from datetime import datetime, timezone
+
+import core.import_case as import_case_module
+
+_CASE = "CASE-TEST-001"
+_STAMP = "20261208T101530Z"
+_REPLACED = f"{_CASE}.replaced-{_STAMP}"
+
+
+@pytest.fixture
+def fixed_clock(monkeypatch):
+    """The time in the name of a replaced folder is 2026-12-08 10:15:30 UTC."""
+    monkeypatch.setattr(
+        import_case_module, "_utc_now",
+        lambda: datetime(2026, 12, 8, 10, 15, 30, 123456, tzinfo=timezone.utc),
+    )
+
+
+def _old_case(cases_dir: Path) -> Path:
+    """A case folder with logs, evidence, reports: what OVERWRITE must keep."""
+    folder = cases_dir / _CASE
+    (folder / "logs").mkdir(parents=True)
+    (folder / "evidences" / "suspect").mkdir(parents=True)
+    (folder / "reports").mkdir()
+    (folder / "test_surfsifter.sqlite").write_bytes(b"old case database")
+    (folder / "case_audit.log").write_text("old audit line\n")
+    (folder / "case_audit.log.1").write_text("older audit line\n")
+    (folder / "logs" / "evidence_1.log").write_text("evidence log\n")
+    (folder / "evidences" / "suspect" / "evidence_suspect.sqlite").write_bytes(b"\x00evidence")
+    (folder / "reports" / "report.pdf").write_bytes(b"%PDF old")
+    return folder
+
+
+def _snapshot(folder: Path) -> dict:
+    """Every file below ``folder`` with its content, by relative path."""
+    return {
+        path.relative_to(folder).as_posix(): path.read_bytes()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _overwrite() -> ImportOptions:
+    return ImportOptions(collision_strategy=CollisionStrategy.OVERWRITE, case_id_confirmation=_CASE)
+
+
+def test_overwrite_keeps_the_old_case_complete_under_a_new_name(
+    valid_export_package: Path, tmp_path: Path, fixed_clock
+):
+    cases_dir = tmp_path / "cases"
+    old_files = _snapshot(_old_case(cases_dir))
+
+    result = import_case(valid_export_package, cases_dir, _overwrite())
+
+    assert result.success is True
+    assert result.replaced_case_path == cases_dir / _REPLACED
+    assert _snapshot(cases_dir / _REPLACED) == old_files
+    assert sorted(p.name for p in cases_dir.iterdir()) == [_CASE, _REPLACED]
+    # The imported case is in place
+    assert (cases_dir / _CASE / "test_surfsifter.sqlite").read_bytes()[:15] == b"SQLite format 3"
+
+
+def test_overwrite_writes_the_replaced_case_to_the_audit_log_of_the_imported_case(
+    valid_export_package: Path, tmp_path: Path, fixed_clock
+):
+    cases_dir = tmp_path / "cases"
+    _old_case(cases_dir)
+
+    result = import_case(valid_export_package, cases_dir, _overwrite())
+
+    replaced = str(cases_dir / _REPLACED)
+    log_text = (cases_dir / _CASE / "case_audit.log").read_text(encoding="utf-8")
+    assert "replaced the case" in log_text
+    assert replaced in log_text
+    assert str(valid_export_package) in log_text
+
+    conn = sqlite3.connect(cases_dir / _CASE / "test_surfsifter.sqlite")
+    try:
+        rows = conn.execute(
+            "SELECT category, action, details_json FROM case_audit_log WHERE action = 'replaced_by_import'"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 1
+    assert rows[0][0] == "case"
+    assert json.loads(rows[0][2])["replaced_case_folder"] == replaced
+    # The replaced case is not written to
+    assert (result.replaced_case_path / "case_audit.log").read_text() == "old audit line\n"
+
+
+def test_import_without_overwrite_writes_no_replaced_line(valid_export_package: Path, tmp_path: Path):
+    cases_dir = tmp_path / "cases"
+
+    result = import_case(valid_export_package, cases_dir, ImportOptions())
+
+    assert result.success is True
+    assert result.replaced_case_path is None
+    audit_log = cases_dir / _CASE / "case_audit.log"
+    assert not audit_log.exists() or "replaced the case" not in audit_log.read_text()
+
+
+def test_overwrite_never_takes_a_name_that_is_there(
+    valid_export_package: Path, tmp_path: Path, fixed_clock
+):
+    cases_dir = tmp_path / "cases"
+    old_files = _snapshot(_old_case(cases_dir))
+    earlier = cases_dir / _REPLACED
+    earlier.mkdir()
+    (earlier / "keep.txt").write_text("an earlier replaced case")
+    (cases_dir / f"{_REPLACED}-2").write_text("a file of that name")
+    os.symlink(tmp_path / "nowhere", cases_dir / f"{_REPLACED}-3")
+
+    result = import_case(valid_export_package, cases_dir, _overwrite())
+
+    assert result.success is True
+    assert result.replaced_case_path == cases_dir / f"{_REPLACED}-4"
+    assert _snapshot(result.replaced_case_path) == old_files
+    assert _snapshot(earlier) == {"keep.txt": b"an earlier replaced case"}
+    assert (cases_dir / f"{_REPLACED}-2").read_text() == "a file of that name"
+    assert os.readlink(cases_dir / f"{_REPLACED}-3") == str(tmp_path / "nowhere")
+
+
+def test_two_overwrites_in_the_same_second_keep_both_cases(
+    valid_export_package: Path, tmp_path: Path, fixed_clock
+):
+    cases_dir = tmp_path / "cases"
+    old_files = _snapshot(_old_case(cases_dir))
+
+    first = import_case(valid_export_package, cases_dir, _overwrite())
+    first_import = _snapshot(cases_dir / _CASE)
+    second = import_case(valid_export_package, cases_dir, _overwrite())
+
+    assert first.replaced_case_path == cases_dir / _REPLACED
+    assert second.replaced_case_path == cases_dir / f"{_REPLACED}-2"
+    assert _snapshot(first.replaced_case_path) == old_files
+    assert _snapshot(second.replaced_case_path) == first_import
+    assert sorted(p.name for p in cases_dir.iterdir()) == [_CASE, _REPLACED, f"{_REPLACED}-2"]
+
+
+def _failing_rename(monkeypatch, fails):
+    """``os.rename`` raises for a source that ``fails(source)`` selects."""
+    real_rename = os.rename
+
+    def rename(src, dst, *args, **kwargs):
+        if fails(Path(src)):
+            raise OSError(28, "No space left on device")
+        return real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(import_case_module.os, "rename", rename)
+
+
+def _is_imported_case(path: Path) -> bool:
+    return path.parent.name.startswith("import_")
+
+
+def test_failed_move_of_the_imported_case_keeps_the_old_case_under_its_name(
+    valid_export_package: Path, tmp_path: Path, fixed_clock, monkeypatch
+):
+    cases_dir = tmp_path / "cases"
+    old_files = _snapshot(_old_case(cases_dir))
+    _failing_rename(monkeypatch, _is_imported_case)
+
+    result = import_case(valid_export_package, cases_dir, _overwrite())
+
+    assert result.success is False
+    assert "Nothing was replaced" in result.error_message
+    assert str(cases_dir / _CASE) in result.error_message
+    assert result.replaced_case_path is None
+    assert _snapshot(cases_dir / _CASE) == old_files
+    # No replaced folder and no temporary folder is left
+    assert [p.name for p in cases_dir.iterdir()] == [_CASE]
+
+
+def test_failed_rename_of_the_old_case_imports_nothing(
+    valid_export_package: Path, tmp_path: Path, fixed_clock, monkeypatch
+):
+    cases_dir = tmp_path / "cases"
+    old_files = _snapshot(_old_case(cases_dir))
+    _failing_rename(monkeypatch, lambda src: src == cases_dir / _CASE)
+
+    result = import_case(valid_export_package, cases_dir, _overwrite())
+
+    assert result.success is False
+    assert "Nothing was replaced" in result.error_message
+    assert _snapshot(cases_dir / _CASE) == old_files
+    assert [p.name for p in cases_dir.iterdir()] == [_CASE]
+
+
+def test_failed_move_and_failed_rename_back_name_the_folder_of_the_old_case(
+    valid_export_package: Path, tmp_path: Path, fixed_clock, monkeypatch
+):
+    cases_dir = tmp_path / "cases"
+    old_files = _snapshot(_old_case(cases_dir))
+    _failing_rename(monkeypatch, lambda src: _is_imported_case(src) or src.name == _REPLACED)
+
+    result = import_case(valid_export_package, cases_dir, _overwrite())
+
+    assert result.success is False
+    assert "Nothing was replaced" in result.error_message
+    assert str(cases_dir / _REPLACED) in result.error_message
+    assert _snapshot(cases_dir / _REPLACED) == old_files
+    assert [p.name for p in cases_dir.iterdir()] == [_REPLACED]
+
+
+def test_a_temp_folder_that_cannot_be_removed_does_not_fail_the_import(
+    valid_export_package: Path, tmp_path: Path, fixed_clock, monkeypatch
+):
+    """The case is in place: the result names the replaced folder and the audit line is written."""
+    cases_dir = tmp_path / "cases"
+    _old_case(cases_dir)
+    real_rmdir = Path.rmdir
+
+    def rmdir(self, *args, **kwargs):
+        if self.name.startswith("import_"):
+            raise OSError(16, "Device or resource busy")
+        return real_rmdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "rmdir", rmdir)
+
+    result = import_case(valid_export_package, cases_dir, _overwrite())
+
+    assert result.success is True
+    assert result.replaced_case_path == cases_dir / _REPLACED
+    assert str(cases_dir / _REPLACED) in (cases_dir / _CASE / "case_audit.log").read_text()

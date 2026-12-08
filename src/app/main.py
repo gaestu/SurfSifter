@@ -3675,7 +3675,8 @@ class MainWindow(QMainWindow):
             cases_dir = self.browse_dir
 
         # Show import dialog (dialog now has destination picker)
-        dialog = ImportDialog(cases_dir, self)
+        # The open case is passed so that Overwrite does not replace it
+        dialog = ImportDialog(cases_dir, self, open_case_path=self.case_path)
         if dialog.exec() == QDialog.Accepted:
             # Get import result from dialog
             result = getattr(dialog, 'import_result', None)

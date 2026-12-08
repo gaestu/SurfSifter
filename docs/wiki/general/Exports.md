@@ -27,6 +27,16 @@ Opens the **Import Case** dialog. Select a previously exported `.zip` file — S
 
 The case is imported into a folder named after its case id. A case id that is not usable as a folder name (for example one with `/` or `:`) is changed as described under [[features/extraction/Overview|Extraction → Names of the copies]], and the case is imported under the changed id.
 
+If the destination folder already holds a case with that id, the dialog asks what to do:
+
+| Choice | What happens |
+|--------|--------------|
+| **Cancel import** | Nothing is imported; the existing case is not touched. |
+| **Import with renamed ID** | The case is imported as `<case id>-imported` (`-imported-2`, … if that is taken). |
+| **Overwrite existing case** | After you type the case id, the folder of the existing case is renamed to `<case folder>.replaced-<UTC date and time>` (for example `CASE-001.replaced-20261208T101530Z`; `-2`, `-3`, … if that name is taken) in the same destination folder, and the imported case takes its place. Nothing of the existing case is deleted: its databases, extracted files, reports and audit logs stay complete in the renamed folder. The result names that folder, and the audit log of the imported case gets a line that it replaced a case and where that case is. SurfSifter never deletes the renamed folder; delete it yourself if you no longer need it, or open it like any case folder. If the imported case cannot be moved into place, the existing case is renamed back and the import ends with an error that says nothing was replaced. |
+
+**Overwrite** is refused for the case that is open in SurfSifter: open another case first, or restart SurfSifter and import before you open a case.
+
 ---
 
 ## CSV Export

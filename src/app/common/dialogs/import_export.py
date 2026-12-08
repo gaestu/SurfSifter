@@ -445,9 +445,16 @@ class ImportWorker(QThread):
 class ImportDialog(QDialog):
     """Dialog for importing case packages."""
 
-    def __init__(self, cases_dir: Path, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        cases_dir: Path,
+        parent: Optional[QWidget] = None,
+        open_case_path: Optional[Path] = None,
+    ) -> None:
         super().__init__(parent)
         self.cases_dir = cases_dir
+        # The case open in the application: Overwrite does not replace it
+        self.open_case_path = open_case_path
         self.selected_dest_dir: Optional[Path] = cases_dir
         self.validation_result = None
         self.import_result = None  # Store result for main.py to access
@@ -743,7 +750,13 @@ class ImportDialog(QDialog):
 
     def _on_import_clicked(self) -> None:
         """Handle import button click."""
-        from core.import_case import ImportOptions, CollisionStrategy, detect_case_collision
+        from core.import_case import (
+            REPLACED_FOLDER_INFIX,
+            CollisionStrategy,
+            ImportOptions,
+            case_folder_name,
+            detect_case_collision,
+        )
 
         if not self.validation_result or not self.validation_result.valid:
             return
@@ -767,12 +780,31 @@ class ImportDialog(QDialog):
                 return  # User chose to abort
 
             if strategy == CollisionStrategy.OVERWRITE:
+                folder_name = case_folder_name(case_id)
+                case_folder = dest_cases_dir / folder_name
+                if self._is_open_case(case_folder):
+                    QMessageBox.warning(
+                        self,
+                        "Case Is Open",
+                        plain_text(
+                            f"The case '{case_id}' in {case_folder} is open, "
+                            "and an open case cannot be replaced. Open another case "
+                            "first, or restart SurfSifter and import before you open a case."
+                        ),
+                    )
+                    return
+
                 # Require explicit confirmation by typing case ID
                 confirmation, ok = QInputDialog.getText(
                     self,
                     "Confirm Overwrite",
-                    plain_text(f"Type the case ID '{case_id}' to confirm overwrite.\n\n"
-                    "WARNING: This will permanently delete the existing case!"),
+                    plain_text(
+                        f"Type the case ID '{case_id}' to confirm overwrite.\n\n"
+                        "The existing case folder is not deleted. It is renamed to\n"
+                        f"{folder_name}{REPLACED_FOLDER_INFIX}<UTC date and time>\n"
+                        f"in {dest_cases_dir}, and the imported case takes its place. "
+                        "Delete the renamed folder yourself if you no longer need it."
+                    ),
                 )
                 if not ok or confirmation != case_id:
                     QMessageBox.warning(
@@ -825,6 +857,15 @@ class ImportDialog(QDialog):
 
         self.import_worker.start()
 
+    def _is_open_case(self, case_folder: Path) -> bool:
+        """True if ``case_folder`` is the case open in the application."""
+        if self.open_case_path is None:
+            return False
+        try:
+            return os.path.samefile(case_folder, self.open_case_path)
+        except OSError:
+            return False
+
     def _on_import_cancelled(self, progress: QProgressDialog) -> None:
         """Handle import cancellation."""
         progress.close()
@@ -869,7 +910,7 @@ class ImportDialog(QDialog):
         layout.addWidget(rename_radio)
 
         overwrite_radio = QRadioButton(
-            "Overwrite existing case (DESTRUCTIVE - requires confirmation)"
+            "Overwrite existing case (its folder is kept under a new name - requires confirmation)"
         )
         radio_group.addButton(overwrite_radio, 2)
         layout.addWidget(overwrite_radio)
@@ -907,6 +948,11 @@ class ImportDialog(QDialog):
             location_info = ""
             if result.imported_path:
                 location_info = f"\nLocation: {result.imported_path}"
+            if result.replaced_case_path:
+                location_info += (
+                    f"\n\nThe replaced case was moved to:\n{result.replaced_case_path}\n"
+                    "It is not deleted; delete it yourself if you no longer need it."
+                )
 
             QMessageBox.information(
                 self,
