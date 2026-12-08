@@ -1,0 +1,347 @@
+{# URL Visit Timeline Module Template #}
+<div class="module-url-visit-timeline">
+
+    {# ===== TITLE ===== #}
+    {% if show_title %}
+    <h3 class="module-title">{{ title_text }}</h3>
+    {% endif %}
+
+    {# ===== DESCRIPTION ===== #}
+    {% if show_description %}
+    <p class="module-description">{{ description_text }}</p>
+    {% endif %}
+
+    {% if message %}
+    <p class="empty-message">{{ message }}</p>
+    {% endif %}
+
+    {# ===== ONE BLOCK PER URL OR DOMAIN ===== #}
+    {% for block in blocks %}
+    <div class="visit-block">
+        <div class="visit-block-head">
+            <h4 class="visit-key">{{ block.key }}</h4>
+
+            <table class="visit-summary">
+                <tbody>
+                    <tr>
+                        <th>{{ t.first_seen | default('First Seen') }}</th>
+                        <td class="col-time">{{ block.first_seen or '—' }}</td>
+                        <th>{{ t.last_seen | default('Last Seen') }}</th>
+                        <td class="col-time">{{ block.last_seen or '—' }}</td>
+                    </tr>
+                    <tr>
+                        <th>{{ t.url_visit_timeline_visits | default('Visits') }}</th>
+                        <td class="col-visits">{{ block.visits }}</td>
+                        <th>{{ t.url_visit_timeline_other_traces | default('Other traces') }}</th>
+                        <td class="col-traces">
+                            {% if not include_traces %}
+                            {{ t.url_visit_timeline_traces_not_counted | default('not counted') }}
+                            {% elif block.traces %}
+                            {% for trace in block.traces %}{{ trace.label }}: {{ trace.count }}{% if not loop.last %}, {% endif %}{% endfor %}
+                            {% else %}
+                            {{ t.url_visit_timeline_none | default('none') }}
+                            {% endif %}
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+
+            {% if block.bars %}
+            <div class="visit-chart">
+                <div class="chart-row">
+                    <div class="chart-axis">
+                        <span class="axis-max">{{ block.max_count }}</span>
+                        <span class="axis-zero">0</span>
+                    </div>
+                    <div class="chart-plot">
+                        {% for bar in block.bars %}
+                        <div class="chart-bar" title="{{ bar.label }}: {{ bar.visits }} {{ t.url_visit_timeline_visits | default('Visits') }}{% if include_traces %}, {{ bar.traces }} {{ t.url_visit_timeline_other_traces | default('Other traces') }}{% endif %}">
+                            {% if bar.traces %}<div class="bar-traces" style="height: {{ bar.trace_pct }}%;"></div>{% endif %}
+                            {% if bar.visits %}<div class="bar-visits" style="height: {{ bar.visit_pct }}%;"></div>{% endif %}
+                        </div>
+                        {% endfor %}
+                    </div>
+                </div>
+                <div class="chart-labels">
+                    <span class="chart-label-start">{{ block.first_label }}</span>
+                    <span class="chart-label-end">{{ block.last_label }}</span>
+                </div>
+                <p class="chart-legend">
+                    <span class="legend-item"><span class="legend-swatch swatch-visits"></span>{{ t.url_visit_timeline_visits | default('Visits') }}</span>
+                    {% if block.has_traces %}
+                    <span class="legend-item"><span class="legend-swatch swatch-traces"></span>{{ t.url_visit_timeline_other_traces | default('Other traces') }}</span>
+                    {% endif %}
+                    <span class="legend-interval">{{ t.url_visit_timeline_interval | default('Interval: {interval}') | replace('{interval}', block.interval_label) }}</span>
+                    <span class="legend-interval">{{ t.url_visit_timeline_axis | default('Highest count per interval: {count}') | replace('{count}', block.max_count | string) }}</span>
+                </p>
+            </div>
+            {% endif %}
+
+            {% for note in block.chart_notes %}
+            <p class="chart-warning">{{ note }}</p>
+            {% endfor %}
+
+            {% if block.untimed %}
+            <p class="untimed-note">{{ t.url_visit_timeline_untimed | default('Records without a time (not in the chart): {count}') | replace('{count}', block.untimed | string) }}</p>
+            {% endif %}
+
+            <p class="chart-note">{{ t.url_visit_timeline_note | default('Times are UTC. The chart counts the records the evidence still holds. Browsers delete old history (Chromium after about 90 days), so a stretch without records is not proof that the URL was not visited.') }}</p>
+        </div>
+
+        {% if show_records and block.records %}
+        <table class="records-table">
+            <thead>
+                <tr>
+                    <th class="col-time">{{ t.url_visit_timeline_time | default('Time (UTC)') }}</th>
+                    <th class="col-kind">{{ t.url_visit_timeline_kind | default('Kind') }}</th>
+                    {% if block.domain_mode %}
+                    <th class="col-value">{{ t.url_visit_timeline_url_or_host | default('URL / host') }}</th>
+                    {% endif %}
+                    <th class="col-browser">{{ t.browser | default('Browser') }}</th>
+                    <th class="col-profile">{{ t.profile | default('Profile') }}</th>
+                    <th class="col-source">{{ t.url_visit_timeline_source | default('Source file') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for record in block.records %}
+                <tr>
+                    <td class="col-time">{{ record.time or (t.url_visit_timeline_no_time | default('no time')) }}</td>
+                    <td class="col-kind">{{ record.kind }}</td>
+                    {% if block.domain_mode %}
+                    <td class="col-value">{{ record.value }}</td>
+                    {% endif %}
+                    <td class="col-browser">{{ record.browser }}</td>
+                    <td class="col-profile">{{ record.profile }}</td>
+                    <td class="col-source">{{ record.source_path }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+    </div>
+    {% endfor %}
+
+    {% if hidden_by_limit %}
+    <p class="truncation-info">{{ t.url_visit_timeline_hidden | default('{count} more URLs or domains were chosen and are not shown (limit {limit}).') | replace('{count}', hidden_by_limit | string) | replace('{limit}', limit | string) }}</p>
+    {% endif %}
+
+    {% if without_records %}
+    <p class="truncation-info">{{ t.url_visit_timeline_without_records | default('{count} chosen URLs or domains have no records to count and are not shown.') | replace('{count}', without_records | string) }}</p>
+    {% endif %}
+
+    {% if show_filter_info %}
+    <p class="filter-info"><strong>{{ t.filter | default('Filter') }}:</strong> {{ filter_description }}</p>
+    {% endif %}
+</div>
+
+<style>
+.module-url-visit-timeline {
+    margin: 1em 0;
+}
+
+.module-url-visit-timeline .module-title {
+    margin: 0 0 0.5em 0;
+    font-size: 1.1em;
+    font-weight: 600;
+    color: #333;
+}
+
+.module-url-visit-timeline .module-description {
+    margin: 0 0 0.75em 0;
+    color: #555;
+    font-size: 0.9em;
+    line-height: 1.4;
+}
+
+.module-url-visit-timeline .visit-block {
+    margin: 0 0 1.5em 0;
+}
+
+.module-url-visit-timeline .visit-block-head {
+    break-inside: avoid;
+    page-break-inside: avoid;
+}
+
+.module-url-visit-timeline .visit-key {
+    margin: 0 0 0.4em 0;
+    padding-bottom: 0.2em;
+    border-bottom: 1px solid #ddd;
+    font-size: 1em;
+    color: #333;
+    overflow-wrap: anywhere;
+}
+
+.module-url-visit-timeline .visit-summary {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9em;
+    margin-bottom: 0.5em;
+}
+
+.module-url-visit-timeline .visit-summary th,
+.module-url-visit-timeline .visit-summary td {
+    padding: 0.25em 0.5em;
+    text-align: left;
+    border-bottom: 1px solid #eee;
+    vertical-align: top;
+}
+
+.module-url-visit-timeline .visit-summary th {
+    background: #f5f5f5;
+    font-weight: 500;
+    width: 18%;
+}
+
+.module-url-visit-timeline .visit-summary .col-time {
+    white-space: nowrap;
+}
+
+/* Chart: HTML bars, the same in the browser preview and in the PDF */
+.module-url-visit-timeline .chart-row {
+    display: flex;
+    align-items: stretch;
+}
+
+.module-url-visit-timeline .chart-axis {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    width: 3em;
+    height: 90px;
+    padding-right: 4px;
+    text-align: right;
+    font-size: 0.75em;
+    color: #555;
+}
+
+.module-url-visit-timeline .chart-plot {
+    flex: 1;
+    display: flex;
+    align-items: flex-end;
+    height: 90px;
+    gap: 1px;
+    background: #f8f8f8;
+    border-left: 1px solid #999;
+    border-bottom: 1px solid #999;
+}
+
+.module-url-visit-timeline .chart-bar {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+}
+
+.module-url-visit-timeline .bar-visits,
+.module-url-visit-timeline .bar-traces {
+    width: 100%;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+
+.module-url-visit-timeline .bar-visits,
+.module-url-visit-timeline .swatch-visits {
+    background: #357abd;
+}
+
+.module-url-visit-timeline .bar-traces,
+.module-url-visit-timeline .swatch-traces {
+    background: #e8a33d;
+}
+
+.module-url-visit-timeline .chart-labels {
+    display: flex;
+    justify-content: space-between;
+    margin-left: 3em;
+    padding-left: 4px;
+    font-size: 0.75em;
+    color: #555;
+}
+
+.module-url-visit-timeline .chart-legend {
+    margin: 0.3em 0 0 0;
+    font-size: 0.8em;
+    color: #444;
+}
+
+.module-url-visit-timeline .legend-item,
+.module-url-visit-timeline .legend-interval {
+    margin-right: 1.2em;
+}
+
+.module-url-visit-timeline .legend-swatch {
+    display: inline-block;
+    width: 0.8em;
+    height: 0.8em;
+    margin-right: 0.3em;
+    vertical-align: middle;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+
+.module-url-visit-timeline .chart-warning {
+    margin: 0.3em 0;
+    font-size: 0.85em;
+    color: #8a4b00;
+}
+
+.module-url-visit-timeline .chart-note,
+.module-url-visit-timeline .untimed-note {
+    margin: 0.3em 0 0.5em 0;
+    font-size: 0.8em;
+    color: #666;
+    font-style: italic;
+}
+
+/* Records table */
+.module-url-visit-timeline .records-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8em;
+    margin-top: 0.3em;
+}
+
+.module-url-visit-timeline .records-table th,
+.module-url-visit-timeline .records-table td {
+    padding: 0.25em 0.4em;
+    text-align: left;
+    border-bottom: 1px solid #eee;
+    vertical-align: top;
+}
+
+.module-url-visit-timeline .records-table th {
+    background: #f5f5f5;
+    font-weight: 500;
+}
+
+.module-url-visit-timeline .records-table .col-time {
+    white-space: nowrap;
+}
+
+.module-url-visit-timeline .records-table .col-value,
+.module-url-visit-timeline .records-table .col-source {
+    overflow-wrap: anywhere;
+}
+
+/* Messages */
+.module-url-visit-timeline .empty-message {
+    color: #666;
+    font-style: italic;
+    margin: 0.5em 0;
+}
+
+.module-url-visit-timeline .truncation-info {
+    margin-top: 0.75em;
+    color: #666;
+    font-size: 0.85em;
+    font-style: italic;
+}
+
+.module-url-visit-timeline .filter-info {
+    margin-top: 0.75em;
+    color: #555;
+    font-size: 0.9em;
+}
+</style>

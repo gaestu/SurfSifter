@@ -30,6 +30,7 @@ MODULES = [
     "reports.modules.site_permissions.module:SitePermissionsModule",
     "reports.modules.tagged_file_list.module:TaggedFileListModule",
     "reports.modules.url_summary.module:UrlSummaryModule",
+    "reports.modules.url_visit_timeline.module:UrlVisitTimelineModule",
     "reports.appendix._example.module:AppendixExampleModule",
     "reports.appendix.autofill.module:AppendixAutofillModule",
     "reports.appendix.cookies.module:AppendixCookiesModule",
@@ -44,6 +45,13 @@ MODULES = [
     "reports.appendix.site_permissions.module:AppendixSitePermissionsModule",
     "reports.appendix.url_list.module:AppendixUrlListModule",
 ]
+
+
+# Settings for a module that reads nothing without them
+CONFIGS = {
+    # Without a chosen URL the module shows a message and reads nothing
+    "reports.modules.url_visit_timeline.module:UrlVisitTimelineModule": {"url_contains": "x"},
+}
 
 
 class _FailingConnection(sqlite3.Connection):
@@ -62,7 +70,7 @@ def test_the_error_text_of_a_module_is_escaped(target):
     module = getattr(importlib.import_module(module_path), class_name)()
     conn = sqlite3.connect(":memory:", factory=_FailingConnection)
     try:
-        html = module.render(conn, 1, {})
+        html = module.render(conn, 1, dict(CONFIGS.get(target, {})))
     finally:
         conn.close()
 

@@ -5,6 +5,7 @@ Report modules are data blocks you can add inside any custom section. They are c
 ## Timeline
 - [[reports/modules/activity-summary|Activity Summary]]
 - [[reports/modules/url-activity-timeline|URL Activity Timeline]]
+- [[reports/modules/url-visit-timeline|URL Visit Timeline]]
 
 ## Browser
 - [[reports/modules/autofill|Autofill]]
