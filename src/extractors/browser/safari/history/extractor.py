@@ -49,9 +49,6 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
-    delete_browser_inventory_by_run,
-    delete_browser_history_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -71,6 +68,9 @@ class SafariHistoryExtractor(BaseExtractor):
 
     Timestamps are Cocoa format (seconds since 2001-01-01 UTC).
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_history", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -304,7 +304,7 @@ class SafariHistoryExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", "unknown")
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         manifest_files = manifest_data.get("files", [])
         missing = missing_files(
             [*(f.get("local_path") for f in manifest_files), *companion_stored_paths(manifest_files)],
@@ -318,10 +318,6 @@ class SafariHistoryExtractor(BaseExtractor):
             )
             return {"visits": 0, "urls": 0}
 
-        # The run id falls back to "unknown": delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("history",))
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         evidence_label = config.get("evidence_label", "")
 
         # Continue statistics tracking
@@ -349,7 +345,10 @@ class SafariHistoryExtractor(BaseExtractor):
 
         discovered_by = self.metadata.name
 
+        failed_files = 0
         for file_info in files:
+            if callbacks.is_cancelled():
+                break
             artifact_type = file_info.get("artifact_type", "")
             local_path = file_info.get("local_path")
             source_path = file_info.get("source_path", "")
@@ -388,6 +387,9 @@ class SafariHistoryExtractor(BaseExtractor):
                 file_md5=file_info.get("md5"),
                 file_sha256=file_info.get("sha256"),
             )
+
+            # What this file adds; a file that fails adds nothing
+            kept = (len(all_records), len(url_records), total_visits, total_urls)
 
             try:
                 from urllib.parse import urlparse
@@ -446,7 +448,11 @@ class SafariHistoryExtractor(BaseExtractor):
 
             except Exception as e:
                 LOGGER.error("Failed to parse %s: %s", local_path, e)
-                callbacks.on_log(f"Parse error: {e}", "error")
+                callbacks.on_error(f"Failed to parse {local_path.name}", str(e))
+                failed_files += 1
+                del all_records[kept[0]:]
+                del url_records[kept[1]:]
+                total_visits, total_urls = kept[2], kept[3]
                 if collector:
                     collector.report_failed(evidence_id, self.metadata.name, files=1)
                 if "inventory_id" in locals():
@@ -457,7 +463,11 @@ class SafariHistoryExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
-        # Batch insert all records
+        if callbacks.is_cancelled():
+            return {"visits": 0, "urls": 0}
+
+        # Batch insert all records (a write error ends the ingestion: it is
+        # rolled back)
         inserted = 0
         if all_records:
             callbacks.on_step("Inserting history records")
@@ -467,12 +477,9 @@ class SafariHistoryExtractor(BaseExtractor):
 
         # Cross-post URLs to unified urls table for analysis
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                evidence_conn.commit()
-                LOGGER.debug("Cross-posted %d history URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post history URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            evidence_conn.commit()
+            LOGGER.debug("Cross-posted %d history URLs to urls table", len(url_records))
 
         # Update manifest with parsed counts
         manifest_data["parsed_counts"] = {
@@ -490,7 +497,7 @@ class SafariHistoryExtractor(BaseExtractor):
             status = "success" if total_visits > 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
-        return {"visits": total_visits, "urls": total_urls}
+        return {"visits": total_visits, "urls": total_urls, "failed_files": failed_files}
 
     # =========================================================================
     # Helper Methods

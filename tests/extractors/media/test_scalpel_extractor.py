@@ -113,6 +113,6 @@ def test_run_ingestion_uses_discovered_by(mock_validate, mock_ingest, extractor,
         config={},
         callbacks=mock_callbacks,
     )
-    assert success is True
+    assert success.status == "success"
     mock_ingest.assert_called_once()
     assert mock_ingest.call_args.kwargs["discovered_by"] == "scalpel"

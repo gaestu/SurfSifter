@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from core.database import migrate, EVIDENCE_MIGRATIONS_DIR
-from core.database.manager import _ensure_dpapi_decrypt_columns
+from core.database.manager import _ensure_dpapi_decrypt_columns, _ensure_discovered_by_on_shared_tables
 
 
 def _make_evidence_db():
@@ -23,6 +23,7 @@ def _make_evidence_db():
     conn.row_factory = sqlite3.Row
     migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
     _ensure_dpapi_decrypt_columns(conn)
+    _ensure_discovered_by_on_shared_tables(conn)
     return conn
 
 

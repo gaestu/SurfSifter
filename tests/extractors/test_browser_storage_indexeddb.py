@@ -401,11 +401,11 @@ def test_chromium_image_that_cannot_be_written_is_reported(tmp_path, evidence_db
 
 
 @pytest.mark.parametrize("name", EXTRACTORS)
-def test_a_failed_rollback_stops_the_ingestion(name, tmp_path, evidence_db, monkeypatch, collector):
-    """If the rollback fails, the transaction stays open: nothing more may be
-    committed on the connection, or the half-written database would be kept."""
+def test_a_half_written_database_is_taken_back(name, tmp_path, evidence_db, monkeypatch, collector):
+    """A database whose entries fail after some were written leaves neither
+    its row nor any of its entries; the rest of the run is kept and the
+    ingestion ends partial."""
     import core.database
-    from core.database.helpers import transactions
 
     real_write = core.database.insert_indexeddb_entries
 
@@ -413,33 +413,12 @@ def test_a_failed_rollback_stops_the_ingestion(name, tmp_path, evidence_db, monk
         real_write(conn, evidence_id, list(entries)[:1], **kwargs)
         raise RuntimeError("disk I/O error")
 
-    class Connection:
-        """The evidence connection, but its rollback fails."""
-
-        def __init__(self, conn):
-            self._conn = conn
-
-        def rollback(self):
-            raise RuntimeError("rollback failed")
-
-        def __getattr__(self, name):
-            return getattr(self._conn, name)
-
-    original = transactions.write_transaction.__wrapped__
-
-    def write_transaction(conn):
-        return transactions.contextmanager(original)(Connection(conn))
-
-    monkeypatch.setattr(transactions, "write_transaction", write_transaction)
     monkeypatch.setattr(core.database, "insert_indexeddb_entries", write_some_then_fail)
 
-    callbacks = Callbacks()
-    with pytest.raises(RuntimeError, match="disk I/O error"):
-        ingest(name, tmp_path, evidence_db, monkeypatch, callbacks)
+    _, result, callbacks = ingest(name, tmp_path, evidence_db, monkeypatch)
 
-    assert evidence_db.in_transaction
-    assert any("IndexedDB ingestion stopped" in error for error in callbacks.errors)
-    collector.finish_run.assert_not_called()
-    evidence_db.rollback()
+    assert result.status == "partial"
     assert rows(evidence_db, "SELECT * FROM indexeddb_databases") == []
     assert rows(evidence_db, "SELECT * FROM indexeddb_entries") == []
+    assert rows(evidence_db, "SELECT * FROM local_storage") != []
+    assert any("IndexedDB database not written" in message for message in callbacks.warnings())

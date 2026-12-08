@@ -24,7 +24,7 @@ Summary cards showing extractor run statistics.
 ## Counts on a card
 Extraction and ingestion of an extractor share one card.
 - **Discovered**: what the extraction found.
-- **Ingested**: what the last ingestion of the run wrote. Ingesting a run again (for example **Ingest Results** on output that was ingested before) replaces its rows and its counts; the counts are not added up. With **Append** (Bulk Extractor, Swiftbeaver) the rows of earlier ingestions stay, and **Ingested** shows what the last ingestion added. A failed or cancelled ingestion shows what it reported, often 0, even when the rows of an earlier ingestion were kept in the tables; the evidence log says when they were.
+- **Ingested**: what the last ingestion of the extractor wrote. An ingestion replaces the earlier rows of the extractor and its counts; the counts are not added up. A failed or cancelled ingestion changed nothing: the card shows no ingested counts and the status `failed` (where `process_log` says `error`) or `cancelled`, and the rows of the earlier ingestion stay in the tables (see Extraction → What an ingestion does with the earlier rows).
 - **Failed** and **Skipped**: those of the extraction plus those of the last ingestion.
 - Cards written by an earlier version: a card that shows the sum of several ingestions is corrected the next time its run is ingested. If the run had already been ingested, failed counts of earlier ingestions stay under **Failed** until the extractor is extracted again.
 

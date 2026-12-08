@@ -32,8 +32,10 @@ def extractor():
 
 @pytest.fixture
 def mock_callbacks():
-    """Create mock ExtractorCallbacks."""
-    return Mock(spec=ExtractorCallbacks)
+    """Create mock ExtractorCallbacks (not cancelled)."""
+    callbacks = Mock(spec=ExtractorCallbacks)
+    callbacks.is_cancelled.return_value = False
+    return callbacks
 
 
 @pytest.fixture
@@ -383,7 +385,7 @@ def test_run_ingestion_success(mock_processor_class, extractor, temp_workspace, 
     )
     conn.close()
 
-    assert success is True
+    assert success.status == "success"
     mock_callbacks.on_step.assert_called()
 
     # Verify database insert
@@ -422,7 +424,7 @@ def test_run_ingestion_no_files(extractor, temp_workspace, mock_callbacks):
     conn.close()
 
     # Should succeed but insert nothing
-    assert success is True
+    assert success.status == "success"
 
 
 # ========== Error Handling Tests ==========
@@ -465,7 +467,7 @@ def test_ingestion_validates_manifest(extractor, temp_workspace, mock_callbacks)
     conn.close()
 
     # Should fail gracefully
-    assert success is False
+    assert success.status == "error"
     mock_callbacks.on_error.assert_called()
 
 
@@ -615,7 +617,7 @@ def test_full_workflow_e2e(mock_discover, mock_carving, extractor, temp_workspac
             callbacks=mock_callbacks
         )
         conn.close()
-        assert success is True
+        assert success.status == "success"
 
     # Verify final state - check image_discoveries table for provenance
     conn = sqlite3.connect(evidence_db)

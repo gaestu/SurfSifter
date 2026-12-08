@@ -530,6 +530,9 @@ FAVICONS_SCHEMA = TableSchema(
         Column("forensic_path", "TEXT"),
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.IGNORE,
     sortable_columns=["browser", "icon_url"],
@@ -552,6 +555,9 @@ FAVICON_MAPPINGS_SCHEMA = TableSchema(
         Column("browser", "TEXT", nullable=False),
         Column("profile", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     supports_run_delete=True,
@@ -579,6 +585,9 @@ TOP_SITES_SCHEMA = TableSchema(
         Column("forensic_path", "TEXT"),
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["url_rank", "browser", "url"],
@@ -1507,6 +1516,9 @@ BROWSER_EXTENSIONS_SCHEMA = TableSchema(
         Column("forensic_path", "TEXT"),
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["risk_score", "name"],
@@ -1541,6 +1553,9 @@ LOCAL_STORAGE_SCHEMA = TableSchema(
         Column("forensic_path", "TEXT"),
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["origin", "key"],
@@ -1607,6 +1622,9 @@ INDEXEDDB_DATABASES_SCHEMA = TableSchema(
         Column("forensic_path", "TEXT"),
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["origin", "database_name"],
@@ -1633,6 +1651,9 @@ INDEXEDDB_ENTRIES_SCHEMA = TableSchema(
         Column("value_size", "INTEGER"),
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["database_id", "object_store", "key"],
@@ -1673,6 +1694,9 @@ SYNC_DATA_SCHEMA = TableSchema(
         Column("forensic_path", "TEXT"),
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["email", "browser"],
@@ -1708,6 +1732,9 @@ SYNCED_DEVICES_SCHEMA = TableSchema(
         Column("forensic_path", "TEXT"),
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["device_name"],
@@ -1737,6 +1764,9 @@ OS_INDICATORS_SCHEMA = TableSchema(
         Column("run_id", "TEXT"),
         # Partition the hive or plist was read from (migration 0011, #93)
         Column("partition_index", "INTEGER"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     supports_run_delete=True,
@@ -1820,6 +1850,9 @@ STORAGE_TOKENS_SCHEMA = TableSchema(
         Column("forensic_path", "TEXT"),
         Column("notes", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.IGNORE,  # Ignore duplicates by token_hash
     sortable_columns=["expires_at_utc", "origin", "token_type"],
@@ -1855,6 +1888,9 @@ STORAGE_IDENTIFIERS_SCHEMA = TableSchema(
         Column("partition_index", "INTEGER"),
         Column("fs_type", "TEXT"),
         Column("created_at_utc", "TEXT"),
+        # The extractor that wrote the row (migration 0016, #155); the
+        # ingestion frame fills it where the insert leaves it open
+        Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.IGNORE,  # Ignore duplicates
     sortable_columns=["origin", "identifier_type", "first_seen_utc"],

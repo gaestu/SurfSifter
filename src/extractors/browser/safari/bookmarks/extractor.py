@@ -42,9 +42,6 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
-    delete_browser_inventory_by_run,
-    delete_bookmarks_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -62,6 +59,9 @@ class SafariBookmarksExtractor(BaseExtractor):
     - WebBookmarkTypeLeaf: Actual bookmarks
     - WebBookmarkTypeList: Folders
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("bookmarks", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -268,7 +268,7 @@ class SafariBookmarksExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", "unknown")
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (f.get("local_path") for f in manifest_data.get("files", [])), output_dir
         )
@@ -280,10 +280,6 @@ class SafariBookmarksExtractor(BaseExtractor):
             )
             return {"bookmarks": 0, "folders": 0}
 
-        # The run id falls back to "unknown": delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("bookmarks",))
-        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         evidence_label = config.get("evidence_label", "")
 
         collector = StatisticsCollector.get_instance()
@@ -311,7 +307,10 @@ class SafariBookmarksExtractor(BaseExtractor):
 
         discovered_by = self.metadata.name
 
+        failed_files = 0
         for file_info in files:
+            if callbacks.is_cancelled():
+                break
             local_path = file_info.get("local_path")
             source_path = file_info.get("source_path", "")
 
@@ -347,6 +346,9 @@ class SafariBookmarksExtractor(BaseExtractor):
                 file_md5=file_info.get("md5"),
                 file_sha256=file_info.get("sha256"),
             )
+
+            # What this file adds; a file that fails adds nothing
+            kept = (len(all_records), len(url_records), total_bookmarks, total_folders)
 
             try:
                 from urllib.parse import urlparse
@@ -403,7 +405,11 @@ class SafariBookmarksExtractor(BaseExtractor):
 
             except Exception as e:
                 LOGGER.error("Failed to parse %s: %s", local_path, e)
-                callbacks.on_log(f"Parse error: {e}", "error")
+                callbacks.on_error(f"Failed to parse {local_path.name}", str(e))
+                failed_files += 1
+                del all_records[kept[0]:]
+                del url_records[kept[1]:]
+                total_bookmarks, total_folders = kept[2], kept[3]
                 if collector:
                     collector.report_failed(evidence_id, self.metadata.name, files=1)
                 if "inventory_id" in locals():
@@ -414,6 +420,10 @@ class SafariBookmarksExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
+        if callbacks.is_cancelled():
+            return {"bookmarks": 0, "folders": 0}
+
+        # A write error ends the ingestion: it is rolled back
         inserted = 0
         if all_records:
             callbacks.on_step("Inserting bookmark records")
@@ -423,12 +433,9 @@ class SafariBookmarksExtractor(BaseExtractor):
 
         # Cross-post URLs to unified urls table for analysis
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                evidence_conn.commit()
-                LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post bookmark URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            evidence_conn.commit()
+            LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
 
         manifest_data["parsed_counts"] = {
             "bookmarks": total_bookmarks,
@@ -446,7 +453,7 @@ class SafariBookmarksExtractor(BaseExtractor):
             status = "success" if inserted > 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
-        return {"bookmarks": total_bookmarks, "folders": total_folders}
+        return {"bookmarks": total_bookmarks, "folders": total_folders, "failed_files": failed_files}
 
     def _generate_run_id(self) -> str:
         """Generate unique run ID."""

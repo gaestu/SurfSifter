@@ -23,7 +23,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from extractors._shared.sqlite_helpers import open_copy_readonly
 from ._schemas import (
@@ -282,6 +282,7 @@ def parse_webappsstore(
     excerpt_size: int,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    on_error: Optional[Callable[[str, str], Any]] = None,
 ) -> List[Dict]:
     """
     Parse Firefox webappsstore.sqlite (legacy Local Storage).
@@ -293,6 +294,8 @@ def parse_webappsstore(
         evidence_id: Evidence ID
         excerpt_size: Max value excerpt size
         warning_collector: Optional warning collector
+        on_error: Optional ``callbacks.on_error``; told when the file cannot
+            be read (what was read before the error is returned)
 
     Returns:
         List of parsed storage records
@@ -364,6 +367,8 @@ def parse_webappsstore(
                 error=str(e),
                 artifact_type="local_storage",
             )
+        if on_error:
+            on_error(f"Could not read {loc.get('logical_path') or sqlite_path.name}", str(e))
 
     return records
 
@@ -380,6 +385,7 @@ def parse_modern_localstorage(
     excerpt_size: int,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    on_error: Optional[Callable[[str, str], Any]] = None,
 ) -> List[Dict]:
     """
     Parse modern Firefox LocalStorage (data.sqlite).
@@ -398,6 +404,8 @@ def parse_modern_localstorage(
         evidence_id: Evidence ID
         excerpt_size: Max value excerpt size
         warning_collector: Optional warning collector
+        on_error: Optional ``callbacks.on_error``; told when the file cannot
+            be read (what was read before the error is returned)
 
     Returns:
         List of parsed storage records
@@ -517,6 +525,8 @@ def parse_modern_localstorage(
                 error=str(e),
                 artifact_type="local_storage",
             )
+        if on_error:
+            on_error(f"Could not read {loc.get('logical_path') or sqlite_path.name}", str(e))
 
     return records
 
@@ -538,6 +548,7 @@ def parse_indexeddb_sqlite(
     excerpt_size: int,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    on_error: Optional[Callable[[str, str], Any]] = None,
 ) -> List[Tuple[Dict, List[Dict]]]:
     """
     Parse Firefox IndexedDB SQLite file with proper metadata tables.
@@ -555,6 +566,8 @@ def parse_indexeddb_sqlite(
         evidence_id: Evidence ID
         excerpt_size: Max value excerpt size
         warning_collector: Optional warning collector
+        on_error: Optional ``callbacks.on_error``; told when the file cannot
+            be read (what was read before the error is returned)
 
     Returns:
         List of (db_record, entries_list) tuples. The keys of db_record are
@@ -761,5 +774,7 @@ def parse_indexeddb_sqlite(
                 error=str(e),
                 artifact_type="indexeddb",
             )
+        if on_error:
+            on_error(f"Could not read {source_file}", str(e))
 
     return results

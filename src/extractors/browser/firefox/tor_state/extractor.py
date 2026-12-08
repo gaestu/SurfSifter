@@ -67,21 +67,18 @@ from ._patterns import (
     get_all_tor_patterns,
     classify_tor_file,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import parse_torrc, parse_state_file, parse_cached_file
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
 from core.database.helpers.browser_config import (
     insert_browser_configs,
     insert_tor_states,
-    delete_browser_config_by_run,
-    delete_tor_state_by_run,
 )
 
 LOGGER = get_logger("extractors.browser.firefox.tor_state")
@@ -100,6 +97,14 @@ class FirefoxTorStateExtractor(BaseExtractor):
     Supports multi-partition discovery for finding Tor Browser
     installed across different partitions (dual-boot, portable installs).
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_config",
+        "tor_state",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = ["tor"]
 
@@ -388,9 +393,6 @@ class FirefoxTorStateExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"files": 0, "config_records": 0, "state_records": 0}
 
-        # Clear previous run data
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         total_files = 0
         total_config_records = 0
         total_state_records = 0
@@ -410,6 +412,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry.get('file_type')}")
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -441,24 +444,27 @@ class FirefoxTorStateExtractor(BaseExtractor):
                 file_type = file_entry.get("file_type")
                 source_path = file_entry.get("logical_path", "")
 
-                # Parse based on file type
+                # Parse based on file type; an error takes back the rows of the file
+                summary: Dict[str, Any] = {}
                 if file_type == "torrc":
-                    config_records, notes_dict = self._ingest_torrc(
-                        file_path, source_path, file_entry, run_id, evidence_id, evidence_conn,
-                        warning_collector=warning_collector,
-                    )
+                    with file_unit(evidence_conn) as unit_conn:
+                        config_records, summary = self._ingest_torrc(
+                            file_path, source_path, file_entry, run_id, evidence_id, unit_conn,
+                            warning_collector=warning_collector,
+                        )
                     total_config_records += config_records
                     records_parsed = config_records
-                    notes = json.dumps(notes_dict, sort_keys=True)
+                    notes = json.dumps(summary, sort_keys=True)
 
                 elif file_type == "state":
-                    state_records, notes_dict = self._ingest_state_file(
-                        file_path, source_path, file_entry, run_id, evidence_id, evidence_conn,
-                        warning_collector=warning_collector,
-                    )
+                    with file_unit(evidence_conn) as unit_conn:
+                        state_records, summary = self._ingest_state_file(
+                            file_path, source_path, file_entry, run_id, evidence_id, unit_conn,
+                            warning_collector=warning_collector,
+                        )
                     total_state_records += state_records
                     records_parsed = state_records
-                    notes = json.dumps(notes_dict, sort_keys=True)
+                    notes = json.dumps(summary, sort_keys=True)
 
                 elif file_type == "cached":
                     # Basic cached file analysis
@@ -466,7 +472,12 @@ class FirefoxTorStateExtractor(BaseExtractor):
                         file_path, source_path, file_type,
                         warning_collector=warning_collector,
                     )
-                    notes = json.dumps(parsed.get("summary", {}), sort_keys=True)
+                    summary = parsed.get("summary", {})
+                    notes = json.dumps(summary, sort_keys=True)
+
+                # The parsers name a file they could not read in the summary
+                if summary.get("error"):
+                    callbacks.on_error(f"Could not read {source_path or file_path.name}", str(summary["error"]))
 
                 update_inventory_ingestion_status(
                     evidence_conn,
@@ -483,7 +494,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if "inventory_id" in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -545,17 +556,6 @@ class FirefoxTorStateExtractor(BaseExtractor):
         except ImportError:
             pytsk_version = "unknown"
         return f"pytsk3:{pytsk_version}"
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear data from a previous run with the same run_id."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = 0
-        deleted += delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_tor_state_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _discover_files_multi_partition(
         self,

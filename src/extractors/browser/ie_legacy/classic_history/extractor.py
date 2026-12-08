@@ -64,9 +64,6 @@ from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
     insert_browser_history_rows,
-    delete_browser_inventory_by_run,
-    delete_browser_history_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -91,6 +88,9 @@ class IEClassicHistoryExtractor(BaseExtractor):
     - Extraction: discovers and copies History.IE5 files to workspace
     - Ingestion: performs regex-based URL extraction from binary content
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_history", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -336,7 +336,7 @@ class IEClassicHistoryExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -352,10 +352,6 @@ class IEClassicHistoryExtractor(BaseExtractor):
                 evidence_label=evidence_label, run_id=run_id,
             )
             return {"urls": 0, "history_records": 0}
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
 
         collector = self._get_statistics_collector()
         if collector:
@@ -481,7 +477,7 @@ class IEClassicHistoryExtractor(BaseExtractor):
             "URLs were extracted via binary regex scan only."
         )
 
-        return {"urls": total_urls, "history_records": total_history}
+        return {"urls": total_urls, "history_records": total_history, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helpers

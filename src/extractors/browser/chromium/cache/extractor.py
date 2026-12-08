@@ -103,15 +103,14 @@ from ...._shared.extraction_warnings import (
 )
 from core.logging import get_logger
 from core.database import (
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
     insert_image_with_discovery,
     insert_urls,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
 from core.statistics_collector import StatisticsCollector
+
+from extractors._shared.file_unit import file_unit
 
 # Import from refactored modules
 from ._schemas import (
@@ -239,6 +238,20 @@ class CacheSimpleExtractor(BaseExtractor):
     - Resume capability from partial extractions
     - Support for Chrome, Edge, Opera, Brave browsers
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "urls",
+        "image_discoveries",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
+    # The names it writes into discovered_by
+    ingestion_discovered_by = ("cache_simple", "cache_blockfile", "cache_blockfile_orphan", "cache_appcache")
+    # A cache entry without a time in the index gets the time of the
+    # ingestion as first and last seen: not compared when a tag looks for
+    # the equal new row
+    ingestion_not_compared = {"urls": ("first_seen_utc", "last_seen_utc")}
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -1487,12 +1500,6 @@ class CacheSimpleExtractor(BaseExtractor):
             )
             return {"urls": 0, "images": 0, "records": 0}
 
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its URLs (Simple, Blockfile and
-        # AppCache) and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         if manifest_data.get("status") == "error":
             # Nothing was extracted; keep the run's error status and reason
             reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"
@@ -1527,6 +1534,8 @@ class CacheSimpleExtractor(BaseExtractor):
         }
 
         files = manifest_data.get("files", [])
+        # Cache directories and files that could not be read or written
+        failed_files = 0
 
         # Phase 0: Detect and process blockfile cache directories
         blockfile_dirs = self._find_blockfile_directories(files, output_dir)
@@ -1535,6 +1544,8 @@ class CacheSimpleExtractor(BaseExtractor):
         if blockfile_dirs:
             callbacks.on_step(f"Processing {len(blockfile_dirs)} blockfile cache directories")
             for cache_dir_info in blockfile_dirs:
+                if callbacks.is_cancelled():
+                    return stats
                 cache_dir = cache_dir_info["path"]
                 browser = cache_dir_info.get("browser", "chrome")
                 profile = cache_dir_info.get("profile", "Default")
@@ -1545,19 +1556,26 @@ class CacheSimpleExtractor(BaseExtractor):
                 ]
 
                 try:
-                    blockfile_result = self._ingest_blockfile_directory(
-                        evidence_conn=evidence_conn,
-                        evidence_id=evidence_id,
-                        run_id=run_id,
-                        cache_dir=cache_dir,
-                        browser=browser,
-                        profile=profile,
-                        extraction_dir=output_dir,
-                        callbacks=callbacks,
-                        warning_collector=warning_collector,
-                        manifest_data=manifest_data,
-                        file_entries=blockfile_file_entries,
-                    )
+                    # The directory's rows are one unit: all or none
+                    with file_unit(evidence_conn) as conn:
+                        blockfile_result = self._ingest_blockfile_directory(
+                            evidence_conn=conn,
+                            evidence_id=evidence_id,
+                            run_id=run_id,
+                            cache_dir=cache_dir,
+                            browser=browser,
+                            profile=profile,
+                            extraction_dir=output_dir,
+                            callbacks=callbacks,
+                            warning_collector=warning_collector,
+                            manifest_data=manifest_data,
+                            file_entries=blockfile_file_entries,
+                        )
+                    if blockfile_result.get("error"):
+                        failed_files += 1
+                        callbacks.on_error(
+                            f"Blockfile cache not read: {blockfile_result['error']}", str(cache_dir)
+                        )
                     stats["urls"] += blockfile_result["urls"]
                     stats["images"] += blockfile_result["images"]
                     stats["records"] += blockfile_result["records"]
@@ -1574,6 +1592,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
                 except Exception as e:
                     LOGGER.error("Failed to process blockfile cache %s: %s", cache_dir, e, exc_info=True)
+                    failed_files += 1
                     callbacks.on_error(f"Blockfile cache error: {e}", str(cache_dir))
 
         # Phase 0b: Detect and process Application Cache directories
@@ -1583,6 +1602,8 @@ class CacheSimpleExtractor(BaseExtractor):
         if appcache_dirs:
             callbacks.on_step(f"Processing {len(appcache_dirs)} Application Cache directories")
             for appcache_info in appcache_dirs:
+                if callbacks.is_cancelled():
+                    return stats
                 cache_dir = appcache_info["path"]
                 browser = appcache_info.get("browser", "chrome")
                 profile = appcache_info.get("profile", "Default")
@@ -1594,20 +1615,27 @@ class CacheSimpleExtractor(BaseExtractor):
                 ]
 
                 try:
-                    appcache_result = self._ingest_appcache_directory(
-                        evidence_conn=evidence_conn,
-                        evidence_id=evidence_id,
-                        run_id=run_id,
-                        cache_dir=cache_dir,
-                        index_path=index_path,
-                        browser=browser,
-                        profile=profile,
-                        extraction_dir=output_dir,
-                        callbacks=callbacks,
-                        warning_collector=warning_collector,
-                        manifest_data=manifest_data,
-                        file_entries=appcache_file_entries,
-                    )
+                    # The directory's rows are one unit: all or none
+                    with file_unit(evidence_conn) as conn:
+                        appcache_result = self._ingest_appcache_directory(
+                            evidence_conn=conn,
+                            evidence_id=evidence_id,
+                            run_id=run_id,
+                            cache_dir=cache_dir,
+                            index_path=index_path,
+                            browser=browser,
+                            profile=profile,
+                            extraction_dir=output_dir,
+                            callbacks=callbacks,
+                            warning_collector=warning_collector,
+                            manifest_data=manifest_data,
+                            file_entries=appcache_file_entries,
+                        )
+                    if appcache_result.get("error"):
+                        failed_files += 1
+                        callbacks.on_error(
+                            f"Application Cache not read: {appcache_result['error']}", str(cache_dir)
+                        )
                     stats["urls"] += appcache_result["urls"]
                     stats["images"] += appcache_result["images"]
                     stats["records"] += appcache_result["records"]
@@ -1629,6 +1657,7 @@ class CacheSimpleExtractor(BaseExtractor):
                         "Failed to process Application Cache %s: %s",
                         cache_dir, e, exc_info=True,
                     )
+                    failed_files += 1
                     callbacks.on_error(f"Application Cache error: {e}", str(cache_dir))
 
         # Phase 1: Parse index files
@@ -1643,12 +1672,15 @@ class CacheSimpleExtractor(BaseExtractor):
         callbacks.on_progress(0, len(files), "Parsing cache files")
 
         for i, file_entry in enumerate(files):
+            if callbacks.is_cancelled():
+                return stats
             extracted_path = file_entry.get("extracted_path", "")
 
             if extracted_path in blockfile_processed_files:
                 callbacks.on_progress(i + 1, len(files), "Parsing cache files")
                 continue
 
+            inventory_id = None
             try:
                 inventory_id = self._register_inventory_entry(
                     evidence_conn,
@@ -1660,35 +1692,39 @@ class CacheSimpleExtractor(BaseExtractor):
                 )
                 stats["inventory_entries"] += 1
 
-                parse_result = self._parse_and_ingest_cache_file(
-                    evidence_conn,
-                    evidence_id,
-                    run_id,
-                    file_entry,
-                    output_dir,
-                    callbacks,
-                    index_lookup=index_lookup,
-                    warning_collector=warning_collector,
-                )
+                # The file's rows are one unit: all or none
+                with file_unit(evidence_conn) as conn:
+                    parse_result = self._parse_and_ingest_cache_file(
+                        conn,
+                        evidence_id,
+                        run_id,
+                        file_entry,
+                        output_dir,
+                        callbacks,
+                        index_lookup=index_lookup,
+                        warning_collector=warning_collector,
+                    )
+
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id,
+                        status="ok",
+                        urls_parsed=parse_result["urls"],
+                        records_parsed=parse_result["records"],
+                        notes=parse_result.get("notes"),
+                    )
 
                 stats["urls"] += parse_result["urls"]
                 stats["images"] += parse_result["images"]
                 stats["records"] += parse_result["records"]
 
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id,
-                    status="ok",
-                    urls_parsed=parse_result["urls"],
-                    records_parsed=parse_result["records"],
-                    notes=parse_result.get("notes"),
-                )
-
             except Exception as e:
                 error_msg = f"Failed to ingest {file_entry.get('extracted_path')}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
+                failed_files += 1
+                callbacks.on_error("Cache file not ingested", error_msg)
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id,
@@ -1706,7 +1742,14 @@ class CacheSimpleExtractor(BaseExtractor):
             stats["blockfile_entries"],
         )
 
-        warning_count = warning_collector.flush_to_database(evidence_conn)
+        try:
+            with file_unit(evidence_conn) as conn:
+                warning_count = warning_collector.flush_to_database(conn)
+        except Exception as e:
+            LOGGER.error("Failed to write the extraction warnings: %s", e)
+            callbacks.on_error("Extraction warnings not written", str(e))
+            failed_files += 1
+            warning_count = 0
         if warning_count > 0:
             LOGGER.info("Recorded %d extraction warnings for cache_simple", warning_count)
             callbacks.on_log(f"Recorded {warning_count} extraction warnings (unknown formats/values)")
@@ -1719,8 +1762,12 @@ class CacheSimpleExtractor(BaseExtractor):
                 images=stats["images"],
                 entries=stats["inventory_entries"],
             )
-            collector.finish_run(evidence_id, self.metadata.name, status="success")
+            collector.finish_run(
+                evidence_id, self.metadata.name,
+                status="partial" if failed_files else "success",
+            )
 
+        stats["failed_files"] = failed_files
         return stats
 
     # -------------------------------------------------------------------------

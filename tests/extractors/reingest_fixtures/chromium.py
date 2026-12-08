@@ -390,7 +390,15 @@ def extensions(out: Path, mp):
             "enabled": 1, "from_webstore": 1, "install_location": 1,
             "source_path": path, "logical_path": path, "partition_index": 1, "fs_type": "NTFS",
         })
-    write_manifest(out, [], extensions=entries)
+    # The warnings of the extraction are kept in the manifest; the ingestion
+    # writes them again, since it replaces the extractor's warnings (#155)
+    extraction_warnings = [{
+        "run_id": RUN_ID, "extractor_name": "chromium_extensions", "warning_type": "json_unknown_key",
+        "severity": "info", "category": "json", "artifact_type": "extensions",
+        "source_file": "manifest.json", "item_name": "new_manifest_key", "item_value": "1",
+        "context_json": {"extension_id": "a" * 32},
+    }]
+    write_manifest(out, [], extensions=entries, extraction_warnings=extraction_warnings)
 
 
 def embedded_artifacts(out: Path, mp):
@@ -494,10 +502,17 @@ FIXTURES = {
         ("local_storage", "session_storage", "indexeddb_databases", "indexeddb_entries", "urls",
          "images", "image_discoveries"),
     ),
-    "chromium_extensions": ReingestFixture(extensions, ("browser_extensions",)),
+    "chromium_extensions": ReingestFixture(extensions, ("browser_extensions", "extraction_warnings")),
     "chromium_embedded_artifacts": ReingestFixture(embedded_artifacts, ("urls",)),
     # Cache entries without a time of their own get the time of the ingestion
-    # as first and last seen
+    # as first and last seen. The run folder and the folder of the carved
+    # pictures are named by the run id, so the stored paths of the copies
+    # (and the picture's path in the source metadata) change with a new
+    # extraction as the run id does; they are left out of the comparison.
     "cache_simple": ReingestFixture(cache, ("urls", "image_discoveries"),
-                                    ingestion_time_columns={"urls": ("first_seen_utc", "last_seen_utc")}),
+                                    ingestion_time_columns={
+                                        "urls": ("first_seen_utc", "last_seen_utc"),
+                                        "browser_cache_inventory": ("extracted_path",),
+                                        "image_discoveries": ("source_metadata_json",),
+                                    }),
 }

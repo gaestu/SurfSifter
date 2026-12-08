@@ -40,6 +40,7 @@ from extractors._shared.gui_text import PlainLabel
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.file_unit import file_unit
 from ..._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -54,10 +55,6 @@ from core.database import (
     insert_urls,
     insert_browser_history_rows,
     insert_cookies,
-    delete_browser_history_by_run,
-    delete_browser_inventory_by_run,
-    delete_cookies_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -214,6 +211,14 @@ class BrowserCarverExtractor(BaseExtractor):
     Uses foremost or scalpel to carve SQLite databases, then validates
     and parses browser-related files.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_history",
+        "cookies",
+        "urls",
+        "browser_cache_inventory",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -473,7 +478,7 @@ class BrowserCarverExtractor(BaseExtractor):
         browser_files = manifest_data.get("browser_files", [])
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # and the rows of the earlier ingestion stay (#174)
         missing = missing_files((entry.get("path") for entry in browser_files), output_dir)
         if missing:
             report_missing_files(
@@ -482,13 +487,6 @@ class BrowserCarverExtractor(BaseExtractor):
                 evidence_label=config.get("evidence_label", ""), run_id=run_id,
             )
             return {"urls": 0, "history": 0, "cookies": 0}
-
-        # Ingesting the run again replaces its rows (#132), also the raw URLs
-        # of a run without browser databases.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
-        delete_cookies_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
 
         # Start statistics tracking for ingestion - use run_id from manifest
         evidence_label = config.get("evidence_label", "")
@@ -519,7 +517,7 @@ class BrowserCarverExtractor(BaseExtractor):
 
         for i, file_entry in enumerate(browser_files):
             if callbacks.is_cancelled():
-                break
+                return results
 
             callbacks.on_progress(i + 1, len(browser_files), f"Parsing {file_entry['filename']}")
 
@@ -528,6 +526,7 @@ class BrowserCarverExtractor(BaseExtractor):
             file_path = resolve_stored_path(file_entry["path"], output_dir)
             db_type = file_entry["db_type"]
 
+            inventory_id = None
             try:
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
@@ -544,41 +543,48 @@ class BrowserCarverExtractor(BaseExtractor):
                     file_sha256=file_entry["sha256"],
                 )
 
-                # Parse based on DB type
-                if db_type == "history":
-                    count = self._ingest_history_db(
-                        file_path, evidence_id, run_id, discovered_by, evidence_conn, callbacks
-                    )
-                    results["history"] += count
-                    update_inventory_ingestion_status(
-                        evidence_conn, inventory_id, "ok", records_parsed=count
-                    )
+                # Parse based on DB type; a database that fails leaves no
+                # row but its inventory row (marked error below)
+                history_count = cookie_count = 0
+                with file_unit(evidence_conn) as conn:
+                    if db_type == "history":
+                        history_count = self._ingest_history_db(
+                            file_path, evidence_id, run_id, discovered_by, conn, callbacks
+                        )
+                        update_inventory_ingestion_status(
+                            conn, inventory_id, "ok", records_parsed=history_count
+                        )
 
-                elif db_type == "cookies":
-                    count = self._ingest_cookies_db(
-                        file_path, evidence_id, run_id, discovered_by, evidence_conn, callbacks
-                    )
-                    results["cookies"] += count
-                    update_inventory_ingestion_status(
-                        evidence_conn, inventory_id, "ok", records_parsed=count
-                    )
+                    elif db_type == "cookies":
+                        cookie_count = self._ingest_cookies_db(
+                            file_path, evidence_id, run_id, discovered_by, conn, callbacks
+                        )
+                        update_inventory_ingestion_status(
+                            conn, inventory_id, "ok", records_parsed=cookie_count
+                        )
 
-                elif db_type == "places":
-                    # Firefox places.sqlite - contains history and bookmarks
-                    count = self._ingest_places_db(
-                        file_path, evidence_id, run_id, discovered_by, evidence_conn, callbacks
-                    )
-                    results["history"] += count
-                    update_inventory_ingestion_status(
-                        evidence_conn, inventory_id, "ok", records_parsed=count
-                    )
+                    elif db_type == "places":
+                        # Firefox places.sqlite - contains history and bookmarks
+                        history_count = self._ingest_places_db(
+                            file_path, evidence_id, run_id, discovered_by, conn, callbacks
+                        )
+                        update_inventory_ingestion_status(
+                            conn, inventory_id, "ok", records_parsed=history_count
+                        )
 
-                else:
-                    callbacks.on_log(f"Unknown DB type: {db_type}", "warning")
+                    else:
+                        callbacks.on_log(f"Unknown DB type: {db_type}", "warning")
+
+                results["history"] += history_count
+                results["cookies"] += cookie_count
 
             except Exception as e:
                 LOGGER.error("Failed to ingest %s: %s", file_path, e, exc_info=True)
                 callbacks.on_error(f"Ingestion failed: {file_entry['filename']}", str(e))
+                if inventory_id is not None:
+                    update_inventory_ingestion_status(
+                        evidence_conn, inventory_id, "error", notes=str(e)
+                    )
 
         # Ingest raw URLs
         raw_urls_path = output_dir / "raw_urls.txt"
@@ -926,13 +932,18 @@ class BrowserCarverExtractor(BaseExtractor):
         evidence_conn,
         callbacks: ExtractorCallbacks
     ) -> int:
-        """Ingest raw URLs from scan."""
+        """Ingest raw URLs from scan.
+
+        A file that cannot be read or written is reported with
+        ``callbacks.on_error``; then no raw URL is ingested.
+        """
         discovered_by = f"browser_carver:raw_scan:{run_id}"
 
         try:
             urls_text = urls_path.read_text()
             urls = [u.strip() for u in urls_text.splitlines() if u.strip()]
-        except (IOError, OSError, UnicodeDecodeError):
+        except (IOError, OSError, UnicodeDecodeError) as e:
+            callbacks.on_error(f"Could not read {urls_path.name}", str(e))
             return 0
 
         records = []
@@ -951,7 +962,13 @@ class BrowserCarverExtractor(BaseExtractor):
             })
 
         if records:
-            insert_urls(evidence_conn, evidence_id, records)
+            try:
+                with file_unit(evidence_conn) as conn:
+                    insert_urls(conn, evidence_id, records)
+            except Exception as e:
+                LOGGER.error("Failed to ingest raw URLs of %s: %s", urls_path, e)
+                callbacks.on_error(f"Ingestion failed: {urls_path.name}", str(e))
+                return 0
             callbacks.on_log(f"Ingested {len(records)} raw URLs", "info")
 
         return len(records)

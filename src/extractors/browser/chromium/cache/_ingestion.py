@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
@@ -319,6 +320,9 @@ def parse_and_ingest_cache_file(
                     stats["images"] += 1
                     stats["records"] += 1
 
+    except sqlite3.Error:
+        # A write error: the caller takes the file back
+        raise
     except Exception as e:
         LOGGER.warning("Failed to parse %s: %s", cache_file_path, e)
         stats["notes"] = str(e)
@@ -378,9 +382,10 @@ def _insert_carved_image(
         insert_image_with_discovery(
             evidence_conn, evidence_id, image_data, discovery_data
         )
-    except Exception as e:
+    except sqlite3.IntegrityError as e:
+        # The same picture of this source is already there
         if "UNIQUE constraint" not in str(e):
-            LOGGER.warning("Failed to insert image: %s", e)
+            raise
 
 
 def build_index_lookup(

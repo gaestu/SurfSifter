@@ -10,6 +10,11 @@ from pathlib import Path
 from ._base import RUN_ID, TIMESTAMP, ReingestFixture, write_manifest
 
 SAFARI_DIR = "Users/alice/Library/Safari/"
+# The run folder of Safari Cache and Safari Favicons. It is not named by the
+# run id: the test gives the output of a new extraction by replacing the run
+# id, and the stored path of a copy names its folder, which a new extraction
+# does not rename.
+RUN_FOLDER = "run_20260101"
 
 
 def _entry(path: Path, source: str, artifact_type=None, **extra) -> dict:
@@ -163,7 +168,7 @@ def storage(out: Path, mp):
 def cache(out: Path, mp):
     from tests.extractors.browser.safari.cache.test_ingestion import _create_cache_db
 
-    run_dir = out / RUN_ID
+    run_dir = out / RUN_FOLDER
     run_dir.mkdir(parents=True, exist_ok=True)
     db = run_dir / "Cache.db"
     _create_cache_db(db, add_unknown_table=True)
@@ -176,12 +181,14 @@ def favicons(out: Path, mp):
     from tests.extractors.test_favicon_counts import _png_bytes, _safari_run
 
     _safari_run(out, RUN_ID, _png_bytes())
+    (out / RUN_ID).rename(out / RUN_FOLDER)
     # The paths of the copies as the extractor writes them: relative to the
     # output folder (#174)
-    manifest_path = out / RUN_ID / "manifest.json"
+    manifest_path = out / RUN_FOLDER / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     for entry in manifest["files"]:
-        entry["local_path"] = Path(entry["local_path"]).relative_to(out).as_posix()
+        copy = Path(entry["local_path"]).relative_to(out / RUN_ID)
+        entry["local_path"] = (Path(RUN_FOLDER) / copy).as_posix()
     manifest_path.write_text(json.dumps(manifest))
 
 

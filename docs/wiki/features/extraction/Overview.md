@@ -52,37 +52,74 @@ A browser keeps the last changes of an SQLite database in files beside it: `<dat
 - The `-wal`, `-journal` and `-shm` of the database are read by their path beside the database, from the partition the database was read from, and copied beside its copy under the name of the copy plus the suffix (`p0_alice_1a2b3c4d_History-wal`). The filesystem is not searched.
 - `manifest.json` lists them under `companion_files` of the database, each with its path in the evidence, the path of its copy, its size and its MD5 and SHA-256. The audit of extracted files has a row for each of them, except for Firefox Browser Storage and Safari Browser Storage, which write no row to that table, and for a failed copy in Safari Cache and Safari Favicons, which is only a note in `manifest.json`.
 - A file that the file list has and that cannot be copied is a failed copy: the run ends `partial`, and the notes of `manifest.json` name the file. A file that is not there and not in the file list (or only as deleted) is not an error.
-- The ingestion opens the copy read-only, so the rows of the `-wal` are read and the copies of the database and of its `-wal` stay as they were copied. A missing copy of a file that `manifest.json` names stops the ingestion (see above).
+- The ingestion opens the copy read-only, so the rows of the `-wal` are read and the copies of the database and of its `-wal` stay as they were copied. A missing copy of a file that `manifest.json` names stops the ingestion (see What an ingestion does with the earlier rows).
 - SQLite writes the index `-shm` again when it opens the database, also read-only: the size and hashes of `-shm` in `manifest.json` describe the copy at the time of the extraction.
 - A database that was copied in the middle of a write transaction has a hot `-journal`: SQLite would have to roll the unfinished transaction back before it reads, and refuses to do so read-only. The copy in the case folder and its `-journal` are kept as they were copied; the rows are read from a temporary copy in which SQLite has rolled the transaction back, so they are the rows of the last committed state. The application log, and for most extractors the run log, say `Hot rollback journal beside …: read from a rolled-back temporary copy; the copy in the case folder is unchanged`. The temporary copy is removed after the read. The rollback reads and changes only the files in the temporary folder: a record at the end of the journal that names another file (SQLite writes one for a transaction over several databases) is left out of the temporary copy, and the log says so.
 - Output of an earlier version is ingested with the files it has. Its journal files were copied under other names (Safari History) or not at all (some extractors), so rows that are only in the `-wal` of such a run are read after a new extraction. Where an earlier run has a hot `-journal` beside the copy (Chromium History, Cookies, Downloads and Media History, Firefox History, Cookies and Downloads, Chromium Favicons & Top Sites, Safari Cache and Favicons), its rows are now read; before, that ingestion gave no row or rolled the journal back into the copy.
 
 Chromium Browser Storage copies the folders of Local Storage, IndexedDB and Session Storage as a whole, with the journal files under their own names; its manifest names the folders, not the files in them. Safari Cache and Safari Favicons copy the files of their cache folder with code of their own: the journal files lie beside the copy of the database as well, but `manifest.json` lists them as files of their own, not under `companion_files`, and Safari Favicons copies only the journal files that the file list names.
 
-## When a run is ingested again
+## What an ingestion does with the earlier rows
 
-A run is ingested again by **Ingest Results** on output that was ingested before, and by a **Run All** or case-wide run that reuses the output (see above).
+An ingestion runs when **Ingest Results** is clicked, and for every extractor of a **Run All** or case-wide run, also when the output is reused (see above). The same three rules hold for every extractor.
 
-- Every extractor first deletes the rows of that run in the tables it writes, then writes them again. The run has the same rows afterwards as after its first ingestion. Rows of other runs and of other evidence stay.
-- Extractors that can share a run id delete only their own rows: the four IE/Edge Legacy extractors that read the WebCache extraction, extractors whose old output has no run id in its manifest (ingested as run `unknown`), and Firefox Cache under **Run All**.
-- Bulk Extractor and Swiftbeaver ask: **Overwrite** replaces everything the extractor wrote for the evidence (for Bulk Extractor, the artifact types and images it imports again); **Append** adds to what is there, also when the same output is ingested again.
-- The new rows have new ids:
-  - **A tag on a replaced row is lost.** The new row has no tag; the **Tags** tab still counts the old one. Tag the rows again.
-  - Matches of a replaced URL against reference lists are deleted with the URL. Run **Match Against Reference Lists** again.
-  - A download keeps its URL text and its own tag, but loses its link to the URL row.
-  - The timeline points at the old rows until it is built again.
-- A file that `manifest.json` names and that is missing stops the ingestion before the delete: the missing files are named as errors, the run is shown as `failed`, and the rows of the run stay (see Evidence and Cases → Case directories).
-- The delete and the insert are not one transaction (except for Sync Data): an ingestion that fails after its delete leaves the run with fewer rows until it is ingested again.
-- A case from before this was fixed (#132) can hold a run's rows several times. They stay until that extractor's run is ingested again; then every copy of the run is removed and one set is written. This does not repair IE/Edge Legacy output whose manifest has no run id, or rows from earlier Bulk Extractor ingestions with **Append**.
+**The latest ingestion replaces the earlier rows of the extractor.**
+
+- Before an extractor writes, its earlier rows of the evidence are deleted in the tables it writes, whatever run wrote them. So after a second ingestion of the same output, and after a new extraction and its ingestion, every row of the extractor is there once.
+- Only the extractor's own rows are deleted. Rows of another extractor in the same table stay (for example the URLs of Firefox History when Chromium History is ingested), and so do rows of another evidence.
+- Bulk Extractor and Swiftbeaver follow the same rule; they no longer ask **Overwrite** or **Append**, and the run dialogs have no **Append** mode. Both import what their settings name, and an ingestion replaces only that: with Bulk Extractor set to URLs, the e-mail addresses of an earlier ingestion stay, and with the pictures switched off the earlier pictures stay.
+- Registry Reader has no **Purge existing** option any more: its ingestion replaces its own findings and leaves those of macOS Plist Reader.
+- The warnings of an extractor (**Audit → Warnings**) are replaced with its rows. Chromium Extensions records warnings during the extraction too (unknown manifest keys, files no extractor reads); it keeps them in `manifest.json` (`extraction_warnings`) and writes them again at every ingestion. Output of an earlier version has no such entry: when it is ingested again, the warnings of its extraction are not written again. Extract again to get them.
+- Not replaced: the list of extracted files (**Audit → Extraction**) keeps the files of every run, the run records in `process_log` are never changed, and the file list (File List) keeps the entries it has and adds new ones. Bulk Extractor and Swiftbeaver are the exception for the list of extracted files: they write their carved files into it at ingestion, so these entries are replaced with their pictures.
+
+**An ingestion completes, or the database stays as it was.**
+
+- An ingestion is one transaction. Until it is complete, the tabs show the rows of the earlier ingestion.
+- **Cancel** during an ingestion takes everything back: the rows of the earlier ingestion stay. The log says that the ingestion was cancelled, and **Audit → Statistics** and `process_log` show `cancelled`.
+- An ingestion that fails takes everything back as well. A file that `manifest.json` names and that is missing, or a manifest that is missing, ends the ingestion as failed. So does an error while writing that leaves no row of the ingestion. The message and the evidence log give the reason. If one file cannot be written and the others can, the ingestion ends partial (next point).
+- Where an extractor can still read part of its output (one profile of three is damaged), it keeps what it could read. The ingestion then ends **partial**: the rows that could be read replace the earlier ones, and the message, the run log and the evidence log name what is missing.
+- While an ingestion runs, another change to the same evidence (for example setting a tag) waits up to 10 seconds and then fails with "database is locked". Try again when the ingestion has ended. Reading is not held up.
+
+**Tags and pictures.**
+
+- A tag on a replaced row is carried over to the new row that says the same: every stored value is equal, and the row belongs to the same thing (an IndexedDB entry to the same database of the same site, a form field of a session to the same tab). Not compared: the run id, the extractor version, the time of the ingestion, and what **DPAPI Decrypt** wrote into the row. The tag is on the new row after the ingestion.
+- A tag whose row has no equal row in the new ingestion is removed, because the row it was set on is no longer there. The run log and the evidence log name each such tag with its table and what the row was (`Tag removed: 'Relevant' on urls (url=...)`).
+- A picture is stored once per evidence and keeps its row, and so its tags, as long as any extractor finds it. A picture that no extractor finds any more after an ingestion is removed from the **Images** tab; its tags are named in the log in the same way. Its matches against hash lists are removed with it; the log names the picture and the lists (`Hash list match removed with its picture: ...`). The file in the case folder is not deleted.
+- The values **DPAPI Decrypt** wrote into cookies, saved logins and credit cards are not in the new rows of these extractors. Run **DPAPI Decrypt** again after their ingestion.
+- Matches of a replaced URL against reference lists are deleted with the URL. Run **Match Against Reference Lists** again.
+- A download keeps its URL text and its own tag, but loses its link to the URL row.
+- The timeline points at the old rows until it is built again.
+
+**The status says what happened.**
+
+| Status | What it means | What the database holds |
+| --- | --- | --- |
+| `success` | Everything was ingested. | The new rows. |
+| `partial` | The extractor kept what could be read and names what is missing. | The new rows, without the missing part. |
+| `error` | The ingestion failed; the reason is given. | What it held before. |
+| `cancelled` | The ingestion was cancelled. | What it held before. |
+
+- **Ingest Results** shows the rows written per table when it ends, "Ingestion Partial" with what is missing, or "Ingestion Failed" with the reason. A cancelled ingestion is said in the log.
+- Below the rows written, the message says how many earlier rows were replaced, how many tags were carried over, how many tags were removed, how many pictures were removed and how many matches against hash lists went with them (each line only when there is something to say). **Run All** writes the same lines into its log under the extractor.
+- The numbers are the rows written, counted in the database. The **Browser Inventory** row of a file counts as a row; a warning does not, and neither does an entry of Bulk Extractor or Swiftbeaver in the list of extracted files. So an ingestion of these two that reported errors and wrote no picture and no other row ends `error`, and the earlier pictures stay.
+- An ingestion that reported errors and wrote nothing but Browser Inventory rows (its only file is damaged) never replaces earlier rows. If the extractor has earlier rows, it ends `error` and they stay. If it has none, it ends `partial`: the file is then listed in the Browser Inventory with its error.
+- When very many files cannot be read, the message and `process_log` keep the first 50 errors and say how many more there were; the run log names every one.
+- `process_log` records the status of every ingestion in its `status` column, the number of rows written, and in `stderr` the reason of a failed ingestion or what a partial one lacks. Its `exit_code` is 0 for `success` and `partial`, and 1 for `error` and `cancelled`.
+- The card of an extractor shows the last ingestion that was kept; a partial one is marked "partial".
+
+**Cases from an earlier version.**
+
+- A case can hold the rows of an extractor several times (one set per extraction that was ingested). They are removed the next time the extractor is ingested: one set stays.
+- 14 tables that several extractors write (Browser Config, Extensions, Favicons, Top Sites, Local Storage, IndexedDB, Storage Keys, Auth Tokens, Sync Data, OS Artifacts and the list of the Browser Inventory) did not record which extractor wrote a row. When the evidence database is opened with this version, each row is given its extractor where that is certain: the run of the row is recorded for exactly one extractor that writes the table. A row for which it is not certain is left as it is and is not replaced by a later ingestion; the application log says how many such rows a table has. To remove them, use **Purge Data** and ingest again.
 
 ## Run All summary
 
 When **Run All** ends, a dialog groups the extractors by how their run ended:
 
 - **Succeeded**: extraction and ingestion ended without problems.
-- **Partial**: the run did not extract everything it found. The `manifest.json` of the run says `partial`, for example because a file could not be copied, a partition could not be read, or `fls` failed on a partition (File List). The group lists the extractor names. The run log (for the case-wide run: the evidence log) and the notes of `manifest.json` say which files or partitions are missing; **Audit → Statistics** shows the run with the `PARTIAL` badge.
+- **Partial**: the run did not extract everything it found, or its ingestion ended `partial` (the run log names what was not ingested). The `manifest.json` of the run says `partial`, for example because a file could not be copied, a partition could not be read, or `fls` failed on a partition (File List). The group lists the extractor names. The run log (for the case-wide run: the evidence log) and the notes of `manifest.json` say which files or partitions are missing; **Audit → Statistics** shows the run with the `PARTIAL` badge.
 - **Skipped**: the extractor could not run (for example nothing to extract), or its ingestion was skipped.
-- **Failed**: extraction or ingestion failed.
+- **Failed**: extraction or ingestion failed. A failed ingestion changed nothing: the rows of the earlier ingestion stay.
 
 An extractor whose output was reused keeps the outcome of the run that wrote it: reused output of a partial run is listed under **Partial**. A partial run whose ingestion failed is listed under **Failed**.
 

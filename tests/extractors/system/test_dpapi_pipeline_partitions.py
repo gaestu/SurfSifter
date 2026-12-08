@@ -1099,11 +1099,20 @@ class TestPartitionInTheTables:
         assert row_state(evidence_db, "cookies", row) == (None, None)
         assert [line for line in warnings_of(callbacks) if "cancelled" in line]
 
-    def test_second_run_replaces_the_rows_of_the_first(self, two_users, fake, run, evidence_db, evidence_id):
+    def test_second_ingestion_replaces_the_rows_of_the_first(
+        self, two_users, fake, output_dir, evidence_db, evidence_id,
+    ):
+        """The ingestion frame deletes the rows of the earlier ingestion (#155);
+        the pipeline itself deletes nothing."""
+        from extractors.system.dpapi_decrypt import SystemDpapiDecryptExtractor
+
         row = add_row(evidence_db, evidence_id, "cookies", v10(aes("p2"), "cookie"), 2)
 
-        run()
-        run()
+        for _ in range(2):
+            result = SystemDpapiDecryptExtractor().run_ingestion(
+                output_dir, evidence_db, evidence_id, {"evidence_label": "EVID"}, mock_callbacks(),
+            )
+            assert result.status == "success", result
 
         counts = {
             table: evidence_db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -1566,7 +1575,7 @@ class TestCollectionThenDecryption:
             ) is True
             callbacks = mock_callbacks()
             ok = extractor.run_ingestion(output_dir, evidence_db, evidence_id, config, callbacks)
-            assert ok is True
+            assert ok.status == "success"
             callbacks.on_error.assert_not_called()
             return json.loads((output_dir / "ingestion_dpapi.json").read_text())
 

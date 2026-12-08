@@ -120,6 +120,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
     - Deduplication: One record per (browser, profile, extension_id)
     """
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_extensions", "extraction_warnings")
+
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
     @property
@@ -341,7 +344,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         - Inserts extension metadata into database
         - Deduplicates by (browser, profile, extension_id)
         """
-        from core.database import insert_extensions, delete_extensions_by_run, delete_extraction_warnings_by_run
+        from core.database import insert_extensions
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -402,11 +405,6 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 stats.report_ingested(evidence_id, self.metadata.name, records=0, extensions=0)
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "extensions": 0, "xpi_files": len(xpi_files)}
-
-        # Clear previous data for this run
-        delete_extensions_by_run(evidence_conn, evidence_id, run_id)
-        # Its warnings too (#132)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         # Load known extensions reference list
         known_extensions = load_known_extensions()

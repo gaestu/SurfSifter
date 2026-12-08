@@ -20,7 +20,7 @@ The **Case** tab provides an **⚡ Extract & Ingest All Selected** button that r
 - See the selected evidences (read-only list).
 - Pick extractors from the full registry with Select All / Select None shortcuts.
 - Configure individual extractors before running.
-- Choose an ingestion mode: **Overwrite**, **Append**, or **Skip if exists**.
+- Choose an ingestion mode: **Overwrite** or **Skip if exists**. An ingestion replaces the rows the extractor wrote before (see Extraction → What an ingestion does with the earlier rows).
 
 Evidences are processed sequentially; progress is tracked in the main window.
 

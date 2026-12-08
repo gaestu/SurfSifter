@@ -426,11 +426,13 @@ class TestSafariHistoryDualWrite:
 
 
 class TestSafariHistoryReingestion:
-    """Ingesting the same run again replaces its rows instead of adding them."""
+    """Ingesting a run again replaces the earlier rows of Safari History
+    instead of adding them (#155)."""
 
     def test_reingest_without_run_id_keeps_one_copy_and_other_rows(self, tmp_path, case_context, evidence_db):
         """Without a run id in the manifest the run is "unknown", which other
-        Safari extractors use too: only Safari History's rows are replaced."""
+        Safari extractors use too: only Safari History's rows are replaced,
+        those of every earlier run."""
         import json
 
         from core.database import insert_browser_history_rows, insert_urls
@@ -487,13 +489,20 @@ class TestSafariHistoryReingestion:
 
         extractor = SafariHistoryExtractor()
         config = {"evidence_id": evidence_id, "evidence_label": "test"}
+        callbacks = MagicMock()
+        callbacks.is_cancelled.return_value = False
         seeded = snapshot()
-        extractor.run_ingestion(tmp_path, evidence_db, evidence_id, config, MagicMock())
+        result = extractor.run_ingestion(tmp_path, evidence_db, evidence_id, config, callbacks)
+        assert result.status == "success"
         first = snapshot()
-        assert set(seeded[0]) <= set(first[0])
-        assert set(seeded[1]) <= set(first[1])
+        # The rows of other extractors stay; the earlier run of Safari History
+        # is replaced
+        others = [r for r in seeded[0] if r[1] != "safari_history"]
+        assert set(others) <= set(first[0])
+        assert not any(r[2] == "older_run" for r in first[0])
+        assert not any(r[3] == "older_run" for r in first[1])
         assert sum(1 for r in first[1] if r[3] == "unknown") == 3
         assert sum(1 for r in first[0] if r[1] == "safari_history" and r[2] == "unknown") == 3
 
-        extractor.run_ingestion(tmp_path, evidence_db, evidence_id, config, MagicMock())
+        extractor.run_ingestion(tmp_path, evidence_db, evidence_id, config, callbacks)
         assert snapshot() == first

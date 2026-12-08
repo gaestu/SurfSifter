@@ -33,6 +33,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -54,9 +55,6 @@ from core.logging import get_logger
 from core.database import (
     insert_browser_history_row,
     insert_browser_history_rows,
-    delete_browser_history_by_run,
-    delete_browser_inventory_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -86,6 +84,9 @@ class IEHistoryExtractor(BaseExtractor):
     Note: This extractor only handles ingestion. The extraction phase
     is performed by IEWebCacheExtractor.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_history", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -194,7 +195,7 @@ class IEHistoryExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", self._generate_run_id())
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -211,10 +212,6 @@ class IEHistoryExtractor(BaseExtractor):
                 evidence_label=config.get("evidence_label", ""), run_id=run_id,
             )
             return {"urls": 0, "records": 0}
-        # The WebCache extractors share this run id: delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("history",))
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         evidence_label = config.get("evidence_label", "")
 
         # Filter to WebCache database files only
@@ -247,6 +244,7 @@ class IEHistoryExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('user', 'unknown')} history"
             )
 
+            inventory_id = None
             try:
                 # Parse WebCache and insert history
                 # The stored path is relative to the output folder of IE
@@ -280,23 +278,25 @@ class IEHistoryExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                records, urls = self._parse_and_insert_history(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
+                # Parse and insert records; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    records, urls = self._parse_and_insert_history(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                    )
 
-                # Update inventory with ingestion status
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    urls_parsed=urls,
-                    records_parsed=records,
-                )
+                    # Update inventory with ingestion status
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        urls_parsed=urls,
+                        records_parsed=records,
+                    )
 
                 total_records += records
                 total_urls += urls
@@ -308,7 +308,7 @@ class IEHistoryExtractor(BaseExtractor):
                 failed_files += 1
 
                 # Update inventory status on failure (if inventory was created)
-                if "inventory_id" in locals() and inventory_id:
+                if inventory_id:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -335,7 +335,7 @@ class IEHistoryExtractor(BaseExtractor):
             "info"
         )
 
-        return {"urls": total_urls, "records": total_records}
+        return {"urls": total_urls, "records": total_records, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods

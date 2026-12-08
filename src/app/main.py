@@ -3760,7 +3760,7 @@ class MainWindow(QMainWindow):
             return
 
         extractor_names = dialog.get_selected_extractors()
-        overwrite_mode = dialog.get_overwrite_mode()  # Returns 'overwrite', 'append', or 'skip_existing'
+        overwrite_mode = dialog.get_overwrite_mode()  # Returns 'overwrite' or 'skip_existing'
         extractor_configs = dialog.get_extractor_configs()
 
         if not extractor_names:

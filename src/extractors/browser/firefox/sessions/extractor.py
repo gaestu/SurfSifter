@@ -72,6 +72,7 @@ from .._patterns import (
     detect_browser_from_path,
     get_profile_root_like_patterns,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import (
     decompress_session_file,
     parse_session_data,
@@ -86,12 +87,8 @@ from core.database import (
     insert_session_tab_histories,
     insert_closed_tabs,
     insert_session_form_datas,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_sessions_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
     insert_urls,
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
@@ -119,6 +116,18 @@ class FirefoxSessionsExtractor(BaseExtractor):
     - Form data extraction
     - Schema warning support
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "closed_tabs",
+        "session_form_data",
+        "session_tab_history",
+        "session_tabs",
+        "session_windows",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -389,15 +398,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
             "form_data": 0,
         }
 
-        # Clear previous data for this run
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d session records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing session files")
 
         for i, file_entry in enumerate(files):
@@ -410,6 +410,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} session")
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -435,15 +436,17 @@ class FirefoxSessionsExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                counts = self._parse_session_file(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # An error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    counts = self._parse_session_file(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        unit_conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
 
                 for key in totals:
                     totals[key] += counts.get(key, 0)
@@ -461,7 +464,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -756,6 +759,9 @@ class FirefoxSessionsExtractor(BaseExtractor):
         # Decompress and parse session file
         session_data = decompress_session_file(file_path, file_type, warning_collector)
 
+        if session_data is None:
+            # The file is reported by the caller; the extraction warnings say why
+            raise RuntimeError("Could not read the session file")
         if not session_data:
             LOGGER.warning("No session data parsed from %s", file_path)
             return counts
@@ -834,8 +840,4 @@ class FirefoxSessionsExtractor(BaseExtractor):
         if not form_records:
             return 0
 
-        try:
-            return insert_session_form_datas(evidence_conn, evidence_id, form_records)
-        except Exception as e:
-            LOGGER.warning("Failed to insert form data: %s", e)
-            return 0
+        return insert_session_form_datas(evidence_conn, evidence_id, form_records)

@@ -36,12 +36,10 @@ from ....widgets import BrowserConfigWidget
 from .._patterns import FIREFOX_BROWSERS, detect_browser_from_path, extract_profile_from_path, get_artifact_patterns
 from ._parser import parse_firefox_pref_file
 from core.database import (
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_config import delete_browser_config_by_run, insert_browser_configs
+from core.database.helpers.browser_config import insert_browser_configs
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -53,6 +51,9 @@ MAX_CONFIG_FILE_BYTES = 16 * 1024 * 1024
 
 class FirefoxConfigExtractor(BaseExtractor):
     """Extract curated Firefox prefs.js and user.js settings."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_config", "browser_cache_inventory", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -283,11 +284,6 @@ class FirefoxConfigExtractor(BaseExtractor):
             evidence_id=evidence_id,
         )
 
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         total_records = 0
         buffered_records: List[Dict[str, Any]] = []
         callbacks.on_progress(0, len(files), "Parsing Firefox config files")
@@ -346,6 +342,7 @@ class FirefoxConfigExtractor(BaseExtractor):
                         source_file=file_entry["logical_path"],
                         item_value=str(exc),
                     )
+                    callbacks.on_error(f"Could not read {file_entry['logical_path']}", str(exc))
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -363,6 +360,7 @@ class FirefoxConfigExtractor(BaseExtractor):
                         source_file=file_entry["logical_path"],
                         item_value=str(exc),
                     )
+                    callbacks.on_error(f"Could not read {file_entry['logical_path']}", str(exc))
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,

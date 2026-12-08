@@ -73,7 +73,6 @@ from core.output_paths import OutputNames
 from core.database.helpers.sql_utils import escape_like
 from core.database import (
     insert_urls,
-    delete_urls_by_run,
     insert_process_log,
 )
 
@@ -87,6 +86,11 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
     Currently handles ``debug.log`` — future artifacts (``settings.ini``,
     CefSharp preferences, etc.) can be added as new sub-parsers.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("urls",)
+    # The names it writes into discovered_by
+    ingestion_discovered_by = ("chromium_embedded_artifacts", "embedded_debuglog")
 
     # ─────────────────────────────────────────────────────────────────
     # Metadata
@@ -404,12 +408,6 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             )
             return {"urls": 0}
 
-        # Clear previous ingestion for this run (idempotent re-ingestion)
-        deleted = delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d URLs from previous run %s", deleted, run_id)
-            callbacks.on_log(f"Cleared {deleted} previous URLs for re-ingestion", "info")
-
         callbacks.on_progress(0, len(files), "Parsing debug.log files")
 
         total_urls = 0
@@ -432,6 +430,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 callbacks.on_log(
                     f"Extracted file missing: {extracted_path}", "warning"
                 )
+                callbacks.on_error("Extracted file missing", str(extracted_path))
                 continue
 
             try:
@@ -467,6 +466,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 error_msg = f"Failed to parse {extracted_path.name}: {exc}"
                 LOGGER.warning(error_msg, exc_info=True)
                 callbacks.on_log(error_msg, "error")
+                callbacks.on_error(error_msg, "")
 
         # Write process_log entry (forensic audit trail)
         try:

@@ -24,6 +24,9 @@ class RunInfo(TypedDict, total=False):
     started_at: Optional[str]
     run_id: Optional[str]
     records_ingested: Optional[int]
+    # How an ingestion ended: "success" or "partial" (issue #155); None for a
+    # row written before the status was recorded
+    status: Optional[str]
 
 
 class ExtractorRunStatus(TypedDict, total=False):
@@ -107,8 +110,11 @@ def get_last_successful_ingestion(
         evidence_id: Evidence ID to filter by.
 
     Returns:
-        Dict with 'finished_at', 'started_at', 'run_id', 'records_ingested' if found,
-        None otherwise.
+        Dict with 'finished_at', 'started_at', 'run_id', 'records_ingested'
+        and 'status' if found, None otherwise. The last ingestion that was
+        kept: 'status' is "success" or "partial" (None for a row written
+        before the status was recorded). An ingestion that failed or was
+        cancelled changed nothing and is not returned.
 
     Note:
         Ingestion tasks are stored with extractor_name = '{name}:ingest'.
@@ -124,14 +130,19 @@ def get_last_successful_ingestion(
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
+            # A database that was not opened since the column was added
+            # (migration 0017) has no status yet
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(process_log)")}
+            status_column = "status" if "status" in columns else "NULL AS status"
             cursor = conn.execute(
-                """
+                f"""
                 SELECT
                     COALESCE(finished_at_utc, started_at_utc) as effective_ts,
                     finished_at_utc,
                     started_at_utc,
                     run_id,
-                    records_ingested
+                    records_ingested,
+                    {status_column}
                 FROM process_log
                 WHERE evidence_id = ?
                   AND extractor_name = ?
@@ -148,6 +159,7 @@ def get_last_successful_ingestion(
                     "started_at": row["started_at_utc"],
                     "run_id": row["run_id"],
                     "records_ingested": row["records_ingested"],
+                    "status": row["status"],
                 }
             return None
         finally:

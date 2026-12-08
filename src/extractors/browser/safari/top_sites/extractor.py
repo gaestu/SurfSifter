@@ -13,9 +13,6 @@ from urllib.parse import urlparse
 from PySide6.QtWidgets import QWidget
 
 from core.database import (
-    delete_top_sites_by_run,
-    delete_urls_by_run,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_top_sites,
     insert_urls,
@@ -49,6 +46,9 @@ LOGGER = get_logger("extractors.browser.safari.top_sites")
 
 class SafariTopSitesExtractor(BaseExtractor):
     """Extract Safari TopSites.plist artifacts from macOS evidence."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("top_sites", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -247,7 +247,7 @@ class SafariTopSitesExtractor(BaseExtractor):
             return counts
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (f.get("local_path") for f in manifest.get("files", [])), output_dir
         )
@@ -272,15 +272,15 @@ class SafariTopSitesExtractor(BaseExtractor):
             return counts
 
         callbacks.on_step("Initializing Safari top sites ingestion")
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_top_sites_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
 
         parsed_sites: List[SafariTopSite] = []
         top_site_records: List[Dict[str, Any]] = []
         url_records: List[Dict[str, Any]] = []
 
+        failed_files = 0
         for file_info in files:
+            if callbacks.is_cancelled():
+                break
             if file_info.get("artifact_type") != "top_sites_plist":
                 continue
 
@@ -318,7 +318,10 @@ class SafariTopSitesExtractor(BaseExtractor):
             try:
                 callbacks.on_step(f"Parsing {local_path_obj.name}")
                 sites = parse_top_sites(local_path_obj)
-                parsed_sites.extend(sites)
+                # The records of this file join the others only when all of
+                # it was read
+                file_site_records: List[Dict[str, Any]] = []
+                file_url_records: List[Dict[str, Any]] = []
 
                 urls_parsed = 0
                 for site in sites:
@@ -330,7 +333,7 @@ class SafariTopSitesExtractor(BaseExtractor):
                     else:
                         site_notes = None
 
-                    top_site_records.append(
+                    file_site_records.append(
                         {
                             "browser": "safari",
                             "profile": profile,
@@ -354,7 +357,7 @@ class SafariTopSitesExtractor(BaseExtractor):
                         profile=profile,
                     )
                     if url_record:
-                        url_records.append(url_record)
+                        file_url_records.append(url_record)
                         urls_parsed += 1
 
                 update_inventory_ingestion_status(
@@ -364,8 +367,13 @@ class SafariTopSitesExtractor(BaseExtractor):
                     urls_parsed=urls_parsed,
                     records_parsed=len(sites),
                 )
+                parsed_sites.extend(sites)
+                top_site_records.extend(file_site_records)
+                url_records.extend(file_url_records)
             except Exception as exc:
                 LOGGER.error("Failed to parse %s: %s", local_path_obj, exc, exc_info=True)
+                callbacks.on_error(f"Failed to parse {local_path_obj.name}", str(exc))
+                failed_files += 1
                 update_inventory_ingestion_status(
                     evidence_conn,
                     inventory_id=inventory_id,
@@ -373,6 +381,10 @@ class SafariTopSitesExtractor(BaseExtractor):
                     notes=str(exc),
                 )
 
+        if callbacks.is_cancelled():
+            return counts
+
+        # A write error ends the ingestion: it is rolled back
         if top_site_records:
             counts["top_sites"] = insert_top_sites(evidence_conn, evidence_id, top_site_records)
         if url_records:
@@ -402,6 +414,7 @@ class SafariTopSitesExtractor(BaseExtractor):
             status = "success" if counts["top_sites"] > 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
+        counts["failed_files"] = failed_files
         return counts
 
 

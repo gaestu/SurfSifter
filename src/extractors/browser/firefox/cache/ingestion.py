@@ -16,14 +16,10 @@ from urllib.parse import urlparse
 from core.logging import get_logger
 from core.database import (
     insert_urls,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     insert_image_with_discovery,
-    delete_urls_by_run,
     insert_firefox_cache_index_entries,
-    delete_firefox_cache_index_by_run,
-    delete_extraction_warnings_by_run,
 )
 from core.statistics_collector import StatisticsCollector
 from ...._shared.extracted_paths import (
@@ -40,6 +36,7 @@ from ...._shared.extraction_warnings import (
 )
 from ....callbacks import ExtractorCallbacks
 
+from extractors._shared.file_unit import file_unit
 from .parser import parse_cache2_entry
 from .deleted_files import RECOVERED_NOTE, withheld_from_index, withheld_from_ingestion
 from .image_carver import carve_image_from_cache_entry
@@ -193,9 +190,6 @@ class CacheIngestionHandler:
             evidence_id=evidence_id,
         )
 
-        # Clear previous run data for idempotent re-ingestion
-        self._clear_previous_run(evidence_conn, evidence_id, run_id, callbacks)
-
         # Handle deferred hash computation (uses run_dir, not output_dir)
         manifest = self._compute_deferred_hashes(
             manifest, manifest_path, run_dir, callbacks
@@ -214,6 +208,9 @@ class CacheIngestionHandler:
                 stats=stats,
                 warning_collector=warning_collector,
             )
+            if callbacks.is_cancelled():
+                # The ingestion frame rolls back
+                return stats
 
             # Process cache index file and doomed/trash entries
             index_stats = self._process_cache_index(
@@ -282,49 +279,6 @@ class CacheIngestionHandler:
         """Find latest manifest.json in extraction runs."""
         manifests = sorted(output_dir.glob("*/manifest.json"))
         return manifests[-1] if manifests else None
-
-    def _clear_previous_run(
-        self,
-        evidence_conn,
-        evidence_id: int,
-        run_id: str,
-        callbacks: ExtractorCallbacks,
-    ) -> None:
-        """
-        Clear data from a previous run for idempotent re-ingestion.
-
-        Args:
-            evidence_conn: Database connection
-            evidence_id: Evidence ID
-            run_id: Run ID to clear
-            callbacks: Progress callbacks
-        """
-        deleted = 0
-
-        # Delete URLs from previous run. The run id can be the batch run id
-        # of Run All, shared with Jump Lists and Bulk Extractor, or empty:
-        # only this extractor's rows (#132).
-        deleted += delete_urls_by_run(
-            evidence_conn, evidence_id, run_id, discovered_by=[self.extractor_name]
-        )
-
-        # Its warnings too (#132)
-        deleted += delete_extraction_warnings_by_run(
-            evidence_conn, evidence_id, self.extractor_name, run_id
-        )
-
-        # Delete firefox_cache_index entries from previous run
-        deleted += delete_firefox_cache_index_by_run(evidence_conn, evidence_id, run_id)
-
-        # Delete inventory entries from previous run. The run id can be the
-        # batch run id of Run All or empty, so only this extractor's rows.
-        deleted += delete_browser_inventory_by_run(
-            evidence_conn, evidence_id, run_id, artifact_types=("cache_firefox",)
-        )
-
-        if deleted > 0:
-            LOGGER.info("Cleared %d records from previous run %s", deleted, run_id)
-            callbacks.on_log(f"Cleared {deleted} records from previous run")
 
     def _compute_deferred_hashes(
         self,
@@ -429,17 +383,19 @@ class CacheIngestionHandler:
                 break
 
             try:
-                result = self._process_single_file(
-                    file_entry=file_entry,
-                    output_dir=output_dir,
-                    run_dir=run_dir,
-                    run_id=run_id,
-                    evidence_conn=evidence_conn,
-                    evidence_id=evidence_id,
-                    manifest=manifest,
-                    stats=stats,
-                    warning_collector=warning_collector,
-                )
+                # An error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    result = self._process_single_file(
+                        file_entry=file_entry,
+                        output_dir=output_dir,
+                        run_dir=run_dir,
+                        run_id=run_id,
+                        evidence_conn=unit_conn,
+                        evidence_id=evidence_id,
+                        manifest=manifest,
+                        stats=stats,
+                        warning_collector=warning_collector,
+                    )
 
                 if result.get("url_record"):
                     url_batch.append(result["url_record"])
@@ -788,9 +744,11 @@ class CacheIngestionHandler:
             )
             return True
         except Exception as img_err:
-            if "UNIQUE constraint" not in str(img_err):
-                LOGGER.warning("Failed to insert carved image: %s", img_err)
-            return False
+            if "UNIQUE constraint" in str(img_err):
+                return False
+            # A write error fails the file: the caller reports it
+            LOGGER.warning("Failed to insert carved image: %s", img_err)
+            raise
 
     def _collect_schema_warnings(
         self,
@@ -1024,6 +982,7 @@ class CacheIngestionHandler:
             idx_path = resolve_stored_path(idx_entry["extracted_path"], run_dir)
             if not idx_path.exists():
                 LOGGER.warning("Index file missing: %s", idx_path)
+                callbacks.on_error("Cache index file missing", str(idx_path))
                 continue
 
             index_result, parse_warnings = parse_cache_index(
@@ -1033,6 +992,10 @@ class CacheIngestionHandler:
                 LOGGER.warning(
                     "Failed to parse index %s: %s",
                     idx_path, "; ".join(parse_warnings),
+                )
+                callbacks.on_error(
+                    f"Could not read the cache index {idx_entry.get('source_path', idx_path.name)}",
+                    "; ".join(parse_warnings),
                 )
                 continue
 

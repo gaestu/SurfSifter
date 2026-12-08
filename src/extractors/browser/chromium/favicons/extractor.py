@@ -56,6 +56,7 @@ from .._patterns import (
     CHROMIUM_BROWSERS,
     get_artifact_patterns,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     EmbeddedRoot,
@@ -84,6 +85,16 @@ class ChromiumFaviconsExtractor(BaseExtractor):
     - Size guardrails
     - Schema warning support
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "favicon_mappings",
+        "favicons",
+        "top_sites",
+        "urls",
+        "image_discoveries",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -284,14 +295,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         """
         Parse extracted databases and ingest into evidence database.
         """
-        from core.database import (
-            delete_extraction_warnings_by_run,
-            delete_favicon_mappings_by_run,
-            delete_favicons_by_run,
-            delete_top_sites_by_run,
-            delete_urls_by_run,
-            insert_urls,
-        )
+        from core.database import insert_urls
         from extractors._shared.extraction_warnings import ExtractionWarningCollector
         from ._parsers import parse_favicons_database, parse_top_sites_database
 
@@ -343,18 +347,10 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "favicons": 0, "favicon_mappings": 0, "top_sites": 0}
 
-        # Clear previous data for this run: its mappings first, then its
-        # favicons (whose cascade removes only mappings of this run, #131)
-        delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
-        delete_favicons_by_run(evidence_conn, evidence_id, run_id)
-        delete_top_sites_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         favicon_count = 0
         mapping_count = 0
         top_sites_count = 0
+        failed_files = 0
         url_records: List[Dict[str, Any]] = []
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
@@ -367,13 +363,16 @@ class ChromiumFaviconsExtractor(BaseExtractor):
 
                 local_path = file_info.get("local_path")
                 if not local_path:
+                    callbacks.on_error("Database not found", "the manifest names no local file")
+                    failed_files += 1
                     continue
 
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
                 db_path = resolve_stored_path(local_path, output_dir)
                 if not db_path.exists():
-                    callbacks.on_log(f"Database not found: {db_path}", "warning")
+                    callbacks.on_error("Database not found", str(db_path))
+                    failed_files += 1
                     continue
 
                 browser = file_info.get("browser")
@@ -384,20 +383,22 @@ class ChromiumFaviconsExtractor(BaseExtractor):
 
                 try:
                     if artifact_type == "favicons":
-                        fc, mc, urls = parse_favicons_database(
-                            db_path=db_path,
-                            evidence_conn=evidence_conn,
-                            evidence_id=evidence_id,
-                            run_id=run_id,
-                            browser=browser,
-                            profile=profile,
-                            file_info=file_info,
-                            output_dir=output_dir,
-                            extractor_name=self.metadata.name,
-                            extractor_version=self.metadata.version,
-                            callbacks=callbacks,
-                            warning_collector=warning_collector,
-                        )
+                        # A file that fails leaves no row
+                        with file_unit(evidence_conn) as conn:
+                            fc, mc, urls = parse_favicons_database(
+                                db_path=db_path,
+                                evidence_conn=conn,
+                                evidence_id=evidence_id,
+                                run_id=run_id,
+                                browser=browser,
+                                profile=profile,
+                                file_info=file_info,
+                                output_dir=output_dir,
+                                extractor_name=self.metadata.name,
+                                extractor_version=self.metadata.version,
+                                callbacks=callbacks,
+                                warning_collector=warning_collector,
+                            )
                         favicon_count += fc
                         mapping_count += mc
 
@@ -417,20 +418,22 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                                 })
 
                     elif artifact_type == "top_sites":
-                        ts, urls = parse_top_sites_database(
-                            db_path=db_path,
-                            evidence_conn=evidence_conn,
-                            evidence_id=evidence_id,
-                            run_id=run_id,
-                            browser=browser,
-                            profile=profile,
-                            file_info=file_info,
-                            output_dir=output_dir,
-                            extractor_name=self.metadata.name,
-                            extractor_version=self.metadata.version,
-                            callbacks=callbacks,
-                            warning_collector=warning_collector,
-                        )
+                        # A file that fails leaves no row
+                        with file_unit(evidence_conn) as conn:
+                            ts, urls = parse_top_sites_database(
+                                db_path=db_path,
+                                evidence_conn=conn,
+                                evidence_id=evidence_id,
+                                run_id=run_id,
+                                browser=browser,
+                                profile=profile,
+                                file_info=file_info,
+                                output_dir=output_dir,
+                                extractor_name=self.metadata.name,
+                                extractor_version=self.metadata.version,
+                                callbacks=callbacks,
+                                warning_collector=warning_collector,
+                            )
                         top_sites_count += ts
 
                         # Collect URLs without deduplication
@@ -451,17 +454,15 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 except Exception as e:
                     error_msg = f"Failed to ingest {artifact_type} from {db_path}: {e}"
                     LOGGER.error(error_msg, exc_info=True)
-                    callbacks.on_log(error_msg, "error")
+                    callbacks.on_error(error_msg, "")
+                    failed_files += 1
 
             # Cross-post URLs to unified urls table for analysis
             urls_table_count = 0
             if url_records:
-                try:
-                    insert_urls(evidence_conn, evidence_id, url_records)
-                    urls_table_count = len(url_records)
-                    LOGGER.debug("Cross-posted %d favicon/top_sites URLs to urls table", urls_table_count)
-                except Exception as e:
-                    LOGGER.debug("Failed to cross-post favicon URLs: %s", e)
+                insert_urls(evidence_conn, evidence_id, url_records)
+                urls_table_count = len(url_records)
+                LOGGER.debug("Cross-posted %d favicon/top_sites URLs to urls table", urls_table_count)
 
             evidence_conn.commit()
 
@@ -484,6 +485,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             "favicon_mappings": mapping_count,
             "top_sites": top_sites_count,
             "urls_table": urls_table_count,
+            "failed_files": failed_files,
         }
 
     # =========================================================================

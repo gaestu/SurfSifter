@@ -300,12 +300,13 @@ class CaseWideExtractIngestDialog(QDialog):
         # Overwrite mode (using existing mode names from extraction.py)
         mode_group = QGroupBox("Ingestion Mode")
         mode_layout = QHBoxLayout(mode_group)
+        # Every ingestion replaces the earlier rows of its extractor (#155),
+        # so there is no mode that adds to them
         self.mode_overwrite = QRadioButton("Overwrite existing")
+        self.mode_overwrite.setToolTip("Each ingestion replaces the earlier rows of its extractor")
         self.mode_overwrite.setChecked(True)
-        self.mode_append = QRadioButton("Append to existing")
         self.mode_skip = QRadioButton("Skip if exists")
         mode_layout.addWidget(self.mode_overwrite)
-        mode_layout.addWidget(self.mode_append)
         mode_layout.addWidget(self.mode_skip)
         mode_layout.addStretch()
         layout.addWidget(mode_group)
@@ -462,8 +463,6 @@ class CaseWideExtractIngestDialog(QDialog):
 
     def get_overwrite_mode(self) -> str:
         """Return selected ingestion mode using existing naming convention."""
-        if self.mode_append.isChecked():
-            return 'append'
         if self.mode_skip.isChecked():
             return 'skip_existing'  # Match existing code in extraction.py
         return 'overwrite'

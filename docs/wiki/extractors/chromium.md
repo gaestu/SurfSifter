@@ -63,7 +63,7 @@ Source: `src/extractors/browser/chromium/`
 - Extraction (source): Web Data and Login Data SQLite files via get_artifact_patterns("autofill"); copied with hashes.
 - Ingestion (transform + store): Parses multiple tables (autofill, profiles, logins, keywords, credit_cards, Edge-specific tables, token tables), converts WebKit/Unix timestamps, inserts via insert_autofill_entries, insert_autofill_profiles, insert_credentials, insert_credit_cards, insert_search_engines, insert_autofill_profile_tokens, insert_autofill_block_list_entries.
 - Outputs: Copied Web Data/Login Data DBs, manifest.json, and extracted_files audit records.
-- Special behavior: Stores encrypted password_value/card data; loads insecure/breached/password_notes metadata when present; clears previous run data.
+- Special behavior: Stores encrypted password_value/card data; loads insecure/breached/password_notes metadata when present; the ingestion replaces the extractor's earlier rows.
 - Notes: Uses get_artifact_patterns from chromium/_patterns; supported browsers are CHROMIUM_BROWSERS keys.
 
 ### ChromiumPermissionsExtractor
@@ -72,14 +72,14 @@ Source: `src/extractors/browser/chromium/`
 - Ingestion (transform + store): Parses profile.content_settings.exceptions, normalizes permission types/values, converts WebKit timestamps for expiration/last_modified, inserts via insert_permissions, and cross-posts origin URLs to urls.
 - Outputs: Copied Preferences files, manifest.json, and extracted_files audit records.
 - Special behavior: Skips non-permission entries by coercing setting values; records raw_type/raw_value and expires_type.
-- Notes: Clears previous run data via delete_permissions_by_run.
+- Notes: An ingestion replaces the permissions and URLs this extractor wrote before for the evidence (see Extraction → What an ingestion does with the earlier rows).
 
 ### ChromiumFaviconsExtractor
 - Purpose: Extract favicon icons and top sites data.
 - Extraction (source): Favicons and Top Sites SQLite DBs via get_artifact_patterns("favicons"/"top_sites"); copies DBs and companion WAL/journal/shm.
-- Ingestion (transform + store): Parses favicon_bitmaps/favicons/icon_mapping and top_sites/thumbnails, hashes icons, inserts via insert_favicon_with_status/insert_favicon_mappings/insert_top_sites (an icon is stored once per source database and run and counted once, #116, #131; ingesting a run again replaces only that run's favicons and mappings), cross-posts favicon images to images table and URLs to urls.
+- Ingestion (transform + store): Parses favicon_bitmaps/favicons/icon_mapping and top_sites/thumbnails, hashes icons, inserts via insert_favicon_with_status/insert_favicon_mappings/insert_top_sites (an icon is stored once per source database and run and counted once, #116, #131; an ingestion replaces the favicons and mappings this extractor wrote before, of every run), cross-posts favicon images to images table and URLs to urls.
 - Outputs: Copied DBs, manifest.json, icon files under output_dir/icons/, and extracted_files audit records.
-- Special behavior: Skips icons > 1MB; deduplicates icons via SHA256 within one source database and run (browser, path, partition and run, #131), so the same icon in two databases, for example the same path on two partitions, or in two runs gets a row for each; copies a database at the same path on two partitions from both, named with `_p<partition>_`; computes pHash for images table.
+- Special behavior: Skips icons > 1MB; deduplicates icons via SHA256 within one source database and run (browser, path, partition and run, #131), so the same icon in two databases, for example the same path on two partitions, gets a row for each; copies a database at the same path on two partitions from both, named with `_p<partition>_`; computes pHash for images table.
 - Notes: Supports legacy thumbnails table; uses WebKit timestamp conversion for favicon times.
 
 ### ChromiumExtensionsExtractor
@@ -104,7 +104,7 @@ Source: `src/extractors/browser/chromium/`
 - Extraction (source): Preferences JSON via get_artifact_patterns("preferences"); copied with hashes and preview counts for accounts/devices.
 - Ingestion (transform + store): Parses account_info/google.services/sync and sync.devices, converts Chrome timestamps, inserts into sync_data and synced_devices (with optional raw_data if include_raw).
 - Outputs: Copied Preferences files, manifest.json, and extracted_files audit records.
-- Special behavior: Updates synced_types and last_sync_time across accounts. Ingesting a run again replaces its rows (sync_data, synced_devices, browser_inventory, schema warnings) in one transaction: if writing fails, nothing is written, the rows of the earlier ingestion stay and the run ends with error; a cancelled ingestion writes nothing and ends with cancelled. Such an ingestion reports 0 records; Audit → Statistics adds the counts of all ingestions of a run. Values the database cannot store as they are (invalid characters, numbers too large) are stored as text. An unexpected error while the files of the file list are prepared ends the extraction with error.
+- Special behavior: Updates synced_types and last_sync_time across accounts. An ingestion replaces the earlier rows of the extractor (sync_data, synced_devices, browser_inventory, schema warnings) in one transaction: if writing fails, nothing is written, the rows of the earlier ingestion stay and the ingestion ends with error; a cancelled ingestion writes nothing and ends with cancelled. Values the database cannot store as they are (invalid characters, numbers too large) are stored as text. An unexpected error while the files of the file list are prepared ends the extraction with error.
 - Notes: Uses _chrome_timestamp_to_iso for Windows-epoch timestamps.
 
 ### ChromiumTransportSecurityExtractor
@@ -113,7 +113,7 @@ Source: `src/extractors/browser/chromium/`
 - Ingestion (transform + store): Parses sts list with hashed_host, timestamps, and flags; inserts via insert_hsts_entries; cross-references hashed domains against urls/bookmarks to populate decoded_host.
 - Outputs: Copied TransportSecurity files, manifest.json, and extracted_files audit records.
 - Special behavior: hashed_host is SHA256+Base64; decoded_host populated via cross-reference with known domains. Only the `sts` entries are read (`entry_type` `HSTS`). One `hsts_entries` row per hashed host, file path and partition: the same profile path on two partitions gives a row for each. Rows ingested before this column existed have `entry_type` NULL; a later run replaces such a row for the same host, file path and partition, as it replaces the rows of an earlier run. A hashed host repeated within one file keeps the last entry.
-- Notes: Clears previous run data from hsts_entries.
+- Notes: The ingestion replaces the extractor's earlier rows in hsts_entries.
 
 ### ChromiumSessionsExtractor
 - Purpose: Extract session/tab state from SNSS session files.

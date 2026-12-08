@@ -25,7 +25,7 @@ Summarizes Windows system information extracted from registry artifacts.
 ## Partitions
 - When the findings shown come from more than one partition (dual boot, an old Windows installation on a second partition), the module prints one complete summary per partition under a heading "Partition N", in ascending order. Nothing is merged across partitions: each summary is built only from the findings of its partition.
 - The selected sections, **Show System Profiles**, **Show Registry Paths** and the **Software List Limit** apply to each partition's summary.
-- Findings ingested before the partition was recorded form their own summary, last, under "Partition not recorded". They are the findings of an earlier Registry Reader run. To replace them, extract with Registry Reader again and check **Purge existing registry indicators before ingest (destructive)** in its configuration before ingesting; this removes all OS Artifacts findings of the evidence, also those of macOS Plist Reader, which must then be ingested again.
+- Findings ingested before the partition was recorded form their own summary, last, under "Partition not recorded". They are the findings of an earlier Registry Reader run. To replace them, extract with Registry Reader again and ingest: an ingestion replaces the earlier findings of Registry Reader and leaves those of macOS Plist Reader. Findings of a case from an earlier version for which the extractor is not recorded are not replaced; they go with **Purge Data**.
 - A partition without a finding in the selected sections gets no summary. With findings of one partition there is no heading and the output is as before.
 
 ## Notes

@@ -7,7 +7,6 @@ from core.enums import (
     BrowserEngine,
     ExtractionStatus,
     ProcessingStatus,
-    IngestionMode,
     ArtifactType,
     PermissionRiskLevel,
     DownloadState,
@@ -96,16 +95,6 @@ class TestProcessingStatus:
         assert ProcessingStatus.DONE == "done"
         assert ProcessingStatus.ERROR == "error"
         assert ProcessingStatus.SKIPPED == "skipped"
-
-
-class TestIngestionMode:
-    """Tests for IngestionMode enum."""
-
-    def test_mode_values(self):
-        """Verify ingestion mode string values."""
-        assert IngestionMode.OVERWRITE == "overwrite"
-        assert IngestionMode.APPEND == "append"
-        assert IngestionMode.SKIP == "skip"
 
 
 class TestArtifactType:

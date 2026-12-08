@@ -39,6 +39,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -64,8 +65,6 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_cookie_row,
-    delete_browser_inventory_by_run,
-    delete_cookies_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -88,6 +87,9 @@ class IEINetCookiesExtractor(BaseExtractor):
     3. Parse cookie content
     4. Insert into cookies table
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("cookies", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -360,7 +362,7 @@ class IEINetCookiesExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -376,9 +378,6 @@ class IEINetCookiesExtractor(BaseExtractor):
                 evidence_label=evidence_label, run_id=run_id,
             )
             return {"cookies": 0}
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_cookies_by_run(evidence_conn, evidence_id, run_id)
 
         if not files:
             callbacks.on_log("No cookie files to process", "warning")
@@ -399,6 +398,7 @@ class IEINetCookiesExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry.get('user', 'unknown')} cookies")
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -428,22 +428,23 @@ class IEINetCookiesExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                # Parse and insert
-                cookies = self._parse_cookie_file(
-                    extracted_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
+                # Parse and insert; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    cookies = self._parse_cookie_file(
+                        extracted_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                    )
 
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=cookies,
-                )
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=cookies,
+                    )
 
                 total_cookies += cookies
 
@@ -452,6 +453,13 @@ class IEINetCookiesExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
+                if inventory_id:
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=str(e),
+                    )
 
         evidence_conn.commit()
 
@@ -464,7 +472,7 @@ class IEINetCookiesExtractor(BaseExtractor):
 
         callbacks.on_log(f"Ingested {total_cookies} cookies from file-based storage", "info")
 
-        return {"cookies": total_cookies}
+        return {"cookies": total_cookies, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
@@ -509,58 +517,50 @@ class IEINetCookiesExtractor(BaseExtractor):
         is_low_integrity = file_entry.get("is_low_integrity", False)
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
+        content = file_path.read_bytes()
+
+        # Try to decode as text
         try:
-            content = file_path.read_bytes()
-
-            # Try to decode as text
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
             try:
-                text = content.decode("utf-8")
+                text = content.decode("utf-16-le")
             except UnicodeDecodeError:
-                try:
-                    text = content.decode("utf-16-le")
-                except UnicodeDecodeError:
-                    text = content.decode("latin-1", errors="replace")
+                text = content.decode("latin-1", errors="replace")
 
-            # Parse based on format
-            if file_path.suffix.lower() == ".cookie":
-                cookies = self._parse_cookie_format(text, file_entry)
-            else:
-                cookies = self._parse_txt_format(text, file_entry)
+        # Parse based on format
+        if file_path.suffix.lower() == ".cookie":
+            cookies = self._parse_cookie_format(text, file_entry)
+        else:
+            cookies = self._parse_txt_format(text, file_entry)
 
-            # Insert cookies
-            inserted = 0
-            for cookie in cookies:
-                try:
-                    insert_cookie_row(
-                        evidence_conn,
-                        evidence_id=evidence_id,
-                        browser=browser,
-                        profile=user,
-                        domain=cookie.get("domain", ""),
-                        name=cookie.get("name", ""),
-                        path=cookie.get("path", "/"),
-                        value=cookie.get("value", ""),
-                        creation_utc=cookie.get("creation_utc"),
-                        last_access_utc=cookie.get("last_access_utc"),
-                        expires_utc=cookie.get("expires_utc"),
-                        is_secure=cookie.get("is_secure", False),
-                        is_httponly=cookie.get("is_httponly", False),
-                        samesite="None",
-                        source_path=source_path,
-                        discovered_by=discovered_by,
-                        run_id=run_id,
-                        partition_index=partition_index,
-                        notes=f"low_integrity={is_low_integrity}" if is_low_integrity else None,
-                    )
-                    inserted += 1
-                except Exception as e:
-                    LOGGER.warning("Failed to insert cookie: %s", e)
+        # Insert cookies
+        inserted = 0
+        for cookie in cookies:
+            insert_cookie_row(
+                evidence_conn,
+                evidence_id=evidence_id,
+                browser=browser,
+                profile=user,
+                domain=cookie.get("domain", ""),
+                name=cookie.get("name", ""),
+                path=cookie.get("path", "/"),
+                value=cookie.get("value", ""),
+                creation_utc=cookie.get("creation_utc"),
+                last_access_utc=cookie.get("last_access_utc"),
+                expires_utc=cookie.get("expires_utc"),
+                is_secure=cookie.get("is_secure", False),
+                is_httponly=cookie.get("is_httponly", False),
+                samesite="None",
+                source_path=source_path,
+                discovered_by=discovered_by,
+                run_id=run_id,
+                partition_index=partition_index,
+                notes=f"low_integrity={is_low_integrity}" if is_low_integrity else None,
+            )
+            inserted += 1
 
-            return inserted
-
-        except Exception as e:
-            LOGGER.error("Failed to parse cookie file %s: %s", file_path, e)
-            return 0
+        return inserted
 
     def _parse_cookie_format(self, text: str, file_entry: Dict) -> List[Dict]:
         """

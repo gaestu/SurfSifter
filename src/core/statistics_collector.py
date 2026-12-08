@@ -413,6 +413,58 @@ class StatisticsCollector(QObject):
         LOGGER.debug("Finished run: evidence=%d, extractor=%s, status=%s, duration=%.1fs",
                      evidence_id, extractor_name, stats.status, stats.duration_seconds or 0)
 
+    def end_ingestion(
+        self,
+        evidence_id: int,
+        extractor_name: str,
+        status: str,
+        *,
+        rolled_back: bool,
+    ) -> None:
+        """
+        Record the outcome the ingestion frame found (issue #155).
+
+        The frame calls this after it committed or rolled back the
+        transaction of an ingestion, so what is written here stays.
+
+        - ``rolled_back``: the ingestion changed nothing (``failed`` or
+          ``cancelled``). Its counts are taken back: ``ingested`` is
+          cleared, ``failed`` and ``skipped`` are those of the extraction.
+          The rows of an earlier ingestion that stay in the tables are not
+          counted here.
+        - otherwise the ingestion was kept. An extractor that finished the
+          run itself keeps its status, unless it said ``success`` and the
+          frame found ``partial``; a run still ``running`` is finished with
+          the frame's status.
+
+        Nothing happens for a run the statistics do not know, or one that no
+        ingestion continued (an extractor that does not report statistics).
+        """
+        key = self._cache_key(evidence_id, extractor_name)
+        stats = self._cache.get(key)
+        if stats is None or stats.ingestion_status is None:
+            return
+
+        if rolled_back:
+            self._reset_counts_for_ingestion(stats)
+        elif stats.ingestion_status != "running" and not (
+            status == "partial" and stats.ingestion_status in SUCCESS_STATUSES
+        ):
+            # Kept as the extractor finished it; what it wrote inside the
+            # transaction is in the database
+            return
+
+        stats.finished_at = datetime.now()
+        stats.ingestion_status = status
+        stats.status = combine_run_status(stats.extraction_status, status)
+        if stats.started_at:
+            stats.duration_seconds = (stats.finished_at - stats.started_at).total_seconds()
+        self._persist(stats)
+        self._sync_process_log(stats)
+        self.run_finished.emit(evidence_id, extractor_name)
+        LOGGER.debug("Ingestion ended: evidence=%d, extractor=%s, status=%s",
+                     evidence_id, extractor_name, stats.status)
+
     def complete_run(
         self,
         extractor_name: str,

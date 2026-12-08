@@ -48,3 +48,4 @@ Windows DPAPI credential decryption results viewer.
 - Every partition is handled as one unit: the hives of a partition unlock only the master keys of that partition, and a Chromium key decrypts only passwords, cookies and credit cards read from the same partition. A value on a partition without a usable key is counted under "No Key".
 - Multi-user evidence is handled with fallback key matching across the AES keys of the same partition. `decrypt_audit.chromium_app_key_id` names the key that decrypted each value.
 - A row without a recorded partition (ingested by an earlier version) is tried with the keys of all partitions; see System extractors → SystemDpapiDecryptExtractor.
+- The decrypted values are stored in the rows of the Chromium Cookies and Chromium Autofill ingestions. When one of these extractors is ingested again, its new rows have no decrypted values: run DPAPI Decrypt again.

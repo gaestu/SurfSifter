@@ -65,6 +65,7 @@ from ...._shared.file_list_discovery import (
 )
 from .._patterns import CHROMIUM_BROWSERS
 from .._patterns import get_artifact_patterns
+from extractors._shared.file_unit import file_unit
 from .._embedded_discovery import (
     EmbeddedRoot,
     discover_artifacts_with_embedded_roots,
@@ -158,6 +159,12 @@ class ChromiumExtensionsExtractor(BaseExtractor):
     - Schema warning support for forensic completeness
     - All versions retained (no deduplication) for installation history
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155).
+    # The warnings of the extraction (unknown manifest keys, artifacts no
+    # extractor reads) are kept in the manifest and written again by every
+    # ingestion, so that replacing the warnings does not lose them.
+    ingestion_tables = ("browser_extensions", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -572,6 +579,10 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     f"Found {unsupported_count} unsupported auxiliary artifact files"
                 )
 
+        # The warnings go into the manifest: the ingestion replaces the
+        # warnings of this extractor and writes these again from there (#155)
+        manifest_data["extraction_warnings"] = warning_collector.to_dicts()
+
         # Flush warnings to database
         if evidence_conn:
             try:
@@ -627,7 +638,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         All extension versions are inserted without deduplication to preserve
         complete installation history for forensic analysis.
         """
-        from core.database import insert_extensions, delete_extensions_by_run
+        from core.database import insert_extensions
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -655,13 +666,11 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
         if not extensions:
             callbacks.on_log("No extensions to ingest", "warning")
+            self._write_warnings(evidence_conn, evidence_id, run_id, manifest_data, warning_collector, callbacks)
             if stats:
                 stats.report_ingested(evidence_id, self.metadata.name, records=0, extensions=0)
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "extensions": 0}
-
-        # Clear previous data for this run
-        delete_extensions_by_run(evidence_conn, evidence_id, run_id)
 
         # Load known extensions reference list
         known_extensions = load_known_extensions()
@@ -672,7 +681,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
         for i, ext in enumerate(extensions):
             if callbacks.is_cancelled():
-                break
+                # Nothing is written; the frame rolls back
+                return {"records": 0, "extensions": 0}
 
             callbacks.on_progress(i + 1, len(extensions), f"Processing {ext.get('name', 'unknown')}")
 
@@ -713,13 +723,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         inserted = insert_extensions(evidence_conn, evidence_id, records)
         evidence_conn.commit()
 
-        # Flush any ingestion warnings
-        try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
-            if warning_count > 0:
-                LOGGER.info("Recorded %d ingestion warnings", warning_count)
-        except Exception as e:
-            LOGGER.warning("Failed to flush ingestion warnings: %s", e)
+        self._write_warnings(evidence_conn, evidence_id, run_id, manifest_data, warning_collector, callbacks)
 
         # Report ingested counts and finish statistics tracking
         if stats:
@@ -727,6 +731,46 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             stats.finish_run(evidence_id, self.metadata.name, status="success")
 
         return {"records": inserted, "extensions": inserted}
+
+    def _write_warnings(
+        self,
+        evidence_conn,
+        evidence_id: int,
+        run_id: str,
+        manifest_data: Dict[str, Any],
+        warning_collector: ExtractionWarningCollector,
+        callbacks: ExtractorCallbacks,
+    ) -> None:
+        """
+        Write the warnings of the run: those the extraction kept in the
+        manifest and those of this ingestion.
+
+        The ingestion replaces the extractor's earlier warnings (#155), the
+        ones the extraction wrote for this run among them; they are written
+        again from the manifest. A manifest of an earlier version has none.
+        Warnings that cannot be written are reported and none of them is kept.
+        """
+        from core.database.helpers.extraction_warnings import insert_extraction_warnings
+
+        columns = (
+            "warning_type", "severity", "category", "artifact_type",
+            "source_file", "item_name", "item_value", "context_json",
+        )
+        stored = [
+            {**{column: warning.get(column) for column in columns},
+             "run_id": run_id, "extractor_name": self.metadata.name}
+            for warning in manifest_data.get("extraction_warnings") or []
+            if isinstance(warning, dict) and warning.get("warning_type") and warning.get("item_name")
+        ]
+        try:
+            with file_unit(evidence_conn) as conn:
+                warning_count = insert_extraction_warnings(conn, evidence_id, stored, commit=False) if stored else 0
+                warning_count += warning_collector.flush_to_database(conn)
+            if warning_count > 0:
+                LOGGER.info("Recorded %d warnings", warning_count)
+        except Exception as e:
+            LOGGER.warning("Failed to write the warnings: %s", e)
+            callbacks.on_error("Failed to write the warnings of the run", str(e))
 
     def _build_extension_record(
         self,

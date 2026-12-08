@@ -164,8 +164,16 @@ Key evidence table groups: `urls`, `browser_*`, `cookies`, `bookmarks`, `session
 1. Folder: `extractors/{group}/{name}/` (groups: `browser`, `system`, `media`, `carvers`)
 2. `__init__.py` exports `{Name}Extractor`; `extractor.py` implements `BaseExtractor.run_extraction()` and `run_ingestion()`
 3. If new DB storage: migration → helper in `core/database/helpers/` → export in `helpers/__init__.py`
-4. Optional: `ui.py` (config widget), `worker.py`
-5. Tests for migration + helper + extractor
+4. Ingestion runs inside the ingestion frame (`extractors/_shared/ingestion_frame.py`, put around `run_ingestion` by `BaseExtractor`): one transaction, the extractor's earlier rows of the evidence are replaced, the result says `success`, `partial`, `error` or `cancelled`. So:
+   - declare the tables the ingestion writes in `ingestion_tables` (with `extraction_warnings` if it records warnings), and `ingestion_discovered_by` if it writes other names than its own into `discovered_by`;
+   - a declared table numbers its rows with `AUTOINCREMENT`; a column the ingestion fills with the time of the ingestion goes into `ingestion_not_compared` (or every tag on the extractor's rows is lost at each ingestion); if the settings choose what an ingestion imports, `ingestion_tables_for(config)` returns the tables of what is imported;
+   - never delete earlier rows in the extractor;
+   - report what could not be ingested with `callbacks.on_error` or a `failed_files` count in the returned dict; do not swallow an error while writing;
+   - write the rows of one source file inside `extractors._shared.file_unit.file_unit`, so a file that fails is taken back as a whole;
+   - inside the frame `evidence_conn.commit()` closes a unit and `rollback()` goes back to the last one; `executescript` is refused; do not open a second connection to the evidence database;
+   - add a fixture in `tests/extractors/reingest_fixtures/` (`tests/extractors/test_reingest_all_extractors.py` fails without one).
+5. Optional: `ui.py` (config widget), `worker.py`
+6. Tests for migration + helper + extractor
 
 ---
 

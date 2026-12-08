@@ -30,6 +30,7 @@ from core.output_paths import OutputNames, OutputPathError
 from app.services.net_download import DownloadRequest, download_items, sanitize_filename
 from app.config.settings import NetworkSettings
 from app.data.case_data import CaseDataAccess
+from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
 
 _worker_logger = get_logger("app.services.workers")
 
@@ -203,7 +204,6 @@ class ExecutorTaskConfig:
     bulk_extractor_scanners: Optional[List[str]] = None  # Scanner list (None/[] = all, ['email'] = URLs-only)
     bulk_extractor_threads: Optional[int] = None  # Thread count (None = auto-detect)
     bulk_extractor_existing_policy: str = "overwrite"  # "overwrite" | "reuse" | "skip"
-    bulk_extractor_delete_existing: bool = False  # Whether to delete existing DB records before ingesting
 
 
 class ExecutorTask(BaseTask):
@@ -299,7 +299,6 @@ class ExecutorTask(BaseTask):
                 bulk_extractor_scanners=self.config.bulk_extractor_scanners,  #
                 bulk_extractor_threads=self.config.bulk_extractor_threads,  #
                 bulk_extractor_existing_policy=self.config.bulk_extractor_existing_policy,  #
-                bulk_extractor_delete_existing=self.config.bulk_extractor_delete_existing,  #
                 evidence_db_path=evidence_db_path,  # For bulk_extractor output location
                 log_cb=log_callback,  # Pass GUI logging callback
                 process_cb=process_callback,  # Track subprocess for cancellation
@@ -415,6 +414,21 @@ def start_task(task: BaseTask, pool: Optional[QThreadPool] = None) -> None:
 
 class TaskCancelled(Exception):
     """Raised when a task is cancelled cooperatively."""
+
+
+class _IngestionOutcome(tuple):
+    """
+    What ``_run_single_ingestion`` returns: the pair ``(success, message)``
+    (True kept, False failed or cancelled, None skipped), and in ``result``
+    the ``IngestionResult`` it was read from (None without one).
+    """
+
+    result: Optional[IngestionResult]
+
+    def __new__(cls, success: Optional[bool], message: str, result: Optional[IngestionResult] = None):
+        outcome = super().__new__(cls, (success, message))
+        outcome.result = result
+        return outcome
 
 
 @dataclass
@@ -1261,7 +1275,9 @@ class ExtractAndIngestWorker(QThread):
             self.log_message.emit(f"📥 Ingesting {meta.display_name} ({ingest_index+1}/{len([e for e, s, _, _ in extraction_results if s is True and e.metadata.can_ingest])})")
             self.extractor_started.emit(i, meta.name, "ingest")
 
-            ingest_success, ingest_msg = self._run_single_ingestion(extractor, evidence_slug, run_id)
+            outcome = self._run_single_ingestion(extractor, evidence_slug, run_id)
+            ingest_success, ingest_msg = outcome
+            ingest_status = getattr(getattr(outcome, "result", None), "status", None)
 
             if ingest_success is None:
                 # Ingestion skipped (but extraction succeeded)
@@ -1277,14 +1293,32 @@ class ExtractAndIngestWorker(QThread):
                     skipped.append((meta.display_name, f"Ingestion: {ingest_msg}"))
                     self.log_message.emit(f"⚠️ Ingestion skipped for {meta.display_name} - {ingest_msg}")
                     self.extractor_finished.emit(i, meta.name, "ingest", False, ingest_msg)
+            elif ingest_status == "cancelled":
+                # Rolled back: the database holds what it held before. The
+                # batch ends as cancelled; the extractor is in none of the lists.
+                self.log_message.emit(
+                    f"❌ Ingestion cancelled for {meta.display_name} - the database was not changed, "
+                    "the rows of an earlier ingestion stay"
+                )
+                self.extractor_finished.emit(i, meta.name, "ingest", False, ingest_msg)
             elif not ingest_success:
                 # Ingestion failed
                 failed.append((meta.display_name, f"Ingestion failed: {ingest_msg}"))
                 self.log_message.emit(f"❌ Ingestion failed for {meta.display_name} - {ingest_msg}")
                 self.extractor_finished.emit(i, meta.name, "ingest", False, ingest_msg)
+            elif ingest_status == "partial":
+                # Kept what could be read; the log names what is missing
+                partial.append(meta.display_name)
+                self.log_message.emit(
+                    f"⚠️ Completed {meta.display_name} with status 'partial' "
+                    f"(not everything was ingested: {outcome.result.short_reason()})"
+                )
+                self._log_ingestion_changes(outcome)
+                self.extractor_finished.emit(i, meta.name, "ingest", True, "")
             else:
                 # Both phases succeeded
                 finish_ok(meta.display_name, ended_partial, f"✅ Completed {meta.display_name}")
+                self._log_ingestion_changes(outcome)
                 self.extractor_finished.emit(i, meta.name, "ingest", True, "")
 
             ingest_index += 1
@@ -1617,6 +1651,14 @@ class ExtractAndIngestWorker(QThread):
                 except Exception:
                     pass
 
+    def _log_ingestion_changes(self, outcome) -> None:
+        """Say in the log box what a kept ingestion did to earlier rows, tags and pictures."""
+        result = getattr(outcome, "result", None)
+        if result is None:
+            return
+        for line in result.change_lines():
+            self.log_message.emit(f"    {line}")
+
     def _run_single_ingestion(self, extractor, evidence_slug: str, run_id: str) -> tuple:
         """
         Run ingestion phase for a single extractor.
@@ -1627,10 +1669,15 @@ class ExtractAndIngestWorker(QThread):
             run_id: Run ID for this batch operation
 
         Returns:
-            (True, "") - Success
-            (False, error_message) - Failed; when the ingestion returned
-                failure, the message is the error it reported with
-                ``on_error`` ("" if it reported none)
+            An ``_IngestionOutcome``: a pair as below, with the
+            ``IngestionResult`` of the ingestion in ``result`` (None when
+            the ingestion did not run or the worker itself failed).
+
+            (True, "") - Kept: ``result.status`` is ``success`` or ``partial``
+            (False, error_message) - Failed or cancelled, nothing changed;
+                the message is the reason of the result (for a stand-in
+                without one: the error it reported with ``on_error``, ""
+                if none)
             (None, reason) - Skipped
         """
         import inspect
@@ -1689,9 +1736,9 @@ class ExtractAndIngestWorker(QThread):
                     evidence_conn.close()
                     evidence_conn = None
 
-        # Get config and add overwrite_mode + run_id + evidence context
+        # Get config and add run_id + evidence context. The mode is not
+        # passed on: every ingestion replaces the extractor's earlier rows
         config = dict(getattr(extractor, '_config', {}))
-        config['overwrite_mode'] = self.overwrite_mode
         config['run_id'] = run_id
         config['evidence_id'] = self.evidence_id
         config['evidence_label'] = self.evidence_label
@@ -1722,7 +1769,7 @@ class ExtractAndIngestWorker(QThread):
                 except Exception as e:
                     logger.warning(f"Failed to log ingestion start: {e}")
 
-            success = extractor.run_ingestion(
+            raw = extractor.run_ingestion(
                 output_dir=output_dir,
                 evidence_conn=evidence_conn,
                 evidence_id=self.evidence_id,
@@ -1731,18 +1778,11 @@ class ExtractAndIngestWorker(QThread):
             )
             elapsed_sec = time.time() - start_time
 
-            # Count ingested records - check manifest or DB
-            records_ingested = 0
-            if success:
-                try:
-                    manifest_path = output_dir / "manifest.json"
-                    if manifest_path.exists():
-                        import json
-                        with open(manifest_path) as f:
-                            manifest_data = json.load(f)
-                            records_ingested = manifest_data.get('record_count', 0)
-                except Exception:
-                    pass
+            # Status, records and reason come from the result (#155): every
+            # extractor returns an IngestionResult. None is what a stand-in
+            # without a result returns; run() reads it as skipped.
+            result = None if raw is None else as_ingestion_result(raw)
+            kept = result is not None and result.ok
 
             # Log ingestion result to process_log for card updates
             if self.evidence_logger and run_id:
@@ -1750,19 +1790,31 @@ class ExtractAndIngestWorker(QThread):
                     self.evidence_logger.log_ingestion_complete(
                         extractor=f"{meta.name}:ingest",
                         run_id=run_id,
-                        records_ingested=records_ingested,
-                        errors=0 if success else 1,
+                        records_ingested=result.records if kept else 0,
+                        errors=0 if kept else 1,
                         elapsed_sec=elapsed_sec,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status=result.status if result is not None else "error",
+                        reason=result.stored_reason() if result is not None else None,
                     )
                 except Exception as e:
                     logger.warning(f"Failed to log ingestion result: {e}")
 
-            # A failed ingestion names the error it reported (#154). Not for
-            # None: run() reads it as skipped and its message as a reason.
-            if not success and success is not None:
-                return (success, callbacks.reported_error())
-            return (success, "")
+            if result is None:
+                # Not a reported error as the reason: run() searches skip
+                # reasons for "already exists"
+                return _IngestionOutcome(None, "")
+            if result.status == "cancelled":
+                return _IngestionOutcome(False, "Cancelled; the database was not changed", result)
+            if not result.ok:
+                # A failed ingestion names its reason: the one of the result,
+                # or for a stand-in the error it reported (#154)
+                if isinstance(raw, IngestionResult):
+                    reason = result.short_reason()
+                else:
+                    reason = callbacks.reported_error()
+                return _IngestionOutcome(False, reason, result)
+            return _IngestionOutcome(True, "", result)
         except Exception as e:
             logger.exception(f"Ingestion failed for {meta.name}")
             elapsed_sec = time.time() - start_time
@@ -1792,11 +1844,13 @@ class ExtractAndIngestWorker(QThread):
                         records_ingested=0,
                         errors=1,
                         elapsed_sec=elapsed_sec,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status="error",
+                        reason=message,
                     )
                 except Exception as ex:
                     logger.warning(f"Failed to log ingestion error: {ex}")
-            return (False, message)
+            return _IngestionOutcome(False, message)
         finally:
             if evidence_conn:
                 try:
@@ -1908,7 +1962,7 @@ class CaseWideExtractAndIngestWorker(QThread):
         case_data: CaseDataAccess,
         case_path: Path,
         db_manager: DatabaseManager,
-        overwrite_mode: str = 'overwrite',  # 'overwrite', 'append', 'skip_existing'
+        overwrite_mode: str = 'overwrite',  # 'overwrite' or 'skip_existing'
         audit_logger: Optional["AuditLogger"] = None,
         parent=None
     ):

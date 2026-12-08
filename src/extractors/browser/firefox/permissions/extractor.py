@@ -65,11 +65,8 @@ from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_permissions,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_permissions_by_run,
-    delete_extraction_warnings_by_run,
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
@@ -77,6 +74,7 @@ from ._schemas import (
     FIREFOX_PERMISSION_VALUES,
     FIREFOX_PERMISSION_TYPE_MAP,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import (
     parse_permissions_file,
     parse_content_prefs_file,
@@ -97,6 +95,9 @@ class FirefoxPermissionsExtractor(BaseExtractor):
     - Schema warnings: Tracks unknown tables/columns for schema evolution
     - Content-prefs: Also extracts site-specific preferences from content-prefs.sqlite
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("site_permissions", "browser_cache_inventory", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -365,7 +366,6 @@ class FirefoxPermissionsExtractor(BaseExtractor):
 
         Features:
         - Schema warning collection for unknown tables/columns
-        - Clears previous run data before inserting
         - Tracks statistics for UI display
         """
         callbacks.on_step("Starting Firefox permissions ingestion")
@@ -418,13 +418,13 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "permissions": 0}
 
-        # Clear previous run data to avoid duplicates on re-run
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         total_permissions = 0
         failed_files = 0
 
         for i, file_entry in enumerate(files, 1):
+            if callbacks.is_cancelled():
+                break
+
             callbacks.on_progress(i, len(files), f"Parsing {file_entry.get('browser', 'unknown')}")
 
             # Skip files that failed extraction
@@ -481,6 +481,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                         run_id,
                         discovered_by,
                         warning_collector=warning_collector,
+                        on_error=callbacks.on_error,
                     )
                 else:
                     records = parse_permissions_file(
@@ -489,12 +490,14 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                         run_id,
                         discovered_by,
                         warning_collector=warning_collector,
+                        on_error=callbacks.on_error,
                     )
 
-                # Insert records
+                # Insert records; an error takes back the rows of the file
                 count = 0
                 if records:
-                    count = insert_permissions(evidence_conn, evidence_id, records)
+                    with file_unit(evidence_conn) as unit_conn:
+                        count = insert_permissions(unit_conn, evidence_id, records)
                     callbacks.on_log(
                         f"Parsed {count} permissions from {file_entry.get('browser', 'firefox')} "
                         f"partition {file_entry.get('partition_index', 0)}",
@@ -584,15 +587,6 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             versions.append("pyewf:not_installed")
 
         return ";".join(versions)
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear permission data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_permissions_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d permission records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     # =========================================================================
     # File Discovery

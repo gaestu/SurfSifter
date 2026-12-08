@@ -33,6 +33,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -47,8 +48,6 @@ from .._timestamps import filetime_to_iso
 from core.logging import get_logger
 from core.database import (
     insert_urls,
-    delete_browser_inventory_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -68,6 +67,9 @@ class IECacheMetadataExtractor(BaseExtractor):
     Note: This extractor does NOT extract actual cached files.
     For cache file extraction, use file carving or INetCache patterns.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -157,7 +159,7 @@ class IECacheMetadataExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", self._generate_run_id())
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -174,9 +176,6 @@ class IECacheMetadataExtractor(BaseExtractor):
                 evidence_label=config.get("evidence_label", ""), run_id=run_id,
             )
             return {"urls": 0, "cache_entries": 0}
-        # The WebCache extractors share this run id: delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("cache_metadata",))
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         evidence_label = config.get("evidence_label", "")
 
         webcache_files = [
@@ -207,6 +206,7 @@ class IECacheMetadataExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('user', 'unknown')} cache"
             )
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder of IE
                 # WebCache; one of an earlier version is absolute and is
@@ -236,21 +236,23 @@ class IECacheMetadataExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                entries, urls = self._parse_cache_metadata(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
+                # Parse and insert records; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    entries, urls = self._parse_cache_metadata(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                    )
 
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=entries,
-                )
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=entries,
+                    )
 
                 total_entries += entries
                 total_urls += urls
@@ -260,6 +262,13 @@ class IECacheMetadataExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
+                if inventory_id:
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=str(e),
+                    )
 
         evidence_conn.commit()
 
@@ -272,7 +281,7 @@ class IECacheMetadataExtractor(BaseExtractor):
 
         callbacks.on_log(f"Ingested {total_entries} cache entries, {total_urls} URLs", "info")
 
-        return {"urls": total_urls, "cache_entries": total_entries}
+        return {"urls": total_urls, "cache_entries": total_entries, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
@@ -426,12 +435,10 @@ class IECacheMetadataExtractor(BaseExtractor):
             callbacks.on_error(f"ESE parse error: {e}", str(db_path))
             return 0, 0
 
-        # Insert URLs in batch
+        # Insert URLs in batch; a write error goes to the caller, whose
+        # unit takes the rows of this file back and which reports the file
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-            except Exception as e:
-                LOGGER.error("Failed to insert URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
 
         if total_entries > 0:
             callbacks.on_log(

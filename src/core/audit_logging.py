@@ -720,7 +720,10 @@ class EvidenceLogger:
         records_ingested: int,
         errors: int,
         elapsed_sec: float,
-        process_log_id: Optional[int] = None
+        process_log_id: Optional[int] = None,
+        *,
+        status: Optional[str] = None,
+        reason: Optional[str] = None,
     ):
         """
         Log ingestion phase completion and finalize process_log entry.
@@ -734,12 +737,33 @@ class EvidenceLogger:
             errors: Number of errors (0 = success)
             elapsed_sec: Elapsed time in seconds
             process_log_id: process_log row ID (uses active if not provided)
+            status: How the ingestion ended (``success``, ``partial``,
+                ``error``, ``cancelled``). The exit code of the row is 0
+                for an ingestion that was kept (``success``, ``partial``),
+                else 1. Without a status the exit code follows ``errors``.
+            reason: Why it ended ``error``, or what a ``partial`` ingestion
+                lacks; stored in ``stderr`` of the row (not written to the
+                log file here)
         """
         extra = {"extractor": extractor}
-        self._logger.info(
-            f"Ingestion completed: run_id={run_id}, {records_ingested} records ingested, {errors} errors, {elapsed_sec:.1f}s elapsed",
-            extra=extra
-        )
+        if status is None:
+            exit_code = 0 if errors == 0 else 1
+            self._logger.info(
+                f"Ingestion completed: run_id={run_id}, {records_ingested} records ingested, {errors} errors, {elapsed_sec:.1f}s elapsed",
+                extra=extra
+            )
+        else:
+            exit_code = 0 if status in ("success", "partial") else 1
+            # Without the reason: an error or a missing file is in the log
+            # already, reported when it happened
+            log = self._logger.info if status == "success" else (
+                self._logger.error if status == "error" else self._logger.warning
+            )
+            log(
+                f"Ingestion {status}: run_id={run_id}, {records_ingested} records ingested, "
+                f"{elapsed_sec:.1f}s elapsed",
+                extra=extra,
+            )
 
         # Finalize process_log entry with ingestion counts
         log_id = process_log_id or self._active_process_log_id
@@ -748,10 +772,12 @@ class EvidenceLogger:
             try:
                 finalize_process_log_enhanced(
                     conn, log_id,
-                    exit_code=0 if errors == 0 else 1,
+                    exit_code=exit_code,
+                    stderr=reason or None,
                     records_extracted=0,  # Ingestion doesn't extract
                     records_ingested=records_ingested,
-                    warnings_json=None
+                    warnings_json=None,
+                    status=status,
                 )
                 conn.commit()
             finally:
@@ -937,13 +963,29 @@ def finalize_process_log_enhanced(
     records_extracted: Optional[int] = None,
     records_ingested: Optional[int] = None,
     warnings_json: Optional[str] = None,
+    status: Optional[str] = None,
 ) -> None:
     """
     Finalize process_log entry with enhanced fields.
 
-    Backward compatible: new columns are optional.
+    Backward compatible: new columns are optional. ``status`` says how the
+    step ended (``success``, ``partial``, ``error``, ``cancelled``); a step
+    that records none leaves the column as it is.
     """
     ts_utc = datetime.now(timezone.utc).isoformat()
+    if status is not None:
+        conn.execute(
+            """
+            UPDATE process_log
+            SET finished_at_utc = ?, exit_code = ?, stdout = ?, stderr = ?,
+                records_extracted = ?, records_ingested = ?, warnings_json = ?,
+                status = ?
+            WHERE id = ?
+            """,
+            (ts_utc, exit_code, stdout, stderr, records_extracted, records_ingested,
+             warnings_json, status, log_id)
+        )
+        return
     conn.execute(
         """
         UPDATE process_log

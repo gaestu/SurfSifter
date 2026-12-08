@@ -12,6 +12,7 @@ Orchestrates the full decryption pipeline:
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,10 +32,6 @@ from core.database.helpers.dpapi import (
     update_credit_card_decrypted,
     batch_update_credentials_decrypted,
     batch_update_cookies_decrypted,
-    delete_decrypt_audit_by_evidence,
-    delete_chromium_app_keys_by_evidence,
-    delete_dpapi_master_keys_by_evidence,
-    delete_windows_users_by_evidence,
     reset_decrypt_status_by_evidence,
 )
 from core.database.helpers.process_log import insert_process_log
@@ -107,6 +104,31 @@ def _partition_label(partition_index: Optional[int]) -> str:
     return f"partition {partition_index}"
 
 
+class _WriteErrors:
+    """Rows of one step that could not be written, reported once for the step.
+
+    A reported error makes the ingestion end ``partial`` (or ``error`` when
+    nothing was written), not ``success``.
+    """
+
+    def __init__(self, what: str) -> None:
+        self.what = what
+        self.count = 0
+        self.first: Optional[Exception] = None
+
+    def add(self, error: Exception) -> None:
+        self.count += 1
+        if self.first is None:
+            self.first = error
+        LOGGER.warning("Could not write %s: %s", self.what, _log_text(error))
+
+    def report(self, callbacks: ExtractorCallbacks) -> None:
+        if self.count:
+            callbacks.on_error(
+                f"Could not write {self.count} {self.what}", _log_text(self.first)
+            )
+
+
 def run_dpapi_pipeline(
     output_dir: Path,
     evidence_conn,
@@ -127,9 +149,8 @@ def run_dpapi_pipeline(
         other_user_key (values decrypted with the key of another user than
         the one in their source path), rows_without_partition (values whose
         row has no partition, tried with the keys of all partitions),
-        cancelled (1 if the run was cancelled before it was complete: the
-        earlier results are deleted at its start, so what is in the database
-        then covers only the part that ran).
+        cancelled (1 if the run was cancelled before it was complete; the
+        ingestion frame then rolls back everything the run wrote).
     """
     run_id = config.get("run_id", "")
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -153,22 +174,15 @@ def run_dpapi_pipeline(
     partitions = manifest_partitions(manifest)
 
     # ------------------------------------------------------------------
-    # Clean up ALL previous DPAPI entries for this evidence
+    # Clear the decrypted values of the browser rows
     # ------------------------------------------------------------------
-    # The pipeline fully re-derives everything from source evidence on each
-    # run, so old entries from prior runs are stale noise.  The process_log
-    # table already keeps a historical summary of every run.
-    try:
-        delete_decrypt_audit_by_evidence(evidence_conn, evidence_id)
-        delete_chromium_app_keys_by_evidence(evidence_conn, evidence_id)
-        delete_dpapi_master_keys_by_evidence(evidence_conn, evidence_id)
-        delete_windows_users_by_evidence(evidence_conn, evidence_id)
-        reset_decrypt_status_by_evidence(evidence_conn, evidence_id)
-        evidence_conn.commit()
-    except Exception as e:
-        LOGGER.warning("DPAPI cleanup failed, rolling back: %s", e)
-        evidence_conn.rollback()
-        raise
+    # The pipeline re-derives everything from the output on each run. The
+    # ingestion frame has deleted the rows of the earlier runs in the
+    # pipeline's own tables (users, master keys, Chromium keys, audit); the
+    # decrypted values it wrote into the rows of the browser extractors are
+    # cleared here and written again below.
+    reset_decrypt_status_by_evidence(evidence_conn, evidence_id)
+    evidence_conn.commit()
 
     chromium_keys: List[ChromiumKey] = []
 
@@ -263,15 +277,11 @@ def _finish_cancelled(
     End a cancelled pipeline run: mark it in the summary and in the
     process_log entry, so it is not taken for a complete run.
 
-    The results of earlier runs were deleted when the run started; the
-    database now holds only what was done before the cancel.
+    The ingestion frame rolls back what the run wrote; the results of the
+    earlier ingestion stay.
     """
     summary["cancelled"] = 1
-    callbacks.on_log(
-        "DPAPI decryption cancelled: the results are incomplete. Partitions, users and "
-        "values that were not reached have no result; run Ingest Results again.",
-        "warning",
-    )
+    callbacks.on_log("DPAPI decryption cancelled before it was complete", "warning")
     _write_process_log(evidence_conn, evidence_id, run_id, config, started_at, summary)
     return summary
 
@@ -439,8 +449,8 @@ def _process_partition(
                 **user_kwargs,
             )
         except Exception as e:
-            callbacks.on_log(
-                f"Failed to insert user {_log_text(username)}: {_log_text(e)}", "error"
+            callbacks.on_error(
+                f"Failed to insert user {_log_text(username)} ({label})", _log_text(e)
             )
             LOGGER.warning("Failed to insert user %s: %s", _log_text(username), _log_text(e))
             continue
@@ -477,7 +487,7 @@ def _process_partition(
                     file_hash_sha256=_bare_sha256(mk_info.get("hash")),
                 )
             except Exception as e:
-                callbacks.on_log(f"Failed to insert master key {guid}: {e}", "error")
+                callbacks.on_error(f"Failed to insert master key {guid} ({label})", _log_text(e))
                 continue
 
             # Parse the master key file
@@ -490,8 +500,11 @@ def _process_partition(
                         evidence_conn, mk_db_id, "error",
                         error_message=str(e),
                     )
-                except Exception:
-                    pass
+                except Exception as write_error:
+                    callbacks.on_error(
+                        f"Failed to record the status of master key {guid} ({label})",
+                        _log_text(write_error),
+                    )
                 continue
 
             # Try decryption: password first, then NTLM
@@ -584,8 +597,11 @@ def _process_partition(
             update_windows_user_key_counts(
                 evidence_conn, user_db_id, len(mk_list), user_unlocked
             )
-        except Exception:
-            pass
+        except Exception as e:
+            callbacks.on_error(
+                f"Failed to record the key counts of user {_log_text(username)} ({label})",
+                _log_text(e),
+            )
 
     # ------------------------------------------------------------------
     # Phase 4: Unwrap Chromium application keys
@@ -630,10 +646,9 @@ def _process_partition(
                     partition_index=partition_index,
                 )
             except Exception as e:
-                callbacks.on_log(
-                    f"Failed to insert chromium_app_key for {browser}/{_log_text(username)}: "
-                    f"{_log_text(e)}",
-                    "error",
+                callbacks.on_error(
+                    f"Failed to insert chromium_app_key for {browser}/{_log_text(username)} ({label})",
+                    _log_text(e),
                 )
                 continue
 
@@ -943,6 +958,10 @@ def _decrypt_credentials(
                 "error_code": str(e),
             })
 
+    value_errors = _WriteErrors("decrypted credential value(s)")
+    status_errors = _WriteErrors("credential decrypt status(es)")
+    audit_errors = _WriteErrors("credential decrypt audit row(s)")
+
     # Batch updates
     if cred_updates:
         try:
@@ -955,8 +974,8 @@ def _decrypt_credentials(
                     update_credential_decrypted(
                         evidence_conn, upd["id"], upd["decrypted_value"], upd["status"]
                     )
-                except Exception:
-                    pass
+                except Exception as write_error:
+                    value_errors.add(write_error)
 
     # Update decrypt_status for failed/no_key credentials
     for audit in audit_batch:
@@ -965,8 +984,8 @@ def _decrypt_credentials(
                 update_credential_decrypted(
                     evidence_conn, audit["target_id"], None, audit["status"]
                 )
-            except Exception:
-                pass
+            except Exception as write_error:
+                status_errors.add(write_error)
 
     # Insert audit records
     for audit in audit_batch:
@@ -980,8 +999,11 @@ def _decrypt_credentials(
                 error_code=audit.get("error_code"),
                 chromium_app_key_id=audit.get("chromium_app_key_id"),
             )
-        except Exception:
-            pass
+        except Exception as write_error:
+            audit_errors.add(write_error)
+
+    for errors in (value_errors, status_errors, audit_errors):
+        errors.report(callbacks)
 
     callbacks.on_log(
         f"Credentials: {sum(1 for u in cred_updates)} decrypted "
@@ -1086,6 +1108,10 @@ def _decrypt_cookies(
                 "error_code": str(e),
             })
 
+    value_errors = _WriteErrors("decrypted cookie value(s)")
+    status_errors = _WriteErrors("cookie decrypt status(es)")
+    audit_errors = _WriteErrors("cookie decrypt audit row(s)")
+
     if cookie_updates:
         try:
             batch_update_cookies_decrypted(evidence_conn, cookie_updates)
@@ -1096,8 +1122,8 @@ def _decrypt_cookies(
                     update_cookie_decrypted(
                         evidence_conn, upd["id"], upd["decrypted_value"], upd["status"]
                     )
-                except Exception:
-                    pass
+                except Exception as write_error:
+                    value_errors.add(write_error)
 
     # Update decrypt_status for failed/no_key cookies
     for audit in audit_batch:
@@ -1106,8 +1132,8 @@ def _decrypt_cookies(
                 update_cookie_decrypted(
                     evidence_conn, audit["target_id"], None, audit["status"]
                 )
-            except Exception:
-                pass
+            except Exception as write_error:
+                status_errors.add(write_error)
 
     # Insert audit records
     for audit in audit_batch:
@@ -1121,8 +1147,11 @@ def _decrypt_cookies(
                 error_code=audit.get("error_code"),
                 chromium_app_key_id=audit.get("chromium_app_key_id"),
             )
-        except Exception:
-            pass
+        except Exception as write_error:
+            audit_errors.add(write_error)
+
+    for errors in (value_errors, status_errors, audit_errors):
+        errors.report(callbacks)
 
     callbacks.on_log(
         f"Cookies: {len(cookie_updates)} decrypted of {len(rows)} total",
@@ -1153,6 +1182,7 @@ def _decrypt_credit_cards(
         return
 
     callbacks.on_log(f"Found {len(rows)} encrypted credit card(s)", "info")
+    write_errors = _WriteErrors("credit card decrypt result(s)")
 
     for row in rows:
         if callbacks.is_cancelled():
@@ -1179,8 +1209,8 @@ def _decrypt_credit_cards(
                     status="no_key",
                     run_id=run_id,
                 )
-            except Exception:
-                pass
+            except Exception as write_error:
+                write_errors.add(write_error)
             continue
 
         try:
@@ -1203,8 +1233,8 @@ def _decrypt_credit_cards(
                         error_code="invalid_utf8",
                         chromium_app_key_id=key_id,
                     )
-                except Exception:
-                    pass
+                except Exception as write_error:
+                    write_errors.add(write_error)
                 continue
             update_credit_card_decrypted(
                 evidence_conn, card_id, decrypted_text, "decrypted"
@@ -1233,14 +1263,17 @@ def _decrypt_credit_cards(
                     run_id=run_id,
                     error_code=str(e),
                 )
-            except Exception:
-                pass
+            except Exception as write_error:
+                write_errors.add(write_error)
         except Exception as e:
             summary["failed"] += 1
+            if isinstance(e, sqlite3.Error):
+                write_errors.add(e)
             update_credit_card_decrypted(
                 evidence_conn, card_id, None, "failed"
             )
 
+    write_errors.report(callbacks)
     callbacks.on_log(f"Credit cards: processed {len(rows)} total", "info")
 
 

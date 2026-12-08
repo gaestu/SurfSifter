@@ -24,6 +24,7 @@ Features:
 from __future__ import annotations
 
 import json
+import sqlite3
 import re
 import uuid
 from datetime import datetime, timezone
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -55,9 +57,6 @@ from .._timestamps import filetime_to_iso, filetime_to_datetime
 from core.logging import get_logger
 from core.database import (
     insert_browser_download_row,
-    delete_browser_downloads_by_run,
-    delete_browser_inventory_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -87,6 +86,9 @@ class IEDownloadsExtractor(BaseExtractor):
     Note: This extractor only handles ingestion. The extraction phase
     is performed by IEWebCacheExtractor.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_downloads", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -195,7 +197,7 @@ class IEDownloadsExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", self._generate_run_id())
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -212,10 +214,6 @@ class IEDownloadsExtractor(BaseExtractor):
                 evidence_label=config.get("evidence_label", ""), run_id=run_id,
             )
             return {"downloads": 0}
-        # The WebCache extractors share this run id: delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("downloads",))
-        delete_browser_downloads_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         evidence_label = config.get("evidence_label", "")
 
         # Filter to WebCache database files only
@@ -247,6 +245,7 @@ class IEDownloadsExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('user', 'unknown')} downloads"
             )
 
+            inventory_id = None
             try:
                 # Parse WebCache and insert downloads
                 # The stored path is relative to the output folder of IE
@@ -280,22 +279,24 @@ class IEDownloadsExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                downloads = self._parse_and_insert_downloads(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
+                # Parse and insert records; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    downloads = self._parse_and_insert_downloads(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                    )
 
-                # Update inventory with ingestion status
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=downloads,
-                )
+                    # Update inventory with ingestion status
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=downloads,
+                    )
 
                 total_downloads += downloads
 
@@ -306,7 +307,7 @@ class IEDownloadsExtractor(BaseExtractor):
                 failed_files += 1
 
                 # Update inventory status on failure
-                if "inventory_id" in locals() and inventory_id:
+                if inventory_id:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -332,7 +333,7 @@ class IEDownloadsExtractor(BaseExtractor):
             "info"
         )
 
-        return {"downloads": total_downloads}
+        return {"downloads": total_downloads, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
@@ -480,18 +481,23 @@ class IEDownloadsExtractor(BaseExtractor):
                     except Exception:
                         pass
 
+        except sqlite3.Error:
+            # A write error fails the file: the caller's unit takes its rows
+            # back and the file is marked as failed
+            raise
         except Exception as e:
+            # Take back the downloads of this file written before the error
+            # (inside the file's unit: back to its start)
+            evidence_conn.rollback()
             LOGGER.error("Failed to read WebCache %s: %s", db_path, e, exc_info=True)
             callbacks.on_error(f"ESE parse error: {e}", str(db_path))
             return 0
 
-        # Cross-post URLs to unified urls table for analysis
+        # Cross-post URLs to unified urls table for analysis; a write error
+        # goes to the caller, whose unit takes the rows of this file back
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post download URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
 
         if total_downloads > 0:
             callbacks.on_log(

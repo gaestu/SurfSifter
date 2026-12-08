@@ -69,21 +69,19 @@ def browser_carver(out: Path, mp):
 
 
 # ---------------------------------------------------------------- Bulk Extractor
-def bulk_extractor(out: Path, mp, *, overwrite_mode: str = "overwrite"):
+def bulk_extractor(out: Path, mp):
     (out / "url.txt").write_text("# comment\n100\thttp://bulk1.example/a\tctx\n200\thttp://bulk2.example/b\tctx\n")
     (out / "email.txt").write_text("300\tuser1@bulk.example\tctx\n400\tuser2@bulk.example\tctx\n")
     (out / "domain.txt").write_text("500\tbulk1.example\tctx\n600\tbulk2.example\tctx\n")
     carved = out / "jpeg_carved"
     carved.mkdir()
     (carved / "a.jpg").write_bytes(jpeg_bytes(1))
-    # Ingest Results and Run All always pass a mode once Bulk Extractor rows
-    # exist (the dialog asks; Run All passes its "delete existing" choice)
     return {"config": {"artifact_types": ["url", "email", "domain"], "carve_images": True,
-                       "enable_parallel": False, "overwrite_mode": overwrite_mode}}
+                       "enable_parallel": False}}
 
 
 # ---------------------------------------------------------------- Swiftbeaver
-def swiftbeaver(out: Path, mp, *, run_id: Optional[str] = None, overwrite_mode: str = "overwrite"):
+def swiftbeaver(out: Path, mp, *, run_id: Optional[str] = None):
     """A run whose extraction_info.json has no run id (the default), so each
     ingestion takes a new one."""
     run_dir = out / "20260101_000000_abcd1234"
@@ -104,7 +102,7 @@ def swiftbeaver(out: Path, mp, *, run_id: Optional[str] = None, overwrite_mode: 
     if run_id:
         info["run_id"] = run_id
     (out / "extraction_info.json").write_text(json.dumps(info))
-    return {"config": {"min_size_bytes": 1, "overwrite_mode": overwrite_mode}}
+    return {"config": {"min_size_bytes": 1}}
 
 
 # ---------------------------------------------------------------- Foremost / Scalpel
@@ -235,11 +233,6 @@ def dpapi_decrypt(out: Path, mp):
     return {"prepare": prepare}
 
 
-# Jump Lists and DPAPI Decrypt delete all their rows of the evidence before
-# they ingest, not only the run's (unchanged by #132).
-JUMP_LIST_TABLES = ("jump_list_entries",)
-DPAPI_TABLES = ("decrypt_audit", "chromium_app_keys", "dpapi_master_keys", "windows_users")
-
 FIXTURES = {
     "browser_carver": ReingestFixture(browser_carver, ("browser_history", "cookies", "urls")),
     # Takes the config run id, or a new one when the config has none
@@ -260,11 +253,9 @@ FIXTURES = {
     "system_registry": ReingestFixture(registry, ("os_indicators",)),
     # Takes the config run id (the Run All batch run id) before the manifest's
     "system_jump_lists": ReingestFixture(jump_lists, ("jump_list_entries", "urls"),
-                                         run_id_changes_in=("run_all_reuse",),
-                                         evidence_wide_tables=JUMP_LIST_TABLES),
+                                         run_id_changes_in=("run_all_reuse",)),
     # SystemVersion.plist has no date: detected_at_utc is the time of the ingestion
     "system_macos_plist": ReingestFixture(macos_plist, ("os_indicators",),
                                           ingestion_time_columns={"os_indicators": ("detected_at_utc",)}),
-    "system_dpapi_decrypt": ReingestFixture(dpapi_decrypt, ("dpapi_master_keys", "chromium_app_keys"),
-                                            evidence_wide_tables=DPAPI_TABLES),
+    "system_dpapi_decrypt": ReingestFixture(dpapi_decrypt, ("dpapi_master_keys", "chromium_app_keys")),
 }

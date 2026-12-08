@@ -599,72 +599,11 @@ class TestBulkExtractorIngestion:
 
             conn.close()
 
-    def test_run_ingestion_overwrite_mode(self):
-        """Test that overwrite mode deletes existing data before re-ingesting."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            output_dir = Path(tmpdir)
+    def test_second_ingestion_replaces_the_rows(self):
+        """The latest ingestion replaces the rows of the earlier one (#155).
 
-            # Create mock url.txt
-            (output_dir / "url.txt").write_text(
-                "# bulk_extractor output\n"
-                "100\thttp://example.com\tcontext\n"
-                "200\thttp://test.com\tcontext\n"
-            )
-
-            # Create test database
-            db_path = Path(tmpdir) / "test.sqlite"
-            conn = sqlite3.connect(str(db_path))
-            conn.execute("PRAGMA foreign_keys = ON;")
-            migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
-
-            extractor = BulkExtractorExtractor()
-            callbacks = Mock()
-            callbacks.on_step = Mock()
-            callbacks.on_log = Mock()
-            callbacks.on_progress = Mock()
-            callbacks.is_cancelled = Mock(return_value=False)
-
-            config = {"artifact_types": ["url"]}
-
-            # First ingestion
-            results = extractor.run_ingestion(
-                output_dir=output_dir,
-                evidence_conn=conn,
-                evidence_id=1,
-                config=config,
-                callbacks=callbacks
-            )
-            assert results["url"] == 2
-
-            # Verify data exists
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM urls WHERE evidence_id = 1")
-            assert cursor.fetchone()[0] == 2
-
-            # Second ingestion with overwrite mode
-            config["overwrite_mode"] = "overwrite"
-
-            results = extractor.run_ingestion(
-                output_dir=output_dir,
-                evidence_conn=conn,
-                evidence_id=1,
-                config=config,
-                callbacks=callbacks
-            )
-            assert results["url"] == 2
-
-            # Should still have 2 URLs (old deleted, new inserted)
-            cursor.execute("SELECT COUNT(*) FROM urls WHERE evidence_id = 1")
-            assert cursor.fetchone()[0] == 2
-
-            conn.close()
-
-    def test_run_ingestion_append_mode(self):
-        """Test that append mode keeps existing data and adds new records.
-
-        With deduplication removed, append mode will insert all records
-        again (each observation is a distinct event). The test verifies append
-        mode doesn't delete existing data.
+        The ingestion frame deletes them before the ingestion runs; there is
+        no mode that keeps them.
         """
         with tempfile.TemporaryDirectory() as tmpdir:
             output_dir = Path(tmpdir)
@@ -701,10 +640,6 @@ class TestBulkExtractorIngestion:
             )
             assert results["url"] == 2
 
-            # Second ingestion with append mode
-            # With no deduplication, this will insert 2 more records
-            config["overwrite_mode"] = "append"
-
             results = extractor.run_ingestion(
                 output_dir=output_dir,
                 evidence_conn=conn,
@@ -712,67 +647,10 @@ class TestBulkExtractorIngestion:
                 config=config,
                 callbacks=callbacks
             )
-            assert results["url"] == 2  # All records inserted again
-
-            # Should now have 4 URLs (no deduplication - each is a forensic event)
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM urls WHERE evidence_id = 1")
-            assert cursor.fetchone()[0] == 4
-
-            conn.close()
-
-    def test_run_ingestion_cancel_mode(self):
-        """Test that cancel mode stops ingestion."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            output_dir = Path(tmpdir)
-
-            # Create mock url.txt
-            (output_dir / "url.txt").write_text(
-                "# bulk_extractor output\n"
-                "100\thttp://example.com\tcontext\n"
-                "200\thttp://test.com\tcontext\n"
-            )
-
-            # Create test database
-            db_path = Path(tmpdir) / "test.sqlite"
-            conn = sqlite3.connect(str(db_path))
-            conn.execute("PRAGMA foreign_keys = ON;")
-            migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
-
-            extractor = BulkExtractorExtractor()
-            callbacks = Mock()
-            callbacks.on_step = Mock()
-            callbacks.on_log = Mock()
-            callbacks.on_progress = Mock()
-            callbacks.is_cancelled = Mock(return_value=False)
-
-            config = {"artifact_types": ["url"]}
-
-            # First ingestion
-            results = extractor.run_ingestion(
-                output_dir=output_dir,
-                evidence_conn=conn,
-                evidence_id=1,
-                config=config,
-                callbacks=callbacks
-            )
+            assert results.status == "success"
             assert results["url"] == 2
 
-            # Second ingestion with cancel mode
-            config["overwrite_mode"] = "cancel"
-
-            results = extractor.run_ingestion(
-                output_dir=output_dir,
-                evidence_conn=conn,
-                evidence_id=1,
-                config=config,
-                callbacks=callbacks
-            )
-
-            # Should return empty dict (cancelled)
-            assert results == {}
-
-            # Should still have 2 URLs (nothing changed)
+            # The two URLs of the latest ingestion, once
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM urls WHERE evidence_id = 1")
             assert cursor.fetchone()[0] == 2

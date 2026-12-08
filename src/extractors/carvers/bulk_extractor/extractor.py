@@ -15,18 +15,8 @@ from ...base import BaseExtractor, ExtractorMetadata, ExtractorCallbacks
 from core.tool_discovery import discover_tools
 from core.logging import get_logger
 from core.subprocess_env import clean_subprocess_env
-from core.database import (
-    insert_urls,
-    insert_emails,
-    insert_domains,
-    insert_ip_addresses,
-    insert_bitcoin_addresses,
-    insert_ethereum_addresses,
-    insert_telephone_numbers,
-    delete_discoveries_by_run,
-    delete_extracted_files_by_extractor,
-)
-from core.database.helpers.generic import discovered_by_condition
+from core.database import TABLE_SCHEMAS, insert_rows
+from core.database.helpers import write_transaction
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
 from extractors._shared.carving.processor import ParallelImageProcessor
 from extractors._shared.carving.enrichment import ingest_with_enrichment
@@ -71,6 +61,47 @@ class BulkExtractorExtractor(BaseExtractor):
         - num_threads: Thread count (default: auto-detect)
         - output_reuse_policy: "overwrite" | "reuse" | "skip"
     """
+
+    # Tables the ingestion can write; its earlier rows there are replaced
+    # (#155). ``extracted_files``: the list of the carved pictures is written
+    # by the ingestion (with a new run id each time), so it is replaced too.
+    ingestion_tables = (
+        "bitcoin_addresses",
+        "domains",
+        "emails",
+        "ethereum_addresses",
+        "ip_addresses",
+        "telephone_numbers",
+        "urls",
+        "image_discoveries",
+        "extracted_files",
+    )
+
+    # The table of each artifact type an ingestion can be set to import
+    _TABLE_OF_ARTIFACT_TYPE = {
+        "url": "urls",
+        "email": "emails",
+        "domain": "domains",
+        "ip": "ip_addresses",
+        "bitcoin": "bitcoin_addresses",
+        "ether": "ethereum_addresses",
+        "telephone": "telephone_numbers",
+    }
+
+    def ingestion_tables_for(self, config: Dict[str, Any]) -> tuple:
+        """Only what this ingestion is set to import is replaced.
+
+        The earlier rows of an artifact type that is not imported this time
+        stay, and so do the earlier pictures when pictures are not imported.
+        """
+        tables = [
+            self._TABLE_OF_ARTIFACT_TYPE[artifact_type]
+            for artifact_type in config.get("artifact_types", ["url"])
+            if artifact_type in self._TABLE_OF_ARTIFACT_TYPE
+        ]
+        if config.get("carve_images", DEFAULT_CARVE_IMAGES):
+            tables += ["image_discoveries", "extracted_files"]
+        return tuple(dict.fromkeys(tables))
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -358,8 +389,11 @@ class BulkExtractorExtractor(BaseExtractor):
             evidence_id: Evidence ID
             config: Configuration dict with:
                 - artifact_types: List[str] (which artifacts to import)
-                - overwrite_mode: str (optional) "overwrite", "append", or "cancel"
             callbacks: Progress/log callbacks
+
+        The rows of earlier ingestions of the extractor are deleted by the
+        ingestion frame before this runs (#155), whatever artifact types
+        they had.
 
         Returns:
             Dict with counts per artifact type: {"urls": 123, "emails": 45, ...}
@@ -381,60 +415,10 @@ class BulkExtractorExtractor(BaseExtractor):
         # Get artifact types to import from config
         artifact_types = config.get("artifact_types", ["url"])  # Default: URLs only
 
-        # Check if data already exists
-        existing_counts = self._check_existing_data(evidence_conn, evidence_id, artifact_types)
-        total_existing = sum(existing_counts.values())
-
-        if total_existing > 0:
-            # Data already exists - check overwrite mode
-            overwrite_mode = config.get("overwrite_mode")
-
-            if not overwrite_mode:
-                # No mode specified - this shouldn't happen if GUI is working correctly
-                # Default to cancel for safety
-                callbacks.on_log(
-                    f"⚠️ Found {total_existing:,} existing bulk_extractor artifacts. "
-                    "Ingestion cancelled (no overwrite mode specified).",
-                    "warning"
-                )
-                if stats:
-                    stats.complete_run(self.metadata.name, evidence_id, "skipped")
-                return {}
-
-            if overwrite_mode == "cancel":
-                callbacks.on_log("Ingestion cancelled by user", "warning")
-                if stats:
-                    stats.complete_run(self.metadata.name, evidence_id, "cancelled")
-                return {}
-
-            elif overwrite_mode == "overwrite":
-                callbacks.on_step("Removing existing bulk_extractor data")
-                callbacks.on_log(
-                    f"Removing {total_existing:,} existing bulk_extractor artifacts...",
-                    "info"
-                )
-                self._delete_bulk_extractor_data(evidence_conn, evidence_id, artifact_types)
-                callbacks.on_log("✓ Existing data removed", "info")
-
-            elif overwrite_mode == "append":
-                callbacks.on_log(
-                    f"Appending to {total_existing:,} existing artifacts",
-                    "info"
-                )
-            # else: append mode, just continue
-
         # Determine total phases for progress
         carve_images = config.get("carve_images", DEFAULT_CARVE_IMAGES)
         has_carved_images = bool(self._detect_carved_images(output_dir))
         total_phases = 2 + (1 if carve_images and has_carved_images else 0)
-
-        # Overwrite also replaces the carved images of earlier ingestions
-        # (#132): every ingestion without a run ID in its config gets a new
-        # one, so the delete by run in _ingest_carved_images never finds them.
-        # As for the other artifact types, only what this ingestion imports
-        # again is deleted: without images to import, the earlier ones stay.
-        if config.get("overwrite_mode") == "overwrite" and carve_images and has_carved_images:
-            self._delete_bulk_extractor_images(evidence_conn, evidence_id)
 
         callbacks.on_step(f"Phase 1/{total_phases}: Parsing bulk_extractor output files")
         callbacks.on_log(f"Importing artifact types: {', '.join(artifact_types)}", "info")
@@ -445,7 +429,7 @@ class BulkExtractorExtractor(BaseExtractor):
         for artifact_type in artifact_types:
             if callbacks.is_cancelled():
                 callbacks.on_log("Ingestion cancelled by user", "warning")
-                break
+                return results
 
             # Find corresponding output file
             output_file = None
@@ -516,114 +500,6 @@ class BulkExtractorExtractor(BaseExtractor):
         uid = uuid.uuid4().hex[:8]
         return f"{ts}_{uid}"
 
-    def _check_existing_data(
-        self,
-        evidence_conn,
-        evidence_id: int,
-        artifact_types: List[str]
-    ) -> Dict[str, int]:
-        """
-        Check how many bulk_extractor artifacts already exist in database.
-
-        Args:
-            evidence_conn: Database connection
-            evidence_id: Evidence ID
-            artifact_types: List of artifact types to check
-
-        Returns:
-            Dict mapping artifact_type -> count
-        """
-        # Map artifact types to table names
-        table_map = {
-            "url": "urls",
-            "email": "emails",
-            "domain": "domains",
-            "ip": "ip_addresses",
-            "bitcoin": "bitcoin_addresses",
-            "ether": "ethereum_addresses",
-            "telephone": "telephone_numbers"
-        }
-
-        counts = {}
-        cursor = evidence_conn.cursor()
-
-        for artifact_type in artifact_types:
-            table = table_map.get(artifact_type)
-            if not table:
-                continue
-
-            # Count records discovered by bulk_extractor
-            cursor.execute(
-                f"SELECT COUNT(*) FROM {table} WHERE evidence_id = ? AND discovered_by LIKE 'bulk_extractor:%'",
-                (evidence_id,)
-            )
-            count = cursor.fetchone()[0]
-            if count > 0:
-                counts[artifact_type] = count
-
-        return counts
-
-    def _delete_bulk_extractor_data(
-        self,
-        evidence_conn,
-        evidence_id: int,
-        artifact_types: List[str]
-    ):
-        """
-        Delete all bulk_extractor artifacts from database.
-
-        Args:
-            evidence_conn: Database connection
-            evidence_id: Evidence ID
-            artifact_types: List of artifact types to delete
-        """
-        # Map artifact types to table names
-        table_map = {
-            "url": "urls",
-            "email": "emails",
-            "domain": "domains",
-            "ip": "ip_addresses",
-            "bitcoin": "bitcoin_addresses",
-            "ether": "ethereum_addresses",
-            "telephone": "telephone_numbers"
-        }
-
-        cursor = evidence_conn.cursor()
-
-        for artifact_type in artifact_types:
-            table = table_map.get(artifact_type)
-            if not table:
-                continue
-
-            # Delete records discovered by bulk_extractor
-            cursor.execute(
-                f"DELETE FROM {table} WHERE evidence_id = ? AND discovered_by LIKE 'bulk_extractor:%'",
-                (evidence_id,)
-            )
-
-        evidence_conn.commit()
-
-    def _delete_bulk_extractor_images(self, evidence_conn, evidence_id: int) -> None:
-        """
-        Delete the carved image records of every earlier Bulk Extractor run.
-
-        Deletes this extractor's ``image_discoveries`` and its
-        ``extracted_files`` audit records of the evidence. The ``images``
-        rows stay: they are shared by hash with other extractors and are
-        found again by the next image ingestion.
-
-        Args:
-            evidence_conn: Database connection
-            evidence_id: Evidence ID
-        """
-        condition, params = discovered_by_condition([self.metadata.name])
-        evidence_conn.execute(
-            "DELETE FROM image_discoveries WHERE evidence_id = ?" + condition,
-            [evidence_id, *params],
-        )
-        # Commits the discoveries delete too
-        delete_extracted_files_by_extractor(evidence_conn, evidence_id, self.metadata.name)
-
     def _detect_carved_images(self, output_dir: Path) -> List[Path]:
         """
         Detect carved images from bulk_extractor output.
@@ -689,19 +565,17 @@ class BulkExtractorExtractor(BaseExtractor):
         discovered_by = "bulk_extractor"
         extractor_version = self.metadata.version
 
-        # Clean up previous run if re-ingesting
-        deleted = delete_discoveries_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            callbacks.on_log(f"Cleaned up {deleted} previous discovery records")
-
         inserted = 0
         enriched = 0
         error_count = 0
+        failed: List[str] = []
+
+        from extractors._shared.file_unit import file_unit
 
         for i, result in enumerate(results):
             if callbacks.is_cancelled():
                 callbacks.on_log("Image ingestion cancelled by user", "warning")
-                break
+                return {"inserted": inserted, "enriched": enriched, "errors": error_count}
 
             # Progress update
             if (i + 1) % 100 == 0 or i == len(results) - 1:
@@ -709,6 +583,7 @@ class BulkExtractorExtractor(BaseExtractor):
 
             if result.error is not None:
                 error_count += 1
+                failed.append(f"{result.path.name} ({result.error})")
                 LOGGER.warning("Skipping failed image %s: %s", result.path, result.error)
                 continue
 
@@ -719,15 +594,18 @@ class BulkExtractorExtractor(BaseExtractor):
                 # Get relative path for carved_tool_output
                 carved_tool_output = str(result.path.relative_to(output_dir))
 
-                image_id, was_inserted = ingest_with_enrichment(
-                    conn=evidence_conn,
-                    evidence_id=evidence_id,
-                    image_data=record,
-                    discovered_by=discovered_by,
-                    run_id=run_id,
-                    extractor_version=extractor_version,
-                    carved_tool_output=carved_tool_output,
-                )
+                # Each picture is one unit: a failed write takes back the
+                # picture and its find only
+                with file_unit(evidence_conn) as conn:
+                    image_id, was_inserted = ingest_with_enrichment(
+                        conn=conn,
+                        evidence_id=evidence_id,
+                        image_data=record,
+                        discovered_by=discovered_by,
+                        run_id=run_id,
+                        extractor_version=extractor_version,
+                        carved_tool_output=carved_tool_output,
+                    )
 
                 if was_inserted:
                     inserted += 1
@@ -736,9 +614,14 @@ class BulkExtractorExtractor(BaseExtractor):
 
             except Exception as e:
                 error_count += 1
+                failed.append(f"{result.path.name} ({e})")
                 LOGGER.warning("Error ingesting %s: %s", result.path, e)
 
-        evidence_conn.commit()
+        if failed:
+            shown = "; ".join(failed[:20])
+            if len(failed) > 20:
+                shown += f"; and {len(failed) - 20} more"
+            callbacks.on_error(f"{len(failed)} carved image(s) could not be ingested", shown)
 
         # Write manifest
         manifest = self._build_image_manifest(run_id, output_dir, image_files, inserted, error_count, enriched)
@@ -872,75 +755,78 @@ class BulkExtractorExtractor(BaseExtractor):
         skipped_count = 0
 
         try:
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                for line in f:
-                    if callbacks.is_cancelled():
-                        callbacks.on_log("Import cancelled by user", "warning")
-                        break
+            # The rows of one file are written together: a failed write
+            # takes back the whole file
+            with write_transaction(evidence_conn):
+                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    for line in f:
+                        if callbacks.is_cancelled():
+                            callbacks.on_log("Import cancelled by user", "warning")
+                            return total_imported
 
-                    line_count += 1
+                        line_count += 1
 
-                    # Progress update every 10000 lines
-                    if line_count % 10000 == 0:
-                        callbacks.on_log(
-                            f"  Processed {line_count:,} lines, imported {total_imported:,} {artifact_type} records...",
-                            "info"
-                        )
-
-                    # Skip comments and empty lines
-                    line = line.strip()
-                    if not line or line.startswith('#'):
-                        skipped_count += 1
-                        continue
-
-                    # Parse bulk_extractor line format
-                    parsed = self._parse_bulk_extractor_line(line, artifact_type, file_path.name)
-                    if not parsed:
-                        skipped_count += 1
-                        continue
-
-                    # Build record for appropriate table
-                    record = self._build_artifact_record(parsed, artifact_type, file_path.name)
-                    if record:
-                        artifacts_batch.append(record)
-                    else:
-                        skipped_count += 1
-
-                    # Batch insert
-                    if len(artifacts_batch) >= batch_size:
-                        callbacks.on_log(
-                            f"  Inserting batch of {len(artifacts_batch)} {artifact_type} records...",
-                            "info"
-                        )
-                        inserted = self._insert_artifact_batch(
-                            evidence_conn, evidence_id, artifact_type, artifacts_batch, run_id
-                        )
-                        total_imported += inserted
-                        if inserted < len(artifacts_batch):
+                        # Progress update every 10000 lines
+                        if line_count % 10000 == 0:
                             callbacks.on_log(
-                                f"    Skipped {len(artifacts_batch) - inserted} duplicate {artifact_type} records (already in database)",
+                                f"  Processed {line_count:,} lines, imported {total_imported:,} {artifact_type} records...",
                                 "info"
                             )
-                        artifacts_batch.clear()
 
-                        # Report progress (use 0 for unknown total)
-                        callbacks.on_progress(line_count, 0, "")
+                        # Skip comments and empty lines
+                        line = line.strip()
+                        if not line or line.startswith('#'):
+                            skipped_count += 1
+                            continue
 
-            # Insert remaining batch
-            if artifacts_batch:
-                callbacks.on_log(
-                    f"  Inserting final batch of {len(artifacts_batch)} {artifact_type} records...",
-                    "info"
-                )
-                inserted = self._insert_artifact_batch(
-                    evidence_conn, evidence_id, artifact_type, artifacts_batch, run_id
-                )
-                total_imported += inserted
-                if inserted < len(artifacts_batch):
+                        # Parse bulk_extractor line format
+                        parsed = self._parse_bulk_extractor_line(line, artifact_type, file_path.name)
+                        if not parsed:
+                            skipped_count += 1
+                            continue
+
+                        # Build record for appropriate table
+                        record = self._build_artifact_record(parsed, artifact_type, file_path.name)
+                        if record:
+                            artifacts_batch.append(record)
+                        else:
+                            skipped_count += 1
+
+                        # Batch insert
+                        if len(artifacts_batch) >= batch_size:
+                            callbacks.on_log(
+                                f"  Inserting batch of {len(artifacts_batch)} {artifact_type} records...",
+                                "info"
+                            )
+                            inserted = self._insert_artifact_batch(
+                                evidence_conn, evidence_id, artifact_type, artifacts_batch, run_id
+                            )
+                            total_imported += inserted
+                            if inserted < len(artifacts_batch):
+                                callbacks.on_log(
+                                    f"    Skipped {len(artifacts_batch) - inserted} duplicate {artifact_type} records (already in database)",
+                                    "info"
+                                )
+                            artifacts_batch.clear()
+
+                            # Report progress (use 0 for unknown total)
+                            callbacks.on_progress(line_count, 0, "")
+
+                # Insert remaining batch
+                if artifacts_batch:
                     callbacks.on_log(
-                        f"    Skipped {len(artifacts_batch) - inserted} duplicate {artifact_type} records (already in database)",
+                        f"  Inserting final batch of {len(artifacts_batch)} {artifact_type} records...",
                         "info"
                     )
+                    inserted = self._insert_artifact_batch(
+                        evidence_conn, evidence_id, artifact_type, artifacts_batch, run_id
+                    )
+                    total_imported += inserted
+                    if inserted < len(artifacts_batch):
+                        callbacks.on_log(
+                            f"    Skipped {len(artifacts_batch) - inserted} duplicate {artifact_type} records (already in database)",
+                            "info"
+                        )
 
             callbacks.on_log(
                 f"✓ Processed {line_count:,} lines from {file_path.name}",
@@ -959,9 +845,9 @@ class BulkExtractorExtractor(BaseExtractor):
             return total_imported
 
         except Exception as e:
-            callbacks.on_log(f"Error importing {file_path.name}: {e}", "error")
+            callbacks.on_error(f"Could not import {file_path.name}", str(e))
             LOGGER.exception(f"Import error for {file_path}")
-            return total_imported  # Return what we managed to import
+            return 0
 
 
     def _build_artifact_record(
@@ -1065,50 +951,34 @@ class BulkExtractorExtractor(BaseExtractor):
         - ip → ip_addresses
         - bitcoin → bitcoin_addresses
         - ether → ethereum_addresses
+        - telephone → telephone_numbers
         """
         if not artifacts_batch:
             return 0
 
         before_changes = evidence_conn.total_changes  # Track actual inserts (INSERT OR IGNORE safe)
 
-        # Table mapping for logging
+        # Table per artifact type
         table_map = {
             "url": "urls",
             "email": "emails",
             "domain": "domains",
             "ip": "ip_addresses",
             "bitcoin": "bitcoin_addresses",
-            "ether": "ethereum_addresses"
+            "ether": "ethereum_addresses",
+            "telephone": "telephone_numbers",
         }
 
-        table_name = table_map.get(artifact_type, "unknown")
+        table_name = table_map.get(artifact_type)
+        if table_name is None:
+            LOGGER.warning(f"No insert function for artifact type: {artifact_type}")
+            return 0
         LOGGER.debug(f"Inserting {len(artifacts_batch)} {artifact_type} records into {table_name} table")
 
+        # Written without a commit: the caller writes a whole file as one unit
+        records = [{**record, "run_id": run_id} for record in artifacts_batch] if run_id else artifacts_batch
         try:
-            if artifact_type == "url":
-                insert_urls(evidence_conn, evidence_id, artifacts_batch, run_id=run_id)
-
-            elif artifact_type == "email":
-                insert_emails(evidence_conn, evidence_id, artifacts_batch, run_id=run_id)
-
-            elif artifact_type == "domain":
-                insert_domains(evidence_conn, evidence_id, artifacts_batch, run_id=run_id)
-
-            elif artifact_type == "ip":
-                insert_ip_addresses(evidence_conn, evidence_id, artifacts_batch, run_id=run_id)
-
-            elif artifact_type == "bitcoin":
-                insert_bitcoin_addresses(evidence_conn, evidence_id, artifacts_batch, run_id=run_id)
-
-            elif artifact_type == "ether":
-                insert_ethereum_addresses(evidence_conn, evidence_id, artifacts_batch, run_id=run_id)
-
-            elif artifact_type == "telephone":
-                insert_telephone_numbers(evidence_conn, evidence_id, artifacts_batch, run_id=run_id)
-
-            else:
-                LOGGER.warning(f"No insert function for artifact type: {artifact_type}")
-
+            insert_rows(evidence_conn, TABLE_SCHEMAS[table_name], evidence_id, records, commit=False)
         except Exception as e:
             LOGGER.error(f"Error inserting {artifact_type} batch: {e}")
             raise

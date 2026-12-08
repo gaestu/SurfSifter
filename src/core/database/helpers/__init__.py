@@ -6,7 +6,9 @@ This package provides domain-specific CRUD operations for all artifact tables.
 Exports:
 - Generic CRUD: insert_rows, insert_row, get_rows, delete_by_run, get_distinct_values, get_count
 - SQL utilities: escape_like, LIKE_ESCAPE_CHAR, bindable_value, bindable_record
-- Transactions: write_transaction
+- Transactions: write_transaction, unit (several committing helpers as one unit),
+  ingestion_transaction (one ingestion, one transaction)
+- Rows of one extractor: ExtractorRows (replace, tag carry-over, pictures without a find)
 - Statistics: upsert_extractor_statistics, get_extractor_statistics_*
 - Browser History: insert_browser_history*, get_browser_history*, delete_browser_history_by_run
 - Cookies: insert_cookie*, get_cookies, get_cookie_*, delete_cookies_by_run
@@ -49,7 +51,19 @@ from .generic import (
     insert_rows,
 )
 from .sql_utils import LIKE_ESCAPE_CHAR, bindable_record, bindable_value, escape_like
-from .transactions import write_transaction
+from .transactions import (
+    IngestionTransaction,
+    commits_held,
+    ingestion_transaction,
+    unit,
+    write_transaction,
+)
+from .ingestion_rows import (
+    DISCOVERED_BY_ADDED_TABLES,
+    SINGLE_WRITER_TABLES,
+    ExtractorRows,
+    LostTag,
+)
 from .statistics import (
     delete_extractor_statistics_by_evidence,
     delete_extractor_statistics_by_run,
@@ -731,6 +745,14 @@ __all__ = [
     "escape_like",
     # Transactions
     "write_transaction",
+    "unit",
+    "IngestionTransaction",
+    "commits_held",
+    "ingestion_transaction",
+    "DISCOVERED_BY_ADDED_TABLES",
+    "SINGLE_WRITER_TABLES",
+    "ExtractorRows",
+    "LostTag",
     # Statistics
     "delete_extractor_statistics_by_evidence",
     "delete_extractor_statistics_by_run",

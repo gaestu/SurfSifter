@@ -7,6 +7,7 @@ Handles parsing and ingestion of legacy Chromium blockfile cache format.
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
@@ -198,6 +199,8 @@ def ingest_blockfile_directory(
                 ep = file_entry.get("extracted_path", "")
                 if Path(ep).name == "index" and index_inventory_id is None:
                     index_inventory_id = inventory_id
+            except sqlite3.Error:
+                raise
             except Exception as e:
                 LOGGER.warning(
                     "Failed to register inventory for %s: %s",
@@ -285,6 +288,8 @@ def ingest_blockfile_directory(
                     base_forensic_path=base_forensic_path,
                     base_logical_path=base_logical_path,
                 )
+            except sqlite3.Error:
+                raise
             except Exception as e:
                 LOGGER.warning("Failed to process blockfile entry %s: %s", entry.url[:50], e)
 
@@ -314,6 +319,9 @@ def ingest_blockfile_directory(
                     notes=summary_note,
                 )
 
+    except sqlite3.Error:
+        # A write error: the caller takes the directory back
+        raise
     except Exception as e:
         LOGGER.error("Failed to parse blockfile cache %s: %s", cache_dir, e, exc_info=True)
         for inv_id in inventory_ids:
@@ -322,6 +330,7 @@ def ingest_blockfile_directory(
                 status="failed",
                 notes=f"Blockfile parsing failed: {e}",
             )
+        stats["error"] = f"Blockfile parsing failed: {e}"
 
     return stats
 
@@ -500,9 +509,10 @@ def _insert_blockfile_image(
         insert_image_with_discovery(
             evidence_conn, evidence_id, image_data, discovery_data
         )
-    except Exception as e:
+    except sqlite3.IntegrityError as e:
+        # The same picture of this source is already there
         if "UNIQUE constraint" not in str(e):
-            LOGGER.warning("Failed to insert image: %s", e)
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -627,9 +637,14 @@ def _carve_orphan_data_files(
             )
             images_carved += 1
 
-        except Exception as e:
+        except sqlite3.IntegrityError as e:
+            # The same picture of this source is already there
             if "UNIQUE constraint" not in str(e):
-                LOGGER.debug("Orphan carving failed for %s: %s", f_path.name, e)
+                raise
+        except sqlite3.Error:
+            raise
+        except Exception as e:
+            LOGGER.debug("Orphan carving failed for %s: %s", f_path.name, e)
 
     if images_carved:
         LOGGER.info(

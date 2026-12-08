@@ -114,6 +114,21 @@ class PipelineSummary:
     skipped_extractors: List[str]
 
 
+def _raise_if_not_kept(result) -> None:
+    """
+    Raise for an ingestion that was not kept.
+
+    ``run_ingestion`` does not raise for a failed or cancelled ingestion
+    (#155): it returns a result whose ``ok`` is false (status ``error`` or
+    ``cancelled``; the database was not changed). Here that is a failure of
+    the extractor, as an exception was before.
+    """
+    if result is False or getattr(result, "ok", True) is False:
+        status = getattr(result, "status", "error")
+        reason = getattr(result, "reason", "") or ""
+        raise RuntimeError(f"ingestion ended {status}" + (f": {reason}" if reason else ""))
+
+
 def run_extraction_pipeline(
     fs: Any,
     *,
@@ -125,7 +140,6 @@ def run_extraction_pipeline(
     bulk_extractor_scanners: Optional[List[str]] = None,
     bulk_extractor_threads: Optional[int] = None,
     bulk_extractor_existing_policy: str = "overwrite",
-    bulk_extractor_delete_existing: bool = False,
     evidence_db_path: Optional[Path] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     process_cb: Optional[Callable[[Any], None]] = None,
@@ -194,10 +208,6 @@ def run_extraction_pipeline(
             config["scanners"] = bulk_extractor_scanners
             config["num_threads"] = bulk_extractor_threads
             config["output_reuse_policy"] = bulk_extractor_existing_policy
-            if bulk_extractor_delete_existing:
-                config["overwrite_mode"] = "overwrite"
-            else:
-                config["overwrite_mode"] = "append"
 
             # Default to ingesting all supported artifact types
             # This ensures backward compatibility with legacy worker which ingested everything found
@@ -272,7 +282,9 @@ def run_extraction_pipeline(
                         try:
                             LOGGER.info("Auto-triggering downstream ingestion: %s", ds_name)
                             callbacks.on_log(f"Auto-triggering {ds_name} ingestion")
-                            ds_ext.run_ingestion(ingest_dir, evidence_conn, evidence_id, config, callbacks)
+                            _raise_if_not_kept(
+                                ds_ext.run_ingestion(ingest_dir, evidence_conn, evidence_id, config, callbacks)
+                            )
                             # Sync process_log counters for downstream extractor
                             try:
                                 sync_process_log_counters(evidence_conn, evidence_id, ds_name)
@@ -294,7 +306,9 @@ def run_extraction_pipeline(
              can_run, reason = extractor.can_run_ingestion(output_dir)
              if can_run:
                  try:
-                     extractor.run_ingestion(output_dir, evidence_conn, evidence_id, config, callbacks)
+                     _raise_if_not_kept(
+                         extractor.run_ingestion(output_dir, evidence_conn, evidence_id, config, callbacks)
+                     )
                      # Sync process_log counters from extractor_statistics
                      try:
                          sync_process_log_counters(evidence_conn, evidence_id, name)

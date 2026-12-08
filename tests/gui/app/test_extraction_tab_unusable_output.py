@@ -248,7 +248,6 @@ def test_ingest_results_refuses_shared_folder_of_error_run(tab, env):
 def test_ingest_results_accepts_partial_output(tab, env, monkeypatch):
     extractor = tab.registry.get("ie_dom_storage")
     earlier_run(env.evidence_dir / "ie_dom_storage", "partial")
-    monkeypatch.setattr(extractor, "_check_existing_data", lambda *args: {}, raising=False)
 
     with pytest.raises(_Started):
         tab._run_ingestion(extractor)

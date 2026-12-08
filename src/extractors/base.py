@@ -85,6 +85,58 @@ class BaseExtractor(ABC):
                 return {"artifacts": 123}
     """
 
+    # ---------------------------------------------------------------------
+    # Ingestion frame (issue #155)
+    # ---------------------------------------------------------------------
+    # The tables this extractor writes artifact rows into. Before the
+    # extractor's own ingestion code runs, the frame deletes the extractor's
+    # rows of the evidence in these tables, of every run: the latest
+    # ingestion replaces the earlier ones. How the extractor's rows are told
+    # apart is a property of the table (a ``discovered_by`` or
+    # ``extractor_name`` column, or a table with one writer; see
+    # ``core.database.helpers.ingestion_rows``). Not listed: ``images`` (one
+    # row per picture, shared; the finds are in ``image_discoveries``) and
+    # ``extracted_files`` (the list of what an extraction copied, kept per
+    # run; only an extractor that writes that list during its ingestion
+    # declares it). With ``extraction_warnings`` when the ingestion records
+    # warnings. An extractor whose ingestion writes no rows leaves it empty.
+    ingestion_tables: tuple = ()
+
+    # The names this extractor writes into ``discovered_by`` (the value is
+    # the name or starts with ``<name>:``). Empty: its registered name.
+    ingestion_discovered_by: tuple = ()
+
+    # Columns, by table, that this extractor fills with the time of the
+    # ingestion (not with a value read from the evidence). They differ
+    # between two ingestions of the same output, so they are left out when
+    # a tag on a replaced row looks for the equal new row.
+    ingestion_not_compared: dict = {}
+
+    def ingestion_tables_for(self, config: Dict[str, Any]) -> tuple:
+        """The tables one ingestion writes, given its configuration.
+
+        Default: ``ingestion_tables``. An extractor whose configuration
+        chooses what an ingestion imports (Bulk Extractor: which kinds of
+        artifacts) returns the tables of what is imported, so that the
+        earlier rows of the kinds left out stay.
+        """
+        return tuple(self.ingestion_tables)
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        """Put the ingestion frame around the ``run_ingestion`` of every extractor class.
+
+        So no extractor runs an ingestion without the frame: one
+        transaction, the latest run replaces the earlier rows of the
+        extractor, and the result says what happened (issue #155; see
+        ``extractors._shared.ingestion_frame``).
+        """
+        super().__init_subclass__(**kwargs)
+        method = cls.__dict__.get("run_ingestion")
+        if callable(method) and not getattr(method, "__isabstractmethod__", False):
+            from ._shared.ingestion_frame import ingestion_frame
+
+            cls.run_ingestion = ingestion_frame(method)
+
     @property
     @abstractmethod
     def metadata(self) -> ExtractorMetadata:
@@ -286,12 +338,47 @@ class BaseExtractor(ABC):
         """
         Run ingestion phase (load files into database).
 
+        The method of every extractor class runs inside the ingestion frame
+        (``extractors._shared.ingestion_frame``, issue #155), which
+        ``BaseExtractor`` puts around it. The caller gets an
+        ``IngestionResult`` with a status and the counts; the method itself
+        only has to do the following.
+
         Responsibilities:
         - Parse output files from output_dir
-        - Insert records into evidence database
+        - Insert records into evidence database, into the tables named in
+          ``ingestion_tables``. The earlier rows of the extractor in these
+          tables are already deleted when the method starts; it does not
+          delete rows itself.
         - Report progress via callbacks
-        - Handle cancellation
-        - Rollback on failure
+        - Stop when ``callbacks.is_cancelled()`` says so (return or break):
+          the frame rolls everything back
+        - Say what could not be ingested: ``callbacks.on_error`` for each
+          file that is missing or could not be read or written, or a
+          ``failed_files`` count in the returned dict. With rows written
+          the ingestion then ends ``partial``, without any row ``error``.
+          Rows that only list the files of the run do not make it
+          ``partial`` on their own: warnings and the list of carved files
+          (``extracted_files``) never count, and Browser Inventory rows
+          (``browser_cache_inventory``) alone end ``error`` when the
+          extractor has earlier rows, which then stay.
+        - Raise, or return ``False``, when the ingestion cannot be done at
+          all: the frame rolls everything back and the rows of an earlier
+          ingestion stay
+
+        Commits and rollbacks inside the frame: a ``commit()`` on
+        ``evidence_conn`` only closes a unit, and a ``rollback()`` goes back
+        to the last closed unit; nothing reaches the database file before
+        the frame commits. The insert helpers commit on their own, so a
+        rollback after a failed file does NOT take back what a helper
+        committed before. Write the rows of one source file inside
+        ``extractors._shared.file_unit.file_unit``: a file that fails is
+        then taken back as a whole, and the method goes on with the next
+        one. ``executescript`` cannot be used on ``evidence_conn``, and the
+        method must not open a second connection to the evidence database.
+
+        Values other than the extractor's own name in ``discovered_by`` are
+        declared in ``ingestion_discovered_by``.
 
         Args:
             output_dir: Where output files are located
@@ -301,24 +388,27 @@ class BaseExtractor(ABC):
             callbacks: Progress/log/error callbacks
 
         Returns:
-            Dictionary of artifact counts ingested
+            Dictionary of artifact counts ingested (kept in the
+            ``IngestionResult`` for the log; the counts shown are counted by
+            the frame in the database)
 
         Example:
             callbacks.on_step("Parsing url.txt")
+
+            manifest = output_dir / "manifest.json"
+            if not manifest.exists():
+                callbacks.on_error("Manifest not found", str(manifest))
+                return {"urls": 0}
 
             urls = []
             with open(output_dir / "url.txt") as f:
                 for line in f:
                     if callbacks.is_cancelled():
-                        evidence_conn.rollback()
-                        return {}
+                        return {"urls": 0}
                     urls.append(parse_url(line))
 
             callbacks.on_step("Writing to database")
-            cursor = evidence_conn.cursor()
-            for url in urls:
-                cursor.execute("INSERT INTO urls (...) VALUES (...)", url)
-            evidence_conn.commit()
+            insert_urls(evidence_conn, evidence_id, urls)
 
             callbacks.on_log(f"Ingested {len(urls)} URLs")
             return {"urls": len(urls)}

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -60,9 +61,6 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_bookmark_row,
-    delete_browser_inventory_by_run,
-    delete_bookmarks_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -89,6 +87,9 @@ class IEFavoritesExtractor(BaseExtractor):
     3. Parse INI-style content
     4. Insert into bookmarks table
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("bookmarks", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -352,7 +353,7 @@ class IEFavoritesExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -368,10 +369,6 @@ class IEFavoritesExtractor(BaseExtractor):
                 evidence_label=evidence_label, run_id=run_id,
             )
             return {"bookmarks": 0, "urls": 0}
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -401,6 +398,8 @@ class IEFavoritesExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('name', 'unknown')}"
             )
 
+            inventory_id = None
+            file_url_records = []
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -426,65 +425,77 @@ class IEFavoritesExtractor(BaseExtractor):
                     partition_index=file_entry.get("partition_index"),
                 )
 
-                # Parse and insert
-                bookmark = self._parse_url_file(db_path, file_entry, run_id)
+                # Parse and insert; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    bookmark = self._parse_url_file(db_path, file_entry, run_id)
+
+                    if bookmark and bookmark.get("url"):
+                        insert_bookmark_row(
+                            conn,
+                            evidence_id=evidence_id,
+                            **bookmark
+                        )
+
+                        # Collect URL for unified urls table (dual-write)
+                        url = bookmark["url"]
+                        if not url.startswith(("javascript:", "data:")):
+                            try:
+                                parsed = urlparse(url)
+                                browser = file_entry.get("browser", "ie")
+                                user = file_entry.get("user", "unknown")
+                                file_url_records.append({
+                                    "url": url,
+                                    "domain": parsed.netloc or None,
+                                    "scheme": parsed.scheme or None,
+                                    "discovered_by": bookmark.get("discovered_by", f"{self.metadata.name}:{self.metadata.version}:{run_id}"),
+                                    "run_id": run_id,
+                                    "source_path": file_entry.get("logical_path", ""),
+                                    "context": f"bookmark:{browser}:{user}",
+                                    "first_seen_utc": bookmark.get("date_added"),
+                                })
+                            except Exception as e:
+                                LOGGER.debug("Failed to parse URL for cross-post: %s - %s", url[:100], e)
+
+                        update_inventory_ingestion_status(
+                            conn,
+                            inventory_id=inventory_id,
+                            status="ok",
+                            records_parsed=1,
+                        )
+                    else:
+                        update_inventory_ingestion_status(
+                            conn,
+                            inventory_id=inventory_id,
+                            status="ok",
+                            records_parsed=0,
+                            notes="No URL found in file",
+                        )
 
                 if bookmark and bookmark.get("url"):
-                    insert_bookmark_row(
-                        evidence_conn,
-                        evidence_id=evidence_id,
-                        **bookmark
-                    )
                     total_bookmarks += 1
-
-                    # Collect URL for unified urls table (dual-write)
-                    url = bookmark["url"]
-                    if not url.startswith(("javascript:", "data:")):
-                        try:
-                            parsed = urlparse(url)
-                            browser = file_entry.get("browser", "ie")
-                            user = file_entry.get("user", "unknown")
-                            url_records.append({
-                                "url": url,
-                                "domain": parsed.netloc or None,
-                                "scheme": parsed.scheme or None,
-                                "discovered_by": bookmark.get("discovered_by", f"{self.metadata.name}:{self.metadata.version}:{run_id}"),
-                                "run_id": run_id,
-                                "source_path": file_entry.get("logical_path", ""),
-                                "context": f"bookmark:{browser}:{user}",
-                                "first_seen_utc": bookmark.get("date_added"),
-                            })
-                        except Exception as e:
-                            LOGGER.debug("Failed to parse URL for cross-post: %s - %s", url[:100], e)
-
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="ok",
-                        records_parsed=1,
-                    )
-                else:
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="ok",
-                        records_parsed=0,
-                        notes="No URL found in file",
-                    )
+                    url_records.extend(file_url_records)
 
             except Exception as e:
                 error_msg = f"Failed to parse {file_entry.get('extracted_path')}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
+                if inventory_id:
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=str(e),
+                    )
 
-        # Cross-post URLs to unified urls table for analysis
+        if callbacks.is_cancelled():
+            return {"bookmarks": total_bookmarks, "urls": 0}
+
+        # Cross-post URLs to unified urls table for analysis (a write error
+        # ends the ingestion: it is rolled back)
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                LOGGER.debug("Cross-posted %d favorite URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post favorite URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            LOGGER.debug("Cross-posted %d favorite URLs to urls table", len(url_records))
 
         evidence_conn.commit()
 
@@ -509,7 +520,7 @@ class IEFavoritesExtractor(BaseExtractor):
             total_bookmarks, len(url_records), failed_files
         )
 
-        return {"bookmarks": total_bookmarks, "urls": len(url_records)}
+        return {"bookmarks": total_bookmarks, "urls": len(url_records), "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods

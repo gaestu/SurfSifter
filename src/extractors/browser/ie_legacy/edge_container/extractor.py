@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -68,11 +70,6 @@ from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_browser_history_rows,
     insert_urls,
-    delete_browser_inventory_by_run,
-    delete_browser_history_by_run,
-    delete_cookies_by_run,
-    delete_urls_by_run,
-    delete_local_storage_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     insert_cookie_row,
@@ -97,6 +94,15 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
     3. Parse ESE containers
     4. Insert into browser_history and urls tables
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_history",
+        "cookies",
+        "local_storage",
+        "urls",
+        "browser_cache_inventory",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -403,7 +409,7 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -419,12 +425,6 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                 evidence_label=evidence_label, run_id=run_id,
             )
             return {"history": 0, "urls": 0, "cookies": 0, "storage": 0}
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
-        delete_cookies_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -500,54 +500,58 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
                 # Parse container based on type
                 container_type = file_entry.get("container_type", "history")
+                history_count = url_count = cookie_count = storage_count = 0
                 records_parsed = 0
                 urls_parsed = 0
                 ingestion_status = "ok"
                 ingestion_notes = None
 
-                if container_type == "history":
-                    history_count, url_count = self._parse_history_container(
-                        db_path, file_entry, run_id, evidence_conn, evidence_id
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    if container_type == "history":
+                        history_count, url_count = self._parse_history_container(
+                            db_path, file_entry, run_id, conn, evidence_id, callbacks
+                        )
+                        records_parsed = history_count
+                        urls_parsed = url_count
+
+                    elif container_type == "cookies":
+                        cookie_count = self._parse_cookies_container(
+                            db_path, file_entry, run_id, conn, evidence_id, callbacks
+                        )
+                        records_parsed = cookie_count
+
+                    elif container_type == "dom_storage":
+                        storage_count = self._parse_dom_storage_container(
+                            db_path, file_entry, run_id, conn, evidence_id, callbacks
+                        )
+                        records_parsed = storage_count
+
+                    elif container_type == "cache":
+                        # Cache containers contain binary cache data, not parseable records
+                        # Log for awareness but don't treat as error
+                        LOGGER.debug("Skipping cache container (binary data): %s", db_path)
+                        ingestion_status = "skipped"
+                        ingestion_notes = "cache_container_binary"
+
+                    else:
+                        LOGGER.info("Unknown container type '%s', skipping parse", container_type)
+                        ingestion_status = "skipped"
+                        ingestion_notes = "unsupported_container_type"
+
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status=ingestion_status,
+                        urls_parsed=urls_parsed,
+                        records_parsed=records_parsed,
+                        notes=ingestion_notes,
                     )
-                    total_history += history_count
-                    total_urls += url_count
-                    records_parsed = history_count
-                    urls_parsed = url_count
 
-                elif container_type == "cookies":
-                    cookie_count = self._parse_cookies_container(
-                        db_path, file_entry, run_id, evidence_conn, evidence_id
-                    )
-                    total_cookies += cookie_count
-                    records_parsed = cookie_count
-
-                elif container_type == "dom_storage":
-                    storage_count = self._parse_dom_storage_container(
-                        db_path, file_entry, run_id, evidence_conn, evidence_id
-                    )
-                    total_storage += storage_count
-                    records_parsed = storage_count
-
-                elif container_type == "cache":
-                    # Cache containers contain binary cache data, not parseable records
-                    # Log for awareness but don't treat as error
-                    LOGGER.debug("Skipping cache container (binary data): %s", db_path)
-                    ingestion_status = "skipped"
-                    ingestion_notes = "cache_container_binary"
-
-                else:
-                    LOGGER.info("Unknown container type '%s', skipping parse", container_type)
-                    ingestion_status = "skipped"
-                    ingestion_notes = "unsupported_container_type"
-
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status=ingestion_status,
-                    urls_parsed=urls_parsed,
-                    records_parsed=records_parsed,
-                    notes=ingestion_notes,
-                )
+                total_history += history_count
+                total_urls += url_count
+                total_cookies += cookie_count
+                total_storage += storage_count
 
             except Exception as e:
                 error_msg = f"Failed to parse {file_entry.get('extracted_path')}: {e}"
@@ -587,6 +591,7 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
             "urls": total_urls,
             "cookies": total_cookies,
             "storage": total_storage,
+            "failed_files": failed_files,
         }
 
     # =========================================================================
@@ -797,10 +802,14 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         file_entry: Dict,
         run_id: str,
         evidence_conn,
-        evidence_id: int
+        evidence_id: int,
+        callbacks: ExtractorCallbacks,
     ) -> tuple[int, int]:
         """
         Parse a history container.dat ESE database.
+
+        A table or a database that cannot be read is reported through
+        ``callbacks.on_error``; a write error is raised.
 
         Returns (history_count, url_count).
         """
@@ -881,10 +890,12 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
                     except Exception as e:
                         LOGGER.warning("Error parsing table %s: %s", table_name, e)
+                        callbacks.on_error(f"Error parsing table {table_name} of {db_path.name}", str(e))
                         continue
 
         except Exception as e:
             LOGGER.warning("Failed to parse container.dat %s: %s", db_path, e)
+            callbacks.on_error(f"Failed to parse {db_path.name}", str(e))
             return 0, 0
 
         # Batch insert records
@@ -902,10 +913,15 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         file_entry: Dict,
         run_id: str,
         evidence_conn,
-        evidence_id: int
+        evidence_id: int,
+        callbacks: ExtractorCallbacks,
     ) -> int:
         """
         Parse a cookies container.dat ESE database.
+
+        A table or a database that cannot be read is reported through
+        ``callbacks.on_error``; a write error is raised (the caller takes the
+        file's rows back).
 
         Returns number of cookies parsed.
         """
@@ -989,12 +1005,18 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                             )
                             cookie_count += 1
 
+                    except sqlite3.Error:
+                        raise
                     except Exception as e:
                         LOGGER.warning("Error parsing cookies table %s: %s", table_name, e)
+                        callbacks.on_error(f"Error parsing cookies table {table_name} of {db_path.name}", str(e))
                         continue
 
+        except sqlite3.Error:
+            raise
         except Exception as e:
             LOGGER.warning("Failed to parse cookies container %s: %s", db_path, e)
+            callbacks.on_error(f"Failed to parse {db_path.name}", str(e))
 
         return cookie_count
 
@@ -1036,10 +1058,14 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         file_entry: Dict,
         run_id: str,
         evidence_conn,
-        evidence_id: int
+        evidence_id: int,
+        callbacks: ExtractorCallbacks,
     ) -> int:
         """
         Parse a DOM storage container.dat ESE database.
+
+        A table or a database that cannot be read is reported through
+        ``callbacks.on_error``; a write error is raised.
 
         Returns number of storage entries parsed.
         """
@@ -1104,10 +1130,12 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
                     except Exception as e:
                         LOGGER.warning("Error parsing DOM storage table %s: %s", table_name, e)
+                        callbacks.on_error(f"Error parsing DOM storage table {table_name} of {db_path.name}", str(e))
                         continue
 
         except Exception as e:
             LOGGER.warning("Failed to parse DOM storage container %s: %s", db_path, e)
+            callbacks.on_error(f"Failed to parse {db_path.name}", str(e))
 
         # Batch insert storage records
         if storage_records:

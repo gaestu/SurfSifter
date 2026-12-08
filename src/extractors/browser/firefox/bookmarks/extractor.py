@@ -77,6 +77,7 @@ from .._patterns import (
     extract_profile_from_path,
     detect_browser_from_path,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     parse_bookmarks,
     get_bookmark_stats,
@@ -89,13 +90,9 @@ from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_bookmark_row,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
-    delete_bookmarks_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
 )
 
 
@@ -133,6 +130,14 @@ class FirefoxBookmarksExtractor(BaseExtractor):
     - Delete-by-run support for clean re-ingestion
     - lz4 dependency now raises error instead of warning
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "bookmarks",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     # Known tables in places.sqlite for schema warning discovery
     KNOWN_PLACES_TABLES = {
@@ -438,13 +443,12 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         Workflow:
             1. Read manifest.json
             2. Create warning collector for schema discovery
-            3. Clear previous run data
-            4. Register files in browser_cache_inventory
-            5. For each bookmarks database:
+            3. Register files in browser_cache_inventory
+            4. For each bookmarks database:
                - Parse SQLite moz_bookmarks + moz_places
                - Insert into bookmarks table
-            6. Flush warnings and update inventory status
-            7. Return counts
+            5. Flush warnings and update inventory status
+            6. Return counts
         """
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -494,9 +498,6 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"bookmarks": 0, "records": 0}
 
-        # Clear previous run data before ingestion
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         total_records = 0
         failed_files = 0
 
@@ -519,6 +520,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('browser', 'unknown')} bookmarks ({source_type})"
             )
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -545,16 +547,17 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                # Parse and insert records
-                records = self._parse_and_insert(
-                    file_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # Parse and insert records; an error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    records = self._parse_and_insert(
+                        file_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        unit_conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
 
                 # Update inventory
                 update_inventory_ingestion_status(
@@ -573,7 +576,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
 
-                if "inventory_id" in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -607,16 +610,6 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         unique_id = str(uuid.uuid4())[:8]
         return f"{timestamp}_{unique_id}"
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear bookmark data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d bookmark records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _discover_backup_json_keys(
         self,
@@ -1144,21 +1137,17 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
             # Cross-post URLs to unified urls table for analysis
             if url_records:
-                try:
-                    insert_urls(evidence_conn, evidence_id, url_records)
-                    LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
-                except Exception as e:
-                    LOGGER.debug("Failed to cross-post bookmark URLs: %s", e)
+                insert_urls(evidence_conn, evidence_id, url_records)
+                LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
 
         except ImportError:
             # lz4 module not available - already handled above with error
             return 0
 
         except ValueError as e:
-            # JSON parse error or decompression error from parse_bookmark_backup
-            error_msg = f"Failed to parse bookmark backup: {e}"
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, str(file_path))
+            # JSON parse error or decompression error from parse_bookmark_backup;
+            # the caller reports the file and takes back its rows
+            LOGGER.error("Failed to parse bookmark backup %s: %s", file_path, e)
 
             if warning_collector:
                 warning_collector.add_warning(
@@ -1170,12 +1159,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                     item_name="parse_error",
                     item_value=str(e),
                 )
-            return 0
-
-        except Exception as e:
-            LOGGER.error("Failed to parse bookmarks file %s: %s", file_path, e)
-            callbacks.on_error(f"Failed to parse bookmarks: {e}", str(file_path))
-            return 0
+            raise RuntimeError(f"Failed to parse bookmark backup: {e}") from e
 
         if count:
             source_label = f"backup ({backup_date})" if source_type == "backup" else "live"

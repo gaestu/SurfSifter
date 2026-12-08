@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,6 +63,7 @@ from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     extract_profile_from_path,
     detect_browser_from_path,
@@ -76,7 +78,6 @@ from ._parser import parse_bookmarks_json, get_bookmark_stats
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
-from core.database import delete_bookmarks_by_run, delete_extraction_warnings_by_run, delete_urls_by_run
 
 LOGGER = get_logger("extractors.browser.chromium.bookmarks")
 
@@ -99,6 +100,9 @@ class ChromiumBookmarksExtractor(BaseExtractor):
     - StatisticsCollector integration for run tracking
     - Browser selection config widget
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("bookmarks", "urls", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -338,12 +342,6 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             )
             return {"bookmarks": 0, "urls": 0, "folders": 0, "failed_files": 0, "warnings": 0}
 
-        # Ingesting the run again replaces its rows (#132). The run id falls
-        # back to "unknown": delete only this extractor's rows.
-        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -383,10 +381,12 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                 callbacks.on_progress(i + 1, len(files), f"Parsing {local_path.name}")
 
                 try:
-                    counts = self._ingest_file(
-                        local_path, evidence_conn, evidence_id, file_info, run_id, callbacks,
-                        warning_collector=warning_collector,
-                    )
+                    # A file that fails leaves no row
+                    with file_unit(evidence_conn) as conn:
+                        counts = self._ingest_file(
+                            local_path, conn, evidence_id, file_info, run_id, callbacks,
+                            warning_collector=warning_collector,
+                        )
                     total_bookmarks += counts["total"]
                     total_urls += counts["urls"]
                     total_folders += counts["folders"]
@@ -664,16 +664,16 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                         })
                 elif bookmark.bookmark_type == "folder":
                     counts["folders"] += 1
+            except sqlite3.Error:
+                # A write error fails the whole file (the caller takes it back)
+                raise
             except Exception as e:
                 LOGGER.debug("Failed to insert bookmark: %s", e)
 
         # Cross-post URLs to unified urls table for analysis
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                counts["urls_table"] = len(url_records)
-                LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post bookmark URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            counts["urls_table"] = len(url_records)
+            LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
 
         return counts

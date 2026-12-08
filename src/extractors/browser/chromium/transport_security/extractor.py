@@ -59,6 +59,7 @@ from ...._shared.file_list_discovery import (
     record_discovery_notes,
     record_skipped_partition,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._embedded_discovery import (
@@ -66,9 +67,6 @@ from .._embedded_discovery import (
     EmbeddedRootPathIndex,
 )
 from core.database import (
-    delete_hsts_by_run,
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     insert_hsts_entries,
     update_inventory_ingestion_status,
@@ -113,6 +111,9 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
     Parses TransportSecurity JSON files containing SHA256-hashed domain entries.
     Supports Chrome, Edge, Brave, Opera with multi-partition discovery.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("hsts_entries", "browser_cache_inventory", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -385,14 +386,6 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
 
         total_hsts = 0
 
-        # Clear previous data for this run (using helper)
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_hsts_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d HSTS entries from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing TransportSecurity files")
 
         for i, file_entry in enumerate(files):
@@ -408,6 +401,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} HSTS data")
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -433,31 +427,32 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                hsts_count = self._parse_and_insert_hsts(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    hsts_count = self._parse_and_insert_hsts(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=hsts_count,
+                    )
 
                 total_hsts += hsts_count
-
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=hsts_count,
-                )
 
             except Exception as e:
                 error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if "inventory_id" in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -467,13 +462,16 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
 
         evidence_conn.commit()
 
-        # Flush schema warnings to database
+        # Flush schema warnings to database; warnings that cannot be
+        # written are reported and none of them is kept
         try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
+            with file_unit(evidence_conn) as conn:
+                warning_count = warning_collector.flush_to_database(conn)
             if warning_count > 0:
                 callbacks.on_log(f"Recorded {warning_count} extraction warnings", "info")
         except Exception as e:
             LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Failed to write the extraction warnings", str(e))
 
         # Report ingested counts and finish
         if stats:
@@ -744,8 +742,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
     ) -> int:
         """Parse TransportSecurity file and insert records."""
         if not file_path.exists():
-            LOGGER.warning("TransportSecurity file not found: %s", file_path)
-            return 0
+            raise FileNotFoundError(f"TransportSecurity file not found: {file_path}")
 
         # Parse JSON
         try:
@@ -758,7 +755,8 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                     filename=file_entry.get("logical_path") or file_path.name,
                     error=str(e),
                 )
-            return 0
+            # Reported by the caller as a file that could not be ingested
+            raise
 
         # Check for unknown top-level keys
         if warning_collector and isinstance(data, dict):

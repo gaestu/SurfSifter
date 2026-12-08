@@ -363,16 +363,15 @@ class ExtractAndIngestDialog(QDialog):
         from PySide6.QtWidgets import QRadioButton, QButtonGroup
         self.mode_group = QButtonGroup()
 
+        # Every ingestion replaces the earlier rows of its extractor (#155),
+        # so there is no mode that adds to them
         self.overwrite_radio = QRadioButton("Overwrite existing data")
-        self.overwrite_radio.setToolTip("Delete existing data before ingesting (recommended)")
+        self.overwrite_radio.setToolTip(
+            "Each ingestion replaces the earlier rows of its extractor (recommended)"
+        )
         self.overwrite_radio.setChecked(True)
         self.mode_group.addButton(self.overwrite_radio, 0)
         right_layout.addWidget(self.overwrite_radio)
-
-        self.append_radio = QRadioButton("Append to existing data")
-        self.append_radio.setToolTip("Keep existing data, add new records (may create duplicates)")
-        self.mode_group.addButton(self.append_radio, 1)
-        right_layout.addWidget(self.append_radio)
 
         self.skip_radio = QRadioButton("Skip if data exists")
         self.skip_radio.setToolTip("Skip ingestion for extractors with existing data")
@@ -439,8 +438,6 @@ class ExtractAndIngestDialog(QDialog):
         """Update selected mode based on radio buttons."""
         if self.overwrite_radio.isChecked():
             self.selected_mode = 'overwrite'
-        elif self.append_radio.isChecked():
-            self.selected_mode = 'append'
         elif self.skip_radio.isChecked():
             self.selected_mode = 'skip_existing'
         self._update_preview()

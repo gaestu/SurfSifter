@@ -429,14 +429,14 @@ def insert_image_discovery(
     placeholders = ", ".join("?" * len(columns))
     column_names = ", ".join(columns)
 
-    try:
-        conn.execute(
-            f"INSERT OR IGNORE INTO image_discoveries ({column_names}) VALUES ({placeholders})",
-            values,
-        )
-        return True
-    except Exception:
-        return False
+    # A find that is there already is ignored (INSERT OR IGNORE). An error of
+    # the database is raised: the caller's ingestion must not end as if the
+    # find were written (#155).
+    cursor = conn.execute(
+        f"INSERT OR IGNORE INTO image_discoveries ({column_names}) VALUES ({placeholders})",
+        values,
+    )
+    return cursor.rowcount > 0
 
 
 def get_image_discoveries(
@@ -598,8 +598,11 @@ def insert_image_with_discovery(
         image_record.pop("run_id", None)
         image_record.pop("cache_key", None)
 
-        # Insert using existing helper
-        inserted_count = insert_images(conn, evidence_id, [image_record])
+        # Not committed here: the picture and its find are one unit, so a
+        # find that cannot be written does not leave a picture without one
+        inserted_count = insert_rows(
+            conn, TABLE_SCHEMAS["images"], evidence_id, [image_record], commit=False
+        )
 
         if inserted_count == 0:
             # Race condition: another thread inserted while we checked

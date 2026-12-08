@@ -40,6 +40,14 @@ _CACHE_STORAGE_MARKER = "/WebKit/CacheStorage/"
 class SafariCacheExtractor(BaseExtractor):
     """Extract Safari cache database and fsCachedData files."""
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "urls",
+        "image_discoveries",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
+
     @property
     def metadata(self) -> ExtractorMetadata:
         return ExtractorMetadata(

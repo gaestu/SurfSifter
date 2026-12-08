@@ -56,7 +56,7 @@ Source: `src/extractors/browser/safari/`
 - Purpose: Extract Safari favicon database and icon cache files from three separate storage locations (EXPERIMENTAL).
 - Extraction (source): Favicon Cache/Favicons.db (plus companions), Favicon Cache/* files, Touch Icons Cache/* files, and Template Icons/* files.
 - Extraction (behavior): Organizes files into three groups (favicons, touch_icons, template_icons); handles path collisions by adding SHA1 suffix to filename; extracts profile metadata from path.
-- Ingestion (transform + store): Registers extracted files in browser_inventory with artifact type classification per icon group; parses Favicons.db and the icon cache files into favicons and favicon_mappings (an icon is stored once per source database and run, #131; ingesting a run again replaces only that run's favicons and mappings).
+- Ingestion (transform + store): Registers extracted files in browser_inventory with artifact type classification per icon group; parses Favicons.db and the icon cache files into favicons and favicon_mappings (an icon is stored once per source database and run, #131; an ingestion replaces the favicons and mappings this extractor wrote before, of every run).
 - Outputs: manifest.json plus copied Favicons.db and icon cache files organized by group.
 - Notes: Profile-aware extraction groups files by Safari profile (default or explicit profile_id); multi-partition support.
 

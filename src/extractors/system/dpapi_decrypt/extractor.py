@@ -39,6 +39,14 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
         - Unwraps Chromium AES keys and decrypts v10-encrypted blobs.
     """
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "chromium_app_keys",
+        "decrypt_audit",
+        "dpapi_master_keys",
+        "windows_users",
+    )
+
     @property
     def metadata(self) -> ExtractorMetadata:
         return ExtractorMetadata(
@@ -206,7 +214,7 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", self._generate_run_id())
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # and the rows of the earlier ingestion stay (#174)
         from ._collector import manifest_stored_paths
 
         missing = missing_files(manifest_stored_paths(manifest_data), output_dir)
@@ -249,8 +257,6 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
                         evidence_id, self.metadata.name, credentials=failed
                     )
                 if cancelled:
-                    # The earlier results were deleted at the start of the
-                    # run: what is there now is incomplete
                     status = "cancelled"
                 else:
                     status = "ok" if failed == 0 else "partial"

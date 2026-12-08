@@ -13,6 +13,7 @@ import uuid
 from core.logging import get_logger, one_line
 
 from .base import BaseExtractor
+from ._shared.ingestion_frame import as_ingestion_result
 
 if TYPE_CHECKING:
     from core.audit_logging import EvidenceLogger
@@ -325,8 +326,11 @@ class IngestionWorker(QThread):
     Runs extractor.run_ingestion() in background thread and reports results.
 
     Signals:
-        finished(bool, dict): success, counts
-        error(str): error message
+        finished(bool, object): whether the ingestion was kept, and its
+            ``IngestionResult`` (status, records, reason; also the dict of
+            the extractor's own counts)
+        error(str): the worker itself failed (no result); ``finished`` is
+            not emitted then
 
     Usage:
         worker = IngestionWorker(extractor, output_dir, db_manager, evidence_id, evidence_label, config)
@@ -335,8 +339,8 @@ class IngestionWorker(QThread):
         worker.start()
     """
 
-    finished = Signal(bool, dict)  # success, counts
-    error = Signal(str)            # error message
+    finished = Signal(bool, object)  # kept, IngestionResult
+    error = Signal(str)              # error message of the worker itself
 
     def __init__(
         self,
@@ -421,44 +425,34 @@ class IngestionWorker(QThread):
                     config,
                     self.callbacks
                 )
-                # Handle extractors that return bool vs dict
-                # Some extractors return True/False, others return Dict[str, int]
-                if isinstance(result, bool):
-                    success = result
-                    counts = {}
-                elif isinstance(result, dict):
-                    success = True
-                    counts = result
-                else:
-                    # Unexpected return type, treat as success with empty counts
-                    success = bool(result)
-                    counts = {}
-
-                # Log ingestion result
+                # Status, counts and reason come from the result (#155),
+                # not from its truth value as a dict.
+                result = as_ingestion_result(result)
                 elapsed = time.time() - start_time
-                # Sum only integer values (some extractors include 'errors' list in counts)
-                records_ingested = sum(v for v in counts.values() if isinstance(v, int)) if counts else 0
                 if self._evidence_logger:
                     try:
                         self._evidence_logger.log_ingestion_complete(
                             extractor=f"{self.extractor.metadata.name}:ingest",
                             run_id=run_id,
-                            records_ingested=records_ingested,
-                            errors=0 if success else 1,
+                            records_ingested=result.records if result.ok else 0,
+                            errors=0 if result.ok else 1,
                             elapsed_sec=elapsed,
-                            process_log_id=process_log_id
+                            process_log_id=process_log_id,
+                            status=result.status,
+                            reason=result.stored_reason(),
                         )
                     except Exception as e:
                         logger.warning(f"Failed to log ingestion result: {e}")
 
-                self.finished.emit(success, counts)
+                self.finished.emit(result.ok, result)
             finally:
                 # Close thread-local connection
                 evidence_conn.close()
         except Exception as e:
+            # A failure of the worker itself (no connection, for example);
+            # an error of the extractor ends in the result above.
             error_msg = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
 
-            # Log ingestion failure
             elapsed = time.time() - start_time
             if self._evidence_logger:
                 try:
@@ -468,13 +462,14 @@ class IngestionWorker(QThread):
                         records_ingested=0,
                         errors=1,
                         elapsed_sec=elapsed,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status="error",
+                        reason=f"{type(e).__name__}: {e}",
                     )
                 except Exception as log_e:
                     logger.warning(f"Failed to log ingestion error: {log_e}")
 
             self.error.emit(error_msg)
-            self.finished.emit(False, {})
 
     def cancel(self):
         """Request cancellation."""

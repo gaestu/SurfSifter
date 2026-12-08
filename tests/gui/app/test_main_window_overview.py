@@ -363,7 +363,7 @@ class _FakeCaseWideDialog:
         return ["fake_extractor"]
 
     def get_overwrite_mode(self):
-        return "append"
+        return "overwrite"
 
     def get_extractor_configs(self):
         return {}

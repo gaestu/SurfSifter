@@ -19,7 +19,7 @@ import weakref
 from pathlib import Path
 from typing import Dict, Optional, Set, Tuple
 
-from .connection import init_db, migrate
+from .connection import HoldingConnection, init_db, migrate
 from .helpers.url_search_index import ensure_url_search_index
 from core.audit_logging import EvidenceRemovedError
 from core.logging import get_logger
@@ -538,7 +538,7 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         real_path.parent.mkdir(parents=True, exist_ok=True)
     db_exists = real_path.exists()
 
-    conn = sqlite3.connect(real_path, check_same_thread=False)
+    conn = sqlite3.connect(real_path, check_same_thread=False, factory=HoldingConnection)
     try:
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -577,6 +577,10 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_os_indicators_partition_column(conn)
         # Partition of the source file in image_discoveries and its key (issue #122)
         _ensure_image_discoveries_partition_key(conn)
+        # The extractor of a row in the tables several extractors share (issue #155)
+        _ensure_discovered_by_on_shared_tables(conn)
+        # How a step ended, in process_log (issue #155)
+        _ensure_process_log_status_column(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -1177,6 +1181,124 @@ def _ensure_hsts_entries_key(conn: sqlite3.Connection) -> None:
         )
         conn.execute(f"DROP INDEX IF EXISTS {HSTS_ENTRIES_FORMER_UNIQUE_INDEX}")
     LOGGER.info("hsts_entries unique key includes partition and entry type")
+
+
+def _ensure_process_log_status_column(conn: sqlite3.Connection) -> None:
+    """
+    Ensure process_log has the status column (marker migration 0017, #155).
+
+    Rows written before the migration keep NULL: only their exit code says
+    how the step ended.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "process_log" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(process_log)")}
+    if "status" not in existing:
+        conn.execute("ALTER TABLE process_log ADD COLUMN status TEXT DEFAULT NULL")
+        LOGGER.info("Added status column to process_log")
+        conn.commit()
+
+
+def _ensure_discovered_by_on_shared_tables(conn: sqlite3.Connection) -> None:
+    """Ensure the tables several extractors share have ``discovered_by`` (marker migration 0016).
+
+    Adds the column to the tables of ``DISCOVERED_BY_ADDED_TABLES`` that
+    lack it and attributes the rows written before, where it is certain:
+    the run id of the row is recorded for exactly one extractor in
+    ``extracted_files``, ``extraction_warnings`` or ``extractor_statistics``
+    of the same evidence, and that extractor writes the table
+    (``SHARED_TABLE_WRITERS``). A row that cannot be attributed keeps NULL
+    and is never replaced by an ingestion (issue #155); their number is
+    logged.
+
+    The rows are attributed only in the call that adds the column, in the
+    same transaction: rows written afterwards get the name from the
+    ingestion frame.
+    """
+    from .helpers.ingestion_rows import DISCOVERED_BY_ADDED_TABLES, SHARED_TABLE_WRITERS
+
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    to_add = []
+    for table in DISCOVERED_BY_ADDED_TABLES:
+        if table not in tables:
+            continue
+        # Safe: table comes from the hardcoded DISCOVERED_BY_ADDED_TABLES
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "discovered_by" not in existing:
+            to_add.append((table, "run_id" in existing and "evidence_id" in existing))
+    if not to_add:
+        return
+
+    sources = [
+        table for table in ("extracted_files", "extraction_warnings", "extractor_statistics")
+        if table in tables
+    ]
+    # One transaction: a column that was added has its rows attributed, or
+    # is not there. (ALTER TABLE alone does not open one.)
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if sources:
+            union = " UNION ".join(
+                f"SELECT evidence_id, run_id, extractor_name FROM {source}" for source in sources
+            )
+            conn.execute("DROP TABLE IF EXISTS temp.run_extractor")
+            conn.execute(
+                "CREATE TEMP TABLE run_extractor AS "
+                "SELECT evidence_id, run_id, MIN(extractor_name) AS extractor_name "
+                f"FROM ({union}) "
+                "WHERE run_id IS NOT NULL AND run_id != '' "
+                "AND extractor_name IS NOT NULL AND extractor_name != '' "
+                "GROUP BY evidence_id, run_id HAVING COUNT(DISTINCT extractor_name) = 1"
+            )
+            conn.execute(
+                "CREATE INDEX temp.idx_run_extractor ON run_extractor(evidence_id, run_id)"
+            )
+        not_attributed = {}
+        for table, has_run in to_add:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN discovered_by TEXT DEFAULT NULL")
+            if sources and has_run:
+                # Only an extractor that writes the table: a run id can be
+                # shared, and another extractor may have recorded nothing
+                writers = SHARED_TABLE_WRITERS.get(table)
+                limit = ""
+                if writers is not None:
+                    limit = f" AND r.extractor_name IN ({', '.join('?' for _ in writers)})"
+                conn.execute(
+                    f"UPDATE {table} SET discovered_by = ("
+                    "SELECT r.extractor_name FROM temp.run_extractor r "
+                    f"WHERE r.evidence_id = {table}.evidence_id AND r.run_id = {table}.run_id{limit}) "
+                    "WHERE run_id IS NOT NULL",
+                    list(writers or ()),
+                )
+            left = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE discovered_by IS NULL"
+            ).fetchone()[0]
+            if left:
+                not_attributed[table] = left
+        if sources:
+            conn.execute("DROP TABLE IF EXISTS temp.run_extractor")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+    for table, _has_run in to_add:
+        if table in not_attributed:
+            LOGGER.warning(
+                "Added discovered_by to %s: %d row(s) written before could not be "
+                "attributed to an extractor; no ingestion will replace them",
+                table, not_attributed[table],
+            )
+        else:
+            LOGGER.info("Added discovered_by column to %s", table)
 
 
 # Unique index of image_discoveries since migration 0012 (#122), and the one it replaces

@@ -1,15 +1,11 @@
-"""Chromium and Firefox Sync Data replace the rows of a run in one transaction (issue #134).
+"""Chromium and Firefox Sync Data replace the rows of a run in one transaction (issues #134, #155).
 
-An ingestion deletes the rows of an earlier ingestion of the same run and
-writes its own. Before, the delete was committed first and a failed insert
-was only logged: the run ended with ``success`` and the parsed count, and the
-tables were empty for the run. A cancelled Chromium ingestion ended with
-``success``; a cancelled Firefox ingestion wrote the rows parsed so far.
+An ingestion runs inside the ingestion frame: the frame deletes the rows of
+an earlier ingestion of the extractor, the extractor writes its own, and all
+of it is one transaction:
 
-Now the delete and the inserts are one transaction:
-
-- a failed insert rolls everything back, the earlier rows stay, the
-  statistics end with ``error`` and 0 records, and the error is raised;
+- a failed delete or insert rolls everything back, the earlier rows stay,
+  the result is ``error``, and the frame ends the statistics as rolled back;
 - a cancel writes nothing, the earlier rows stay, and the run ends with
   ``cancelled`` and 0 records;
 - a successful ingestion replaces the earlier rows; its counts are the rows
@@ -165,6 +161,20 @@ def run_rows(conn, run_id: str) -> Dict[str, List[tuple]]:
     }
 
 
+def assert_rolled_back(collector, case, case_context) -> None:
+    """The ingestion frame ended the statistics of a failed ingestion: nothing kept."""
+    collector.end_ingestion.assert_called_once_with(
+        case_context.evidence_id, case.extractor_class().metadata.name, "failed", rolled_back=True
+    )
+
+
+def sync_error(callbacks):
+    """The details of the error the extractor reported for the failed write."""
+    titles = [call.args[0] for call in callbacks.on_error.call_args_list]
+    assert titles.count("Sync data ingestion failed") == 1, titles
+    return callbacks.on_error.call_args_list[titles.index("Sync data ingestion failed")].args[1]
+
+
 def assert_ingested(collector, case, records: int, accounts: int, status: str) -> None:
     """One report of the rows written and one end of the run, with this status."""
     collector.report_ingested.assert_called_once()
@@ -275,15 +285,14 @@ def test_failed_insert_keeps_the_rows_of_the_earlier_ingestion(
     fail_on_insert_into(evidence_db, failing_table)
     callbacks = mock_callbacks()
 
-    with pytest.raises(sqlite3.IntegrityError, match="insert rejected by test"):
-        ingest(case, output_dir, evidence_db, case_context, callbacks)
+    result = ingest(case, output_dir, evidence_db, case_context, callbacks)
 
+    assert result.status == "error"
+    assert "insert rejected by test" in result.error
     assert not evidence_db.in_transaction
     assert run_rows(evidence_db, run_id) == before
-    assert_ingested(collector, case, records=0, accounts=0, status="error")
-    callbacks.on_error.assert_called_once()
-    title, details = callbacks.on_error.call_args.args
-    assert title == "Sync data ingestion failed"
+    assert_rolled_back(collector, case, case_context)
+    details = sync_error(callbacks)
     assert KEPT in details
     assert "insert rejected by test" in details
     # Also as an error line of the run log: Run All records only on_log
@@ -294,43 +303,48 @@ def test_failed_insert_keeps_the_rows_of_the_earlier_ingestion(
 def test_failed_delete_keeps_the_rows_of_the_earlier_ingestion(
     case, failing_table, extracted, evidence_db, case_context, collector
 ):
-    """The rows of the run are deleted in the transaction too: inventory, accounts, devices, warnings."""
+    """The frame deletes the earlier rows in the transaction too: inventory, accounts, warnings."""
     output_dir, run_id = extracted
     ingest(case, output_dir, evidence_db, case_context)
     before = run_rows(evidence_db, run_id)
     collector.reset_mock()
     fail_on_delete_from(evidence_db, failing_table)
 
-    with pytest.raises(sqlite3.IntegrityError, match="delete rejected by test"):
-        ingest(case, output_dir, evidence_db, case_context)
+    result = ingest(case, output_dir, evidence_db, case_context)
 
+    assert result.status == "error"
+    assert "delete rejected by test" in result.error
     assert not evidence_db.in_transaction
     assert run_rows(evidence_db, run_id) == before
-    assert_ingested(collector, case, records=0, accounts=0, status="error")
+    assert_rolled_back(collector, case, case_context)
 
 
 def test_failed_commit_keeps_the_rows_of_the_earlier_ingestion(
-    case, extracted, evidence_db, case_context, collector
+    case, extracted, evidence_db, case_context, collector, monkeypatch
 ):
+    """The one commit of the ingestion fails (a full disk). Inside the
+    ingestion the commits of the extractor only close units of the
+    connection, so the commit that can fail is the one at its end."""
     output_dir, run_id = extracted
     ingest(case, output_dir, evidence_db, case_context)
     before = run_rows(evidence_db, run_id)
     collector.reset_mock()
     assert not evidence_db.in_transaction
-    proxy = ConnectionProxy(evidence_db, commit=raising(sqlite3.OperationalError("commit rejected by test")))
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence_db, "_raw_commit", raising(sqlite3.OperationalError("commit rejected by test")))
+        result = ingest(case, output_dir, evidence_db, case_context)
 
-    with pytest.raises(sqlite3.OperationalError, match="commit rejected by test"):
-        ingest(case, output_dir, proxy, case_context)
-
+    assert result.status == "error"
+    assert "commit rejected by test" in result.error
     assert not evidence_db.in_transaction
     assert run_rows(evidence_db, run_id) == before
-    assert_ingested(collector, case, records=0, accounts=0, status="error")
+    assert_rolled_back(collector, case, case_context)
 
 
 def test_write_lock_held_by_another_connection_deletes_nothing(
     case, extracted, evidence_db, case_context, collector
 ):
-    """``BEGIN IMMEDIATE`` waits for the busy timeout, then the ingestion fails before any delete."""
+    """``BEGIN IMMEDIATE`` of the frame waits for the busy timeout, then the ingestion fails before any delete."""
     output_dir, run_id = extracted
     ingest(case, output_dir, evidence_db, case_context)
     before = run_rows(evidence_db, run_id)
@@ -341,45 +355,25 @@ def test_write_lock_held_by_another_connection_deletes_nothing(
     other.execute("BEGIN IMMEDIATE")
     evidence_db.execute("PRAGMA busy_timeout = 50")
     try:
-        with pytest.raises(sqlite3.OperationalError, match=LOCKED):
-            ingest(case, output_dir, evidence_db, case_context)
+        result = ingest(case, output_dir, evidence_db, case_context)
     finally:
         other.rollback()
         other.close()
         evidence_db.execute(f"PRAGMA busy_timeout = {busy_timeout}")
 
+    assert result.status == "error"
+    assert LOCKED in result.error
     assert not evidence_db.in_transaction
     assert run_rows(evidence_db, run_id) == before
-    assert_ingested(collector, case, records=0, accounts=0, status="error")
-
-
-def test_failed_rollback_leaves_the_statistics_alone(
-    case, extracted, evidence_db, case_context, collector
-):
-    """The open transaction holds the half-written rows: the statistics would commit them."""
-    output_dir, run_id = extracted
-    ingest(case, output_dir, evidence_db, case_context)
-    before = run_rows(evidence_db, run_id)
-    collector.reset_mock()
-    fail_on_insert_into(evidence_db, "synced_devices")
-    proxy = ConnectionProxy(evidence_db, rollback=raising(sqlite3.OperationalError("rollback failed")))
-    callbacks = mock_callbacks()
-
-    with pytest.raises(sqlite3.IntegrityError, match="insert rejected by test"):
-        ingest(case, output_dir, proxy, case_context, callbacks)
-
-    assert evidence_db.in_transaction
-    collector.report_ingested.assert_not_called()
-    collector.finish_run.assert_not_called()
-    callbacks.on_error.assert_called_once()
-    evidence_db.rollback()
-    assert run_rows(evidence_db, run_id) == before
+    assert_rolled_back(collector, case, case_context)
 
 
 @pytest.mark.parametrize("failing_callback", ["on_log", "on_error"])
 def test_failing_callback_still_finishes_the_statistics(
     case, failing_callback, extracted, evidence_db, case_context, collector
 ):
+    """A callback that fails while the error is reported: the frame still rolls back
+    and ends the statistics."""
     output_dir, run_id = extracted
     ingest(case, output_dir, evidence_db, case_context)
     before = run_rows(evidence_db, run_id)
@@ -393,11 +387,11 @@ def test_failing_callback_still_finishes_the_statistics(
 
     getattr(callbacks, failing_callback).side_effect = fail_on_the_error_report
 
-    with pytest.raises(RuntimeError, match="callback failed"):
-        ingest(case, output_dir, evidence_db, case_context, callbacks)
+    result = ingest(case, output_dir, evidence_db, case_context, callbacks)
 
+    assert result.status == "error"
     assert run_rows(evidence_db, run_id) == before
-    assert_ingested(collector, case, records=0, accounts=0, status="error")
+    assert_rolled_back(collector, case, case_context)
 
 
 def test_error_text_is_escaped_in_the_messages(case, extracted, evidence_db, case_context, monkeypatch):
@@ -408,10 +402,10 @@ def test_error_text_is_escaped_in_the_messages(case, extracted, evidence_db, cas
     )
     callbacks = mock_callbacks()
 
-    with pytest.raises(sqlite3.OperationalError):
-        ingest(case, output_dir, evidence_db, case_context, callbacks)
+    result = ingest(case, output_dir, evidence_db, case_context, callbacks)
 
-    details = callbacks.on_error.call_args.args[1]
+    assert result.status == "error"
+    details = sync_error(callbacks)
     assert details.endswith("locked\\n\\x3cb\\x3eforged\\x3c/b\\x3e")
     callbacks.on_log.assert_any_call(f"Sync data ingestion failed: {details}", "error")
 
@@ -428,22 +422,23 @@ def test_locked_database_keeps_the_rows_of_the_earlier_ingestion(
         case.module, "insert_sync_datas", Mock(side_effect=sqlite3.OperationalError(LOCKED))
     )
 
-    with pytest.raises(sqlite3.OperationalError, match=LOCKED):
-        ingest(case, output_dir, evidence_db, case_context)
+    result = ingest(case, output_dir, evidence_db, case_context)
 
+    assert result.status == "error"
+    assert LOCKED in result.error
     assert run_rows(evidence_db, run_id) == before
-    assert_ingested(collector, case, records=0, accounts=0, status="error")
+    assert_rolled_back(collector, case, case_context)
 
 
 def test_failed_first_ingestion_writes_nothing(case, extracted, evidence_db, case_context, collector):
     output_dir, run_id = extracted
     fail_on_insert_into(evidence_db, "synced_devices")
 
-    with pytest.raises(sqlite3.IntegrityError):
-        ingest(case, output_dir, evidence_db, case_context)
+    result = ingest(case, output_dir, evidence_db, case_context)
 
+    assert result.status == "error"
     assert run_rows(evidence_db, run_id) == {table: [] for table in TABLES}
-    assert_ingested(collector, case, records=0, accounts=0, status="error")
+    assert_rolled_back(collector, case, case_context)
 
 
 @pytest.mark.parametrize("cancel_after_checks", [0, 1], ids=["before the first file", "after the first file"])
@@ -527,15 +522,16 @@ def test_statistics_on_the_same_connection_do_not_commit_the_transaction(
         before = run_rows(evidence_db, run_id)
         fail_on_insert_into(evidence_db, "synced_devices")
 
-        with pytest.raises(sqlite3.IntegrityError):
-            ingest(case, output_dir, evidence_db, case_context)
+        result = ingest(case, output_dir, evidence_db, case_context)
 
+        assert result.status == "error"
         assert run_rows(evidence_db, run_id) == before
         status = evidence_db.execute(
             "SELECT status FROM extractor_statistics WHERE evidence_id = ? AND extractor_name = ?",
             (case_context.evidence_id, case.extractor_class().metadata.name),
         ).fetchone()[0]
-        assert status == "error"
+        # Ended by the ingestion frame after its rollback
+        assert status == "failed"
     finally:
         StatisticsCollector.reset()
 
@@ -551,9 +547,9 @@ def test_open_transaction_on_the_connection_is_committed_first(
     assert evidence_db.in_transaction
     fail_on_insert_into(evidence_db, "synced_devices")
 
-    with pytest.raises(sqlite3.IntegrityError):
-        ingest(case, output_dir, evidence_db, case_context)
+    result = ingest(case, output_dir, evidence_db, case_context)
 
+    assert result.status == "error"
     values = [row[0] for row in evidence_db.execute("SELECT value FROM test_marker")]
     assert values == ["before the ingestion"]
 

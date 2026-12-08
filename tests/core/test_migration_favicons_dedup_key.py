@@ -5,6 +5,7 @@ from pathlib import Path
 
 from core.database import EVIDENCE_MIGRATIONS_DIR, migrate
 from core.database.helpers.favicons import insert_favicon
+from core.database.manager import _ensure_discovered_by_on_shared_tables
 from core.database.schema.validator import _baseline_connection
 
 NEW_INDEX = "idx_favicons_dedup_source"
@@ -37,6 +38,8 @@ def _migrate_up_to(conn: sqlite3.Connection, tmp_path: Path, last: int) -> None:
 
 def _migrate_before_0010(conn: sqlite3.Connection, tmp_path: Path) -> None:
     _migrate_up_to(conn, tmp_path, 9)
+    # The insert helper of today writes discovered_by (migration 0016, #155)
+    _ensure_discovered_by_on_shared_tables(conn)
 
 
 def _insert(conn, partition_index, source_path=CHROME_DB, browser="chrome", sha256=SHA256, run_id="r1"):

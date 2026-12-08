@@ -458,10 +458,8 @@ class TestJsonlParsing:
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
              patch("extractors.carvers.swiftbeaver.extractor.ingest_with_enrichment") as mock_ingest, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             mock_processor_inst = MockProcessor.return_value
             mock_processor_inst.process_images.return_value = [mock_result]
             mock_ingest.return_value = (1, True)
@@ -513,10 +511,8 @@ class TestJsonlParsing:
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
              patch("extractors.carvers.swiftbeaver.extractor.ingest_with_enrichment") as mock_ingest, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             mock_processor_inst = MockProcessor.return_value
             mock_processor_inst.process_images.return_value = [mock_result1, mock_result2]
             mock_ingest.return_value = (1, True)
@@ -548,7 +544,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 2
 
             count = extractor._ingest_urls(
@@ -575,7 +571,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 1
 
             count = extractor._ingest_urls(
@@ -597,7 +593,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 1
 
             count = extractor._ingest_urls(
@@ -618,7 +614,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 1000
 
             extractor._ingest_urls(
@@ -651,7 +647,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 1
 
             extractor._ingest_urls(
@@ -699,10 +695,8 @@ class TestImageIngestion:
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
              patch("extractors.carvers.swiftbeaver.extractor.ingest_with_enrichment") as mock_ingest, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             MockProcessor.return_value.process_images.return_value = [mock_result]
             mock_ingest.return_value = (1, True)
 
@@ -740,10 +734,8 @@ class TestImageIngestion:
         mock_conn.cursor.return_value.fetchone.return_value = (0,)
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             MockProcessor.return_value.process_images.return_value = []
 
             stats = extractor._ingest_carved_images(
@@ -782,10 +774,8 @@ class TestImageIngestion:
         mock_conn.cursor.return_value.fetchone.return_value = (0,)
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             MockProcessor.return_value.process_images.return_value = []
 
             stats = extractor._ingest_carved_images(
@@ -826,27 +816,26 @@ class TestRunIngestion:
             assert result == {}
             mock_callbacks.on_error.assert_called_once()
 
-    def test_ingestion_cancel_mode(self, extractor, mock_callbacks, run_dir, tmp_path):
-        """Test that overwrite_mode=cancel stops ingestion."""
-        # Create a JSONL to pass can_run checks
+    def test_a_cancel_stops_the_ingestion(self, extractor, mock_callbacks, run_dir, tmp_path):
+        """A cancel stops the ingestion before the process log; the frame
+        rolls back and the result is ``cancelled`` (#155)."""
         _write_jsonl(run_dir / METADATA_DIR / CARVED_FILES_JSONL, [{"file_path": "x"}])
+        mock_callbacks.is_cancelled.return_value = True
 
         mock_conn = Mock()
-        cursor_mock = Mock()
-        cursor_mock.fetchone.return_value = (5,)  # Existing data found
-        mock_conn.cursor.return_value = cursor_mock
-
         config = {
             "evidence_id": 1,
             "evidence_label": "test",
-            "overwrite_mode": "cancel",
         }
 
-        with patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
+        with patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats, \
+             patch("extractors.carvers.swiftbeaver.extractor.insert_process_log") as mock_log:
             mock_stats.instance.return_value = None
 
             result = extractor.run_ingestion(tmp_path, mock_conn, 1, config, mock_callbacks)
-            assert result == {}
+
+        assert result.status == "cancelled"
+        mock_log.assert_not_called()
 
     def test_ingestion_writes_process_log(self, extractor, mock_callbacks, run_dir, tmp_path):
         """Verify process_log entry is written during ingestion."""
@@ -878,43 +867,6 @@ class TestRunIngestion:
             assert last_call_kwargs["tool_name"] == "swiftbeaver"
             assert last_call_kwargs["extractor_name"] == "swiftbeaver"
             assert last_call_kwargs["exit_code"] == 0
-
-
-# ---------------------------------------------------------------------------
-# _check_existing_data and _delete tests
-# ---------------------------------------------------------------------------
-
-
-class TestExistingDataManagement:
-    def test_check_existing_data(self, extractor):
-        mock_conn = Mock()
-        cursor = Mock()
-        cursor.fetchone.side_effect = [(3,), (5,)]
-        mock_conn.cursor.return_value = cursor
-
-        counts = extractor._check_existing_data(mock_conn, 1)
-        assert counts["url"] == 3
-        assert counts["images"] == 5
-
-    def test_check_no_existing_data(self, extractor):
-        mock_conn = Mock()
-        cursor = Mock()
-        cursor.fetchone.side_effect = [(0,), (0,)]
-        mock_conn.cursor.return_value = cursor
-
-        counts = extractor._check_existing_data(mock_conn, 1)
-        assert len(counts) == 0  # Empty dict when all counts are 0
-
-    def test_delete_data(self, extractor):
-        mock_conn = Mock()
-        cursor = Mock()
-        mock_conn.cursor.return_value = cursor
-
-        extractor._delete_swiftbeaver_data(mock_conn, 1)
-
-        # Two DELETE calls + commit
-        assert cursor.execute.call_count == 2
-        mock_conn.commit.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

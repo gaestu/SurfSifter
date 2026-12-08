@@ -74,6 +74,7 @@ from .._patterns import (
     get_all_patterns,
     get_browser_display_name,
 )
+from extractors._shared.file_unit import file_unit
 from ._schemas import (
     KNOWN_ENTRY_TYPES,
     KNOWN_STATE_VALUES,
@@ -92,11 +93,7 @@ from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_urls,
-    delete_urls_by_run,
     insert_hsts_entries,
-    delete_hsts_by_run,
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -128,6 +125,14 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
 
     Multi-partition support, schema warnings, collision prevention.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "hsts_entries",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -413,9 +418,6 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         total_urls = 0
         total_hsts = 0
 
-        # Clear previous data for this run (exact run_id match)
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing SiteSecurityServiceState files")
 
         for i, file_entry in enumerate(files):
@@ -436,6 +438,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 f"Parsing {file_entry['browser']} HSTS data (partition {partition_idx})"
             )
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -477,24 +480,26 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                     )
                     continue
 
-                # Insert into urls table (for backward compatibility)
-                url_count = self._insert_urls(
-                    entries,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                )
+                # An error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    # Insert into urls table (for backward compatibility)
+                    url_count = self._insert_urls(
+                        entries,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        unit_conn,
+                    )
 
-                # Insert into dedicated hsts_entries table with full metadata
-                hsts_count = self._insert_hsts_entries(
-                    entries,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    warning_collector,
-                )
+                    # Insert into dedicated hsts_entries table with full metadata
+                    hsts_count = self._insert_hsts_entries(
+                        entries,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        unit_conn,
+                        warning_collector,
+                    )
 
                 total_urls += url_count
                 total_hsts += hsts_count
@@ -511,7 +516,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -527,6 +532,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 callbacks.on_log(f"Schema warnings: {warning_count} items detected")
         except Exception as e:
             LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Could not write the extraction warnings", str(e))
 
         evidence_conn.commit()
 
@@ -976,8 +982,9 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         try:
             content = file_path.read_text(encoding='utf-8', errors='replace')
         except Exception as e:
+            # The file is reported by the caller
             LOGGER.warning("Failed to read SiteSecurityServiceState.txt: %s", e)
-            return []
+            raise RuntimeError(f"Could not read SiteSecurityServiceState.txt: {e}") from e
 
         source_file = file_entry.get("logical_path", str(file_path))
 
@@ -1150,29 +1157,6 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         if not records:
             return 0
         return insert_hsts_entries(evidence_conn, evidence_id, records)
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear URL and HSTS data from a previous run.
-
-        Uses exact run_id match to avoid clearing data from other runs.
-        """
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        try:
-            # Delete URLs with exact run_id match
-            url_deleted = delete_urls_by_run(evidence_conn, evidence_id, run_id)
-
-            # Delete from hsts_entries table with exact run_id
-            hsts_deleted = delete_hsts_by_run(evidence_conn, evidence_id, run_id)
-
-            if url_deleted > 0 or hsts_deleted > 0:
-                LOGGER.info(
-                    "Cleared %d URLs and %d HSTS entries from previous run %s",
-                    url_deleted, hsts_deleted, run_id
-                )
-        except Exception as e:
-            LOGGER.warning("Failed to clear previous run data: %s", e)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods

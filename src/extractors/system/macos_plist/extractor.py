@@ -144,6 +144,12 @@ class SystemMacosPlistExtractor(BaseExtractor):
     - StatisticsCollector integration
     """
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("os_indicators",)
+    # A finding without a date of its own gets the time of the ingestion:
+    # not compared when a tag looks for the equal new row
+    ingestion_not_compared = {"os_indicators": ("detected_at_utc",)}
+
     @property
     def metadata(self) -> ExtractorMetadata:
         return ExtractorMetadata(
@@ -377,8 +383,8 @@ class SystemMacosPlistExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", self._generate_run_id())
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174). ``local_path`` is relative to
-        # the plists folder of the output folder.
+        # and the rows of the earlier ingestion stay (#174). ``local_path``
+        # is relative to the plists folder of the output folder.
         missing = missing_files(
             (
                 entry.get("local_path")
@@ -420,16 +426,6 @@ class SystemMacosPlistExtractor(BaseExtractor):
         errors = 0
 
         try:
-            # Delete prior run's indicators for idempotent re-ingestion
-            try:
-                from core.database import delete_os_indicators_by_run
-                deleted = delete_os_indicators_by_run(evidence_conn, evidence_id, run_id)
-                if deleted:
-                    callbacks.on_log(f"Cleaned up {deleted} previous macOS plist indicators", "info")
-                    LOGGER.info("Deleted %d os_indicators for run_id=%s", deleted, run_id)
-            except Exception as e:
-                LOGGER.warning("Failed to delete prior os_indicators for run_id=%s: %s", run_id, e)
-
             for idx, file_info in enumerate(files_list, 1):
                 if callbacks.is_cancelled():
                     callbacks.on_log("Cancelled by user", "warning")
@@ -455,6 +451,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
 
                 if not local_path.exists():
                     LOGGER.warning("File not found: %s", local_path)
+                    callbacks.on_error("Plist file not found", str(local_rel))
                     errors += 1
                     continue
 
@@ -470,7 +467,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
                         )
                     except Exception as e:
                         LOGGER.error("Error parsing quarantine DB %s: %s", local_path, e)
-                        callbacks.on_log(f"Error parsing quarantine DB: {e}", "error")
+                        callbacks.on_error("Error parsing quarantine DB", f"{local_rel}: {e}")
                         errors += 1
                     continue
 
@@ -478,6 +475,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
                 parser_func = parser_map.get(parser_name)
                 if not parser_func:
                     LOGGER.warning("Unknown parser %s for %s", parser_name, local_rel)
+                    callbacks.on_error("Unknown plist parser", f"{parser_name} for {local_rel}")
                     errors += 1
                     continue
 
@@ -486,7 +484,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
                     plist_data = plistlib.loads(raw_data)
                 except Exception as e:
                     LOGGER.error("Failed to parse plist %s: %s", local_path, e)
-                    callbacks.on_log(f"Failed to parse {Path(local_rel).name}: {e}", "error")
+                    callbacks.on_error("Failed to parse plist", f"{local_rel}: {e}")
                     errors += 1
                     continue
 
@@ -501,7 +499,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
                         )
                 except Exception as e:
                     LOGGER.error("Error in parser %s for %s: %s", parser_name, local_rel, e)
-                    callbacks.on_log(f"Parser error for {Path(local_rel).name}: {e}", "error")
+                    callbacks.on_error("Plist parser error", f"{local_rel}: {e}")
                     errors += 1
 
             # Batch insert

@@ -62,6 +62,7 @@ from ._discovery import (
     discover_storage_multi_partition,
     extract_storage_file,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import (
     parse_webappsstore,
     parse_modern_localstorage,
@@ -88,6 +89,20 @@ class FirefoxStorageExtractor(BaseExtractor):
     Features multi-partition discovery via file_list SQL queries for
     fast, comprehensive artifact discovery.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "emails",
+        "indexeddb_databases",
+        "indexeddb_entries",
+        "local_storage",
+        "storage_identifiers",
+        "storage_tokens",
+        "urls",
+        "extraction_warnings",
+    )
+    # The names it writes into discovered_by
+    ingestion_discovered_by = ("firefox_browser_storage", "firefox_storage", "firefox_storage_indexeddb")
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -314,13 +329,11 @@ class FirefoxStorageExtractor(BaseExtractor):
     ) -> Dict[str, int]:
         """Parse extracted storage and ingest into database."""
         from core.database import (
-            insert_local_storages, delete_local_storage_by_run,
+            insert_local_storages,
             insert_indexeddb_database, insert_indexeddb_entries,
-            delete_indexeddb_entries_by_run, delete_indexeddb_databases_by_run,
-            insert_urls, delete_urls_by_run, insert_emails, delete_emails_by_run,
-            delete_extraction_warnings_by_run,
-            insert_storage_tokens, delete_storage_tokens_by_run,
-            insert_storage_identifiers, delete_storage_identifiers_by_run,
+            insert_urls, insert_emails,
+            insert_storage_tokens,
+            insert_storage_identifiers,
         )
         from core.database.helpers.transactions import write_transaction
         from extractors._shared.log_text import log_safe
@@ -373,272 +386,243 @@ class FirefoxStorageExtractor(BaseExtractor):
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        try:
-            if not storage_locations:
-                callbacks.on_log("No storage to ingest", "warning")
-                if stats:
-                    stats.report_ingested(
-                        evidence_id, self.metadata.name,
-                        records=0, local_storage=0, indexeddb=0
-                    )
-                    stats.finish_run(evidence_id, self.metadata.name, "success")
-                return {"local_storage": 0, "indexeddb": 0}
-
-            # Clear previous data for this run
-            delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
-            delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
-            delete_storage_tokens_by_run(evidence_conn, evidence_id, run_id)
-            delete_storage_identifiers_by_run(evidence_conn, evidence_id, run_id)
-            # Ingesting the run again replaces its URLs, e-mail addresses,
-            # IndexedDB databases and warnings (#132).
-            delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
-            delete_urls_by_run(evidence_conn, evidence_id, run_id)
-            delete_emails_by_run(evidence_conn, evidence_id, run_id)
-            delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
-            excerpt_size = manifest_config.get("excerpt_size", 4096)
-
-            # Get analysis config options
-            analyze_values = config.get("analyze_values", True)
-            extract_urls = config.get("extract_urls", True)
-            extract_emails = config.get("extract_emails", True)
-            detect_tokens = config.get("detect_tokens", True)
-            extract_identifiers = config.get("extract_identifiers", True)
-
-            # Create analyzer if analysis enabled
-            analyzer = None
-            if analyze_values:
-                analyzer = StorageValueAnalyzer(
-                    extract_urls=extract_urls,
-                    extract_emails=extract_emails,
-                    detect_tokens=detect_tokens,
-                    extract_identifiers=extract_identifiers,
-                )
-
-            local_count = 0
-            indexeddb_count = 0
-            indexeddb_database_count = 0
-            # IndexedDB databases that could not be written (#139)
-            failed_databases = 0
-
-            # Accumulators for analyzed artifacts
-            all_urls = []
-            all_emails = []
-            all_tokens = []
-            all_identifiers = []
-
-            callbacks.on_progress(0, len(storage_locations), "Parsing storage data")
-
-            for i, loc in enumerate(storage_locations):
-                if callbacks.is_cancelled():
-                    break
-
-                if loc.get("copy_status") == "error":
-                    callbacks.on_log(
-                        f"Skipping failed extraction: {loc.get('error_message', 'unknown')}",
-                        "warning"
-                    )
-                    continue
-
-                storage_type = loc.get("storage_type", "")
-                storage_format = loc.get("storage_format", "")
-                browser = loc.get("browser", "firefox")
-                profile = loc.get("profile", "")
-                origin = loc.get("origin", "")
-
-                callbacks.on_progress(i + 1, len(storage_locations), f"Parsing {browser} {storage_type}")
-
-                try:
-                    if not loc.get("extracted_path"):
-                        continue
-                    # The stored path is relative to the output folder; one of an
-                    # earlier version is absolute and is mapped to it (#174)
-                    extracted_path = resolve_stored_path(loc["extracted_path"], output_dir)
-
-                    if not extracted_path.exists():
-                        continue
-
-                    if storage_type == "local_storage":
-                        if storage_format == "modern_ls":
-                            records = parse_modern_localstorage(
-                                extracted_path, loc, run_id, evidence_id, excerpt_size,
-                                warning_collector=warning_collector,
-                            )
-                        else:
-                            records = parse_webappsstore(
-                                extracted_path, loc, run_id, evidence_id, excerpt_size,
-                                warning_collector=warning_collector,
-                            )
-
-                        if records:
-                            local_count += insert_local_storages(evidence_conn, evidence_id, records)
-
-                            # Analyze values for forensic artifacts
-                            if analyzer:
-                                self._analyze_storage_records(
-                                    records, analyzer, loc, run_id, browser, profile,
-                                    "local_storage", all_urls, all_emails, all_tokens, all_identifiers
-                                )
-
-                    elif storage_type == "indexeddb":
-                        db_results = parse_indexeddb_sqlite(
-                            extracted_path, loc, run_id, evidence_id, excerpt_size,
-                            warning_collector=warning_collector,
-                        )
-
-                        for db_record, entries in db_results:
-                            db_origin = db_record.get("origin") or origin or ""
-                            # A database row and its entries are one unit:
-                            # both or neither (#139)
-                            try:
-                                with write_transaction(evidence_conn):
-                                    db_id = insert_indexeddb_database(
-                                        evidence_conn,
-                                        evidence_id,
-                                        browser=db_record.get("browser") or browser,
-                                        origin=db_origin,
-                                        database_name=db_record.get("database_name") or "",
-                                        profile=db_record.get("profile") or profile,
-                                        version=db_record.get("database_version"),
-                                        object_stores=db_record.get("object_stores"),
-                                        total_entries=db_record.get("total_entries", len(entries)),
-                                        run_id=run_id,
-                                        source_path=db_record.get("source_path") or "",
-                                        partition_index=db_record.get("partition_index"),
-                                        fs_type=db_record.get("fs_type"),
-                                        logical_path=db_record.get("logical_path"),
-                                        forensic_path=db_record.get("forensic_path"),
-                                        notes=db_record.get("notes"),
-                                    )
-                                    for entry in entries:
-                                        entry["database_id"] = db_id
-                                    written = insert_indexeddb_entries(
-                                        evidence_conn, evidence_id, entries, commit=False
-                                    )
-                            except Exception as e:
-                                LOGGER.error("Failed to insert IndexedDB: %s", e)
-                                if evidence_conn.in_transaction:
-                                    # The rollback failed: any later commit on this connection would
-                                    # store the half-written database. Stop here, write nothing more
-                                    # (no warnings, no statistics), as the Sync Data extractors (#134).
-                                    callbacks.on_error(
-                                        "IndexedDB ingestion stopped",
-                                        "A database could not be written and its transaction could not be rolled back",
-                                    )
-                                    raise
-                                failed_databases += 1
-                                callbacks.on_log(
-                                    "IndexedDB database not written: "
-                                    f"{log_safe(db_origin)} / {log_safe(db_record.get('database_name'))} "
-                                    f"({log_safe(db_record.get('source_path'))}, partition "
-                                    f"{db_record.get('partition_index')}): {log_safe(e)}",
-                                    "warning",
-                                )
-                                continue
-                            indexeddb_database_count += 1
-                            indexeddb_count += written
-
-                            # Analyze IndexedDB values (no limit!)
-                            if analyzer and entries:
-                                self._analyze_indexeddb_entries(
-                                    entries, analyzer, loc, run_id, browser, profile,
-                                    db_origin,
-                                    all_urls, all_emails, all_tokens, all_identifiers
-                                )
-
-                except Exception as e:
-                    if evidence_conn.in_transaction:
-                        raise  # a database transaction left open, see above
-                    LOGGER.error("Failed to parse storage %s: %s", loc.get("extracted_path"), e)
-                    callbacks.on_log(f"Failed to parse {storage_type}: {e}", "error")
-
-            # Insert analyzed artifacts
-            url_count = 0
-            email_count = 0
-            token_count = 0
-            identifier_count = 0
-
-            if all_urls:
-                callbacks.on_step(f"Ingesting {len(all_urls)} extracted URLs")
-                insert_urls(evidence_conn, evidence_id, all_urls)
-                url_count = len(all_urls)
-
-            if all_emails:
-                callbacks.on_step(f"Ingesting {len(all_emails)} extracted emails")
-                insert_emails(evidence_conn, evidence_id, all_emails)
-                email_count = len(all_emails)
-
-            if all_tokens:
-                callbacks.on_step(f"Ingesting {len(all_tokens)} detected tokens")
-                token_count = insert_storage_tokens(evidence_conn, evidence_id, all_tokens)
-
-            if all_identifiers:
-                callbacks.on_step(f"Ingesting {len(all_identifiers)} identifiers")
-                identifier_count = insert_storage_identifiers(evidence_conn, evidence_id, all_identifiers)
-
-            # Flush schema warnings to database
-            warning_count = warning_collector.flush_to_database(evidence_conn)
-            if warning_count > 0:
-                LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
-
-            evidence_conn.commit()
-
-            total = local_count + indexeddb_count
-
+        if not storage_locations:
+            callbacks.on_log("No storage to ingest", "warning")
             if stats:
                 stats.report_ingested(
                     evidence_id, self.metadata.name,
-                    records=total,
-                    local_storage=local_count,
-                    indexeddb=indexeddb_count,
-                    indexeddb_databases=indexeddb_database_count,
-                    urls=url_count,
-                    emails=email_count,
-                    tokens=token_count,
-                    identifiers=identifier_count,
+                    records=0, local_storage=0, indexeddb=0
                 )
-                if failed_databases:
-                    stats.report_failed(
-                        evidence_id, self.metadata.name, indexeddb_databases=failed_databases
-                    )
-                stats.finish_run(
-                    evidence_id, self.metadata.name, "partial" if failed_databases else "success"
-                )
+                stats.finish_run(evidence_id, self.metadata.name, "success")
+            return {"local_storage": 0, "indexeddb": 0}
 
-            if indexeddb_database_count or indexeddb_count:
-                callbacks.on_log(
-                    f"Ingested {indexeddb_database_count} IndexedDB databases with {indexeddb_count} entries",
-                    "info",
-                )
-            if failed_databases:
-                callbacks.on_log(
-                    f"{failed_databases} IndexedDB databases could not be written (see the warnings above)",
-                    "warning",
-                )
+        excerpt_size = manifest_config.get("excerpt_size", 4096)
 
-            callbacks.on_log(
-                f"Analyzed: {url_count} URLs, {email_count} emails, {token_count} tokens, {identifier_count} identifiers",
-                "info"
+        # Get analysis config options
+        analyze_values = config.get("analyze_values", True)
+        extract_urls = config.get("extract_urls", True)
+        extract_emails = config.get("extract_emails", True)
+        detect_tokens = config.get("detect_tokens", True)
+        extract_identifiers = config.get("extract_identifiers", True)
+
+        # Create analyzer if analysis enabled
+        analyzer = None
+        if analyze_values:
+            analyzer = StorageValueAnalyzer(
+                extract_urls=extract_urls,
+                extract_emails=extract_emails,
+                detect_tokens=detect_tokens,
+                extract_identifiers=extract_identifiers,
             )
 
-            return {
-                "local_storage": local_count,
-                "indexeddb": indexeddb_count,
-                "urls": url_count,
-                "emails": email_count,
-                "tokens": token_count,
-                "identifiers": identifier_count,
-            }
+        local_count = 0
+        indexeddb_count = 0
+        indexeddb_database_count = 0
+        # IndexedDB databases that could not be written (#139)
+        failed_databases = 0
 
-        finally:
-            # Ensure warnings are always flushed, even on error; not while a
-            # transaction is left open after a failed rollback (its commit
-            # would store a half-written database)
+        # Accumulators for analyzed artifacts
+        all_urls = []
+        all_emails = []
+        all_tokens = []
+        all_identifiers = []
+
+        callbacks.on_progress(0, len(storage_locations), "Parsing storage data")
+
+        for i, loc in enumerate(storage_locations):
+            if callbacks.is_cancelled():
+                break
+
+            if loc.get("copy_status") == "error":
+                callbacks.on_log(
+                    f"Skipping failed extraction: {loc.get('error_message', 'unknown')}",
+                    "warning"
+                )
+                continue
+
+            storage_type = loc.get("storage_type", "")
+            storage_format = loc.get("storage_format", "")
+            browser = loc.get("browser", "firefox")
+            profile = loc.get("profile", "")
+            origin = loc.get("origin", "")
+
+            callbacks.on_progress(i + 1, len(storage_locations), f"Parsing {browser} {storage_type}")
+
             try:
-                if not evidence_conn.in_transaction:
-                    warning_collector.flush_to_database(evidence_conn)
-            except Exception:
-                pass
+                if not loc.get("extracted_path"):
+                    continue
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                extracted_path = resolve_stored_path(loc["extracted_path"], output_dir)
+
+                if not extracted_path.exists():
+                    continue
+
+                if storage_type == "local_storage":
+                    if storage_format == "modern_ls":
+                        records = parse_modern_localstorage(
+                            extracted_path, loc, run_id, evidence_id, excerpt_size,
+                            warning_collector=warning_collector,
+                            on_error=callbacks.on_error,
+                        )
+                    else:
+                        records = parse_webappsstore(
+                            extracted_path, loc, run_id, evidence_id, excerpt_size,
+                            warning_collector=warning_collector,
+                            on_error=callbacks.on_error,
+                        )
+
+                    if records:
+                        # An error takes back the rows of the file
+                        with file_unit(evidence_conn) as unit_conn:
+                            local_count += insert_local_storages(unit_conn, evidence_id, records)
+
+                        # Analyze values for forensic artifacts
+                        if analyzer:
+                            self._analyze_storage_records(
+                                records, analyzer, loc, run_id, browser, profile,
+                                "local_storage", all_urls, all_emails, all_tokens, all_identifiers
+                            )
+
+                elif storage_type == "indexeddb":
+                    db_results = parse_indexeddb_sqlite(
+                        extracted_path, loc, run_id, evidence_id, excerpt_size,
+                        warning_collector=warning_collector,
+                        on_error=callbacks.on_error,
+                    )
+
+                    for db_record, entries in db_results:
+                        db_origin = db_record.get("origin") or origin or ""
+                        # A database row and its entries are one unit:
+                        # both or neither (#139)
+                        try:
+                            with write_transaction(evidence_conn):
+                                db_id = insert_indexeddb_database(
+                                    evidence_conn,
+                                    evidence_id,
+                                    browser=db_record.get("browser") or browser,
+                                    origin=db_origin,
+                                    database_name=db_record.get("database_name") or "",
+                                    profile=db_record.get("profile") or profile,
+                                    version=db_record.get("database_version"),
+                                    object_stores=db_record.get("object_stores"),
+                                    total_entries=db_record.get("total_entries", len(entries)),
+                                    run_id=run_id,
+                                    source_path=db_record.get("source_path") or "",
+                                    partition_index=db_record.get("partition_index"),
+                                    fs_type=db_record.get("fs_type"),
+                                    logical_path=db_record.get("logical_path"),
+                                    forensic_path=db_record.get("forensic_path"),
+                                    notes=db_record.get("notes"),
+                                )
+                                for entry in entries:
+                                    entry["database_id"] = db_id
+                                written = insert_indexeddb_entries(
+                                    evidence_conn, evidence_id, entries, commit=False
+                                )
+                        except Exception as e:
+                            # write_transaction took back the rows of the database
+                            LOGGER.error("Failed to insert IndexedDB: %s", e)
+                            failed_databases += 1
+                            callbacks.on_error(
+                                "IndexedDB database not written",
+                                f"{log_safe(db_origin)} / {log_safe(db_record.get('database_name'))} "
+                                f"({log_safe(db_record.get('source_path'))}, partition "
+                                f"{db_record.get('partition_index')}): {log_safe(e)}",
+                            )
+                            continue
+                        indexeddb_database_count += 1
+                        indexeddb_count += written
+
+                        # Analyze IndexedDB values (no limit!)
+                        if analyzer and entries:
+                            self._analyze_indexeddb_entries(
+                                entries, analyzer, loc, run_id, browser, profile,
+                                db_origin,
+                                all_urls, all_emails, all_tokens, all_identifiers
+                            )
+
+            except Exception as e:
+                LOGGER.error("Failed to parse storage %s: %s", loc.get("extracted_path"), e)
+                callbacks.on_error(f"Failed to ingest {storage_type} {loc.get('extracted_path')}", str(e))
+
+        # Insert analyzed artifacts
+        url_count = 0
+        email_count = 0
+        token_count = 0
+        identifier_count = 0
+
+        if all_urls:
+            callbacks.on_step(f"Ingesting {len(all_urls)} extracted URLs")
+            insert_urls(evidence_conn, evidence_id, all_urls)
+            url_count = len(all_urls)
+
+        if all_emails:
+            callbacks.on_step(f"Ingesting {len(all_emails)} extracted emails")
+            insert_emails(evidence_conn, evidence_id, all_emails)
+            email_count = len(all_emails)
+
+        if all_tokens:
+            callbacks.on_step(f"Ingesting {len(all_tokens)} detected tokens")
+            token_count = insert_storage_tokens(evidence_conn, evidence_id, all_tokens)
+
+        if all_identifiers:
+            callbacks.on_step(f"Ingesting {len(all_identifiers)} identifiers")
+            identifier_count = insert_storage_identifiers(evidence_conn, evidence_id, all_identifiers)
+
+        # Flush schema warnings to database
+        warning_count = warning_collector.flush_to_database(evidence_conn)
+        if warning_count > 0:
+            LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
+
+        evidence_conn.commit()
+
+        total = local_count + indexeddb_count
+
+        if stats:
+            stats.report_ingested(
+                evidence_id, self.metadata.name,
+                records=total,
+                local_storage=local_count,
+                indexeddb=indexeddb_count,
+                indexeddb_databases=indexeddb_database_count,
+                urls=url_count,
+                emails=email_count,
+                tokens=token_count,
+                identifiers=identifier_count,
+            )
+            if failed_databases:
+                stats.report_failed(
+                    evidence_id, self.metadata.name, indexeddb_databases=failed_databases
+                )
+            stats.finish_run(
+                evidence_id, self.metadata.name, "partial" if failed_databases else "success"
+            )
+
+        if indexeddb_database_count or indexeddb_count:
+            callbacks.on_log(
+                f"Ingested {indexeddb_database_count} IndexedDB databases with {indexeddb_count} entries",
+                "info",
+            )
+        if failed_databases:
+            callbacks.on_log(
+                f"{failed_databases} IndexedDB databases could not be written (see the errors above)",
+                "warning",
+            )
+
+        callbacks.on_log(
+            f"Analyzed: {url_count} URLs, {email_count} emails, {token_count} tokens, {identifier_count} identifiers",
+            "info"
+        )
+
+        return {
+            "local_storage": local_count,
+            "indexeddb": indexeddb_count,
+            "urls": url_count,
+            "emails": email_count,
+            "tokens": token_count,
+            "identifiers": identifier_count,
+        }
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods

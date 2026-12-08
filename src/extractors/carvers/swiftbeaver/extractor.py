@@ -16,11 +16,8 @@ from ...base import BaseExtractor, ExtractorMetadata, ExtractorCallbacks
 from core.tool_discovery import discover_tools
 from core.logging import get_logger
 from core.subprocess_env import clean_subprocess_env
-from core.database import (
-    insert_urls,
-    delete_discoveries_by_run,
-    delete_extracted_files_by_extractor,
-)
+from core.database import TABLE_SCHEMAS, insert_rows
+from core.database.helpers import write_transaction
 from core.database.helpers.process_log import insert_process_log
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
 from extractors._shared.carving.processor import ParallelImageProcessor
@@ -80,6 +77,24 @@ class SwiftbeaverExtractor(BaseExtractor):
         - min_size_bytes: int (default: 4096)
         - output_reuse_policy: "reuse" | "overwrite"
     """
+
+    # Tables the ingestion can write; its earlier rows there are replaced
+    # (#155). ``extracted_files``: the list of the carved pictures is written
+    # by the ingestion, so it is replaced too.
+    ingestion_tables = ("urls", "image_discoveries", "extracted_files")
+
+    def ingestion_tables_for(self, config: Dict[str, Any]) -> tuple:
+        """Only what this ingestion is set to import is replaced.
+
+        With ``import_urls`` off the earlier URLs stay, with
+        ``import_images`` off the earlier pictures and their list.
+        """
+        tables = []
+        if config.get("import_urls", True):
+            tables.append("urls")
+        if config.get("import_images", True):
+            tables += ["image_discoveries", "extracted_files"]
+        return tuple(tables)
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -395,8 +410,10 @@ class SwiftbeaverExtractor(BaseExtractor):
                 - import_images: bool (default: True)
                 - import_urls: bool (default: True)
                 - min_size_bytes: int (default: 4096)
-                - overwrite_mode: str (optional) "overwrite", "append", or "cancel"
             callbacks: Progress/log callbacks
+
+        The rows of earlier ingestions of the extractor are deleted by the
+        ingestion frame before this runs (#155).
 
         Returns:
             Dict with counts: {"images": {...}, "urls": N}
@@ -430,44 +447,6 @@ class SwiftbeaverExtractor(BaseExtractor):
         callbacks.on_log(f"Using run directory: {run_dir.name}", "info")
         metadata_dir = run_dir / METADATA_DIR
 
-        # Check existing data
-        existing_counts = self._check_existing_data(evidence_conn, evidence_id)
-        total_existing = sum(existing_counts.values())
-
-        if total_existing > 0:
-            overwrite_mode = config.get("overwrite_mode")
-
-            if not overwrite_mode:
-                callbacks.on_log(
-                    f"⚠️ Found {total_existing:,} existing SwiftBeaver artifacts. "
-                    "Ingestion cancelled (no overwrite mode specified).",
-                    "warning"
-                )
-                if stats:
-                    stats.complete_run(self.metadata.name, evidence_id, "skipped")
-                return {}
-
-            if overwrite_mode == "cancel":
-                callbacks.on_log("Ingestion cancelled by user", "warning")
-                if stats:
-                    stats.complete_run(self.metadata.name, evidence_id, "cancelled")
-                return {}
-
-            elif overwrite_mode == "overwrite":
-                callbacks.on_step("Removing existing SwiftBeaver data")
-                callbacks.on_log(
-                    f"Removing {total_existing:,} existing SwiftBeaver artifacts...",
-                    "info"
-                )
-                self._delete_swiftbeaver_data(evidence_conn, evidence_id)
-                callbacks.on_log("✓ Existing data removed", "info")
-
-            elif overwrite_mode == "append":
-                callbacks.on_log(
-                    f"Appending to {total_existing:,} existing artifacts",
-                    "info"
-                )
-
         results: Dict[str, Any] = {}
 
         # Determine phases
@@ -491,6 +470,8 @@ class SwiftbeaverExtractor(BaseExtractor):
             results["images"] = image_stats
         elif import_images and not has_carved:
             callbacks.on_log("No carved_files.jsonl found — skipping image import", "info")
+        if callbacks.is_cancelled():
+            return results
 
         # Phase: Ingest URLs
         if import_urls and has_strings:
@@ -502,6 +483,8 @@ class SwiftbeaverExtractor(BaseExtractor):
             results["urls"] = url_count
         elif import_urls and not has_strings:
             callbacks.on_log("No string_artefacts.jsonl found — skipping URL import", "info")
+        if callbacks.is_cancelled():
+            return results
 
         # Finalize
         current_phase += 1
@@ -585,53 +568,6 @@ class SwiftbeaverExtractor(BaseExtractor):
         """Find the latest SwiftBeaver run directory."""
         return find_latest_run_dir(output_dir)
 
-    def _check_existing_data(
-        self,
-        evidence_conn,
-        evidence_id: int,
-        artifact_types: Optional[List[str]] = None,  # noqa: ARG002 — accepted for API compat with extraction tab
-    ) -> Dict[str, int]:
-        """Check how many SwiftBeaver artifacts already exist in database."""
-        counts = {}
-        cursor = evidence_conn.cursor()
-
-        # Check URLs
-        cursor.execute(
-            "SELECT COUNT(*) FROM urls WHERE evidence_id = ? AND discovered_by LIKE 'swiftbeaver%'",
-            (evidence_id,)
-        )
-        url_count = cursor.fetchone()[0]
-        if url_count > 0:
-            counts["url"] = url_count
-
-        # Check image discoveries
-        cursor.execute(
-            "SELECT COUNT(*) FROM image_discoveries WHERE evidence_id = ? AND discovered_by LIKE 'swiftbeaver%'",
-            (evidence_id,)
-        )
-        img_count = cursor.fetchone()[0]
-        if img_count > 0:
-            counts["images"] = img_count
-
-        return counts
-
-    def _delete_swiftbeaver_data(self, evidence_conn, evidence_id: int):
-        """Delete all SwiftBeaver artifacts from database."""
-        cursor = evidence_conn.cursor()
-        cursor.execute(
-            "DELETE FROM urls WHERE evidence_id = ? AND discovered_by LIKE 'swiftbeaver%'",
-            (evidence_id,)
-        )
-        cursor.execute(
-            "DELETE FROM image_discoveries WHERE evidence_id = ? AND discovered_by LIKE 'swiftbeaver%'",
-            (evidence_id,)
-        )
-        # The audit records of the carved images too (#132): an output without
-        # a run ID in extraction_info.json gets a new run ID on every
-        # ingestion, so the delete by run when recording never finds them.
-        # Commits the deletes above too.
-        delete_extracted_files_by_extractor(evidence_conn, evidence_id, self.metadata.name)
-
     def _read_extraction_run_id(self, output_dir: Path) -> Optional[str]:
         """Read the run_id persisted by run_extraction, if available."""
         info_path = output_dir / "extraction_info.json"
@@ -644,6 +580,16 @@ class SwiftbeaverExtractor(BaseExtractor):
             return None
         run_id = data.get("run_id")
         return run_id if isinstance(run_id, str) and run_id else None
+
+    @staticmethod
+    def _report_failed_images(failed: List[str], callbacks: ExtractorCallbacks) -> None:
+        """Name the carved images that were not ingested (the first 20)."""
+        if not failed:
+            return
+        shown = "; ".join(failed[:20])
+        if len(failed) > 20:
+            shown += f"; and {len(failed) - 20} more"
+        callbacks.on_error(f"{len(failed)} carved image(s) could not be ingested", shown)
 
     def _ingest_carved_images(
         self,
@@ -675,6 +621,8 @@ class SwiftbeaverExtractor(BaseExtractor):
         precomputed_hashes: Dict[str, Dict[str, Any]] = {}
         skipped_small = 0
         parse_errors = 0
+        # Carved files that are not ingested, reported with on_error
+        failed: List[str] = []
 
         callbacks.on_log(f"Parsing {carved_jsonl.name}...", "info")
 
@@ -702,9 +650,11 @@ class SwiftbeaverExtractor(BaseExtractor):
                 carved_path = (run_dir / CARVED_DIR / file_path_value).resolve()
                 if not carved_path.is_relative_to((run_dir / CARVED_DIR).resolve()):
                     LOGGER.warning("Path traversal rejected: %s", file_path_value)
+                    failed.append(f"{file_path_value} (path outside the carved folder)")
                     continue
                 if not carved_path.exists():
                     LOGGER.warning("Carved file not found: %s", carved_path)
+                    failed.append(f"{file_path_value} (not found)")
                     continue
 
                 precomputed_hashes[str(carved_path)] = {
@@ -722,8 +672,9 @@ class SwiftbeaverExtractor(BaseExtractor):
             callbacks.on_log(f"Skipped {parse_errors} unparseable JSONL lines", "warning")
 
         if not image_paths:
+            self._report_failed_images(failed, callbacks)
             callbacks.on_log("No images to process after filtering", "info")
-            return {"inserted": 0, "enriched": 0, "errors": 0}
+            return {"inserted": 0, "enriched": 0, "errors": len(failed)}
 
         callbacks.on_log(f"Processing {len(image_paths)} carved images", "info")
 
@@ -736,25 +687,23 @@ class SwiftbeaverExtractor(BaseExtractor):
         processor = ParallelImageProcessor(enable_parallel=True)
         results = processor.process_images(image_paths, run_dir.parent)
 
-        # Clean up previous run discoveries if re-ingesting
-        deleted = delete_discoveries_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            callbacks.on_log(f"Cleaned up {deleted} previous discovery records")
-
         inserted = 0
         enriched = 0
-        error_count = 0
+        error_count = len(failed)
+
+        from extractors._shared.file_unit import file_unit
 
         for i, result in enumerate(results):
             if callbacks.is_cancelled():
                 callbacks.on_log("Image ingestion cancelled by user", "warning")
-                break
+                return {"inserted": inserted, "enriched": enriched, "errors": error_count}
 
             if (i + 1) % 100 == 0 or i == len(results) - 1:
                 callbacks.on_progress(i + 1, len(results), f"Image {i + 1}/{len(results)}")
 
             if result.error is not None:
                 error_count += 1
+                failed.append(f"{result.path.name} ({result.error})")
                 LOGGER.warning("Skipping failed image %s: %s", result.path, result.error)
                 continue
 
@@ -770,39 +719,45 @@ class SwiftbeaverExtractor(BaseExtractor):
                 record["file_type"] = precomputed.get("file_type", result.path.suffix.lstrip(".").lower())
                 record["size_bytes"] = precomputed.get("size_bytes", result.size_bytes)
 
-                image_id, was_inserted = ingest_with_enrichment(
-                    conn=evidence_conn,
-                    evidence_id=evidence_id,
-                    image_data=record,
-                    discovered_by="swiftbeaver",
-                    run_id=run_id,
-                    extractor_version=self.metadata.version,
-                    carved_offset_bytes=precomputed.get("carved_offset_bytes"),
-                    carved_tool_output=str(result.path.relative_to(run_dir)),
-                )
+                # Each picture is one unit: a failed write takes back the
+                # picture and its find only
+                with file_unit(evidence_conn) as conn:
+                    image_id, was_inserted = ingest_with_enrichment(
+                        conn=conn,
+                        evidence_id=evidence_id,
+                        image_data=record,
+                        discovered_by="swiftbeaver",
+                        run_id=run_id,
+                        extractor_version=self.metadata.version,
+                        carved_offset_bytes=precomputed.get("carved_offset_bytes"),
+                        carved_tool_output=str(result.path.relative_to(run_dir)),
+                    )
+
+                    if not was_inserted:
+                        # Heal stale rel_path from prior runs: SwiftBeaver writes
+                        # carved files into a timestamped run directory that
+                        # changes between extractions. The images table dedupes
+                        # by SHA256 so the rel_path captured on the first run
+                        # would otherwise become unresolvable after a re-run.
+                        # Only update rows originally discovered by swiftbeaver
+                        # to avoid clobbering rel_paths owned by other extractors.
+                        conn.execute(
+                            "UPDATE images SET rel_path = ? "
+                            "WHERE id = ? AND first_discovered_by = 'swiftbeaver'",
+                            (result.rel_path, image_id),
+                        )
 
                 if was_inserted:
                     inserted += 1
                 else:
                     enriched += 1
-                    # Heal stale rel_path from prior runs: SwiftBeaver writes
-                    # carved files into a timestamped run directory that
-                    # changes between extractions. The images table dedupes
-                    # by SHA256 so the rel_path captured on the first run
-                    # would otherwise become unresolvable after a re-run.
-                    # Only update rows originally discovered by swiftbeaver
-                    # to avoid clobbering rel_paths owned by other extractors.
-                    evidence_conn.execute(
-                        "UPDATE images SET rel_path = ? "
-                        "WHERE id = ? AND first_discovered_by = 'swiftbeaver'",
-                        (result.rel_path, image_id),
-                    )
 
             except Exception as e:
                 error_count += 1
+                failed.append(f"{result.path.name} ({e})")
                 LOGGER.warning("Error ingesting %s: %s", result.path, e)
 
-        evidence_conn.commit()
+        self._report_failed_images(failed, callbacks)
 
         # Write manifest
         manifest = self._build_image_manifest(
@@ -866,76 +821,90 @@ class SwiftbeaverExtractor(BaseExtractor):
         line_count = 0
         skipped = 0
 
-        with open(artefacts_jsonl, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
+        try:
+            # The URLs of the file are written together: a failed write takes
+            # back all of them
+            with write_transaction(evidence_conn):
+                with open(artefacts_jsonl, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
 
-                line_count += 1
-                if line_count % 10000 == 0:
-                    callbacks.on_log(
-                        f"  Processed {line_count:,} lines, imported {total_inserted:,} URLs...",
-                        "info"
+                        line_count += 1
+                        if line_count % 10000 == 0:
+                            callbacks.on_log(
+                                f"  Processed {line_count:,} lines, imported {total_inserted:,} URLs...",
+                                "info"
+                            )
+
+                        try:
+                            entry = json.loads(line)
+                        except json.JSONDecodeError:
+                            skipped += 1
+                            continue
+
+                        if entry.get("artefact_kind", "").lower() != "url":
+                            continue
+
+                        url_value = entry.get("content", "").strip()
+                        if not url_value:
+                            skipped += 1
+                            continue
+
+                        # Extract domain and scheme
+                        domain = None
+                        scheme = None
+                        try:
+                            parsed = urlparse(url_value)
+                            scheme = parsed.scheme or None
+                            domain = parsed.netloc or None
+                        except Exception:
+                            pass
+
+                        url_batch.append({
+                            "url": url_value,
+                            "domain": domain,
+                            "scheme": scheme,
+                            "context": None,
+                            "discovered_by": "swiftbeaver:url",
+                            "first_seen_utc": None,
+                            "last_seen_utc": None,
+                            "source_path": f"string_artefacts.jsonl:{entry.get('global_start', '')}",
+                            "tags": None,
+                            "notes": None,
+                        })
+
+                        if len(url_batch) >= 1000:
+                            if callbacks.is_cancelled():
+                                callbacks.on_log("URL ingestion cancelled by user", "warning")
+                                break
+                            total_inserted += self._insert_url_batch(
+                                evidence_conn, evidence_id, url_batch, run_id
+                            )
+                            url_batch = []
+
+                # Final batch (skip if ingestion was cancelled)
+                if url_batch and not callbacks.is_cancelled():
+                    total_inserted += self._insert_url_batch(
+                        evidence_conn, evidence_id, url_batch, run_id
                     )
-
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    skipped += 1
-                    continue
-
-                if entry.get("artefact_kind", "").lower() != "url":
-                    continue
-
-                url_value = entry.get("content", "").strip()
-                if not url_value:
-                    skipped += 1
-                    continue
-
-                # Extract domain and scheme
-                domain = None
-                scheme = None
-                try:
-                    parsed = urlparse(url_value)
-                    scheme = parsed.scheme or None
-                    domain = parsed.netloc or None
-                except Exception:
-                    pass
-
-                url_batch.append({
-                    "url": url_value,
-                    "domain": domain,
-                    "scheme": scheme,
-                    "context": None,
-                    "discovered_by": "swiftbeaver:url",
-                    "first_seen_utc": None,
-                    "last_seen_utc": None,
-                    "source_path": f"string_artefacts.jsonl:{entry.get('global_start', '')}",
-                    "tags": None,
-                    "notes": None,
-                })
-
-                if len(url_batch) >= 1000:
-                    if callbacks.is_cancelled():
-                        callbacks.on_log("URL ingestion cancelled by user", "warning")
-                        break
-                    total_inserted += insert_urls(
-                        evidence_conn, evidence_id, url_batch, run_id=run_id
-                    )
-                    url_batch = []
-
-        # Final batch (skip if ingestion was cancelled)
-        if url_batch and not callbacks.is_cancelled():
-            total_inserted += insert_urls(
-                evidence_conn, evidence_id, url_batch, run_id=run_id
-            )
+        except Exception as e:
+            LOGGER.error("Failed to ingest URLs of %s: %s", artefacts_jsonl, e)
+            callbacks.on_error(f"Could not import {artefacts_jsonl.name}", str(e))
+            return 0
 
         if skipped:
             callbacks.on_log(f"Skipped {skipped} unparseable or empty entries", "info")
 
         callbacks.on_log(f"✅ Imported {total_inserted:,} URLs", "info")
         return total_inserted
+
+    @staticmethod
+    def _insert_url_batch(evidence_conn, evidence_id: int, batch: List[Dict[str, Any]], run_id: str) -> int:
+        """Write a batch of URLs without a commit: the caller writes a file as one unit."""
+        records = [{**record, "run_id": run_id} for record in batch] if run_id else batch
+        return insert_rows(evidence_conn, TABLE_SCHEMAS["urls"], evidence_id, records, commit=False)
 
     def _build_image_manifest(
         self,

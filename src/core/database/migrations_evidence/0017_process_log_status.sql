@@ -1,0 +1,23 @@
+-- How a step ended, in process_log (issue #155).
+--
+-- process_log had only an exit code: 0 or 1. An ingestion ends in one of
+-- four ways, and the record must say which:
+--
+--   success    everything was ingested
+--   partial    the extractor kept what could be read; stderr names what is
+--              missing
+--   error      the database was not changed; stderr holds the reason
+--   cancelled  the database was not changed
+--
+-- The new `status` column holds it. The exit code stays 0 for an ingestion
+-- that was kept (success, partial) and 1 for one that changed nothing
+-- (error, cancelled). Rows written before this migration, and rows of steps
+-- that do not record a status, keep NULL.
+--
+-- Marker migration: SQLite has no ADD COLUMN IF NOT EXISTS. The column is
+-- added by core.database.manager._ensure_process_log_status_column, which
+-- runs after the migrations whenever an evidence database is opened.
+--
+-- Migration 0017: process_log_status
+
+SELECT 1;

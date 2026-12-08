@@ -42,15 +42,10 @@ from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from ._parser import parse_local_state_config, parse_preferences_config
 from core.database import (
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_config import (
-    delete_browser_config_by_run,
-    insert_browser_configs,
-)
+from core.database.helpers.browser_config import insert_browser_configs
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -62,6 +57,9 @@ MAX_CONFIG_FILE_BYTES = 64 * 1024 * 1024
 
 class ChromiumConfigExtractor(BaseExtractor):
     """Extract curated Chromium Preferences and Local State settings."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_config", "browser_cache_inventory", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -296,11 +294,6 @@ class ChromiumConfigExtractor(BaseExtractor):
             evidence_id=evidence_id,
         )
 
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         total_records = 0
         callbacks.on_progress(0, len(files), "Parsing Chromium config files")
         try:
@@ -358,6 +351,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                         status="error",
                         notes=str(exc),
                     )
+                    callbacks.on_error(f"Failed to read {file_entry['logical_path']}", str(exc))
                     continue
                 except ValueError as exc:
                     warning_collector.add_warning(
@@ -375,6 +369,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                         status="error",
                         notes=str(exc),
                     )
+                    callbacks.on_error(f"Failed to read {file_entry['logical_path']}", str(exc))
                     continue
                 except OSError as exc:
                     warning_collector.add_json_parse_error(
@@ -388,6 +383,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                         status="error",
                         notes=str(exc),
                     )
+                    callbacks.on_error(f"Failed to read {file_entry['logical_path']}", str(exc))
                     continue
 
                 records = self._parse_file_records(config_data, file_entry, run_id, warning_collector)

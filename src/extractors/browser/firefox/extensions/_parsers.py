@@ -61,7 +61,7 @@ def parse_extensions_json(
     extensions = []
 
     if not file_path.exists():
-        callbacks.on_log(f"extensions.json not found: {file_path}", "warning")
+        callbacks.on_error("extensions.json not found", str(file_path))
         return extensions
 
     source_file = file_entry.get("logical_path", str(file_path))
@@ -108,8 +108,7 @@ def parse_extensions_json(
         LOGGER.debug("Parsed extensions.json: %d extensions", len(extensions))
 
     except json.JSONDecodeError as e:
-        error_msg = f"Failed to parse extensions.json: {e}"
-        callbacks.on_log(error_msg, "warning")
+        callbacks.on_error(f"Failed to parse extensions.json {source_file}", str(e))
         LOGGER.warning("JSON parse error at %s: %s", file_path, e)
 
         if warning_collector:
@@ -119,7 +118,7 @@ def parse_extensions_json(
             )
 
     except Exception as e:
-        callbacks.on_log(f"Failed to parse extensions.json: {e}", "warning")
+        callbacks.on_error(f"Failed to parse extensions.json {source_file}", str(e))
         LOGGER.warning("Failed to parse extensions.json at %s: %s", file_path, e)
 
     return extensions
@@ -147,7 +146,7 @@ def parse_addons_json(
     addons_metadata = {}
 
     if not file_path.exists():
-        callbacks.on_log(f"addons.json not found: {file_path}", "warning")
+        callbacks.on_error("addons.json not found", str(file_path))
         return addons_metadata
 
     src_file = source_file or str(file_path)
@@ -173,7 +172,7 @@ def parse_addons_json(
         LOGGER.debug("Parsed addons.json: %d entries", len(addons_metadata))
 
     except json.JSONDecodeError as e:
-        callbacks.on_log(f"Failed to parse addons.json: {e}", "warning")
+        callbacks.on_error(f"Failed to parse addons.json {src_file}", str(e))
         LOGGER.warning("JSON parse error at %s: %s", file_path, e)
 
         if warning_collector:
@@ -183,7 +182,7 @@ def parse_addons_json(
             )
 
     except Exception as e:
-        callbacks.on_log(f"Failed to parse addons.json: {e}", "warning")
+        callbacks.on_error(f"Failed to parse addons.json {src_file}", str(e))
         LOGGER.warning("Failed to parse addons.json at %s: %s", file_path, e)
 
     return addons_metadata

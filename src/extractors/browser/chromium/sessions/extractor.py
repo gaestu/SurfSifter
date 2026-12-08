@@ -86,6 +86,7 @@ from ...._shared.extraction_warnings import (
     WARNING_TYPE_VERSION_UNSUPPORTED,
 )
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_browser_display_name
+from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
@@ -98,12 +99,8 @@ from core.database import (
     insert_session_windows,
     insert_session_tabs,
     insert_session_tab_histories,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_sessions_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
     insert_urls,
 )
 from ...._shared.path_utils import normalize_evidence_path
@@ -121,6 +118,16 @@ class ChromiumSessionsExtractor(BaseExtractor):
     Uses proper SNSS command parsing to extract URLs (all schemes),
     titles, timestamps, and navigation metadata.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "session_tab_history",
+        "session_tabs",
+        "session_windows",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -454,15 +461,6 @@ class ChromiumSessionsExtractor(BaseExtractor):
         # Accumulator for URL records across all session files (no deduplication)
         all_url_data: List[Dict] = []
 
-        # Clear previous data for this run
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d session records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing session files")
 
         for i, file_entry in enumerate(files):
@@ -475,6 +473,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} session")
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -500,15 +499,23 @@ class ChromiumSessionsExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                counts, file_url_data = self._parse_snss_file(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    counts, file_url_data = self._parse_snss_file(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=counts.get("tabs", 0),
+                    )
 
                 total_windows += counts.get("windows", 0)
                 total_tabs += counts.get("tabs", 0)
@@ -516,19 +523,12 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 # Accumulate URL data (no deduplication - all events preserved)
                 all_url_data.extend(file_url_data)
 
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=counts.get("tabs", 0),
-                )
-
             except Exception as e:
                 error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -546,12 +546,9 @@ class ChromiumSessionsExtractor(BaseExtractor):
         # Cross-post all session URLs to unified urls table
         # Each URL+timestamp is a distinct forensic event for timeline reconstruction
         if all_url_data:
-            try:
-                insert_urls(evidence_conn, evidence_id, all_url_data)
-                evidence_conn.commit()
-                LOGGER.info("Cross-posted %d session URL events to urls table", len(all_url_data))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post session URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, all_url_data)
+            evidence_conn.commit()
+            LOGGER.info("Cross-posted %d session URL events to urls table", len(all_url_data))
 
         # Report ingested counts and finish
         if stats:
@@ -882,7 +879,8 @@ class ChromiumSessionsExtractor(BaseExtractor):
                     item_name="file_read_error",
                     item_value=str(e),
                 )
-            return counts, url_data_for_aggregation
+            # Reported by the caller as a file that could not be ingested
+            raise
 
         # Parse using the proper SNSS parser (now returns extended info)
         parse_result = parse_snss_data(data)

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,6 +67,7 @@ from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     extract_profile_from_path,
     detect_browser_from_path,
@@ -84,8 +86,6 @@ from extractors._shared.extraction_warnings import (
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
-from core.database import delete_extraction_warnings_by_run
-from core.database.helpers.cookies import delete_cookies_by_run
 
 LOGGER = get_logger("extractors.browser.chromium.cookies")
 
@@ -109,6 +109,9 @@ class ChromiumCookiesExtractor(BaseExtractor):
     - StatisticsCollector integration for run tracking
     - Browser selection config widget
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("cookies", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -325,12 +328,11 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
         Workflow:
             1. Load manifest.json
-            2. Delete previous run data (if re-running)
-            3. Create warning collector for schema discovery
-            4. For each extracted file:
+            2. Create warning collector for schema discovery
+            3. For each extracted file:
                - Parse SQLite database with schema warnings
                - Insert cookies with forensic context
-            5. Flush warnings and return summary statistics
+            4. Flush warnings and return summary statistics
         """
         callbacks.on_step("Loading manifest")
 
@@ -365,14 +367,6 @@ class ChromiumCookiesExtractor(BaseExtractor):
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        # Delete previous run data before re-ingesting. The run id falls back
-        # to "unknown": delete only this extractor's rows (#132).
-        try:
-            delete_cookies_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        except Exception as e:
-            LOGGER.debug("No previous run data to delete: %s", e)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         total_cookies = 0
         total_encrypted = 0
         failed_files = 0
@@ -397,10 +391,12 @@ class ChromiumCookiesExtractor(BaseExtractor):
             callbacks.on_progress(i + 1, len(files), f"Parsing {local_path.name}")
 
             try:
-                count, encrypted = self._ingest_file(
-                    local_path, evidence_conn, evidence_id, file_info, run_id, callbacks,
-                    warning_collector=warning_collector,
-                )
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    count, encrypted = self._ingest_file(
+                        local_path, conn, evidence_id, file_info, run_id, callbacks,
+                        warning_collector=warning_collector,
+                    )
                 total_cookies += count
                 total_encrypted += encrypted
             except Exception as e:
@@ -416,14 +412,17 @@ class ChromiumCookiesExtractor(BaseExtractor):
                     artifact_type="cookies",
                 )
 
-        # Flush warnings to database
+        # Flush warnings to database; warnings that cannot be written are
+        # reported and none of them is kept
         try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
+            with file_unit(evidence_conn) as conn:
+                warning_count = warning_collector.flush_to_database(conn)
             if warning_count > 0:
                 LOGGER.info("Recorded %d extraction warnings for cookies", warning_count)
                 callbacks.on_log(f"Schema warnings: {warning_count} items detected")
         except Exception as e:
             LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Failed to write the extraction warnings", str(e))
 
         # Report ingestion stats
         if stats:
@@ -715,6 +714,9 @@ class ChromiumCookiesExtractor(BaseExtractor):
                     count += 1
                     if cookie.is_encrypted:
                         encrypted += 1
+                except sqlite3.Error:
+                    # A write error fails the whole file (the caller takes it back)
+                    raise
                 except Exception as e:
                     LOGGER.debug("Failed to insert cookie: %s", e)
 

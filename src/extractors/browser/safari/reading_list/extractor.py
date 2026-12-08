@@ -13,10 +13,7 @@ from urllib.parse import urlparse
 from PySide6.QtWidgets import QWidget
 
 from core.database import (
-    delete_bookmarks_by_run,
-    delete_urls_by_run,
     insert_bookmarks,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -49,6 +46,9 @@ LOGGER = get_logger("extractors.browser.safari.reading_list")
 
 class SafariReadingListExtractor(BaseExtractor):
     """Extract Safari Reading List entries from macOS evidence."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("bookmarks", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -246,7 +246,7 @@ class SafariReadingListExtractor(BaseExtractor):
             return counts
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (f.get("local_path") for f in manifest.get("files", [])), output_dir
         )
@@ -271,15 +271,15 @@ class SafariReadingListExtractor(BaseExtractor):
             return counts
 
         callbacks.on_step("Initializing Safari reading list ingestion")
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
 
         bookmark_records: List[Dict[str, Any]] = []
         url_records: List[Dict[str, Any]] = []
         all_items: List[SafariReadingListItem] = []
 
+        failed_files = 0
         for file_info in files:
+            if callbacks.is_cancelled():
+                break
             if file_info.get("artifact_type") != "reading_list_plist":
                 continue
 
@@ -317,7 +317,10 @@ class SafariReadingListExtractor(BaseExtractor):
             try:
                 callbacks.on_step(f"Parsing {local_path_obj.name}")
                 items = parse_reading_list(local_path_obj)
-                all_items.extend(items)
+                # The records of this file join the others only when all of
+                # it was read
+                file_bookmark_records: List[Dict[str, Any]] = []
+                file_url_records: List[Dict[str, Any]] = []
 
                 urls_parsed = 0
                 for item in items:
@@ -333,7 +336,7 @@ class SafariReadingListExtractor(BaseExtractor):
                         notes_data["date_last_viewed"] = item.date_last_viewed_utc
                     notes_str = json.dumps(notes_data) if notes_data else None
 
-                    bookmark_records.append({
+                    file_bookmark_records.append({
                         "browser": "safari",
                         "profile": profile,
                         "url": item.url,
@@ -359,7 +362,7 @@ class SafariReadingListExtractor(BaseExtractor):
                         first_seen_utc=item.date_added_utc,
                     )
                     if url_record:
-                        url_records.append(url_record)
+                        file_url_records.append(url_record)
                         urls_parsed += 1
 
                 update_inventory_ingestion_status(
@@ -369,8 +372,13 @@ class SafariReadingListExtractor(BaseExtractor):
                     urls_parsed=urls_parsed,
                     records_parsed=len(items),
                 )
+                all_items.extend(items)
+                bookmark_records.extend(file_bookmark_records)
+                url_records.extend(file_url_records)
             except Exception as exc:
                 LOGGER.error("Failed to parse %s: %s", local_path_obj, exc, exc_info=True)
+                callbacks.on_error(f"Failed to parse {local_path_obj.name}", str(exc))
+                failed_files += 1
                 update_inventory_ingestion_status(
                     evidence_conn,
                     inventory_id=inventory_id,
@@ -378,6 +386,10 @@ class SafariReadingListExtractor(BaseExtractor):
                     notes=str(exc),
                 )
 
+        if callbacks.is_cancelled():
+            return counts
+
+        # A write error ends the ingestion: it is rolled back
         if bookmark_records:
             counts["reading_list"] = insert_bookmarks(evidence_conn, evidence_id, bookmark_records)
         if url_records:
@@ -405,6 +417,7 @@ class SafariReadingListExtractor(BaseExtractor):
             status = "success" if counts["reading_list"] > 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
+        counts["failed_files"] = failed_files
         return counts
 
     def _extract_file(

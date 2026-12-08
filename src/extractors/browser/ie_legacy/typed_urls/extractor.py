@@ -57,8 +57,6 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
-    delete_browser_inventory_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -99,6 +97,9 @@ class IETypedURLsExtractor(BaseExtractor):
     4. Extract TypedURLs values (url1, url2, ...)
     5. Insert into urls table
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -362,7 +363,7 @@ class IETypedURLsExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -378,9 +379,6 @@ class IETypedURLsExtractor(BaseExtractor):
                 evidence_label=evidence_label, run_id=run_id,
             )
             return {"urls": 0}
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -439,7 +437,7 @@ class IETypedURLsExtractor(BaseExtractor):
 
                 # Parse TypedURLs from registry
                 urls = self._parse_typed_urls(
-                    hive_path, file_entry, run_id, RegistryHive
+                    hive_path, file_entry, run_id, RegistryHive, callbacks
                 )
 
                 # Update inventory with ingestion status
@@ -468,6 +466,9 @@ class IETypedURLsExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
+        if callbacks.is_cancelled():
+            return {"urls": 0}
+
         # Batch insert all URL records
         if all_url_records:
             insert_urls(evidence_conn, evidence_id, all_url_records)
@@ -487,7 +488,7 @@ class IETypedURLsExtractor(BaseExtractor):
 
         callbacks.on_log(f"Ingested {total_urls} typed URLs", "info")
 
-        return {"urls": total_urls}
+        return {"urls": total_urls, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
@@ -598,7 +599,8 @@ class IETypedURLsExtractor(BaseExtractor):
         hive_path: Path,
         file_entry: Dict,
         run_id: str,
-        RegistryHive
+        RegistryHive,
+        callbacks: ExtractorCallbacks,
     ) -> List[Dict]:
         """
         Parse TypedURLs from NTUSER.DAT registry hive.
@@ -606,15 +608,13 @@ class IETypedURLsExtractor(BaseExtractor):
         Parses both TypedURLs (url1, url2, ...) and TypedURLsTime (url1Time, url2Time, ...)
         to correlate URLs with their individual timestamps.
 
-        Returns list of URL records for database insertion.
+        Returns list of URL records for database insertion. A hive that
+        cannot be opened raises; an error while reading the key is reported
+        through ``callbacks`` and the URLs read before it are kept.
         """
         urls = []
 
-        try:
-            hive = RegistryHive(str(hive_path))
-        except Exception as e:
-            LOGGER.warning("Failed to open registry hive %s: %s", hive_path, e)
-            return urls
+        hive = RegistryHive(str(hive_path))
 
         try:
             # Navigate to TypedURLs key
@@ -661,6 +661,7 @@ class IETypedURLsExtractor(BaseExtractor):
 
         except Exception as e:
             LOGGER.warning("Error parsing TypedURLs from %s: %s", hive_path, e)
+            callbacks.on_error(f"Error parsing TypedURLs from {hive_path.name}", str(e))
 
         return urls
 

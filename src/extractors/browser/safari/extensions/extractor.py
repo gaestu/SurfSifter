@@ -12,9 +12,6 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtWidgets import QWidget
 
 from core.database import (
-    delete_extensions_by_run,
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     insert_extensions,
     update_inventory_ingestion_status,
@@ -65,6 +62,13 @@ LOGGER = get_logger("extractors.browser.safari.extensions")
 
 class SafariExtensionsExtractor(BaseExtractor):
     """Extract Safari extension artifacts across all 3 eras."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_extensions",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -336,7 +340,7 @@ class SafariExtensionsExtractor(BaseExtractor):
             return counts
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (f.get("local_path") for f in manifest.get("files", [])), output_dir
         )
@@ -361,9 +365,6 @@ class SafariExtensionsExtractor(BaseExtractor):
             return counts
 
         callbacks.on_step("Initializing Safari extensions ingestion")
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_extensions_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -372,6 +373,7 @@ class SafariExtensionsExtractor(BaseExtractor):
         )
 
         known_data = load_known_extensions()
+        failed_files = 0
         all_extensions: List[SafariExtension] = []
         extension_records: List[Dict[str, Any]] = []
 
@@ -388,6 +390,8 @@ class SafariExtensionsExtractor(BaseExtractor):
 
         # --- Process legacy Extensions.plist files ---
         for file_info in files:
+            if callbacks.is_cancelled():
+                return counts
             if file_info.get("artifact_type") != "extensions_plist":
                 continue
             local_path = file_info.get("local_path")
@@ -425,7 +429,9 @@ class SafariExtensionsExtractor(BaseExtractor):
             try:
                 callbacks.on_step(f"Parsing {local_path_obj.name}")
                 extensions = parse_extensions_plist(local_path_obj)
-                all_extensions.extend(extensions)
+                # The records of this file join the others only when all of
+                # it was read
+                file_records: List[Dict[str, Any]] = []
 
                 for ext in extensions:
                     # Report unknown plist keys as warnings
@@ -444,7 +450,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                         file_info.get("fs_type"),
                         known_data,
                     )
-                    extension_records.append(record)
+                    file_records.append(record)
 
                 update_inventory_ingestion_status(
                     evidence_conn,
@@ -452,8 +458,12 @@ class SafariExtensionsExtractor(BaseExtractor):
                     status="ok",
                     records_parsed=len(extensions),
                 )
+                all_extensions.extend(extensions)
+                extension_records.extend(file_records)
             except Exception as exc:
                 LOGGER.error("Failed to parse %s: %s", local_path_obj, exc, exc_info=True)
+                callbacks.on_error(f"Failed to parse {local_path_obj.name}", str(exc))
+                failed_files += 1
                 warning_collector.add_warning(
                     WARNING_TYPE_PLIST_PARSE_ERROR,
                     local_path_obj.name,
@@ -471,6 +481,8 @@ class SafariExtensionsExtractor(BaseExtractor):
 
         # --- Process legacy .safariextz bundles ---
         for file_info in files:
+            if callbacks.is_cancelled():
+                return counts
             if file_info.get("artifact_type") != "safariextz":
                 continue
             local_path = file_info.get("local_path")
@@ -518,8 +530,6 @@ class SafariExtensionsExtractor(BaseExtractor):
                     )
                     continue
 
-                all_extensions.append(ext)
-
                 for key in ext.unknown_keys:
                     warning_collector.add_warning(
                         WARNING_TYPE_PLIST_UNKNOWN_KEY,
@@ -535,7 +545,6 @@ class SafariExtensionsExtractor(BaseExtractor):
                     file_info.get("fs_type"),
                     known_data,
                 )
-                extension_records.append(record)
 
                 update_inventory_ingestion_status(
                     evidence_conn,
@@ -543,8 +552,13 @@ class SafariExtensionsExtractor(BaseExtractor):
                     status="ok",
                     records_parsed=1,
                 )
+                # The record joins the others only when the file went through
+                all_extensions.append(ext)
+                extension_records.append(record)
             except Exception as exc:
                 LOGGER.error("Failed to parse %s: %s", local_path_obj, exc, exc_info=True)
+                callbacks.on_error(f"Failed to parse {local_path_obj.name}", str(exc))
+                failed_files += 1
                 warning_collector.add_warning(
                     WARNING_TYPE_PLIST_PARSE_ERROR,
                     local_path_obj.name,
@@ -563,6 +577,8 @@ class SafariExtensionsExtractor(BaseExtractor):
         # --- Process App Extension .appex bundles ---
         processed_bundles: set = set()
         for bundle_path, info_file in appex_info_by_bundle.items():
+            if callbacks.is_cancelled():
+                return counts
             if bundle_path in processed_bundles:
                 continue
             processed_bundles.add(bundle_path)
@@ -645,14 +661,12 @@ class SafariExtensionsExtractor(BaseExtractor):
                                 )
                             ext = web_ext
 
-                all_extensions.append(ext)
                 record = self._build_extension_record(
                     ext, run_id, source_path, profile,
                     info_file.get("partition_index"),
                     info_file.get("fs_type"),
                     known_data,
                 )
-                extension_records.append(record)
 
                 update_inventory_ingestion_status(
                     evidence_conn,
@@ -660,8 +674,13 @@ class SafariExtensionsExtractor(BaseExtractor):
                     status="ok",
                     records_parsed=1,
                 )
+                # The record joins the others only when the bundle went through
+                all_extensions.append(ext)
+                extension_records.append(record)
             except Exception as exc:
                 LOGGER.error("Failed to parse %s: %s", bundle_path, exc, exc_info=True)
+                callbacks.on_error(f"Failed to parse {Path(bundle_path).name}", str(exc))
+                failed_files += 1
                 warning_collector.add_warning(
                     WARNING_TYPE_PLIST_PARSE_ERROR,
                     Path(bundle_path).name,
@@ -677,7 +696,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                     notes=str(exc),
                 )
 
-        # --- Batch insert ---
+        # --- Batch insert (a write error ends the ingestion: it is rolled back) ---
         if extension_records:
             counts["extensions"] = insert_extensions(evidence_conn, evidence_id, extension_records)
 
@@ -701,6 +720,7 @@ class SafariExtensionsExtractor(BaseExtractor):
             status = "success" if counts["extensions"] > 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
+        counts["failed_files"] = failed_files
         return counts
 
     # ------------------------------------------------------------------ #

@@ -110,6 +110,15 @@ class CacheFirefoxExtractor(BaseExtractor):
     - SequentialExtractionStrategy: Simple sequential fallback
     """
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "firefox_cache_index",
+        "urls",
+        "image_discoveries",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
+
     @property
     def metadata(self) -> ExtractorMetadata:
         """Return extractor metadata for registry and UI."""

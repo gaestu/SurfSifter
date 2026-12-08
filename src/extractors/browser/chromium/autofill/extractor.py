@@ -66,6 +66,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
+from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
@@ -79,30 +80,20 @@ from core.database import (
     insert_autofill_profiles,
     insert_credentials,
     insert_credit_cards,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_autofill_by_run,
-    delete_autofill_profiles_by_run,
-    delete_credentials_by_run,
-    delete_credit_cards_by_run,
-    delete_extraction_warnings_by_run,
 )
 from core.database.helpers.autofill_ibans import (
     insert_autofill_ibans,
-    delete_autofill_ibans_by_run,
 )
 from core.database.helpers.search_engines import (
     insert_search_engines,
-    delete_search_engines_by_run,
 )
 from core.database.helpers.autofill_profile_tokens import (
     insert_autofill_profile_tokens,
-    delete_autofill_profile_tokens_by_run,
 )
 from core.database.helpers.autofill_block_list import (
     insert_autofill_block_list_entries,
-    delete_autofill_block_list_by_run,
 )
 from ._schemas import (
     KNOWN_WEB_DATA_TABLES,
@@ -138,6 +129,20 @@ class ChromiumAutofillExtractor(BaseExtractor):
 
     Supported browsers: Chrome, Edge, Opera, Brave
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "autofill",
+        "autofill_block_list",
+        "autofill_ibans",
+        "autofill_profile_tokens",
+        "autofill_profiles",
+        "credentials",
+        "credit_cards",
+        "search_engines",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -408,8 +413,6 @@ class ChromiumAutofillExtractor(BaseExtractor):
         total_profile_tokens = 0
         total_block_list = 0
 
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing Chromium autofill databases")
 
         for i, file_entry in enumerate(files):
@@ -422,6 +425,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} {file_entry['file_type']}")
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -447,10 +451,15 @@ class ChromiumAutofillExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                counts = self._parse_autofill_file(
-                    db_path, file_entry, run_id, evidence_id, evidence_conn, callbacks,
-                    warning_collector=warning_collector,
-                )
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    counts = self._parse_autofill_file(
+                        db_path, file_entry, run_id, evidence_id, conn, callbacks,
+                        warning_collector=warning_collector,
+                    )
+                    update_inventory_ingestion_status(
+                        conn, inventory_id=inventory_id, status="ok", records_parsed=sum(counts.values())
+                    )
 
                 total_autofill += counts.get("autofill", 0)
                 total_profiles += counts.get("profiles", 0)
@@ -461,17 +470,12 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 total_profile_tokens += counts.get("profile_tokens", 0)
                 total_block_list += counts.get("block_list", 0)
 
-                total_records = sum(counts.values())
-                update_inventory_ingestion_status(
-                    evidence_conn, inventory_id=inventory_id, status="ok", records_parsed=total_records
-                )
-
             except Exception as e:
                 error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(evidence_conn, inventory_id=inventory_id, status="error", notes=str(e))
 
         # Flush collected warnings to database before commit
@@ -705,23 +709,6 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 "error_message": str(e),
             }
 
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear autofill data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = 0
-        deleted += delete_autofill_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_autofill_profiles_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_credentials_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_credit_cards_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_autofill_ibans_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_search_engines_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_autofill_profile_tokens_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_autofill_block_list_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d autofill records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
     def _parse_autofill_file(
         self,
         db_path: Path,
@@ -735,8 +722,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
     ) -> Dict[str, int]:
         """Parse autofill file and insert records."""
         if not db_path.exists():
-            LOGGER.warning("Autofill file not found: %s", db_path)
-            return {"autofill": 0, "profiles": 0, "credentials": 0, "credit_cards": 0, "ibans": 0, "search_engines": 0, "profile_tokens": 0, "block_list": 0}
+            raise FileNotFoundError(f"Autofill file not found: {db_path}")
 
         file_type = file_entry["file_type"]
         browser = file_entry["browser"]
@@ -782,7 +768,8 @@ class ChromiumAutofillExtractor(BaseExtractor):
                     error=str(e),
                     artifact_type="autofill",
                 )
-            return counts
+            # Reported by the caller as a file that could not be ingested
+            raise
 
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         source_file = file_entry.get("logical_path", db_path.name)
@@ -894,7 +881,8 @@ class ChromiumAutofillExtractor(BaseExtractor):
                     error=str(e),
                     artifact_type="credentials",
                 )
-            return 0
+            # Reported by the caller as a file that could not be ingested
+            raise
 
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         source_file = file_entry.get("logical_path", db_path.name)

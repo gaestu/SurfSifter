@@ -12,12 +12,12 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 from extractors.callbacks import ExtractorCallbacks
-from core.database import insert_images, delete_discoveries_by_run
 from core.logging import get_logger
 from .processor import ParallelImageProcessor, ImageProcessResult
 from .enrichment import ingest_with_enrichment
 from core.config import ParallelConfig
 from ..extracted_paths import resolve_stored_path
+from ..file_unit import file_unit
 
 LOGGER = get_logger("extractors._shared.carving.ingestion")
 LARGE_IMAGE_THRESHOLD = 20000  # Fallback to sequential when the carved set is huge
@@ -41,6 +41,11 @@ def run_image_ingestion(
         2. Process in parallel (phash, EXIF, thumbnails)
         3. Insert to images table with enrichment (handles duplicates)
         4. Return statistics
+
+    The earlier finds of the extractor are deleted by the ingestion frame
+    before this runs (#155). A carved file that could not be processed or
+    written is left out and reported with ``callbacks.on_error``, so the
+    ingestion does not end ``success``.
 
     Args:
         output_dir: Directory containing carved images
@@ -80,12 +85,6 @@ def run_image_ingestion(
     callbacks.on_step(f"Processing {total_files} images")
     LOGGER.info("Processing %d carved images", total_files)
 
-    # Clean up previous run if re-ingesting
-    deleted = delete_discoveries_by_run(evidence_conn, evidence_id, run_id)
-    if deleted > 0:
-        callbacks.on_log(f"Cleaned up {deleted} previous discovery records")
-        LOGGER.info("Deleted %d previous discovery records for run_id=%s", deleted, run_id)
-
     # Process images in parallel (CPU-bound: phash, EXIF, thumbnails)
     parallel_cfg = ParallelConfig.from_environment()
     enable_parallel = parallel_cfg.enable_parallel
@@ -117,12 +116,17 @@ def run_image_ingestion(
     inserted = 0
     enriched = 0
     error_count = 0
+    unreadable: List[str] = []
+    write_errors: List[str] = []
 
     callbacks.on_step(f"Inserting {len(results)} images to database")
 
     for result in results:
+        if callbacks.is_cancelled():
+            break
         if result.error is not None:
             error_count += 1
+            unreadable.append(f"{result.path.name} ({result.error})")
             LOGGER.warning("Skipping failed image %s: %s", result.path, result.error)
             continue
 
@@ -138,18 +142,20 @@ def run_image_ingestion(
             filename = result.path.name
             offset_info = offset_map.get(filename, {}) if offset_map else {}
 
-            # Insert with enrichment
-            image_id, was_inserted = ingest_with_enrichment(
-                conn=evidence_conn,
-                evidence_id=evidence_id,
-                image_data=record,
-                discovered_by=discovered_by,
-                run_id=run_id,
-                extractor_version=extractor_version,
-                carved_offset_bytes=offset_info.get("carved_offset_bytes"),
-                carved_block_size=offset_info.get("carved_block_size"),
-                carved_tool_output=carved_tool_output,
-            )
+            # Insert with enrichment; each picture is one unit: a failed
+            # write takes back the picture and its find only
+            with file_unit(evidence_conn) as conn:
+                image_id, was_inserted = ingest_with_enrichment(
+                    conn=conn,
+                    evidence_id=evidence_id,
+                    image_data=record,
+                    discovered_by=discovered_by,
+                    run_id=run_id,
+                    extractor_version=extractor_version,
+                    carved_offset_bytes=offset_info.get("carved_offset_bytes"),
+                    carved_block_size=offset_info.get("carved_block_size"),
+                    carved_tool_output=carved_tool_output,
+                )
 
             if was_inserted:
                 inserted += 1
@@ -158,9 +164,17 @@ def run_image_ingestion(
 
         except Exception as e:
             error_count += 1
+            write_errors.append(f"{result.path.name} ({e})")
             LOGGER.warning("Error ingesting %s: %s", result.path, e)
 
-    evidence_conn.commit()
+    if unreadable:
+        callbacks.on_error(
+            f"{len(unreadable)} carved image(s) could not be processed", _first_named(unreadable)
+        )
+    if write_errors:
+        callbacks.on_error(
+            f"{len(write_errors)} carved image(s) could not be written", _first_named(write_errors)
+        )
 
     # Count how many have phash
     phash_count = sum(1 for r in results if r.error is None and r.phash)
@@ -176,6 +190,18 @@ def run_image_ingestion(
         "errors": error_count,
         "total": total_files,
     }
+
+
+# Files named one by one in an error message; above that the rest is counted
+_NAMED_FILES = 20
+
+
+def _first_named(items: List[str]) -> str:
+    """The first files of a list for an error message; the log names all."""
+    text = "; ".join(items[:_NAMED_FILES])
+    if len(items) > _NAMED_FILES:
+        text += f"; and {len(items) - _NAMED_FILES} more"
+    return text
 
 
 def carved_dir_of(manifest_data: Dict[str, Any], output_dir: Path) -> Path:

@@ -51,10 +51,10 @@ from core.database import DatabaseManager, find_case_database, slugify_label
 from core.database import (
     get_image_by_sha256,
     insert_image_with_discovery,
-    delete_discoveries_by_run,
     insert_extracted_files_batch,
     delete_extracted_files_by_run,
 )
+from extractors._shared.file_unit import file_unit
 from extractors._shared.carving.processor import ParallelImageProcessor
 from extractors._shared.file_list_discovery import (
     FileListQueryError,
@@ -124,6 +124,9 @@ class FilesystemImagesExtractor(BaseExtractor):
     - Sparse/OneDrive file detection and skipping
     - Discovery manifest for debugging
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("image_discoveries",)
 
     VERSION = "1.9.0"
 
@@ -1574,8 +1577,8 @@ class FilesystemImagesExtractor(BaseExtractor):
         extracted_dir = output_dir / "extracted"
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174). ``rel_path`` is relative to the
-        # extracted folder of the output folder.
+        # and the rows of the earlier ingestion stay (#174). ``rel_path`` is
+        # relative to the extracted folder of the output folder.
         missing = missing_files(
             (file_info.get("rel_path") for file_info in manifest_data.get("files", [])),
             extracted_dir,
@@ -1604,11 +1607,6 @@ class FilesystemImagesExtractor(BaseExtractor):
             return {"inserted": 0, "enriched": 0, "errors": 0, "total": 0}
 
         callbacks.on_step(f"Processing {total} images")
-
-        # Clean up previous run if re-ingesting
-        deleted = delete_discoveries_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            callbacks.on_log(f"Cleaned up {deleted} previous discovery records")
 
         # Prepare image processor for pHash/EXIF/thumbnail
         from core.config import ParallelConfig
@@ -1663,6 +1661,7 @@ class FilesystemImagesExtractor(BaseExtractor):
         inserted = 0
         enriched = 0
         errors = 0
+        write_errors: List[str] = []
 
         for file_info in files:
             if callbacks.is_cancelled():
@@ -1720,10 +1719,12 @@ class FilesystemImagesExtractor(BaseExtractor):
                     "fs_inode": file_info.get("inode"),
                 }
 
-                # Insert or enrich
-                image_id, was_inserted = insert_image_with_discovery(
-                    evidence_conn, evidence_id, image_data, discovery_data
-                )
+                # Insert or enrich; each picture is one unit: a failed write
+                # takes back the picture and its find only
+                with file_unit(evidence_conn) as conn:
+                    image_id, was_inserted = insert_image_with_discovery(
+                        conn, evidence_id, image_data, discovery_data
+                    )
 
                 if was_inserted:
                     inserted += 1
@@ -1732,9 +1733,15 @@ class FilesystemImagesExtractor(BaseExtractor):
 
             except Exception as e:
                 errors += 1
+                write_errors.append(f"{file_info.get('fs_path') or rel_path} ({e})")
                 LOGGER.warning("Error ingesting %s: %s", file_info.get("fs_path"), e)
 
-        evidence_conn.commit()
+        if write_errors:
+            # The returned "errors" count makes the ingestion partial (#155)
+            shown = "; ".join(write_errors[:20])
+            if len(write_errors) > 20:
+                shown += f"; and {len(write_errors) - 20} more"
+            callbacks.on_error(f"{len(write_errors)} image(s) could not be written", shown)
 
         # Update manifest with ingestion stats
         manifest_data["ingestion"] = {

@@ -320,6 +320,10 @@ def parse_favicons_database(
             if has_last_requested:
                 select_cols.append("fb.last_requested")
 
+            # The rows are read first: a table that cannot be read to its
+            # end keeps the rows read before the error. A write error is
+            # not caught here; the caller takes the file back.
+            bitmap_rows = []
             try:
                 cursor.execute(f"""
                     SELECT {', '.join(select_cols)}
@@ -327,83 +331,8 @@ def parse_favicons_database(
                     JOIN favicons f ON fb.icon_id = f.id
                     WHERE fb.image_data IS NOT NULL
                 """)
-
                 for row in cursor:
-                    icon_data = row["image_data"]
-                    if icon_data is None or len(icon_data) > MAX_ICON_SIZE_BYTES:
-                        continue
-
-                    icon_sha256 = hashlib.sha256(icon_data).hexdigest()
-                    icon_md5 = hashlib.md5(icon_data).hexdigest()
-
-                    last_updated = webkit_to_iso8601(row["last_updated"])
-                    last_requested = None
-                    if has_last_requested:
-                        last_requested = webkit_to_iso8601(row["last_requested"])
-
-                    icon_type = row["icon_type"] if row["icon_type"] else 1
-                    found_icon_types.add(icon_type)
-                    icon_url = row["icon_url"]
-
-                    # Write icon to disk
-                    ext = detect_image_extension(icon_data)
-                    icon_dir = output_dir / "icons" / browser / icon_sha256[:2]
-                    icon_dir.mkdir(parents=True, exist_ok=True)
-                    icon_path = icon_dir / f"{icon_sha256}.{ext}"
-                    icon_path.write_bytes(icon_data)
-
-                    # Relative path for storage
-                    rel_path = f"chromium_favicons/icons/{browser}/{icon_sha256[:2]}/{icon_sha256}.{ext}"
-
-                    # Insert favicon record (no icon_data, only disk path).
-                    # A bitmap already stored from this database writes no
-                    # row; its pages are mapped to the existing row, but it
-                    # is not counted again (#116).
-                    favicon_id, inserted = insert_favicon_with_status(
-                        evidence_conn, evidence_id,
-                        browser=browser,
-                        icon_url=icon_url,
-                        profile=profile,
-                        icon_md5=icon_md5,
-                        icon_sha256=icon_sha256,
-                        icon_type=icon_type,
-                        width=row["width"],
-                        height=row["height"],
-                        last_updated_utc=last_updated,
-                        last_requested_utc=last_requested,
-                        run_id=run_id,
-                        source_path=source_file,
-                        partition_index=file_info.get("partition_index"),
-                        fs_type=file_info.get("fs_type"),
-                        logical_path=source_file,
-                        forensic_path=source_file,
-                        notes=f"Saved to: {rel_path}",
-                    )
-
-                    if favicon_id:
-                        if inserted:
-                            favicon_count += 1
-                        icon_id_map[row["icon_id"]] = favicon_id
-
-                        # Cross-post to images table
-                        _cross_post_favicon_to_images(
-                            evidence_conn, evidence_id, run_id,
-                            icon_data, icon_md5, icon_sha256, icon_url,
-                            browser, profile, file_info, output_dir,
-                            extractor_name, extractor_version,
-                        )
-
-                        # Collect icon URL (no deduplication)
-                        if icon_url:
-                            parsed = urlparse(icon_url)
-                            url_list.append({
-                                "url": icon_url,
-                                "domain": parsed.netloc or None,
-                                "scheme": parsed.scheme or None,
-                                "context": f"favicon_icon:{browser}:{profile}",
-                                "timestamp": last_updated,
-                            })
-
+                    bitmap_rows.append(row)
             except Exception as e:
                 LOGGER.debug("Error reading favicon_bitmaps: %s", e)
                 if warning_collector:
@@ -417,6 +346,82 @@ def parse_favicons_database(
                         item_value=str(e),
                     )
 
+            for row in bitmap_rows:
+                icon_data = row["image_data"]
+                if icon_data is None or len(icon_data) > MAX_ICON_SIZE_BYTES:
+                    continue
+
+                icon_sha256 = hashlib.sha256(icon_data).hexdigest()
+                icon_md5 = hashlib.md5(icon_data).hexdigest()
+
+                last_updated = webkit_to_iso8601(row["last_updated"])
+                last_requested = None
+                if has_last_requested:
+                    last_requested = webkit_to_iso8601(row["last_requested"])
+
+                icon_type = row["icon_type"] if row["icon_type"] else 1
+                found_icon_types.add(icon_type)
+                icon_url = row["icon_url"]
+
+                # Write icon to disk
+                ext = detect_image_extension(icon_data)
+                icon_dir = output_dir / "icons" / browser / icon_sha256[:2]
+                icon_dir.mkdir(parents=True, exist_ok=True)
+                icon_path = icon_dir / f"{icon_sha256}.{ext}"
+                icon_path.write_bytes(icon_data)
+
+                # Relative path for storage
+                rel_path = f"chromium_favicons/icons/{browser}/{icon_sha256[:2]}/{icon_sha256}.{ext}"
+
+                # Insert favicon record (no icon_data, only disk path).
+                # A bitmap already stored from this database writes no
+                # row; its pages are mapped to the existing row, but it
+                # is not counted again (#116).
+                favicon_id, inserted = insert_favicon_with_status(
+                    evidence_conn, evidence_id,
+                    browser=browser,
+                    icon_url=icon_url,
+                    profile=profile,
+                    icon_md5=icon_md5,
+                    icon_sha256=icon_sha256,
+                    icon_type=icon_type,
+                    width=row["width"],
+                    height=row["height"],
+                    last_updated_utc=last_updated,
+                    last_requested_utc=last_requested,
+                    run_id=run_id,
+                    source_path=source_file,
+                    partition_index=file_info.get("partition_index"),
+                    fs_type=file_info.get("fs_type"),
+                    logical_path=source_file,
+                    forensic_path=source_file,
+                    notes=f"Saved to: {rel_path}",
+                )
+
+                if favicon_id:
+                    if inserted:
+                        favicon_count += 1
+                    icon_id_map[row["icon_id"]] = favicon_id
+
+                    # Cross-post to images table
+                    _cross_post_favicon_to_images(
+                        evidence_conn, evidence_id, run_id,
+                        icon_data, icon_md5, icon_sha256, icon_url,
+                        browser, profile, file_info, output_dir,
+                        extractor_name, extractor_version,
+                    )
+
+                    # Collect icon URL (no deduplication)
+                    if icon_url:
+                        parsed = urlparse(icon_url)
+                        url_list.append({
+                            "url": icon_url,
+                            "domain": parsed.netloc or None,
+                            "scheme": parsed.scheme or None,
+                            "context": f"favicon_icon:{browser}:{profile}",
+                            "timestamp": last_updated,
+                        })
+
         # Report unknown icon types
         track_unknown_icon_types(found_icon_types, source_file, warning_collector)
 
@@ -427,10 +432,10 @@ def parse_favicons_database(
                 source_file, warning_collector, "favicons"
             )
 
+            mappings = []
             try:
                 cursor.execute("SELECT page_url, icon_id FROM icon_mapping")
 
-                mappings = []
                 for row in cursor:
                     icon_id = row["icon_id"]
                     if icon_id in icon_id_map:
@@ -453,9 +458,6 @@ def parse_favicons_database(
                                 "timestamp": None,
                             })
 
-                if mappings:
-                    mapping_count = insert_favicon_mappings(evidence_conn, evidence_id, mappings)
-
             except Exception as e:
                 LOGGER.debug("Error reading icon_mapping: %s", e)
                 if warning_collector:
@@ -468,6 +470,11 @@ def parse_favicons_database(
                         item_name="icon_mapping",
                         item_value=str(e),
                     )
+
+            # The mappings read before an error are written; a write error
+            # is not caught here (the caller takes the file back)
+            if mappings:
+                mapping_count = insert_favicon_mappings(evidence_conn, evidence_id, mappings)
 
         conn.close()
 
@@ -483,6 +490,8 @@ def parse_favicons_database(
                 item_name="Favicons",
                 item_value=str(e),
             )
+        # Reported by the caller as a file that could not be ingested
+        raise
 
     return favicon_count, mapping_count, url_list
 
@@ -586,56 +595,17 @@ def parse_top_sites_database(
                 source_file, warning_collector, "top_sites"
             )
 
+            # The rows are read first: a table that cannot be read to its
+            # end keeps the rows read before the error. A write error is
+            # not caught here; the caller takes the file back.
+            thumbnail_rows = []
             try:
                 cursor.execute("""
                     SELECT url, title, url_rank, thumbnail, last_updated
                     FROM thumbnails
                 """)
-
                 for row in cursor:
-                    thumbnail_data = row["thumbnail"]
-                    thumbnail_path = None
-
-                    # Process thumbnail if present
-                    if thumbnail_data and len(thumbnail_data) <= MAX_ICON_SIZE_BYTES:
-                        thumb_sha256 = hashlib.sha256(thumbnail_data).hexdigest()
-                        thumb_md5 = hashlib.md5(thumbnail_data).hexdigest()
-                        ext = detect_image_extension(thumbnail_data)
-
-                        # Write to disk
-                        thumb_dir = output_dir / "thumbnails" / browser / thumb_sha256[:2]
-                        thumb_dir.mkdir(parents=True, exist_ok=True)
-                        thumb_path = thumb_dir / f"{thumb_sha256}.{ext}"
-                        thumb_path.write_bytes(thumbnail_data)
-
-                        thumbnail_path = f"chromium_favicons/thumbnails/{browser}/{thumb_sha256[:2]}/{thumb_sha256}.{ext}"
-
-                        # Cross-post thumbnail to images table
-                        _cross_post_thumbnail_to_images(
-                            evidence_conn, evidence_id, run_id,
-                            thumbnail_data, thumb_md5, thumb_sha256,
-                            row["url"], browser, profile, file_info,
-                            output_dir, extractor_name, extractor_version,
-                        )
-
-                    last_updated = webkit_to_iso8601(row["last_updated"]) if row["last_updated"] else None
-
-                    records.append({
-                        "browser": browser,
-                        "profile": profile,
-                        "url": row["url"],
-                        "title": row["title"],
-                        "url_rank": row["url_rank"],
-                        "thumbnail_path": thumbnail_path,
-                        "last_forced_time_utc": last_updated,
-                        "run_id": run_id,
-                        "source_path": source_file,
-                        "partition_index": file_info.get("partition_index"),
-                        "fs_type": file_info.get("fs_type"),
-                        "logical_path": source_file,
-                        "forensic_path": source_file,
-                    })
-
+                    thumbnail_rows.append(row)
             except Exception as e:
                 LOGGER.debug("Error reading thumbnails table: %s", e)
                 if warning_collector:
@@ -648,6 +618,50 @@ def parse_top_sites_database(
                         item_name="thumbnails",
                         item_value=str(e),
                     )
+
+            for row in thumbnail_rows:
+                thumbnail_data = row["thumbnail"]
+                thumbnail_path = None
+
+                # Process thumbnail if present
+                if thumbnail_data and len(thumbnail_data) <= MAX_ICON_SIZE_BYTES:
+                    thumb_sha256 = hashlib.sha256(thumbnail_data).hexdigest()
+                    thumb_md5 = hashlib.md5(thumbnail_data).hexdigest()
+                    ext = detect_image_extension(thumbnail_data)
+
+                    # Write to disk
+                    thumb_dir = output_dir / "thumbnails" / browser / thumb_sha256[:2]
+                    thumb_dir.mkdir(parents=True, exist_ok=True)
+                    thumb_path = thumb_dir / f"{thumb_sha256}.{ext}"
+                    thumb_path.write_bytes(thumbnail_data)
+
+                    thumbnail_path = f"chromium_favicons/thumbnails/{browser}/{thumb_sha256[:2]}/{thumb_sha256}.{ext}"
+
+                    # Cross-post thumbnail to images table
+                    _cross_post_thumbnail_to_images(
+                        evidence_conn, evidence_id, run_id,
+                        thumbnail_data, thumb_md5, thumb_sha256,
+                        row["url"], browser, profile, file_info,
+                        output_dir, extractor_name, extractor_version,
+                    )
+
+                last_updated = webkit_to_iso8601(row["last_updated"]) if row["last_updated"] else None
+
+                records.append({
+                    "browser": browser,
+                    "profile": profile,
+                    "url": row["url"],
+                    "title": row["title"],
+                    "url_rank": row["url_rank"],
+                    "thumbnail_path": thumbnail_path,
+                    "last_forced_time_utc": last_updated,
+                    "run_id": run_id,
+                    "source_path": source_file,
+                    "partition_index": file_info.get("partition_index"),
+                    "fs_type": file_info.get("fs_type"),
+                    "logical_path": source_file,
+                    "forensic_path": source_file,
+                })
 
         if records:
             count = insert_top_sites(evidence_conn, evidence_id, records)
@@ -678,6 +692,8 @@ def parse_top_sites_database(
                 item_name="Top Sites",
                 item_value=str(e),
             )
+        # Reported by the caller as a file that could not be ingested
+        raise
 
     return count, url_list
 
@@ -704,48 +720,45 @@ def _cross_post_favicon_to_images(
     """
     Cross-post a favicon icon to the images table for unified image analysis.
     """
-    try:
-        from core.database import insert_image_with_discovery
-        from core.phash import compute_phash, compute_phash_prefix
+    from core.database import insert_image_with_discovery
+    from core.phash import compute_phash, compute_phash_prefix
 
-        ext = detect_image_extension(icon_data)
-        rel_path = f"chromium_favicons/icons/{browser}/{icon_sha256[:2]}/{icon_sha256}.{ext}"
+    ext = detect_image_extension(icon_data)
+    rel_path = f"chromium_favicons/icons/{browser}/{icon_sha256[:2]}/{icon_sha256}.{ext}"
 
-        # Compute pHash (skip SVG and unknown formats)
-        phash = None
-        phash_prefix = None
-        if ext not in ("svg", "bin"):
-            try:
-                phash = compute_phash(io.BytesIO(icon_data))
-                if phash:
-                    phash_prefix = compute_phash_prefix(phash)
-            except Exception as e:
-                LOGGER.debug("pHash computation failed for favicon: %s", e)
+    # Compute pHash (skip SVG and unknown formats)
+    phash = None
+    phash_prefix = None
+    if ext not in ("svg", "bin"):
+        try:
+            phash = compute_phash(io.BytesIO(icon_data))
+            if phash:
+                phash_prefix = compute_phash_prefix(phash)
+        except Exception as e:
+            LOGGER.debug("pHash computation failed for favicon: %s", e)
 
-        image_data = {
-            "rel_path": rel_path,
-            "filename": f"{icon_sha256}.{ext}",
-            "md5": icon_md5,
-            "sha256": icon_sha256,
-            "phash": phash,
-            "phash_prefix": phash_prefix,
-            "file_type": ext,
-            "size_bytes": len(icon_data),
-            "notes": f"Favicon from {browser}/{profile}",
-        }
+    image_data = {
+        "rel_path": rel_path,
+        "filename": f"{icon_sha256}.{ext}",
+        "md5": icon_md5,
+        "sha256": icon_sha256,
+        "phash": phash,
+        "phash_prefix": phash_prefix,
+        "file_type": ext,
+        "size_bytes": len(icon_data),
+        "notes": f"Favicon from {browser}/{profile}",
+    }
 
-        discovery_data = {
-            "discovered_by": extractor_name,
-            "run_id": run_id,
-            "extractor_version": extractor_version,
-            "source_path": file_info.get("source_path"),
-            "cache_url": icon_url,
-        }
+    discovery_data = {
+        "discovered_by": extractor_name,
+        "run_id": run_id,
+        "extractor_version": extractor_version,
+        "source_path": file_info.get("source_path"),
+        "cache_url": icon_url,
+    }
 
-        insert_image_with_discovery(evidence_conn, evidence_id, image_data, discovery_data)
-
-    except Exception as e:
-        LOGGER.debug("Failed to cross-post favicon to images table: %s", e)
+    # A write error is not caught here; the caller takes the file back
+    insert_image_with_discovery(evidence_conn, evidence_id, image_data, discovery_data)
 
 
 def _cross_post_thumbnail_to_images(
@@ -766,45 +779,42 @@ def _cross_post_thumbnail_to_images(
     """
     Cross-post a top site thumbnail to the images table for unified image analysis.
     """
-    try:
-        from core.database import insert_image_with_discovery
-        from core.phash import compute_phash, compute_phash_prefix
+    from core.database import insert_image_with_discovery
+    from core.phash import compute_phash, compute_phash_prefix
 
-        ext = detect_image_extension(thumbnail_data)
-        rel_path = f"chromium_favicons/thumbnails/{browser}/{thumb_sha256[:2]}/{thumb_sha256}.{ext}"
+    ext = detect_image_extension(thumbnail_data)
+    rel_path = f"chromium_favicons/thumbnails/{browser}/{thumb_sha256[:2]}/{thumb_sha256}.{ext}"
 
-        # Compute pHash
-        phash = None
-        phash_prefix = None
-        if ext not in ("svg", "bin"):
-            try:
-                phash = compute_phash(io.BytesIO(thumbnail_data))
-                if phash:
-                    phash_prefix = compute_phash_prefix(phash)
-            except Exception as e:
-                LOGGER.debug("pHash computation failed for thumbnail: %s", e)
+    # Compute pHash
+    phash = None
+    phash_prefix = None
+    if ext not in ("svg", "bin"):
+        try:
+            phash = compute_phash(io.BytesIO(thumbnail_data))
+            if phash:
+                phash_prefix = compute_phash_prefix(phash)
+        except Exception as e:
+            LOGGER.debug("pHash computation failed for thumbnail: %s", e)
 
-        image_data = {
-            "rel_path": rel_path,
-            "filename": f"{thumb_sha256}.{ext}",
-            "md5": thumb_md5,
-            "sha256": thumb_sha256,
-            "phash": phash,
-            "phash_prefix": phash_prefix,
-            "file_type": ext,
-            "size_bytes": len(thumbnail_data),
-            "notes": f"Top Sites thumbnail from {browser}/{profile}",
-        }
+    image_data = {
+        "rel_path": rel_path,
+        "filename": f"{thumb_sha256}.{ext}",
+        "md5": thumb_md5,
+        "sha256": thumb_sha256,
+        "phash": phash,
+        "phash_prefix": phash_prefix,
+        "file_type": ext,
+        "size_bytes": len(thumbnail_data),
+        "notes": f"Top Sites thumbnail from {browser}/{profile}",
+    }
 
-        discovery_data = {
-            "discovered_by": extractor_name,
-            "run_id": run_id,
-            "extractor_version": extractor_version,
-            "source_path": file_info.get("source_path"),
-            "cache_url": page_url,
-        }
+    discovery_data = {
+        "discovered_by": extractor_name,
+        "run_id": run_id,
+        "extractor_version": extractor_version,
+        "source_path": file_info.get("source_path"),
+        "cache_url": page_url,
+    }
 
-        insert_image_with_discovery(evidence_conn, evidence_id, image_data, discovery_data)
-
-    except Exception as e:
-        LOGGER.debug("Failed to cross-post thumbnail to images table: %s", e)
+    # A write error is not caught here; the caller takes the file back
+    insert_image_with_discovery(evidence_conn, evidence_id, image_data, discovery_data)

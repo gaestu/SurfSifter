@@ -68,6 +68,7 @@ from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     EmbeddedRootPathIndex,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     parse_history_visits,
     parse_keyword_search_terms,
@@ -88,15 +89,11 @@ from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_browser_history_row,
     insert_browser_history_rows,
-    delete_browser_history_by_run,
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_search_terms import delete_search_terms_by_run, insert_search_terms
+from core.database.helpers.browser_search_terms import insert_search_terms
 
 
 LOGGER = get_logger("extractors.browser.chromium.history")
@@ -122,6 +119,15 @@ class ChromiumHistoryExtractor(BaseExtractor):
     - Schema warning support for unknown tables/columns/transitions
     - Browser selection config widget
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_history",
+        "browser_search_terms",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -410,13 +416,6 @@ class ChromiumHistoryExtractor(BaseExtractor):
             )
             return {"urls": 0, "records": 0, "search_terms": 0}
 
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its rows (#132).
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
-        delete_search_terms_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -455,6 +454,7 @@ class ChromiumHistoryExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('browser', 'unknown')} history"
             )
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -481,25 +481,26 @@ class ChromiumHistoryExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                # Parse and insert records
-                records, search_count = self._parse_and_insert(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # Parse and insert records; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    records, search_count = self._parse_and_insert(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
 
-                # Update inventory
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    urls_parsed=records,
-                    records_parsed=records,
-                )
+                    # Update inventory
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        urls_parsed=records,
+                        records_parsed=records,
+                    )
 
                 total_records += records
                 total_search_terms += search_count
@@ -510,7 +511,7 @@ class ChromiumHistoryExtractor(BaseExtractor):
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
 
-                if "inventory_id" in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -786,8 +787,7 @@ class ChromiumHistoryExtractor(BaseExtractor):
             Tuple of (history_record_count, search_term_count)
         """
         if not db_path.exists():
-            LOGGER.warning("History database not found: %s", db_path)
-            return 0, 0
+            raise FileNotFoundError(f"History database not found: {db_path}")
 
         browser = file_entry.get("browser", "unknown")
         profile = file_entry.get("profile", "Default")
@@ -874,8 +874,8 @@ class ChromiumHistoryExtractor(BaseExtractor):
                         )
 
         except SQLiteReadError as e:
-            LOGGER.error("Failed to read history database %s: %s", db_path, e)
-            return 0, 0
+            # Reported by the caller as a file that could not be ingested
+            raise SQLiteReadError(f"Failed to read history database {db_path.name}: {e}") from e
 
         # Batch insert to browser_history table (per-visit records)
         if records:

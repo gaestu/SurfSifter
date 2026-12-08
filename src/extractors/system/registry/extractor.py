@@ -38,6 +38,9 @@ class SystemRegistryExtractor(BaseExtractor):
     - StatisticsCollector integration
     """
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("os_indicators",)
+
     @property
     def metadata(self) -> ExtractorMetadata:
         """Return extractor metadata for registry and UI."""
@@ -81,10 +84,9 @@ class SystemRegistryExtractor(BaseExtractor):
         """Check if output directory has existing extraction output."""
         return (output_dir / "manifest.json").exists()
 
-    def get_config_widget(self, parent: QWidget) -> QWidget:
-        """Return configuration widget for hive selection and rules."""
-        from .ui import RegistryConfigWidget
-        return RegistryConfigWidget(parent)
+    def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
+        """No options: every standard hive is exported and analysed."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -214,7 +216,7 @@ class SystemRegistryExtractor(BaseExtractor):
         evidence_id: int,
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks
-    ) -> bool:
+    ) -> Dict[str, int]:
         """
         Ingest registry findings into database (Analysis + Load).
 
@@ -244,7 +246,7 @@ class SystemRegistryExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", self._generate_run_id())
 
         # A hive the manifest names and that is not there stops the run
-        # before anything is purged, deleted or written (#174)
+        # before anything is deleted or written (#174)
         missing = missing_files(
             (
                 hive.get("local_path")
@@ -297,7 +299,9 @@ class SystemRegistryExtractor(BaseExtractor):
         callbacks.on_step(f"Ingested {inserted} findings ({result['errors']} errors)")
         LOGGER.info("Registry ingestion complete (inserted=%d, errors=%d)", inserted, result['errors'])
 
-        return True
+        # "errors" counts what could not be analysed or written: with
+        # findings written the ingestion ends partial, without any error
+        return {"indicators": inserted, "errors": errors}
 
     def _generate_run_id(self) -> str:
         """Generate unique run ID: timestamp + UUID4 prefix."""

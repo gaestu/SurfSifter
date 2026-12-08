@@ -47,6 +47,7 @@ from app.common.screen_fit import limit_to_screen
 from app.common.widgets import ExtractorRunStatusWidget, CollapsibleSection, wrap_in_scroll_area
 from extractors import ExtractorRegistry
 from extractors.workers import ExtractionWorker, IngestionWorker
+from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
 from extractors._shared.output_reuse import (
     has_reusable_output,
     last_run_notes,
@@ -73,6 +74,16 @@ if TYPE_CHECKING:
     from core.audit_logging import AuditLogger, EvidenceLogger
 
 LOGGER = get_logger(__name__)
+
+# Entries of a partial ingestion's "not ingested" list shown in the message
+# box; the log holds all of them
+_MISSING_SHOWN = 15
+
+
+def _shortened(text: str, limit: int = 1500) -> str:
+    """``text`` cut to ``limit`` characters for a message box."""
+    text = str(text)
+    return text if len(text) <= limit else text[:limit] + " ..."
 
 
 def _progress_label_text(progress: QProgressDialog) -> str:
@@ -1610,51 +1621,6 @@ class ExtractionTab(QWidget):
         # Get config from extractor instance (saved by Configure dialog)
         config = getattr(extractor, '_config', {})
 
-        # Check if data already exists (if extractor supports it)
-        if hasattr(extractor, '_check_existing_data'):
-            evidence_conn = self.db_manager.get_evidence_conn(evidence_id, evidence_label)
-            try:
-                artifact_types = config.get("artifact_types", ["url"])
-                existing_counts = extractor._check_existing_data(
-                    evidence_conn,
-                    evidence_id,
-                    artifact_types
-                )
-                total_existing = sum(existing_counts.values())
-
-                if total_existing > 0:
-                    # Data exists - ask user what to do
-                    msg = PlainMessageBox(self)
-                    msg.setIcon(QMessageBox.Question)
-                    msg.setWindowTitle("Data Already Exists")
-                    msg.setText(
-                        f"Found {total_existing:,} existing {extractor.metadata.display_name} artifacts.\n\n"
-                        "What would you like to do?"
-                    )
-                    msg.setInformativeText(
-                        "• Overwrite: Delete existing data and import fresh\n"
-                        "• Append: Keep existing and add new data\n"
-                        "• Cancel: Don't import anything"
-                    )
-
-                    overwrite_btn = msg.addButton("Overwrite", QMessageBox.DestructiveRole)
-                    append_btn = msg.addButton("Append", QMessageBox.AcceptRole)
-                    cancel_btn = msg.addButton("Cancel", QMessageBox.RejectRole)
-
-                    msg.exec()
-
-                    if msg.clickedButton() == cancel_btn:
-                        return
-                    elif msg.clickedButton() == overwrite_btn:
-                        config['overwrite_mode'] = 'overwrite'
-                    else:  # append_btn
-                        config['overwrite_mode'] = 'append'
-                else:
-                    # No existing data - default to append mode
-                    config['overwrite_mode'] = 'append'
-            finally:
-                evidence_conn.close()
-
         # Create progress dialog
         progress = QProgressDialog(
             plain_text(f"Ingesting {extractor.metadata.display_name}...\n\nInitializing..."),
@@ -1885,7 +1851,13 @@ class ExtractionTab(QWidget):
         success: bool,
         counts: Dict[str, int]
     ):
-        """Handle ingestion completion."""
+        """
+        Handle the end of an ingestion: what the result's status says.
+
+        ``counts`` is the ``IngestionResult`` of the worker. ``success`` and
+        ``partial`` changed the database, ``error`` and ``cancelled`` left
+        it as it was.
+        """
         progress.close()
 
         # Remove worker
@@ -1893,35 +1865,62 @@ class ExtractionTab(QWidget):
         worker.wait()
         self._close_stats_write_scopes(worker)
 
-        if success:
-            # Format counts (handle both numeric values and lists)
-            formatted_counts = []
-            for k, v in counts.items():
-                if isinstance(v, list):
-                    formatted_counts.append(f"  {k}: {len(v)}")
-                elif isinstance(v, (int, float)):
-                    formatted_counts.append(f"  {k}: {v:,}")
-                else:
-                    formatted_counts.append(f"  {k}: {v}")
-            counts_str = "\n".join(formatted_counts)
-            message = f"{extractor.metadata.display_name} ingestion completed:\n{counts_str}"
+        # A stand-in worker gives a plain dict: read it by ``success``. (Not by
+        # the truth value of ``counts``: a failed result is false.)
+        if isinstance(counts, IngestionResult):
+            result = counts
+        else:
+            result = as_ingestion_result(counts if success else False)
+        name = extractor.metadata.display_name
+        counts_str = "\n".join(f"  {line}" for line in result.count_lines())
+        # What the ingestion did to earlier rows, tags and pictures: shown in
+        # the message, so that removed tags are not only in the log
+        changes = result.change_lines()
+        changes_str = ("\n\n" + "\n".join(changes)) if changes else ""
+        unchanged = "The database was not changed; the rows of an earlier ingestion stay."
 
-            self.log_message.emit(self.evidence_id, message)
+        if result.status == "cancelled":
+            self.log_message.emit(self.evidence_id, f"{name} ingestion cancelled. {unchanged}")
+            return
 
+        if result.status == "error":
+            self.log_message.emit(self.evidence_id, f"{name} ingestion failed: {result.error}")
+            QMessageBox.critical(
+                self,
+                "Ingestion Failed",
+                plain_text(f"{name} failed:\n\n{_shortened(result.error)}\n\n{unchanged}")
+            )
+            return
+
+        if result.status == "partial":
+            missing = "\n".join(f"  {_shortened(item, 300)}" for item in result.missing[:_MISSING_SHOWN])
+            if len(result.missing) > _MISSING_SHOWN:
+                missing += f"\n  ... and {len(result.missing) - _MISSING_SHOWN} more (see the log)"
+            self.log_message.emit(
+                self.evidence_id,
+                f"{name} ingestion partial:\n{counts_str}\nNot ingested:\n{missing}{changes_str}"
+            )
+            QMessageBox.warning(
+                self,
+                "Ingestion Partial",
+                plain_text(
+                    f"{name} ingested what could be read.\n\n{counts_str}\n\n"
+                    f"Not ingested:\n{missing}{changes_str}"
+                )
+            )
+        else:
+            self.log_message.emit(self.evidence_id, f"{name} ingestion completed:\n{counts_str}{changes_str}")
             QMessageBox.information(
                 self,
                 "Ingestion Complete",
-                plain_text(f"{extractor.metadata.display_name} completed.\n\n{counts_str}")
+                plain_text(f"{name} completed.\n\n{counts_str}{changes_str}")
             )
 
-            # Refresh UI to show updated status
-            self.refresh_status()
+        # Refresh UI to show updated status
+        self.refresh_status()
 
-            # Emit signal so other tabs can refresh their data
-            self.data_changed.emit()
-        else:
-            message = f"{extractor.metadata.display_name} ingestion failed."
-            self.log_message.emit(self.evidence_id, message)
+        # Emit signal so other tabs can refresh their data
+        self.data_changed.emit()
 
     def _on_ingestion_error(
         self,

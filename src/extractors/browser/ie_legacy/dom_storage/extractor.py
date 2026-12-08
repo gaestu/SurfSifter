@@ -33,6 +33,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -63,8 +64,6 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_local_storage,
-    delete_browser_inventory_by_run,
-    delete_local_storage_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -83,6 +82,9 @@ class IEDOMStorageExtractor(BaseExtractor):
 
     Output goes to local_storage table (shared with Chromium/Firefox).
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("local_storage", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -357,7 +359,7 @@ class IEDOMStorageExtractor(BaseExtractor):
         evidence_label = config.get("evidence_label", "")
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -373,9 +375,6 @@ class IEDOMStorageExtractor(BaseExtractor):
                 evidence_label=evidence_label, run_id=run_id,
             )
             return {"local_storage": 0}
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
 
         collector = self._get_statistics_collector()
         if collector:
@@ -395,6 +394,7 @@ class IEDOMStorageExtractor(BaseExtractor):
 
                 callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry.get('user', 'unknown')} storage")
 
+                inventory_id = None
                 try:
                     # The stored path is relative to the output folder; one of
                     # an earlier version is absolute and is mapped to it (#174)
@@ -423,21 +423,23 @@ class IEDOMStorageExtractor(BaseExtractor):
                         file_sha256=file_entry.get("sha256"),
                     )
 
-                    entries = self._parse_edge_domstore_file(
-                        extracted_path,
-                        file_entry,
-                        run_id,
-                        evidence_id,
-                        evidence_conn,
-                        callbacks,
-                    )
+                    # Parse and insert records; a file that fails leaves no row
+                    with file_unit(evidence_conn) as conn:
+                        entries = self._parse_edge_domstore_file(
+                            extracted_path,
+                            file_entry,
+                            run_id,
+                            evidence_id,
+                            conn,
+                            callbacks,
+                        )
 
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="ok",
-                        records_parsed=entries,
-                    )
+                        update_inventory_ingestion_status(
+                            conn,
+                            inventory_id=inventory_id,
+                            status="ok",
+                            records_parsed=entries,
+                        )
 
                     total_entries += entries
 
@@ -446,6 +448,16 @@ class IEDOMStorageExtractor(BaseExtractor):
                     LOGGER.error(error_msg, exc_info=True)
                     callbacks.on_error(error_msg, "")
                     failed_files += 1
+                    if inventory_id:
+                        update_inventory_ingestion_status(
+                            evidence_conn,
+                            inventory_id=inventory_id,
+                            status="error",
+                            notes=str(e),
+                        )
+
+        if callbacks.is_cancelled():
+            return {"local_storage": total_entries}
 
         # Also try to parse WebCache DOMStore containers
         webcache_entries = self._parse_webcache_domstore(
@@ -468,7 +480,7 @@ class IEDOMStorageExtractor(BaseExtractor):
 
         callbacks.on_log(f"Ingested {total_entries} DOM Storage entries", "info")
 
-        return {"local_storage": total_entries}
+        return {"local_storage": total_entries, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
@@ -514,89 +526,81 @@ class IEDOMStorageExtractor(BaseExtractor):
         partition_index = file_entry.get("partition_index", 0)
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
+        content = file_path.read_bytes()
+
+        # Try to decode
         try:
-            content = file_path.read_bytes()
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            text = content.decode("utf-16-le", errors="replace")
 
-            # Try to decode
-            try:
-                text = content.decode("utf-8")
-            except UnicodeDecodeError:
-                text = content.decode("utf-16-le", errors="replace")
+        # Attempt XML parse
+        entries = 0
 
-            # Attempt XML parse
-            entries = 0
+        try:
+            root = ET.fromstring(text)
 
-            try:
-                root = ET.fromstring(text)
+            # Look for storage items
+            for item in root.iter():
+                # Try attributes first (alternative XML formats)
+                key = item.get("key") or item.get("name")
+                # Fall back to child elements (Edge Legacy DOMStore format)
+                if not key:
+                    key_elem = next(
+                        (e for tag in ("Key", "key", "Name", "name")
+                         if (e := item.find(tag)) is not None),
+                        None,
+                    )
+                    if key_elem is not None:
+                        key = key_elem.text
 
-                # Look for storage items
-                for item in root.iter():
-                    # Try attributes first (alternative XML formats)
-                    key = item.get("key") or item.get("name")
-                    # Fall back to child elements (Edge Legacy DOMStore format)
-                    if not key:
-                        key_elem = next(
-                            (e for tag in ("Key", "key", "Name", "name")
-                             if (e := item.find(tag)) is not None),
-                            None,
-                        )
-                        if key_elem is not None:
-                            key = key_elem.text
+                if not key:
+                    continue
 
-                    if not key:
-                        continue
+                value = (item.text or "").strip() or item.get("value", "")
+                if not value:
+                    val_elem = next(
+                        (e for tag in ("Value", "value")
+                         if (e := item.find(tag)) is not None),
+                        None,
+                    )
+                    if val_elem is not None:
+                        value = val_elem.text or ""
 
-                    value = (item.text or "").strip() or item.get("value", "")
-                    if not value:
-                        val_elem = next(
-                            (e for tag in ("Value", "value")
-                             if (e := item.find(tag)) is not None),
-                            None,
-                        )
-                        if val_elem is not None:
-                            value = val_elem.text or ""
+                origin = item.get("origin") or item.get("url", "")
+                if not origin:
+                    origin_elem = next(
+                        (e for tag in ("Origin", "origin", "Url", "url")
+                         if (e := item.find(tag)) is not None),
+                        None,
+                    )
+                    if origin_elem is not None:
+                        origin = origin_elem.text or ""
 
-                    origin = item.get("origin") or item.get("url", "")
-                    if not origin:
-                        origin_elem = next(
-                            (e for tag in ("Origin", "origin", "Url", "url")
-                             if (e := item.find(tag)) is not None),
-                            None,
-                        )
-                        if origin_elem is not None:
-                            origin = origin_elem.text or ""
+                if key:
+                    insert_local_storage(
+                        evidence_conn,
+                        evidence_id=evidence_id,
+                        browser="edge_legacy",
+                        profile=user,
+                        origin=origin,
+                        key=key,
+                        value=value,
+                        source_path=source_path,
+                        discovered_by=discovered_by,
+                        run_id=run_id,
+                        partition_index=partition_index,
+                    )
+                    entries += 1
 
-                    if key:
-                        try:
-                            insert_local_storage(
-                                evidence_conn,
-                                evidence_id=evidence_id,
-                                browser="edge_legacy",
-                                profile=user,
-                                origin=origin,
-                                key=key,
-                                value=value,
-                                source_path=source_path,
-                                discovered_by=discovered_by,
-                                run_id=run_id,
-                                partition_index=partition_index,
-                            )
-                            entries += 1
-                        except Exception as e:
-                            LOGGER.debug("Failed to insert storage entry: %s", e)
+        except ET.ParseError:
+            # Not XML - try key-value parsing
+            entries = self._parse_keyvalue_format(
+                text, user, source_path, discovered_by,
+                run_id, evidence_id, evidence_conn, partition_index
+            )
 
-            except ET.ParseError:
-                # Not XML - try key-value parsing
-                entries = self._parse_keyvalue_format(
-                    text, user, source_path, discovered_by,
-                    run_id, evidence_id, evidence_conn, partition_index
-                )
-
-            return entries
-
-        except Exception as e:
-            LOGGER.error("Failed to parse DOMStore file %s: %s", file_path, e)
-            return 0
+        return entries
 
     def _parse_keyvalue_format(
         self,
@@ -619,23 +623,20 @@ class IEDOMStorageExtractor(BaseExtractor):
                 value = value.strip()
 
                 if key:
-                    try:
-                        insert_local_storage(
-                            evidence_conn,
-                            evidence_id=evidence_id,
-                            browser="edge_legacy",
-                            profile=user,
-                            origin="",
-                            key=key,
-                            value=value,
-                            source_path=source_path,
-                            discovered_by=discovered_by,
-                            run_id=run_id,
-                            partition_index=partition_index,
-                        )
-                        entries += 1
-                    except Exception:
-                        pass
+                    insert_local_storage(
+                        evidence_conn,
+                        evidence_id=evidence_id,
+                        browser="edge_legacy",
+                        profile=user,
+                        origin="",
+                        key=key,
+                        value=value,
+                        source_path=source_path,
+                        discovered_by=discovered_by,
+                        run_id=run_id,
+                        partition_index=partition_index,
+                    )
+                    entries += 1
 
         return entries
 
@@ -666,7 +667,7 @@ class IEDOMStorageExtractor(BaseExtractor):
         try:
             manifest_data = json.loads(manifest_path.read_text())
         except Exception as e:
-            callbacks.on_log(f"Failed to read WebCache manifest: {e}", "warning")
+            callbacks.on_error("Failed to read WebCache manifest", f"{manifest_path}: {e}")
             return 0
 
         webcache_files = [
@@ -681,6 +682,8 @@ class IEDOMStorageExtractor(BaseExtractor):
         total_entries = 0
 
         for file_entry in webcache_files:
+            if callbacks.is_cancelled():
+                break
             if not file_entry.get("extracted_path"):
                 continue
             # Relative to the output folder of IE WebCache (#174)
@@ -689,60 +692,62 @@ class IEDOMStorageExtractor(BaseExtractor):
             if not db_path.exists():
                 continue
 
+            file_entries = 0
             try:
-                with WebCacheReader(db_path) as reader:
-                    containers = reader.get_containers()
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    with WebCacheReader(db_path) as reader:
+                        containers = reader.get_containers()
 
-                    # Find DOMStore containers
-                    domstore_containers = [
-                        c for c in containers
-                        if c.get("name") and "domstore" in c.get("name", "").lower()
-                    ]
+                        # Find DOMStore containers
+                        domstore_containers = [
+                            c for c in containers
+                            if c.get("name") and "domstore" in c.get("name", "").lower()
+                        ]
 
-                    if not domstore_containers:
-                        continue
-
-                    user = file_entry.get("user", "unknown")
-                    source_path = file_entry.get("logical_path", "")
-                    partition_index = file_entry.get("partition_index", 0)
-
-                    for container in domstore_containers:
-                        container_id = container.get("container_id")
-                        table_name = f"Container_{container_id}"
-
-                        if table_name not in reader.tables():
+                        if not domstore_containers:
                             continue
 
-                        for record in reader.read_table(table_name):
-                            url = record.get("Url") or record.get("Key", "")
-                            if not url:
+                        user = file_entry.get("user", "unknown")
+                        source_path = file_entry.get("logical_path", "")
+                        partition_index = file_entry.get("partition_index", 0)
+
+                        for container in domstore_containers:
+                            container_id = container.get("container_id")
+                            table_name = f"Container_{container_id}"
+
+                            if table_name not in reader.tables():
                                 continue
 
-                            # Extract origin from URL
-                            try:
-                                parsed = urlparse(url)
-                                origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme else url
-                            except Exception:
-                                origin = url
+                            for record in reader.read_table(table_name):
+                                url = record.get("Url") or record.get("Key", "")
+                                if not url:
+                                    continue
 
-                            # Extract key and value
-                            key = record.get("Key") or url
-                            value = ""
+                                # Extract origin from URL
+                                try:
+                                    parsed = urlparse(url)
+                                    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme else url
+                                except Exception:
+                                    origin = url
 
-                            # Value might be in ResponseHeaders or Data
-                            if "Data" in record:
-                                data = record.get("Data")
-                                if isinstance(data, bytes):
-                                    try:
-                                        value = data.decode("utf-8", errors="replace")
-                                    except Exception:
-                                        value = data.hex()[:200]
-                                else:
-                                    value = str(data)[:2000]
+                                # Extract key and value
+                                key = record.get("Key") or url
+                                value = ""
 
-                            try:
+                                # Value might be in ResponseHeaders or Data
+                                if "Data" in record:
+                                    data = record.get("Data")
+                                    if isinstance(data, bytes):
+                                        try:
+                                            value = data.decode("utf-8", errors="replace")
+                                        except Exception:
+                                            value = data.hex()[:200]
+                                    else:
+                                        value = str(data)[:2000]
+
                                 insert_local_storage(
-                                    evidence_conn,
+                                    conn,
                                     evidence_id=evidence_id,
                                     browser="ie",
                                     profile=user,
@@ -754,12 +759,13 @@ class IEDOMStorageExtractor(BaseExtractor):
                                     run_id=run_id,
                                     partition_index=partition_index,
                                 )
-                                total_entries += 1
-                            except Exception as e:
-                                LOGGER.debug("Failed to insert DOMStore entry: %s", e)
+                                file_entries += 1
+
+                total_entries += file_entries
 
             except Exception as e:
                 LOGGER.error("Failed to parse WebCache DOMStore %s: %s", db_path, e)
+                callbacks.on_error("Failed to parse WebCache DOMStore", f"{db_path}: {e}")
 
         if total_entries > 0:
             callbacks.on_log(f"Parsed {total_entries} entries from WebCache DOMStore", "info")

@@ -112,14 +112,23 @@ class ExtractorRunStatusWidget(QWidget):
         if self._ingestion_info:
             ts = self._format_timestamp(self._ingestion_info.get("finished_at"))
             records = self._ingestion_info.get("records_ingested", 0) or 0
-            text = f"✅ Ingestion: {ts} ({records:,} records)"
+            # A partial ingestion kept what could be read (issue #155)
+            partial = self._ingestion_info.get("status") == "partial"
+            if partial:
+                text = f"⚠️ Ingestion: {ts} ({records:,} records, partial)"
+            else:
+                text = f"✅ Ingestion: {ts} ({records:,} records)"
             tooltip = self._build_tooltip("Ingestion", self._ingestion_info)
         else:
+            partial = False
             text = "❌ Ingestion: Not run yet"
             tooltip = "No successful ingestion recorded for this evidence"
 
         label = PlainLabel(text)
-        label.setStyleSheet(self._get_style(bool(self._ingestion_info)))
+        if partial:
+            label.setStyleSheet("color: #b8860b; font-size: 9pt;")
+        else:
+            label.setStyleSheet(self._get_style(bool(self._ingestion_info)))
         label.setToolTip(plain_text(tooltip))
         return label
 
@@ -154,6 +163,9 @@ class ExtractorRunStatusWidget(QWidget):
 
         if info.get("records_ingested") is not None:
             lines.append(f"Records: {info['records_ingested']:,}")
+
+        if info.get("status") == "partial":
+            lines.append("Partial: not everything could be ingested; the evidence log names what is missing")
 
         return markup("<br>").join(lines)
 

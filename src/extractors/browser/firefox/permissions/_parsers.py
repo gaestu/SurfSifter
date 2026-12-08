@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Set, TYPE_CHECKING
 
 from extractors._shared.sqlite_helpers import open_copy_readonly
 from core.logging import get_logger
@@ -57,6 +57,7 @@ def parse_permissions_file(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    on_error: Optional[Callable[[str, str], Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Parse Firefox permissions.sqlite and return permission records.
@@ -67,6 +68,8 @@ def parse_permissions_file(
         run_id: Current extraction run ID
         discovered_by: Extractor identification string
         warning_collector: Optional collector for schema warnings
+        on_error: Optional ``callbacks.on_error``; told when the file cannot
+            be opened or read to the end (the records read so far are returned)
 
     Returns:
         List of permission record dicts ready for database insertion
@@ -90,6 +93,8 @@ def parse_permissions_file(
                 error=str(e),
                 artifact_type="permissions",
             )
+        if on_error:
+            on_error(f"Could not open {source_file}", str(e))
         return []
 
     records = []
@@ -234,6 +239,8 @@ def parse_permissions_file(
                 error=str(e),
                 artifact_type="permissions",
             )
+        if on_error:
+            on_error(f"Could not read {source_file} to the end", str(e))
     finally:
         try:
             conn.close()
@@ -254,6 +261,7 @@ def parse_content_prefs_file(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    on_error: Optional[Callable[[str, str], Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Parse Firefox content-prefs.sqlite and return preference records.
@@ -271,6 +279,8 @@ def parse_content_prefs_file(
         run_id: Current extraction run ID
         discovered_by: Extractor identification string
         warning_collector: Optional collector for schema warnings
+        on_error: Optional ``callbacks.on_error``; told when the file cannot
+            be opened or read to the end (the records read so far are returned)
 
     Returns:
         List of permission record dicts ready for database insertion
@@ -294,6 +304,8 @@ def parse_content_prefs_file(
                 error=str(e),
                 artifact_type="content_prefs",
             )
+        if on_error:
+            on_error(f"Could not open {source_file}", str(e))
         return []
 
     records = []
@@ -398,6 +410,8 @@ def parse_content_prefs_file(
                 error=str(e),
                 artifact_type="content_prefs",
             )
+        if on_error:
+            on_error(f"Could not read {source_file} to the end", str(e))
     finally:
         try:
             conn.close()

@@ -70,9 +70,6 @@ from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
     insert_browser_history_rows,
-    delete_browser_inventory_by_run,
-    delete_browser_history_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -100,6 +97,9 @@ class IETabRecoveryExtractor(BaseExtractor):
     This extractor handles both extraction AND ingestion since recovery
     files can be parsed directly without ESE library.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_history", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -349,7 +349,7 @@ class IETabRecoveryExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -365,10 +365,6 @@ class IETabRecoveryExtractor(BaseExtractor):
                 evidence_label=evidence_label, run_id=run_id,
             )
             return {"urls": 0, "tabs": 0}
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -461,6 +457,9 @@ class IETabRecoveryExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
+        if callbacks.is_cancelled():
+            return {"urls": 0, "tabs": 0}
+
         # Batch insert records
         if all_history_records:
             insert_browser_history_rows(evidence_conn, evidence_id, all_history_records)
@@ -487,7 +486,7 @@ class IETabRecoveryExtractor(BaseExtractor):
             "info"
         )
 
-        return {"urls": total_urls, "tabs": total_tabs}
+        return {"urls": total_urls, "tabs": total_tabs, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
@@ -709,6 +708,7 @@ class IETabRecoveryExtractor(BaseExtractor):
 
         except Exception as e:
             LOGGER.warning("Error parsing recovery file %s: %s", dat_path, e)
+            callbacks.on_error(f"Error parsing recovery file {dat_path.name}", str(e))
 
         return tab_records, url_records
 

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,6 +69,7 @@ from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     parse_downloads,
     get_download_stats,
@@ -86,8 +88,6 @@ from ._schemas import (
 )
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
-from core.database import delete_extraction_warnings_by_run, delete_urls_by_run
-from core.database.helpers.browser_downloads import delete_browser_downloads_by_run
 
 LOGGER = get_logger("extractors.browser.chromium.downloads")
 
@@ -115,6 +115,9 @@ class ChromiumDownloadsExtractor(BaseExtractor):
     Added multi-partition extraction support
     Added schema warning support, removed URL deduplication
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_downloads", "urls", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -374,14 +377,13 @@ class ChromiumDownloadsExtractor(BaseExtractor):
 
         Workflow:
             1. Load manifest.json
-            2. Delete previous run data (if re-running)
-            3. For each extracted file:
+            2. For each extracted file:
                - Parse SQLite database (downloads table)
                - Detect unknown tables and enum values
                - Insert downloads with forensic context
                - Cross-post all URLs to unified urls table
-            4. Flush schema warnings
-            5. Return summary statistics
+            3. Flush schema warnings
+            4. Return summary statistics
         """
         callbacks.on_step("Loading manifest")
 
@@ -416,19 +418,6 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             evidence_id=evidence_id,
         )
 
-        # Delete previous downloads from this run (for re-ingestion)
-        callbacks.on_step("Cleaning previous run data")
-        # The run id falls back to "unknown": delete only this extractor's
-        # rows (#132).
-        try:
-            delete_browser_downloads_by_run(
-                evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name]
-            )
-        except Exception as e:
-            LOGGER.debug("No previous run data to delete: %s", e)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         total_downloads = 0
         total_complete = 0
         total_dangerous = 0
@@ -455,10 +444,12 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             callbacks.on_progress(i + 1, len(files), f"Parsing {local_path.name}")
 
             try:
-                counts = self._ingest_file(
-                    local_path, evidence_conn, evidence_id, file_info, run_id, callbacks,
-                    warning_collector=warning_collector,
-                )
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    counts = self._ingest_file(
+                        local_path, conn, evidence_id, file_info, run_id, callbacks,
+                        warning_collector=warning_collector,
+                    )
                 total_downloads += counts["total"]
                 total_complete += counts["complete"]
                 total_dangerous += counts["dangerous"]
@@ -909,6 +900,9 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                             "context": f"download_referrer:{browser}:{profile}",
                             "first_seen_utc": download.start_time_iso,
                         })
+                except sqlite3.Error:
+                    # A write error fails the whole file (the caller takes it back)
+                    raise
                 except Exception as e:
                     LOGGER.debug("Failed to insert download: %s", e)
 
@@ -931,11 +925,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
 
         # Cross-post URLs to unified urls table for analysis
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                counts["urls_table"] = len(url_records)
-                LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post download URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            counts["urls_table"] = len(url_records)
+            LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
 
         return counts

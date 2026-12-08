@@ -35,6 +35,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -60,9 +61,6 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_bookmark_row,
-    delete_browser_inventory_by_run,
-    delete_bookmarks_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
@@ -79,6 +77,9 @@ class EdgeReadingListExtractor(BaseExtractor):
     Reading List entries are treated similarly to bookmarks since they
     represent URLs the user wanted to save for later reading.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("bookmarks", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -361,7 +362,7 @@ class EdgeReadingListExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -377,10 +378,6 @@ class EdgeReadingListExtractor(BaseExtractor):
                 evidence_label=evidence_label, run_id=run_id,
             )
             return {"bookmarks": 0, "urls": 0}
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
 
         if not files:
             callbacks.on_log("No Reading List files to process", "warning")
@@ -433,36 +430,43 @@ class EdgeReadingListExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                entries, failed, first_error, url_records = self._parse_reading_list_file(
-                    extracted_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
+                # Parse and insert; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    entries, failed, first_error, url_records = self._parse_reading_list_file(
+                        extracted_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                    )
+
+                    # A file whose entries were parsed but not (all) written must
+                    # not end "ok" with fewer records (#138)
+                    if not failed:
+                        file_status, notes = "ok", None
+                    else:
+                        file_status = "partial" if entries else "error"
+                        notes = (
+                            f"{failed} of {entries + failed} Reading List entries "
+                            f"not inserted; first error: {first_error}"
+                        )
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status=file_status,
+                        records_parsed=entries,
+                        notes=notes,
+                    )
+                if failed:
+                    callbacks.on_error(
+                        f"{failed} of {entries + failed} Reading List entries not inserted "
+                        f"from {log_safe(file_entry.get('extracted_path'))}",
+                        log_safe(first_error),
+                    )
 
                 # Collect URLs for batch insert
                 all_url_records.extend(url_records)
-
-                # A file whose entries were parsed but not (all) written must
-                # not end "ok" with fewer records (#138)
-                if not failed:
-                    file_status, notes = "ok", None
-                else:
-                    file_status = "partial" if entries else "error"
-                    notes = (
-                        f"{failed} of {entries + failed} Reading List entries "
-                        f"not inserted; first error: {first_error}"
-                    )
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status=file_status,
-                    records_parsed=entries,
-                    notes=notes,
-                )
-
                 total_entries += entries
                 failed_entries += failed
 
@@ -488,10 +492,16 @@ class EdgeReadingListExtractor(BaseExtractor):
                         LOGGER.warning(message)
                         callbacks.on_log(message, "warning")
 
+        if callbacks.is_cancelled():
+            return {"bookmarks": total_entries, "urls": 0}
+
         # Cross-post URLs to unified urls table for analysis
         if all_url_records:
             try:
-                insert_urls(evidence_conn, evidence_id, all_url_records)
+                # A failure takes back the URLs only; the bookmarks of the
+                # files stay
+                with file_unit(evidence_conn) as conn:
+                    insert_urls(conn, evidence_id, all_url_records)
                 LOGGER.debug("Cross-posted %d Reading List URLs to urls table", len(all_url_records))
             except Exception as e:
                 urls_failed = True
@@ -500,7 +510,7 @@ class EdgeReadingListExtractor(BaseExtractor):
                     f"to the urls table: {log_safe(e)}"
                 )
                 LOGGER.warning(message)
-                callbacks.on_log(message, "warning")
+                callbacks.on_error(message, "")
 
         evidence_conn.commit()
 
@@ -522,7 +532,7 @@ class EdgeReadingListExtractor(BaseExtractor):
         else:
             callbacks.on_log(summary, "info")
 
-        return {"bookmarks": total_entries, "urls": urls_written}
+        return {"bookmarks": total_entries, "urls": urls_written, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods

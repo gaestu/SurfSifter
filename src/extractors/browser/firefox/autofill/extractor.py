@@ -67,6 +67,7 @@ from .._patterns import (
     get_all_browsers,
     get_profile_root_like_patterns,
 )
+from extractors._shared.file_unit import file_unit
 from ._schemas import classify_autofill_file
 from ._parsers import (
     parse_moz_formhistory,
@@ -81,16 +82,11 @@ from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_autofill_entries,
     insert_credentials,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_autofill_by_run,
-    delete_credentials_by_run,
-    delete_extraction_warnings_by_run,
 )
 from core.database.helpers.deleted_form_history import (
     insert_deleted_form_history_entries,
-    delete_deleted_form_history_by_run,
 )
 
 LOGGER = get_logger("extractors.browser.firefox.autofill")
@@ -114,6 +110,15 @@ class FirefoxAutofillExtractor(BaseExtractor):
     - Filename collision prevention with partition_index and path hash
     - Companion file copying (-wal, -shm)
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "autofill",
+        "credentials",
+        "deleted_form_history",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -420,8 +425,6 @@ class FirefoxAutofillExtractor(BaseExtractor):
         total_credentials = 0
         total_deleted = 0
 
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing Firefox autofill databases")
 
         for i, file_entry in enumerate(files):
@@ -434,6 +437,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} {file_entry['file_type']}")
 
+            inventory_id = None
             try:
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
@@ -459,10 +463,12 @@ class FirefoxAutofillExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                counts = self._parse_autofill_file(
-                    file_path, file_entry, run_id, evidence_id, evidence_conn, callbacks,
-                    warning_collector=warning_collector,
-                )
+                # An error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    counts = self._parse_autofill_file(
+                        file_path, file_entry, run_id, evidence_id, unit_conn, callbacks,
+                        warning_collector=warning_collector,
+                    )
 
                 total_autofill += counts.get("autofill", 0)
                 total_credentials += counts.get("credentials", 0)
@@ -478,7 +484,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(evidence_conn, inventory_id=inventory_id, status="error", notes=str(e))
 
         # Flush collected warnings to database before commit
@@ -730,18 +736,6 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 "error_message": str(e),
             }
 
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear autofill data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = 0
-        deleted += delete_autofill_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_credentials_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_deleted_form_history_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d autofill records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
     def _parse_autofill_file(
         self,
         file_path: Path,
@@ -813,7 +807,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
                     error=str(e),
                     artifact_type="autofill",
                 )
-            return counts
+            # The file is reported by the caller
+            raise RuntimeError(f"Could not open formhistory.sqlite: {e}") from e
 
         try:
             # Parse main form history
@@ -887,7 +882,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
                     error=str(e),
                     artifact_type="credentials",
                 )
-            return 0
+            # The file is reported by the caller
+            raise RuntimeError(f"Could not open signons.sqlite: {e}") from e
 
         try:
             records = parse_moz_logins_signons(

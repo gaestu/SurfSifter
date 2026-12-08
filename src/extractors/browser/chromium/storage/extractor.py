@@ -58,6 +58,7 @@ from ...._shared.file_list_discovery import (
     record_discovery_notes,
     record_skipped_partition,
 )
+from extractors._shared.file_unit import file_unit
 from .._patterns import CHROMIUM_BROWSERS
 from .widget import ChromiumStorageWidget
 from ._discovery import (
@@ -87,6 +88,19 @@ class ChromiumStorageExtractor(BaseExtractor):
     Uses ccl_chromium_reader for LevelDB parsing when available.
     Supports Chrome, Edge, Brave, Opera with multi-partition discovery.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "indexeddb_databases",
+        "indexeddb_entries",
+        "local_storage",
+        "session_storage",
+        "urls",
+        "image_discoveries",
+        "extraction_warnings",
+    )
+    # The names it writes into discovered_by
+    ingestion_discovered_by = ("chromium_browser_storage", "browser_storage_indexeddb")
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -354,16 +368,15 @@ class ChromiumStorageExtractor(BaseExtractor):
         from extractors._shared.leveldb_wrapper import is_leveldb_available
         from extractors._shared.extraction_warnings import ExtractionWarningCollector
         from core.database import (
-            insert_local_storages, delete_local_storage_by_run,
-            insert_session_storages, delete_session_storage_by_run,
+            insert_local_storages,
+            insert_session_storages,
             insert_indexeddb_database, insert_indexeddb_entries,
-            delete_indexeddb_entries_by_run, delete_indexeddb_databases_by_run,
-            insert_image_with_discovery, delete_discoveries_by_run,
-            insert_urls, delete_urls_by_run, delete_extraction_warnings_by_run,
+            insert_image_with_discovery,
+            insert_urls,
         )
         from core.database.helpers.transactions import write_transaction
         from extractors._shared.log_text import log_safe
-        from ._parsers import INDEXEDDB_IMAGE_SOURCE, indexeddb_origin_to_url
+        from ._parsers import indexeddb_origin_to_url
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -414,12 +427,7 @@ class ChromiumStorageExtractor(BaseExtractor):
             callbacks.on_error("Missing dependency", error_msg)
             LOGGER.error("Ingestion failed: %s", error_msg)
             # Flush any collected warnings before early return
-            try:
-                warning_count = warning_collector.flush_to_database(evidence_conn)
-                if warning_count > 0:
-                    callbacks.on_log(f"Recorded {warning_count} extraction warnings", "info")
-            except Exception as e:
-                LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            self._flush_warnings(warning_collector, evidence_conn, callbacks)
             if stats:
                 stats.report_ingested(
                     evidence_id, self.metadata.name,
@@ -434,12 +442,7 @@ class ChromiumStorageExtractor(BaseExtractor):
         if not storage_locations:
             callbacks.on_log("No storage to ingest", "warning")
             # Flush any collected warnings before early return
-            try:
-                warning_count = warning_collector.flush_to_database(evidence_conn)
-                if warning_count > 0:
-                    callbacks.on_log(f"Recorded {warning_count} extraction warnings", "info")
-            except Exception as e:
-                LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            self._flush_warnings(warning_collector, evidence_conn, callbacks)
             if stats:
                 stats.report_ingested(
                     evidence_id, self.metadata.name,
@@ -450,19 +453,6 @@ class ChromiumStorageExtractor(BaseExtractor):
                 )
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
-
-        # Clear previous data for this run
-        delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
-        delete_session_storage_by_run(evidence_conn, evidence_id, run_id)
-        delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
-        delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
-        # Images carved from IndexedDB values: their discoveries of this run
-        # (the image rows are shared by every source and stay, #132)
-        delete_discoveries_by_run(
-            evidence_conn, evidence_id, run_id, discovered_by=[INDEXEDDB_IMAGE_SOURCE]
-        )
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         excerpt_size = manifest_config.get("excerpt_size", 4096)
         include_deleted = manifest_config.get("include_deleted", True)
@@ -481,6 +471,8 @@ class ChromiumStorageExtractor(BaseExtractor):
         # IndexedDB databases and images that could not be written (#139)
         failed_databases = 0
         failed_images = 0
+        # Storage folders that could not be read or written
+        failed_locations = 0
 
         # Collect ALL URLs (no deduplication - forensic completeness)
         url_records: List[Dict[str, Any]] = []
@@ -578,16 +570,8 @@ class ChromiumStorageExtractor(BaseExtractor):
                                     evidence_conn, evidence_id, entries, commit=False
                                 )
                         except Exception as e:
+                            # The write transaction has taken the database back
                             LOGGER.error("Failed to insert IndexedDB: %s", e)
-                            if evidence_conn.in_transaction:
-                                # The rollback failed: any later commit on this connection would
-                                # store the half-written database. Stop here, write nothing more
-                                # (no warnings, no statistics), as the Sync Data extractors (#134).
-                                callbacks.on_error(
-                                    "IndexedDB ingestion stopped",
-                                    "A database could not be written and its transaction could not be rolled back",
-                                )
-                                raise
                             failed_databases += 1
                             callbacks.on_log(
                                 "IndexedDB database not written: "
@@ -616,9 +600,11 @@ class ChromiumStorageExtractor(BaseExtractor):
                             discovery_data["extractor_version"] = self.metadata.version
                             try:
                                 before = evidence_conn.total_changes
-                                insert_image_with_discovery(
-                                    evidence_conn, evidence_id, image_data, discovery_data
-                                )
+                                # The image row and its discovery: both or neither
+                                with file_unit(evidence_conn) as conn:
+                                    insert_image_with_discovery(
+                                        conn, evidence_id, image_data, discovery_data
+                                    )
                                 if evidence_conn.total_changes > before:
                                     image_count += 1
                             except Exception as img_err:
@@ -631,27 +617,18 @@ class ChromiumStorageExtractor(BaseExtractor):
                                 )
 
             except Exception as e:
-                if evidence_conn.in_transaction:
-                    raise  # a database transaction left open, see above
                 LOGGER.error("Failed to parse storage %s: %s", loc.get("extracted_path"), e)
-                callbacks.on_log(f"Failed to parse {storage_type}: {e}", "error")
+                callbacks.on_error(f"Failed to parse {storage_type}", f"{loc.get('extracted_path')}: {e}")
+                failed_locations += 1
 
         # Insert ALL collected URLs (no deduplication)
         url_count = 0
         if url_records:
-            try:
-                url_count = insert_urls(evidence_conn, evidence_id, url_records, run_id=run_id)
-                callbacks.on_log(f"Inserted {url_count} URLs from storage origins", "info")
-            except Exception as e:
-                LOGGER.warning("Failed to insert URLs: %s", e)
+            url_count = insert_urls(evidence_conn, evidence_id, url_records, run_id=run_id)
+            callbacks.on_log(f"Inserted {url_count} URLs from storage origins", "info")
 
         # Flush extraction warnings
-        try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
-            if warning_count > 0:
-                callbacks.on_log(f"Recorded {warning_count} extraction warnings", "info")
-        except Exception as e:
-            LOGGER.warning("Failed to flush extraction warnings: %s", e)
+        self._flush_warnings(warning_collector, evidence_conn, callbacks)
 
         evidence_conn.commit()
 
@@ -697,7 +674,20 @@ class ChromiumStorageExtractor(BaseExtractor):
             "indexeddb": indexeddb_count,
             "images": image_count,
             "urls": url_count,
+            # Counted by the ingestion frame: the result is partial
+            "failed_files": failed_locations + failed_databases + failed_images,
         }
+
+    def _flush_warnings(self, warning_collector, evidence_conn, callbacks: ExtractorCallbacks) -> None:
+        """Write the extraction warnings; ones that cannot be written are reported, none is kept."""
+        try:
+            with file_unit(evidence_conn) as conn:
+                warning_count = warning_collector.flush_to_database(conn)
+            if warning_count > 0:
+                callbacks.on_log(f"Recorded {warning_count} extraction warnings", "info")
+        except Exception as e:
+            LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Failed to write the extraction warnings", str(e))
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods

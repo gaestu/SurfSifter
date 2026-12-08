@@ -38,6 +38,7 @@ Forensic Value:
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +49,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -68,8 +70,6 @@ from .._timestamps import filetime_to_iso, filetime_to_datetime
 from core.logging import get_logger
 from core.database import (
     insert_cookie_row,
-    delete_browser_inventory_by_run,
-    delete_cookies_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -98,6 +98,9 @@ class IECookiesExtractor(BaseExtractor):
     Note: This extractor only handles ingestion. The extraction phase
     is performed by IEWebCacheExtractor.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("cookies", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -206,7 +209,7 @@ class IECookiesExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", self._generate_run_id())
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (
                 f.get("extracted_path")
@@ -223,9 +226,6 @@ class IECookiesExtractor(BaseExtractor):
                 evidence_label=config.get("evidence_label", ""), run_id=run_id,
             )
             return {"cookies": 0}
-        # The WebCache extractors share this run id: delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("cookies",))
-        delete_cookies_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
         evidence_label = config.get("evidence_label", "")
 
         # Filter to WebCache database files only
@@ -257,6 +257,7 @@ class IECookiesExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('user', 'unknown')} cookies"
             )
 
+            inventory_id = None
             try:
                 # Parse WebCache and insert cookies
                 # The stored path is relative to the output folder of IE
@@ -290,22 +291,24 @@ class IECookiesExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                cookies = self._parse_and_insert_cookies(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
+                # Parse and insert records; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    cookies = self._parse_and_insert_cookies(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                    )
 
-                # Update inventory with ingestion status
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=cookies,
-                )
+                    # Update inventory with ingestion status
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=cookies,
+                    )
 
                 total_cookies += cookies
 
@@ -316,7 +319,7 @@ class IECookiesExtractor(BaseExtractor):
                 failed_files += 1
 
                 # Update inventory status on failure
-                if "inventory_id" in locals() and inventory_id:
+                if inventory_id:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -342,7 +345,7 @@ class IECookiesExtractor(BaseExtractor):
             "info"
         )
 
-        return {"cookies": total_cookies}
+        return {"cookies": total_cookies, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
@@ -483,7 +486,14 @@ class IECookiesExtractor(BaseExtractor):
 
                         total_cookies += 1
 
+        except sqlite3.Error:
+            # A write error fails the file: the caller's unit takes its rows
+            # back and the file is marked as failed
+            raise
         except Exception as e:
+            # Take back the cookies of this file written before the error
+            # (inside the file's unit: back to its start)
+            evidence_conn.rollback()
             LOGGER.error("Failed to read WebCache %s: %s", db_path, e, exc_info=True)
             callbacks.on_error(f"ESE parse error: {e}", str(db_path))
             return 0

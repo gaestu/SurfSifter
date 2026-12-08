@@ -50,7 +50,8 @@ from ..._shared.extracted_paths import (
     stored_path
 )
 from core.statistics_collector import StatisticsCollector
-from core.database import insert_urls
+from core.database import TABLE_SCHEMAS, insert_rows
+from core.database.helpers import write_transaction
 from core.output_paths import OutputNames, safe_name
 
 from .appid_registry import load_browser_appids, is_browser_jumplist, get_app_name
@@ -177,6 +178,9 @@ class SystemJumpListsExtractor(BaseExtractor):
         - URL extraction from browser Jump Lists
         - Statistics tracking via StatisticsCollector
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("jump_list_entries", "urls")
 
     def __init__(self) -> None:
         """Initialize extractor."""
@@ -497,7 +501,7 @@ class SystemJumpListsExtractor(BaseExtractor):
             run_id = self._generate_run_id()
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # and the rows of the earlier ingestion stay (#174)
         if manifest_path.exists():
             try:
                 listed = json.loads(manifest_path.read_text()).get("files", [])
@@ -544,9 +548,6 @@ class SystemJumpListsExtractor(BaseExtractor):
 
             total_entries = 0
             total_urls = 0
-
-            # Clear previous run data
-            self._clear_previous_run(evidence_conn, evidence_id, run_id)
 
             # Load browser AppIDs
             browser_appids = load_browser_appids()
@@ -680,16 +681,19 @@ class SystemJumpListsExtractor(BaseExtractor):
                                 "run_id": run_id,
                             })
 
-                    # Insert records
-                    if jl_records:
-                        count = self._insert_jumplist_entries(
-                            evidence_conn, evidence_id, jl_records
+                    # The entries and URLs of one file are written together:
+                    # a failed write takes back the whole file
+                    with write_transaction(evidence_conn):
+                        count = insert_rows(
+                            evidence_conn, TABLE_SCHEMAS["jump_list_entries"], evidence_id,
+                            jl_records, commit=False,
                         )
-                        total_entries += count
-
-                    if url_records:
-                        insert_urls(evidence_conn, evidence_id, url_records)
-                        total_urls += len(url_records)
+                        insert_rows(
+                            evidence_conn, TABLE_SCHEMAS["urls"], evidence_id,
+                            url_records, commit=False,
+                        )
+                    total_entries += count
+                    total_urls += len(url_records)
 
                     callbacks.on_log(
                         f"Extracted {len(jl_records)} entries" +
@@ -701,7 +705,8 @@ class SystemJumpListsExtractor(BaseExtractor):
                     LOGGER.error("Failed to ingest %s: %s", file_entry['filename'], e, exc_info=True)
                     callbacks.on_error(f"Ingestion failed: {file_entry['filename']}", str(e))
 
-            evidence_conn.commit()
+            if status == "cancelled":
+                return result
 
             result = {"jump_list_entries": total_entries, "urls": total_urls}
             status = "success"
@@ -962,41 +967,6 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "partition_index": file_info.get("partition_index"),
                 "inode": file_info.get("inode"),
             }
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear data from previous runs before ingestion.
-
-        Clears ALL Jump List entries for this evidence, not just the current run_id,
-        to avoid UNIQUE constraint violations when re-ingesting.
-        """
-        try:
-            # Clear all Jump List entries for this evidence (re-ingestion scenario)
-            cursor = evidence_conn.execute(
-                "DELETE FROM jump_list_entries WHERE evidence_id = ?",
-                (evidence_id,)
-            )
-            deleted = cursor.rowcount
-
-            # Clear associated URLs (discovered_by starts with system_jump_lists)
-            cursor = evidence_conn.execute(
-                "DELETE FROM urls WHERE evidence_id = ? AND discovered_by LIKE 'system_jump_lists:%'",
-                (evidence_id,)
-            )
-
-            if deleted > 0:
-                LOGGER.info("Cleared %d Jump List entries from previous ingestion", deleted)
-        except Exception as e:
-            LOGGER.warning("Failed to clear previous run: %s", e)
-
-    def _insert_jumplist_entries(
-        self,
-        evidence_conn,
-        evidence_id: int,
-        records: List[Dict]
-    ) -> int:
-        """Insert Jump List entries into database."""
-        from core.database import insert_jump_list_entries
-        return insert_jump_list_entries(evidence_conn, evidence_id, records)
 
     def _extract_domain(self, url: str) -> Optional[str]:
         """Extract domain from URL."""

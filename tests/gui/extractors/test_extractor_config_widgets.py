@@ -26,7 +26,9 @@ IE_LEGACY_NO_OPTION_EXTRACTORS = [
     "ie_webcache",
 ]
 
-# All extractors whose only option was "Scan all partitions".
+# All extractors whose only option was "Scan all partitions", and Registry
+# Reader, whose only option was "Purge existing" (removed with issue #155:
+# every ingestion replaces the extractor's earlier rows).
 NO_OPTION_EXTRACTORS = IE_LEGACY_NO_OPTION_EXTRACTORS + [
     "safari_bookmarks",
     "safari_cache",
@@ -39,6 +41,7 @@ NO_OPTION_EXTRACTORS = IE_LEGACY_NO_OPTION_EXTRACTORS + [
     "safari_sessions",
     "safari_storage",
     "safari_top_sites",
+    "system_registry",
 ]
 
 

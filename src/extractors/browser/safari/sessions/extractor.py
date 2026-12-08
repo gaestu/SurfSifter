@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -51,10 +52,7 @@ from core.database import (
     insert_session_tabs,
     insert_session_tab_histories,
     insert_closed_tabs,
-    delete_sessions_by_run,
-    delete_urls_by_run,
     insert_urls,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
@@ -64,6 +62,16 @@ LOGGER = get_logger("extractors.browser.safari.sessions")
 
 class SafariSessionsExtractor(BaseExtractor):
     """Extract Safari session recovery artifacts."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "closed_tabs",
+        "session_tab_history",
+        "session_tabs",
+        "session_windows",
+        "urls",
+        "browser_cache_inventory",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -272,7 +280,7 @@ class SafariSessionsExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", "unknown")
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # before anything is written (#174)
         missing = missing_files(
             (f.get("local_path") for f in manifest_data.get("files", [])), output_dir
         )
@@ -302,12 +310,7 @@ class SafariSessionsExtractor(BaseExtractor):
         discovered_by = self.metadata.name
         url_records: List[Dict[str, Any]] = []
 
-        # The run id falls back to "unknown": delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("sessions",))
-        deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id, discovered_by=[discovered_by])
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[discovered_by])
-        if deleted > 0:
-            LOGGER.info("Cleared %d existing Safari session records for run_id=%s", deleted, run_id)
+        failed_files = 0
 
         callbacks.on_progress(0, len(files), "Parsing Safari session files")
 
@@ -352,90 +355,48 @@ class SafariSessionsExtractor(BaseExtractor):
                 file_sha256=file_info.get("sha256"),
             )
 
+            # What this file adds; kept only when all of it was written
+            totals_before = dict(totals)
+            file_url_records: List[Dict[str, Any]] = []
             try:
-                if artifact_type == "last_session":
-                    parsed = parse_session_plist(local_path)
-                    stats = get_session_stats(parsed["windows"], parsed["tabs"])
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    if artifact_type == "last_session":
+                        parsed = parse_session_plist(local_path)
+                        stats = get_session_stats(parsed["windows"], parsed["tabs"])
 
-                    window_records = []
-                    for window in parsed["windows"]:
-                        window_records.append(
-                            {
-                                "browser": "safari",
-                                "profile": profile,
-                                "window_id": window.window_index,
-                                "selected_tab_index": window.selected_tab_index,
-                                "window_type": "private" if window.is_private else "normal",
-                                "session_type": "last_session",
-                                "run_id": run_id,
-                                "source_path": source_path,
-                                "discovered_by": discovered_by,
-                                "partition_index": file_info.get("partition_index"),
-                                "fs_type": file_info.get("fs_type"),
-                                "logical_path": source_path,
-                                "forensic_path": source_path,
-                            }
-                        )
-
-                    tab_records = []
-                    for tab in parsed["tabs"]:
-                        tab_records.append(
-                            {
-                                "browser": "safari",
-                                "profile": profile,
-                                "window_id": tab.window_index,
-                                "tab_index": tab.tab_index,
-                                "url": tab.tab_url,
-                                "title": tab.tab_title,
-                                "pinned": 1 if tab.is_pinned else 0,
-                                "last_accessed_utc": tab.last_visit_time.isoformat() if tab.last_visit_time else None,
-                                "run_id": run_id,
-                                "source_path": source_path,
-                                "discovered_by": discovered_by,
-                                "partition_index": file_info.get("partition_index"),
-                                "fs_type": file_info.get("fs_type"),
-                                "logical_path": source_path,
-                                "forensic_path": source_path,
-                            }
-                        )
-
-                        url_record = self._make_url_record(
-                            url=tab.tab_url,
-                            context=f"session:safari:{profile}",
-                            timestamp=tab.last_visit_time.isoformat() if tab.last_visit_time else None,
-                            discovered_by=discovered_by,
-                            run_id=run_id,
-                            source_path=source_path,
-                        )
-                        if url_record:
-                            url_records.append(url_record)
-
-                    if window_records:
-                        totals["windows"] += insert_session_windows(evidence_conn, evidence_id, window_records)
-                    if tab_records:
-                        totals["tabs"] += insert_session_tabs(evidence_conn, evidence_id, tab_records)
-
-                    history_records = []
-                    if parsed["history"]:
-                        tab_id_map = self._build_tab_id_map(
-                            evidence_conn,
-                            evidence_id=evidence_id,
-                            run_id=run_id,
-                            source_path=source_path,
-                        )
-
-                        for history in parsed["history"]:
-                            tab_id = tab_id_map.get((history.get("window_index"), history.get("tab_index")))
-                            history_records.append(
+                        window_records = []
+                        for window in parsed["windows"]:
+                            window_records.append(
                                 {
                                     "browser": "safari",
                                     "profile": profile,
-                                    "tab_id": tab_id,
-                                    "nav_index": history.get("nav_index"),
-                                    "url": history.get("url", ""),
-                                    "title": history.get("title", ""),
-                                    "transition_type": "",
-                                    "timestamp_utc": history.get("timestamp_utc"),
+                                    "window_id": window.window_index,
+                                    "selected_tab_index": window.selected_tab_index,
+                                    "window_type": "private" if window.is_private else "normal",
+                                    "session_type": "last_session",
+                                    "run_id": run_id,
+                                    "source_path": source_path,
+                                    "discovered_by": discovered_by,
+                                    "partition_index": file_info.get("partition_index"),
+                                    "fs_type": file_info.get("fs_type"),
+                                    "logical_path": source_path,
+                                    "forensic_path": source_path,
+                                }
+                            )
+
+                        tab_records = []
+                        for tab in parsed["tabs"]:
+                            tab_records.append(
+                                {
+                                    "browser": "safari",
+                                    "profile": profile,
+                                    "window_id": tab.window_index,
+                                    "tab_index": tab.tab_index,
+                                    "url": tab.tab_url,
+                                    "title": tab.tab_title,
+                                    "pinned": 1 if tab.is_pinned else 0,
+                                    "last_accessed_utc": tab.last_visit_time.isoformat() if tab.last_visit_time else None,
                                     "run_id": run_id,
                                     "source_path": source_path,
                                     "discovered_by": discovered_by,
@@ -447,78 +408,128 @@ class SafariSessionsExtractor(BaseExtractor):
                             )
 
                             url_record = self._make_url_record(
-                                url=history.get("url", ""),
+                                url=tab.tab_url,
                                 context=f"session:safari:{profile}",
-                                timestamp=history.get("timestamp_utc"),
+                                timestamp=tab.last_visit_time.isoformat() if tab.last_visit_time else None,
                                 discovered_by=discovered_by,
                                 run_id=run_id,
                                 source_path=source_path,
                             )
                             if url_record:
-                                url_records.append(url_record)
+                                file_url_records.append(url_record)
 
-                    if history_records:
-                        totals["history"] += insert_session_tab_histories(evidence_conn, evidence_id, history_records)
+                        if window_records:
+                            totals["windows"] += insert_session_windows(conn, evidence_id, window_records)
+                        if tab_records:
+                            totals["tabs"] += insert_session_tabs(conn, evidence_id, tab_records)
 
-                    callbacks.on_log(
-                        f"Parsed session file for {profile}: windows={stats['total_windows']}, tabs={stats['total_tabs']}",
-                        "info",
+                        history_records = []
+                        if parsed["history"]:
+                            tab_id_map = self._build_tab_id_map(
+                                conn,
+                                evidence_id=evidence_id,
+                                run_id=run_id,
+                                source_path=source_path,
+                            )
+
+                            for history in parsed["history"]:
+                                tab_id = tab_id_map.get((history.get("window_index"), history.get("tab_index")))
+                                history_records.append(
+                                    {
+                                        "browser": "safari",
+                                        "profile": profile,
+                                        "tab_id": tab_id,
+                                        "nav_index": history.get("nav_index"),
+                                        "url": history.get("url", ""),
+                                        "title": history.get("title", ""),
+                                        "transition_type": "",
+                                        "timestamp_utc": history.get("timestamp_utc"),
+                                        "run_id": run_id,
+                                        "source_path": source_path,
+                                        "discovered_by": discovered_by,
+                                        "partition_index": file_info.get("partition_index"),
+                                        "fs_type": file_info.get("fs_type"),
+                                        "logical_path": source_path,
+                                        "forensic_path": source_path,
+                                    }
+                                )
+
+                                url_record = self._make_url_record(
+                                    url=history.get("url", ""),
+                                    context=f"session:safari:{profile}",
+                                    timestamp=history.get("timestamp_utc"),
+                                    discovered_by=discovered_by,
+                                    run_id=run_id,
+                                    source_path=source_path,
+                                )
+                                if url_record:
+                                    file_url_records.append(url_record)
+
+                        if history_records:
+                            totals["history"] += insert_session_tab_histories(conn, evidence_id, history_records)
+
+                        callbacks.on_log(
+                            f"Parsed session file for {profile}: windows={stats['total_windows']}, tabs={stats['total_tabs']}",
+                            "info",
+                        )
+
+                    elif artifact_type == "recently_closed_tabs":
+                        closed_tabs = parse_recently_closed_tabs(local_path)
+
+                        closed_records = []
+                        for closed in closed_tabs:
+                            closed_at_utc = closed.date_closed.isoformat() if closed.date_closed else None
+                            closed_records.append(
+                                {
+                                    "browser": "safari",
+                                    "profile": profile,
+                                    "url": closed.tab_url,
+                                    "title": closed.tab_title,
+                                    "closed_at_utc": closed_at_utc,
+                                    "run_id": run_id,
+                                    "source_path": source_path,
+                                    "discovered_by": discovered_by,
+                                    "partition_index": file_info.get("partition_index"),
+                                    "fs_type": file_info.get("fs_type"),
+                                    "logical_path": source_path,
+                                    "forensic_path": source_path,
+                                }
+                            )
+
+                            url_record = self._make_url_record(
+                                url=closed.tab_url,
+                                context=f"closed_tab:safari:{profile}",
+                                timestamp=closed_at_utc,
+                                discovered_by=discovered_by,
+                                run_id=run_id,
+                                source_path=source_path,
+                            )
+                            if url_record:
+                                file_url_records.append(url_record)
+
+                        if closed_records:
+                            totals["closed_tabs"] += insert_closed_tabs(conn, evidence_id, closed_records)
+
+                        callbacks.on_log(f"Parsed {len(closed_tabs)} recently closed tabs from {profile}", "info")
+
+                    file_records = (
+                        len(window_records) + len(tab_records) + len(history_records)
+                        if artifact_type == "last_session"
+                        else len(closed_records)
                     )
-
-                elif artifact_type == "recently_closed_tabs":
-                    closed_tabs = parse_recently_closed_tabs(local_path)
-
-                    closed_records = []
-                    for closed in closed_tabs:
-                        closed_at_utc = closed.date_closed.isoformat() if closed.date_closed else None
-                        closed_records.append(
-                            {
-                                "browser": "safari",
-                                "profile": profile,
-                                "url": closed.tab_url,
-                                "title": closed.tab_title,
-                                "closed_at_utc": closed_at_utc,
-                                "run_id": run_id,
-                                "source_path": source_path,
-                                "discovered_by": discovered_by,
-                                "partition_index": file_info.get("partition_index"),
-                                "fs_type": file_info.get("fs_type"),
-                                "logical_path": source_path,
-                                "forensic_path": source_path,
-                            }
-                        )
-
-                        url_record = self._make_url_record(
-                            url=closed.tab_url,
-                            context=f"closed_tab:safari:{profile}",
-                            timestamp=closed_at_utc,
-                            discovered_by=discovered_by,
-                            run_id=run_id,
-                            source_path=source_path,
-                        )
-                        if url_record:
-                            url_records.append(url_record)
-
-                    if closed_records:
-                        totals["closed_tabs"] += insert_closed_tabs(evidence_conn, evidence_id, closed_records)
-
-                    callbacks.on_log(f"Parsed {len(closed_tabs)} recently closed tabs from {profile}", "info")
-
-                file_records = (
-                    len(window_records) + len(tab_records) + len(history_records)
-                    if artifact_type == "last_session"
-                    else len(closed_records)
-                )
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=file_records,
-                )
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=file_records,
+                    )
+                url_records.extend(file_url_records)
 
             except Exception as e:
+                totals.update(totals_before)
                 LOGGER.error("Failed to parse %s: %s", local_path, e)
-                callbacks.on_log(f"Parse error: {e}", "error")
+                callbacks.on_error(f"Failed to parse {local_path.name}", str(e))
+                failed_files += 1
                 if collector:
                     collector.report_failed(evidence_id, self.metadata.name, files=1)
                 if "inventory_id" in locals():
@@ -529,6 +540,10 @@ class SafariSessionsExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
+        if callbacks.is_cancelled():
+            return totals
+
+        # A write error ends the ingestion: it is rolled back
         if url_records:
             totals["urls"] = insert_urls(evidence_conn, evidence_id, url_records)
             LOGGER.debug("Cross-posted %d Safari session URLs to urls table", totals["urls"])
@@ -544,7 +559,7 @@ class SafariSessionsExtractor(BaseExtractor):
             status = "success" if total_records > 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
-        return totals
+        return {**totals, "failed_files": failed_files}
 
     def _generate_run_id(self) -> str:
         """Generate unique run ID."""

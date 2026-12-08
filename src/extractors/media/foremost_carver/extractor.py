@@ -49,6 +49,9 @@ LOGGER = get_logger("extractors.foremost_carver")
 class ForemostCarverExtractor(BaseExtractor):
     """Foremost-only image carving extractor."""
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("image_discoveries",)
+
     # Default carving configuration (dynamically generates config file)
     DEFAULT_FILE_TYPES = {
         "jpg": {
@@ -386,7 +389,7 @@ class ForemostCarverExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", "unknown")
 
         # A file the manifest names and that is not there stops the run
-        # before anything is deleted (#174)
+        # and the rows of the earlier ingestion stay (#174)
         missing = missing_files(carving_stored_paths(manifest_data), output_dir)
         if missing:
             report_missing_files(

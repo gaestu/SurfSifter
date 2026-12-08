@@ -78,17 +78,13 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.extraction_warnings import delete_extraction_warnings_by_run
 from core.database.helpers.sql_utils import bindable_record, bindable_value
 from core.database.helpers.sync_data import (
     insert_sync_datas,
     insert_synced_devices,
-    delete_sync_data_by_run,
-    delete_synced_devices_by_run,
 )
 from core.database.helpers.transactions import write_transaction
 
@@ -104,6 +100,14 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
     Features multi-partition support for disk images with multiple OS installs.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "sync_data",
+        "synced_devices",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -343,15 +347,15 @@ class FirefoxSyncDataExtractor(BaseExtractor):
     ) -> Dict[str, int]:
         """Parse extracted signedInUser.json and ingest sync data into database.
 
-        Every file is parsed first; then the rows of an earlier ingestion of
-        the run are replaced in one transaction (#134). The counts returned
-        and reported to the statistics are the rows written.
+        Every file is parsed first; then the rows are written in one
+        transaction (#134). The counts returned and reported to the
+        statistics are the rows written. A file that cannot be read is
+        reported with ``on_error``.
 
         A cancel writes nothing, keeps the rows of an earlier ingestion and
-        returns zero counts. A failed write is rolled back, so the earlier
-        rows stay; it is reported (``on_log`` and ``on_error``), the
-        statistics are finished with ``error`` and 0 records, and the error
-        is then raised again.
+        returns zero counts. A failed write is reported (``on_log`` and
+        ``on_error``) and raised again: the ingestion frame rolls everything
+        back, so the earlier rows stay.
         """
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -429,7 +433,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                 extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not extracted_path.exists():
-                    callbacks.on_log(f"Missing file: {extracted_path}", "warning")
+                    callbacks.on_error("Missing file", str(extracted_path))
                     continue
 
                 # Build the inventory row of this file
@@ -526,14 +530,14 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                     filename=str(file_entry.get("extracted_path", "unknown")),
                     error=str(e),
                 )
-                callbacks.on_log(f"JSON parse error: {e}", "error")
+                callbacks.on_error(f"JSON parse error in {file_entry.get('extracted_path', 'unknown')}", str(e))
                 if inventory_entry is not None:
                     inventory_entry["status"] = "error"
                     inventory_entry["notes"] = bindable_value(str(e))
             except Exception as e:
                 error_msg = f"Failed to parse {file_entry['extracted_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
-                callbacks.on_log(error_msg, "error")
+                callbacks.on_error(error_msg, "")
                 if inventory_entry is not None:
                     inventory_entry["status"] = "error"
                     inventory_entry["notes"] = bindable_value(str(e))
@@ -560,22 +564,18 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                 inventory_entries, accounts_batch, devices_batch, warning_collector,
             )
         except Exception as exc:
-            # Rolled back: the rows of an earlier ingestion of the run stay,
-            # and no row of this ingestion was written (#134)
+            # The ingestion frame rolls back: the rows of an earlier
+            # ingestion stay, and no row of this ingestion is kept
             LOGGER.error("Failed to write sync data of run %s: %s", run_id, exc, exc_info=True)
             message = (
                 "Writing to the database failed; nothing was written, and the rows of an "
                 "earlier ingestion of this run, if there are any, are kept: "
                 f"{log_safe(exc, EVIDENCE_TEXT_LIMIT)}"
             )
-            try:
-                # on_log also reaches the evidence log in Run All, where
-                # on_error is not recorded
-                callbacks.on_log(f"Sync data ingestion failed: {message}", "error")
-                callbacks.on_error("Sync data ingestion failed", message)
-            finally:
-                # Also when a callback fails: the run must not stay running
-                self._finish_failed_ingestion(stats, evidence_conn, evidence_id)
+            # on_log also reaches the evidence log in Run All, where
+            # on_error is not recorded
+            callbacks.on_log(f"Sync data ingestion failed: {message}", "error")
+            callbacks.on_error("Sync data ingestion failed", message)
             raise
 
         # Report the rows written and finish
@@ -639,20 +639,18 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         devices_batch: List[Dict[str, Any]],
         warning_collector: ExtractionWarningCollector,
     ) -> Dict[str, int]:
-        """Replace the rows of the run in one transaction (#134).
+        """Write the rows of the ingestion in one transaction (#134).
 
-        Deletes the rows of an earlier ingestion of the run and writes the
-        inventory rows, accounts, devices and schema warnings of this one, in
-        one ``write_transaction``. On any error everything is rolled back, so
-        the earlier rows stay, and the error is passed on. No statistics are
-        written in the transaction: they share the connection and commit it.
+        Writes the inventory rows, accounts, devices and schema warnings in
+        one ``write_transaction``; the ingestion frame has deleted the rows of
+        an earlier ingestion. On any error everything of the block is rolled
+        back and the error is passed on. No statistics are written in the
+        transaction: they share the connection and commit it.
 
         Returns:
             The number of account and device rows written
         """
         with write_transaction(evidence_conn):
-            self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
             for entry in inventory_entries:
                 inventory_id = insert_browser_inventory(
                     evidence_conn, evidence_id=evidence_id, commit=False, **entry["values"]
@@ -674,50 +672,6 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         if warning_count > 0:
             LOGGER.info("Recorded %d extraction warnings", warning_count)
         return {"accounts": accounts, "devices": devices}
-
-    def _finish_failed_ingestion(self, stats, evidence_conn, evidence_id: int) -> None:
-        """Finish the statistics of a failed ingestion: 0 records, ``error``.
-
-        The statistics are written through the evidence connection of this
-        thread and committed. If the rollback failed and the transaction of
-        the ingestion is still open, that commit would store its rows: the
-        statistics are then left as they are (#134).
-        """
-        if not stats:
-            return
-        if evidence_conn.in_transaction:
-            LOGGER.error(
-                "%s: statistics of the failed ingestion not written, its transaction "
-                "is still open after the failed rollback",
-                self.metadata.name,
-            )
-            return
-        stats.report_ingested(evidence_id, self.metadata.name, records=0, accounts=0)
-        stats.finish_run(evidence_id, self.metadata.name, status="error")
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Delete the rows of an earlier ingestion of the run.
-
-        Run-based deletion keeps the rows of other runs. Called inside the
-        transaction of ``_replace_run_rows``: nothing is committed here, and
-        an error is passed on so that the transaction is rolled back (#134).
-        """
-        inventory_deleted = delete_browser_inventory_by_run(
-            evidence_conn, evidence_id, run_id, commit=False
-        )
-        sync_deleted = delete_sync_data_by_run(evidence_conn, evidence_id, run_id, commit=False)
-        devices_deleted = delete_synced_devices_by_run(evidence_conn, evidence_id, run_id, commit=False)
-        warnings_deleted = delete_extraction_warnings_by_run(
-            evidence_conn, evidence_id, self.metadata.name, run_id, commit=False
-        )
-
-        if inventory_deleted or sync_deleted or devices_deleted or warnings_deleted:
-            LOGGER.info(
-                "Deleting previous rows of evidence %d, run %s: %d inventory, %d sync, "
-                "%d devices, %d warnings",
-                evidence_id, run_id, inventory_deleted, sync_deleted, devices_deleted,
-                warnings_deleted,
-            )
 
     def _discover_files_multi_partition(
         self,

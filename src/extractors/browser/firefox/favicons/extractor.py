@@ -71,6 +71,7 @@ from ._schemas import (
     KNOWN_FAVICONS_TABLES,
     FAVICONS_TABLE_PATTERNS,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import (
     parse_favicons_database,
     parse_page_mappings,
@@ -102,6 +103,15 @@ class FirefoxFaviconsExtractor(BaseExtractor):
     - Icon deduplication via hashing
     - Size guardrails
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "favicon_mappings",
+        "favicons",
+        "urls",
+        "image_discoveries",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -303,13 +313,6 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         Parse extracted databases and ingest into evidence database.
         """
-        from core.database import (
-            delete_extraction_warnings_by_run,
-            delete_favicon_mappings_by_run,
-            delete_favicons_by_run,
-            delete_urls_by_run,
-        )
-
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
 
@@ -358,14 +361,6 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                 collector.finish_run(evidence_id, self.metadata.name, status="success")
             return {"favicons": 0, "favicon_mappings": 0, "urls": 0, "images": 0}
 
-        # Clear previous data for this run: its mappings first, then its
-        # favicons (whose cascade removes only mappings of this run, #131)
-        delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
-        delete_favicons_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         favicon_count = 0
         mapping_count = 0
         url_count = 0
@@ -386,7 +381,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             # earlier version is absolute and is mapped to it (#174)
             db_path = resolve_stored_path(local_path, output_dir)
             if not db_path.exists():
-                callbacks.on_log(f"Database not found: {db_path}", "warning")
+                callbacks.on_error("Database not found", str(db_path))
                 failed_files += 1
                 if collector:
                     collector.report_failed(evidence_id, self.metadata.name, files=1)
@@ -398,11 +393,13 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             callbacks.on_progress(i + 1, len(files), f"Processing {browser} favicons")
 
             try:
-                fc, mc, uc, ic = self._ingest_favicons(
-                    db_path, evidence_conn, evidence_id, run_id,
-                    browser, profile, file_info, callbacks, output_dir,
-                    warning_collector=warning_collector,
-                )
+                # An error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    fc, mc, uc, ic = self._ingest_favicons(
+                        db_path, unit_conn, evidence_id, run_id,
+                        browser, profile, file_info, callbacks, output_dir,
+                        warning_collector=warning_collector,
+                    )
                 favicon_count += fc
                 mapping_count += mc
                 url_count += uc
@@ -411,7 +408,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             except Exception as e:
                 error_msg = f"Failed to ingest favicons from {db_path}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
-                callbacks.on_log(error_msg, "error")
+                callbacks.on_error(error_msg, "")
                 failed_files += 1
                 if collector:
                     collector.report_failed(evidence_id, self.metadata.name, files=1)
@@ -656,121 +653,119 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         url_count = 0
         image_count = 0
 
+        source_file = file_info.get("source_path", str(db_path))
         try:
             # Read-only: an open that may write would move the -wal into the
             # copy and delete it (#151)
             conn = open_copy_readonly(db_path, callbacks=callbacks)
-            conn.row_factory = sqlite3.Row
+            try:
+                conn.row_factory = sqlite3.Row
 
-            source_file = file_info.get("source_path", str(db_path))
+                # Parse database using new parser module
+                icons, page_mappings, is_legacy = parse_favicons_database(
+                    conn, source_file, warning_collector=warning_collector
+                )
+            finally:
+                conn.close()
+        except Exception as e:
+            # The file is reported by the caller
+            LOGGER.error("Failed to parse favicons from %s: %s", db_path, e)
+            raise RuntimeError(f"Could not read the favicons database: {e}") from e
 
-            # Parse database using new parser module
-            icons, page_mappings, is_legacy = parse_favicons_database(
-                conn, source_file, warning_collector=warning_collector
+        if not icons:
+            return 0, 0, 0, 0
+
+        # Process icons
+        discovered_by = f"firefox_favicons:{self.metadata.version}"
+        collected_urls: List[Dict[str, Any]] = []
+        icon_id_map: Dict[int, int] = {}  # original_id -> favicon_id
+
+        for icon in icons:
+            # An icon already stored from this database writes no row;
+            # its pages are mapped to the existing row, but it is not
+            # counted again (#116).
+            favicon_id, inserted = insert_favicon_with_status(
+                evidence_conn, evidence_id,
+                browser=browser,
+                icon_url=icon["icon_url"],
+                profile=profile,
+                icon_type=icon["icon_type"],
+                width=icon["width"],
+                height=None,
+                icon_md5=icon["icon_md5"],
+                icon_sha256=icon["icon_sha256"],
+                run_id=run_id,
+                source_path=file_info.get("source_path"),
+                partition_index=file_info.get("partition_index"),
+                fs_type=file_info.get("fs_type"),
+                logical_path=file_info.get("source_path"),
+                forensic_path=file_info.get("source_path"),
+                notes=f"Legacy schema" if is_legacy else None,
             )
 
-            conn.close()
+            if favicon_id:
+                if inserted:
+                    favicon_count += 1
+                icon_id_map[icon["id"]] = favicon_id
 
-            if not icons:
-                return 0, 0, 0, 0
+                # Collect icon URL for batch insert
+                if icon["icon_url"]:
+                    collected_urls.append(self._make_url_record(
+                        url=icon["icon_url"],
+                        discovered_by=discovered_by,
+                        run_id=run_id,
+                        source_path=file_info.get("source_path"),
+                        context=f"favicon_icon:{browser}:{profile}",
+                    ))
 
-            # Process icons
-            discovered_by = f"firefox_favicons:{self.metadata.version}"
-            collected_urls: List[Dict[str, Any]] = []
-            icon_id_map: Dict[int, int] = {}  # original_id -> favicon_id
+                # Add large icons to images table
+                if icon["width"] and icon["width"] >= MIN_ICON_SIZE_FOR_IMAGES:
+                    image_count += self._insert_icon_as_image(
+                        evidence_conn=evidence_conn,
+                        evidence_id=evidence_id,
+                        icon_data=icon["data"],
+                        icon_sha256=icon["icon_sha256"],
+                        icon_md5=icon["icon_md5"],
+                        icon_url=icon["icon_url"],
+                        run_id=run_id,
+                        file_info=file_info,
+                        browser=browser,
+                        profile=profile,
+                        output_dir=output_dir,
+                    )
 
-            for icon in icons:
-                # An icon already stored from this database writes no row;
-                # its pages are mapped to the existing row, but it is not
-                # counted again (#116).
-                favicon_id, inserted = insert_favicon_with_status(
-                    evidence_conn, evidence_id,
-                    browser=browser,
-                    icon_url=icon["icon_url"],
-                    profile=profile,
-                    icon_type=icon["icon_type"],
-                    width=icon["width"],
-                    height=None,
-                    icon_md5=icon["icon_md5"],
-                    icon_sha256=icon["icon_sha256"],
-                    run_id=run_id,
-                    source_path=file_info.get("source_path"),
-                    partition_index=file_info.get("partition_index"),
-                    fs_type=file_info.get("fs_type"),
-                    logical_path=file_info.get("source_path"),
-                    forensic_path=file_info.get("source_path"),
-                    notes=f"Legacy schema" if is_legacy else None,
-                )
+        # Process page mappings
+        if page_mappings and icon_id_map:
+            mappings_to_insert = []
+            for mapping in page_mappings:
+                original_icon_id = mapping["icon_id"]
+                if original_icon_id in icon_id_map:
+                    mappings_to_insert.append({
+                        "favicon_id": icon_id_map[original_icon_id],
+                        "page_url": mapping["page_url"],
+                        "browser": browser,
+                        "profile": profile,
+                        "run_id": run_id,
+                    })
 
-                if favicon_id:
-                    if inserted:
-                        favicon_count += 1
-                    icon_id_map[icon["id"]] = favicon_id
-
-                    # Collect icon URL for batch insert
-                    if icon["icon_url"]:
+                    # Collect page URL for batch insert
+                    if mapping["page_url"]:
                         collected_urls.append(self._make_url_record(
-                            url=icon["icon_url"],
+                            url=mapping["page_url"],
                             discovered_by=discovered_by,
                             run_id=run_id,
                             source_path=file_info.get("source_path"),
-                            context=f"favicon_icon:{browser}:{profile}",
+                            context=f"favicon_page:{browser}:{profile}",
                         ))
 
-                    # Add large icons to images table
-                    if icon["width"] and icon["width"] >= MIN_ICON_SIZE_FOR_IMAGES:
-                        image_count += self._insert_icon_as_image(
-                            evidence_conn=evidence_conn,
-                            evidence_id=evidence_id,
-                            icon_data=icon["data"],
-                            icon_sha256=icon["icon_sha256"],
-                            icon_md5=icon["icon_md5"],
-                            icon_url=icon["icon_url"],
-                            run_id=run_id,
-                            file_info=file_info,
-                            browser=browser,
-                            profile=profile,
-                            output_dir=output_dir,
-                        )
+            if mappings_to_insert:
+                mapping_count = insert_favicon_mappings(evidence_conn, evidence_id, mappings_to_insert)
 
-            # Process page mappings
-            if page_mappings and icon_id_map:
-                mappings_to_insert = []
-                for mapping in page_mappings:
-                    original_icon_id = mapping["icon_id"]
-                    if original_icon_id in icon_id_map:
-                        mappings_to_insert.append({
-                            "favicon_id": icon_id_map[original_icon_id],
-                            "page_url": mapping["page_url"],
-                            "browser": browser,
-                            "profile": profile,
-                            "run_id": run_id,
-                        })
-
-                        # Collect page URL for batch insert
-                        if mapping["page_url"]:
-                            collected_urls.append(self._make_url_record(
-                                url=mapping["page_url"],
-                                discovered_by=discovered_by,
-                                run_id=run_id,
-                                source_path=file_info.get("source_path"),
-                                context=f"favicon_page:{browser}:{profile}",
-                            ))
-
-                if mappings_to_insert:
-                    mapping_count = insert_favicon_mappings(evidence_conn, evidence_id, mappings_to_insert)
-
-            # Batch insert all URLs
-            if collected_urls:
-                try:
-                    insert_urls(evidence_conn, evidence_id, collected_urls)
-                    url_count = len(collected_urls)
-                    LOGGER.info("Inserted %d URLs from favicons", url_count)
-                except Exception as e:
-                    LOGGER.debug("Error inserting favicon URLs: %s", e)
-
-        except Exception as e:
-            LOGGER.error("Failed to parse favicons from %s: %s", db_path, e)
+        # Batch insert all URLs
+        if collected_urls:
+            insert_urls(evidence_conn, evidence_id, collected_urls)
+            url_count = len(collected_urls)
+            LOGGER.info("Inserted %d URLs from favicons", url_count)
 
         return favicon_count, mapping_count, url_count, image_count
 
@@ -916,6 +911,9 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
             return 1
 
+        except sqlite3.Error:
+            # A write error of the evidence database fails the file
+            raise
         except Exception as e:
             LOGGER.debug("Error inserting icon as image: %s", e)
             return 0

@@ -34,6 +34,16 @@ LOGGER = get_logger("extractors.browser.safari.favicons")
 class SafariFaviconsExtractor(BaseExtractor):
     """Extract Safari favicon cache artifacts from macOS evidence."""
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "favicon_mappings",
+        "favicons",
+        "urls",
+        "image_discoveries",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
+
     @property
     def metadata(self) -> ExtractorMetadata:
         return ExtractorMetadata(
