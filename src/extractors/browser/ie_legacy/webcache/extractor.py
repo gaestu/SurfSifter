@@ -23,10 +23,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 from PySide6.QtWidgets import QWidget
 
@@ -41,22 +42,59 @@ from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
     abort_on_discovery_error,
+    get_ewf_paths_from_evidence_fs,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
+    record_failed_copies,
     record_skipped_partition,
+    same_listed_partition,
 )
+from ...._shared.listed_file_copy import remove_partial_output
+from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._patterns import (
     detect_browser_from_path,
     extract_user_from_path,
 )
 from .._ese_reader import check_ese_available
-from core.evidence_fs import escape_glob
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.webcache")
+
+# The ESE log and journal files beside a WebCacheV01.dat, as file name
+# patterns of the file list query (#163). "V01*.log" holds V01.log,
+# V01tmp.log and the numbered logs (V0100001.log, ...).
+LOG_NAME_PATTERNS = ("V01*.log", "V01.chk", "WebCacheV01.jfm", "V01res*.jrs")
+# Copied first, in this order; then the numbered logs, then the reserved
+# journal files, each by name
+FIXED_LOG_NAMES = ("v01.log", "v01.chk", "v01tmp.log", "webcachev01.jfm")
+
+
+def _log_artifact_type(file_name: str) -> Optional[str]:
+    """
+    ``artifact_type`` of the manifest entry of a log or journal file of a
+    WebCache database, or None for a name that is none of them. Names are
+    compared without regard to case, as the file list query compares them.
+    """
+    name = file_name.lower()
+    if name in FIXED_LOG_NAMES:
+        return "webcache_log"
+    if name.startswith("v01res") and name.endswith(".jrs"):
+        return "webcache_reserved_log"
+    if name.startswith("v01") and name.endswith(".log"):
+        return "webcache_log"
+    return None
+
+
+def _log_order(file_name: str) -> Tuple[int, str]:
+    name = file_name.lower()
+    if name in FIXED_LOG_NAMES:
+        return FIXED_LOG_NAMES.index(name), ""
+    if name.endswith(".jrs"):
+        return len(FIXED_LOG_NAMES) + 1, name
+    return len(FIXED_LOG_NAMES), name
 
 
 class IEWebCacheExtractor(BaseExtractor):
@@ -75,7 +113,8 @@ class IEWebCacheExtractor(BaseExtractor):
     WebCache Location:
         %LOCALAPPDATA%\\Microsoft\\Windows\\WebCache\\WebCacheV01.dat
 
-    Associated Files:
+    Associated Files (looked up in the file list, in the folder of the
+    database and on its partition, #163):
         - V01.log, V01.chk: Transaction logs
         - V01*.log: Additional logs
         - V01res*.jrs: Reserved logs
@@ -209,6 +248,19 @@ class IEWebCacheExtractor(BaseExtractor):
                 collector=collector,
             )
 
+        # The log and journal files of the databases, from the file list (#163)
+        try:
+            log_count = self._discover_log_files(
+                evidence_conn, evidence_id, files_by_partition,
+                directory_evidence=get_ewf_paths_from_evidence_fs(evidence_fs) is None,
+            )
+        except Exception as exc:
+            return abort_on_discovery_error(
+                exc, "WebCache log files", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
+
         # Flatten for counting
         all_files = []
         for files_list in files_by_partition.values():
@@ -223,6 +275,8 @@ class IEWebCacheExtractor(BaseExtractor):
         # Report discovered files
         if collector:
             collector.report_discovered(evidence_id, self.metadata.name, files=len(all_files))
+            if log_count:
+                collector.report_discovered(evidence_id, self.metadata.name, log_files=log_count)
 
         callbacks.on_log(f"Found {len(all_files)} WebCache file(s) across {len(files_by_partition)} partition(s)")
 
@@ -262,6 +316,7 @@ class IEWebCacheExtractor(BaseExtractor):
                                 f"Extracting {file_info.get('user', 'unknown')} WebCache"
                             )
 
+                            database_copied = False
                             try:
                                 # Copy main WebCache file
                                 result = self._extract_file(
@@ -272,17 +327,36 @@ class IEWebCacheExtractor(BaseExtractor):
                                 result["user"] = file_info.get("user", "unknown")
                                 result["browser"] = file_info.get("browser", "ie")
                                 manifest_data["files"].append(result)
+                                database_copied = True
 
-                                # Copy associated log files
-                                log_files = self._extract_log_files(
+                                # Copy the log files the file list has for it
+                                log_files, logs_cancelled = self._extract_log_files(
                                     fs_to_use, file_info, output_dir, callbacks,
                                     output_names=output_names,
                                     database_name=Path(result["extracted_path"]).name,
+                                    manifest_data=manifest_data,
+                                    partition_index=partition_index,
                                 )
                                 for log_file in log_files:
                                     log_file["partition_index"] = partition_index
                                     log_file["file_type"] = "log"
                                     manifest_data["files"].append(log_file)
+                                failed_logs = sum(
+                                    1 for log_file in log_files
+                                    if log_file["copy_status"] == "error"
+                                )
+                                if failed_logs and collector:
+                                    collector.report_failed(
+                                        evidence_id, self.metadata.name, log_files=failed_logs,
+                                    )
+                                if logs_cancelled:
+                                    # The copy is incomplete: not reused, not ingested (#96)
+                                    manifest_data["status"] = "cancelled"
+                                    manifest_data["notes"].append(
+                                        "Extraction cancelled while copying the log files of "
+                                        f"{file_info['logical_path']}"
+                                    )
+                                    break
 
                             except Exception as e:
                                 error_msg = f"Failed to extract {file_info.get('logical_path')}: {e}"
@@ -294,12 +368,43 @@ class IEWebCacheExtractor(BaseExtractor):
                                 )
                                 if collector:
                                     collector.report_failed(evidence_id, self.metadata.name, files=1)
+                                if not database_copied:
+                                    # Its logs are not copied: they are named
+                                    # after the copy of the database and belong
+                                    # to it. They are named as failed (#163).
+                                    log_paths = [
+                                        log["logical_path"]
+                                        for log in file_info.get("log_files") or []
+                                    ]
+                                    if log_paths:
+                                        record_failed_copies(
+                                            manifest_data, callbacks, partition_index, log_paths,
+                                            "the database they belong to could not be copied",
+                                            artifact="WebCache log or journal file",
+                                        )
+                                        if collector:
+                                            collector.report_failed(
+                                                evidence_id, self.metadata.name,
+                                                log_files=len(log_paths),
+                                            )
                 except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_index,
                         [file_info["logical_path"] for file_info in partition_files],
                         exc.reason, "WebCache database",
                     )
+                    # The log and journal files of these databases are not
+                    # read either (#163)
+                    log_paths = [
+                        log["logical_path"]
+                        for file_info in partition_files
+                        for log in file_info.get("log_files") or []
+                    ]
+                    if log_paths:
+                        record_skipped_partition(
+                            manifest_data, callbacks, partition_index, log_paths,
+                            exc.reason, "WebCache log or journal file",
+                        )
                     file_index += len(partition_files)
 
         # Finish statistics
@@ -502,6 +607,82 @@ class IEWebCacheExtractor(BaseExtractor):
 
         return files_by_partition
 
+    def _discover_log_files(
+        self,
+        evidence_conn,
+        evidence_id: int,
+        files_by_partition: Dict[int, List[Dict]],
+        *,
+        directory_evidence: bool,
+    ) -> int:
+        """
+        Look up the log and journal files of each database in the file list (#163).
+
+        One query by file name (``LOG_NAME_PATTERNS``, without regard to
+        case; deleted entries left out, as for the databases). A file
+        belongs to a database if the file list has it in the same folder (its
+        path without the file name is the one of the database, character for
+        character) and on the same partition by ``same_listed_partition``: on
+        a folder evidence (``directory_evidence``, no EWF paths) the rows
+        without a partition number (0, -1 or no value) are the one file
+        system. Files in other folders, also below the folder of the
+        database, are not taken.
+
+        Each database dict gets ``log_files``: one dict per file
+        (``logical_path`` as the file list gives it, ``artifact_type``,
+        ``inode``, ``size_bytes``), in the order they are copied. A path
+        that the file list has more than once is taken once.
+
+        Returns:
+            The number of log and journal files found for the databases (a
+            file in the folder of two databases counts twice)
+
+        Raises:
+            FileListQueryError: If the query fails
+        """
+        if not files_by_partition:
+            return 0
+        result = discover_from_file_list(
+            evidence_conn,
+            evidence_id,
+            filename_patterns=list(LOG_NAME_PATTERNS),
+        )
+        # Folder -> (partition of the row, log) for each row
+        by_folder: Dict[str, List[Tuple[int, Dict]]] = {}
+        for match in result.get_all_matches():
+            artifact_type = _log_artifact_type(posixpath.basename(match.file_path))
+            if artifact_type is None:
+                continue
+            by_folder.setdefault(posixpath.dirname(match.file_path), []).append((
+                match.partition_index,
+                {
+                    "logical_path": match.file_path,
+                    "artifact_type": artifact_type,
+                    "inode": match.inode,
+                    "size_bytes": match.size_bytes,
+                },
+            ))
+
+        found = 0
+        for partition_index, files_list in files_by_partition.items():
+            for file_info in files_list:
+                listed: Dict[str, Dict] = {}
+                for row_partition, log in by_folder.get(
+                    posixpath.dirname(file_info["logical_path"]), []
+                ):
+                    if same_listed_partition(row_partition, partition_index, directory_evidence):
+                        # A path that the file list has twice is copied once
+                        listed.setdefault(log["logical_path"], dict(log))
+                file_info["log_files"] = sorted(
+                    listed.values(),
+                    key=lambda log: (
+                        _log_order(posixpath.basename(log["logical_path"])),
+                        log["logical_path"],
+                    ),
+                )
+                found += len(file_info["log_files"])
+        return found
+
     @staticmethod
     def _output_prefix(file_info: Dict) -> str:
         """
@@ -568,15 +749,19 @@ class IEWebCacheExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         output_names: Optional[OutputNames] = None,
         database_name: Optional[str] = None,
-    ) -> List[Dict]:
+        *,
+        manifest_data: Dict[str, Any],
+        partition_index: Optional[int],
+    ) -> Tuple[List[Dict], bool]:
         """
-        Copy WebCache log/journal files for ESE database recovery.
+        Copy the WebCache log/journal files that the file list has for a database.
 
         These files are needed to properly open the ESE database if it
         wasn't cleanly closed. ESE uses transaction logs and reserved
         journal files for crash recovery.
 
-        Files copied:
+        Files copied: those of ``file_info["log_files"]`` (see
+        ``_discover_log_files``), each read by the path the file list gives:
             - V01.log: Current transaction log
             - V01.chk: Checkpoint file
             - V01tmp.log: Temporary transaction log
@@ -584,15 +769,26 @@ class IEWebCacheExtractor(BaseExtractor):
             - V01*.log: Numbered transaction log files (V0100001.log, etc.)
             - V01res*.jrs: Reserved journal files for emergency recovery
 
+        A file that cannot be read or written is a failed copy (#163): an
+        entry with ``copy_status: error``, a note that names it and status
+        ``partial`` (``record_failed_copy``); the other files are still
+        copied. An error other than an ``OSError`` is also written to the
+        application log with its traceback. A database that was copied and
+        has no such files in the file list gets a note that says so.
+
         The files are named like the database they belong to (#113):
         ``database_name`` is the name its copy got. A database that kept the
         name ``{prefix}WebCacheV01.dat`` has logs ``{prefix}V01.log``; one
         that got a numbered name (``{prefix}WebCacheV01_2.dat``) has logs
         ``{prefix}WebCacheV01_2_V01.log``. ``output_names`` holds the names
         given in this run: a log never gets the file of another source.
+
+        Returns:
+            ``(entries, cancelled)``: one entry per file that was copied or
+            failed; ``cancelled`` is True if the run was cancelled before
+            all files were handled.
         """
         source_path = file_info["logical_path"]
-        source_dir = str(Path(source_path).parent)
         user = file_info.get("user", "unknown")
         # Named like the database they belong to (#113)
         prefix = self._output_prefix(file_info)
@@ -601,103 +797,73 @@ class IEWebCacheExtractor(BaseExtractor):
         if output_names is None:
             output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
-        log_files = []
+        listed = file_info.get("log_files") or []
+        if not listed:
+            note = (
+                f"No log or journal files of {source_path} (partition {partition_index}) "
+                "are listed in the file list"
+            )
+            manifest_data.setdefault("notes", []).append(note)
+            callbacks.on_log(note, "info")
+            return [], False
 
-        # Static log file patterns to look for
-        log_patterns = [
-            "V01.log",
-            "V01.chk",
-            "V01tmp.log",
-            "WebCacheV01.jfm",
-        ]
+        log_files: List[Dict] = []
+        for log in listed:
+            if callbacks.is_cancelled():
+                return log_files, True
+            log_files.append(self._copy_log_file(
+                evidence_fs, log, user, prefix, output_dir, callbacks, output_names,
+                manifest_data=manifest_data, partition_index=partition_index,
+            ))
+        return log_files, False
 
-        # Extract static log files
-        for pattern in log_patterns:
-            try:
-                log_path = f"{source_dir}/{pattern}"
-                log_content = evidence_fs.read_file(log_path)
-
-                dest_filename = f"{prefix}{pattern}"
-                dest_path = output_names.unique(safe_name(dest_filename, 200), log_path)
-                dest_path.write_bytes(log_content)
-
-                log_files.append({
-                    "copy_status": "ok",
-                    "size_bytes": len(log_content),
-                    "md5": hashlib.md5(log_content).hexdigest(),
-                    "sha256": hashlib.sha256(log_content).hexdigest(),
-                    "extracted_path": stored_path(dest_path, output_dir),
-                    "logical_path": log_path,
-                    "artifact_type": "webcache_log",
-                    "user": user,
-                })
-
-                callbacks.on_log(f"Copied log file: {pattern}", "info")
-
-            except Exception:
-                # Log file doesn't exist or can't be read
-                pass
-
-        # Extract numbered transaction log files (V0100001.log, V0100002.log, etc.)
+    @staticmethod
+    def _copy_log_file(
+        evidence_fs,
+        log: Dict,
+        user: str,
+        prefix: str,
+        output_dir: Path,
+        callbacks: ExtractorCallbacks,
+        output_names: OutputNames,
+        *,
+        manifest_data: Dict[str, Any],
+        partition_index: Optional[int],
+    ) -> Dict:
+        """Copy one log or journal file; a failure is recorded as a failed copy."""
+        # Its path in the evidence, as the file list gives it
+        source_path = log["logical_path"]
+        name = posixpath.basename(source_path)
+        entry: Dict[str, Any] = {
+            "logical_path": source_path,
+            "artifact_type": log["artifact_type"],
+            "user": user,
+        }
+        dest_path: Optional[Path] = None
         try:
-            for entry in evidence_fs.iter_paths(f"{escape_glob(source_dir)}/V01*.log"):
-                if entry == source_path:
-                    continue
-                filename = Path(entry).name
-                # Skip already-extracted static files
-                if filename in log_patterns:
-                    continue
-                if filename.startswith("V01") and filename.endswith(".log"):
-                    try:
-                        log_content = evidence_fs.read_file(entry)
-                        dest_filename = f"{prefix}{filename}"
-                        dest_path = output_names.unique(safe_name(dest_filename, 200), entry)
-                        dest_path.write_bytes(log_content)
+            log_content = evidence_fs.read_file(source_path)
+            dest_path = output_names.unique(safe_name(f"{prefix}{name}", 200), source_path)
+            dest_path.write_bytes(log_content)
+        except Exception as exc:  # noqa: BLE001 - every failure is a failed copy
+            if not isinstance(exc, OSError):
+                LOGGER.error(
+                    "Unexpected error while copying the WebCache log file %s",
+                    log_safe(source_path, EVIDENCE_TEXT_LIMIT),
+                    exc_info=True,
+                )
+            # Remove what the failed copy wrote; if it is gone, its name is free again
+            if dest_path is not None and remove_partial_output(dest_path):
+                output_names.release(dest_path)
+            entry.update(copy_status="error", error=str(exc))
+            record_failed_copy(manifest_data, callbacks, source_path, partition_index, exc)
+            return entry
 
-                        log_files.append({
-                            "copy_status": "ok",
-                            "size_bytes": len(log_content),
-                            "md5": hashlib.md5(log_content).hexdigest(),
-                            "sha256": hashlib.sha256(log_content).hexdigest(),
-                            "extracted_path": stored_path(dest_path, output_dir),
-                            "logical_path": entry,
-                            "artifact_type": "webcache_log",
-                            "user": user,
-                        })
-
-                        callbacks.on_log(f"Copied numbered log: {filename}", "info")
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-        # Extract reserved journal files (V01res00001.jrs, V01res00002.jrs, etc.)
-        # These are critical for ESE database recovery after crashes
-        try:
-            for entry in evidence_fs.iter_paths(f"{escape_glob(source_dir)}/V01res*.jrs"):
-                filename = Path(entry).name
-                if filename.startswith("V01res") and filename.endswith(".jrs"):
-                    try:
-                        log_content = evidence_fs.read_file(entry)
-                        dest_filename = f"{prefix}{filename}"
-                        dest_path = output_names.unique(safe_name(dest_filename, 200), entry)
-                        dest_path.write_bytes(log_content)
-
-                        log_files.append({
-                            "copy_status": "ok",
-                            "size_bytes": len(log_content),
-                            "md5": hashlib.md5(log_content).hexdigest(),
-                            "sha256": hashlib.sha256(log_content).hexdigest(),
-                            "extracted_path": stored_path(dest_path, output_dir),
-                            "logical_path": entry,
-                            "artifact_type": "webcache_reserved_log",
-                            "user": user,
-                        })
-
-                        callbacks.on_log(f"Copied reserved journal: {filename}", "info")
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-        return log_files
+        entry.update(
+            copy_status="ok",
+            size_bytes=len(log_content),
+            md5=hashlib.md5(log_content).hexdigest(),
+            sha256=hashlib.sha256(log_content).hexdigest(),
+            extracted_path=stored_path(dest_path, output_dir),
+        )
+        callbacks.on_log(f"Copied log file: {source_path}", "info")
+        return entry

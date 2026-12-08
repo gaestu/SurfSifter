@@ -173,7 +173,8 @@ class TestWebCache:
         assert short_hash(first) == short_hash(second)
         contents = {**webcache_files(first, "first"), **webcache_files(second, "second")}
 
-        manifest, output_dir = run_listed("ie_webcache", contents, listed=[first, second])
+        # The databases and their logs are in the file list (#163)
+        manifest, output_dir = run_listed("ie_webcache", contents)
 
         entries = manifest["files"]
         assert_own_copies(entries, contents, output_dir)
@@ -194,7 +195,7 @@ class TestWebCache:
         source = ordinary_path(WEBCACHE)
         contents = webcache_files(source, "only")
 
-        manifest, output_dir = run_listed("ie_webcache", contents, listed=[source])
+        manifest, output_dir = run_listed("ie_webcache", contents)
 
         names = sorted(copy_of(entry, output_dir).name for entry in manifest["files"])
         assert names == [

@@ -65,9 +65,12 @@ def run(extractor_registry, evidence_db, case_context, config, tmp_path, monkeyp
     patch_open_ewf_partition(monkeypatch, roots)
     for partition, folder, tag in folders:
         write_webcache_folder(roots[partition], folder, tag)
-        add_to_file_list(
-            evidence_db, case_context.evidence_id, f"/{folder}/WebCacheV01.dat", partition
-        )
+        # The database and its logs are in the file list: the logs are looked
+        # up there (#163)
+        for name in ("WebCacheV01.dat",) + LOG_NAMES:
+            add_to_file_list(
+                evidence_db, case_context.evidence_id, f"/{folder}/{name}", partition
+            )
     extractor = extractor_registry.get("ie_webcache")
     output_dir = tmp_path / "output"
     ok = extractor.run_extraction(
@@ -222,10 +225,11 @@ def test_ingestion_of_one_database_opens_that_database(
 
 # -- the folder of the database is not a pattern -------------------------------
 #
-# The numbered logs and the reserved journal files are searched next to the
+# The numbered logs and the reserved journal files were searched next to the
 # database with a pattern that starts with its folder. A "*", "?" or "[" in a
 # folder name was read as a wildcard: the logs of another user's database were
-# copied as logs of this one, or (with "[") its own were not found.
+# copied as logs of this one, or (with "[") its own were not found. Since #163
+# they are looked up in the file list, and the folder is compared as text.
 
 def user_webcache_dir(user: str) -> str:
     return f"Users/{user}/AppData/Local/Microsoft/Windows/WebCache"
@@ -247,15 +251,15 @@ def test_logs_are_taken_from_the_folder_of_their_database_only(
         extractor_registry, evidence_db, case_context, config, tmp_path, monkeypatch, folders
     )
 
-    # Every file of both folders once (without the leading "/": the numbered
-    # logs are recorded as the search gives them, without it) ...
-    copied = Counter(entry["logical_path"].lstrip("/") for entry in manifest["files"])
+    # Every file of both folders once, with the path as the file list gives
+    # it, the logs as the database (#163) ...
+    copied = Counter(entry["logical_path"] for entry in manifest["files"])
     assert copied == Counter(
-        f"{folder}/{name}" for _, folder, _ in folders for name in ("WebCacheV01.dat",) + LOG_NAMES
+        f"/{folder}/{name}" for _, folder, _ in folders for name in ("WebCacheV01.dat",) + LOG_NAMES
     )
     # ... and recorded for the user whose folder it is in
     for entry in manifest["files"]:
-        assert entry["user"] == entry["logical_path"].lstrip("/").split("/")[1]
+        assert entry["user"] == entry["logical_path"].split("/")[2]
     # Each copy holds the content of the file it is recorded for
     for entry in manifest["files"]:
         folder = str(Path(entry["logical_path"]).parent).lstrip("/")

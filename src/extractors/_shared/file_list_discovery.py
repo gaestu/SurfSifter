@@ -79,6 +79,7 @@ __all__ = [
     "discover_from_file_list",
     "discover_root_globs",
     "listed_file_states",
+    "same_listed_partition",
     "LISTED",
     "LISTED_DELETED",
     "open_partition_for_extraction",
@@ -594,13 +595,18 @@ def _is_sqlite_text(text: str) -> bool:
     return True
 
 
-def _same_listed_partition(
+def same_listed_partition(
     row_partition: int, partition_index: Optional[int], directory_evidence: bool
 ) -> bool:
     """True if a file list row (partition as ``_row_to_match`` gives it) is on
     ``partition_index``. On directory evidence every row without a partition
     number (NULL, 0, -1) describes the one filesystem (see
-    ``is_on_open_filesystem``)."""
+    ``is_on_open_filesystem``).
+
+    For an extractor that pairs file list rows with each other, for example
+    the log files of a database with the database (IE/Edge WebCache, #163):
+    ``directory_evidence`` is ``get_ewf_paths_from_evidence_fs(fs) is None``.
+    On an image, 0 and -1 are two partition numbers."""
     wanted = 0 if partition_index is None else partition_index
     if directory_evidence and wanted <= 0:
         return row_partition <= 0
@@ -672,7 +678,7 @@ def listed_file_states(
             )
             for row in evidence_conn.execute(query, [evidence_id, *chunk]):
                 match = _row_to_match(row)
-                if not _same_listed_partition(
+                if not same_listed_partition(
                     match.partition_index, partition_index, directory_evidence
                 ):
                     continue
