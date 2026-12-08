@@ -239,6 +239,8 @@ class FileListTab(QWidget):
         self._data_loaded = False
         self._load_pending = not defer_load  # If not deferred, mark as pending immediate load
         self._filter_worker: Optional[FileListFilterLoadWorker] = None
+        # Filter workers the tab no longer listens to, kept until their thread has ended
+        self._ended_filter_workers: List[FileListFilterLoadWorker] = []
         self._case_data: Optional[CaseDataAccess] = None
 
         # Stale data flag for lazy refresh after ingestion
@@ -527,13 +529,7 @@ class FileListTab(QWidget):
         Now uses background loading to prevent UI freeze with large databases.
         """
         # Cancel any existing worker
-        if self._filter_worker is not None:
-            try:
-                self._filter_worker.finished.disconnect()
-                self._filter_worker.error.disconnect()
-            except RuntimeError:
-                pass  # Already disconnected
-            self._filter_worker = None
+        self._release_filter_worker()
 
         # Show loading state in dropdowns
         self._set_filters_loading()
@@ -547,6 +543,40 @@ class FileListTab(QWidget):
         self._filter_worker.finished.connect(self._on_filters_loaded)
         self._filter_worker.error.connect(self._on_filters_load_error)
         self._filter_worker.start()
+
+    def _release_filter_worker(self) -> None:
+        """
+        Stop listening to the filter worker without destroying a running thread.
+
+        The worker emits its result from ``run()``, so its thread can still be
+        running when the result is handled. Qt ends the application when a
+        thread object is destroyed while its thread runs; the worker is kept
+        until its thread has ended.
+        """
+        worker, self._filter_worker = self._filter_worker, None
+        self._ended_filter_workers = [w for w in self._ended_filter_workers if w.isRunning()]
+        if worker is None:
+            return
+        for signal in (worker.finished, worker.error):
+            try:
+                signal.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        if worker.isRunning():
+            self._ended_filter_workers.append(worker)
+
+    def _is_from_replaced_filter_worker(self) -> bool:
+        """
+        True when the signal being handled comes from a filter worker that is
+        no longer the current one.
+
+        A result that was already on its way when a new load replaced its
+        worker is still delivered after the disconnect. It must not be shown
+        in place of the lists of the new load, and must not release the new
+        worker. A call that is not the handling of a signal has no sender.
+        """
+        sender = self.sender()
+        return sender is not None and sender is not self._filter_worker
 
     def _set_filters_loading(self) -> None:
         """Show loading state in filter dropdowns."""
@@ -564,7 +594,9 @@ class FileListTab(QWidget):
         Args:
             data: Dict with extensions, matches, tags lists
         """
-        self._filter_worker = None
+        if self._is_from_replaced_filter_worker():
+            return
+        self._release_filter_worker()
 
         # Block signals while repopulating to prevent premature filtering
         self.extension_combo.blockSignals(True)
@@ -633,7 +665,9 @@ class FileListTab(QWidget):
 
     def _on_filters_load_error(self, error_msg: str) -> None:
         """Handle filter loading error."""
-        self._filter_worker = None
+        if self._is_from_replaced_filter_worker():
+            return
+        self._release_filter_worker()
         logger.error("FileListTab filter load error: %s", error_msg)
 
         # Show the rows anyway (they are no longer loaded at construction;
@@ -1260,21 +1294,17 @@ class FileListTab(QWidget):
         Called by MainWindow.closeEvent() and _on_close_evidence_tab() to prevent
         Qt abort from destroying QThread while still running.
         """
-        # Stop filter worker
-        if self._filter_worker is not None:
-            try:
-                self._filter_worker.finished.disconnect()
-                self._filter_worker.error.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            if self._filter_worker.isRunning():
-                self._filter_worker.requestInterruption()
-                self._filter_worker.quit()
-                if not self._filter_worker.wait(2000):
+        # Stop the filter worker, and the earlier ones whose thread has not ended yet
+        self._release_filter_worker()
+        for worker in self._ended_filter_workers:
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.quit()
+                if not worker.wait(2000):
                     logger.warning("FileListFilterLoadWorker did not stop in 2s, terminating")
-                    self._filter_worker.terminate()
-                    self._filter_worker.wait(500)
-            self._filter_worker = None
+                    worker.terminate()
+                    worker.wait(500)
+        self._ended_filter_workers.clear()
 
         # Stop import worker
         if hasattr(self, 'import_worker') and self.import_worker is not None:
