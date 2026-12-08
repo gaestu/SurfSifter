@@ -413,6 +413,40 @@ class StatisticsCollector(QObject):
         LOGGER.debug("Finished run: evidence=%d, extractor=%s, status=%s, duration=%.1fs",
                      evidence_id, extractor_name, stats.status, stats.duration_seconds or 0)
 
+    def cancel_extraction(self, evidence_id: int, extractor_name: str) -> Optional[str]:
+        """
+        Record the extraction of a run as ``cancelled`` (issue #177).
+
+        Also for an extraction whose extractor had finished its statistics
+        run itself with another status (it did not see the cancel):
+        ``extraction_status`` and ``status`` become ``cancelled``; the time
+        it finished is kept. A run still ``running`` is finished as by
+        ``finish_run(..., "cancelled")``.
+
+        Returns the status the run had, or None when nothing was changed: a
+        run the statistics do not know, a run an ingestion continued, or one
+        that says ``cancelled`` already.
+        """
+        stats = self._cache.get(self._cache_key(evidence_id, extractor_name))
+        if stats is None or stats.ingestion_status is not None or stats.status == "cancelled":
+            return None
+        if stats.status == "running":
+            self.finish_run(evidence_id, extractor_name, "cancelled")
+            return "running"
+
+        previous = stats.status
+        stats.extraction_status = "cancelled"
+        stats.status = "cancelled"
+        self._persist(stats)
+        self._sync_process_log(stats)
+        self.run_finished.emit(evidence_id, extractor_name)
+        LOGGER.info(
+            "Extraction of %s (evidence %d) was cancelled after its statistics run "
+            "had ended with %s; status set to cancelled",
+            extractor_name, evidence_id, previous,
+        )
+        return previous
+
     def end_ingestion(
         self,
         evidence_id: int,

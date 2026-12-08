@@ -176,3 +176,111 @@ def test_case_wide_lists_partial_runs_of_failed_evidences_too():
         "   • Evidence 9: Chromium Cache"
     ) in summary.text
     assert summary.text.endswith("Check individual evidence logs for details.")
+
+
+# ---------------------------------------------------------------------------
+# Cancelled extractors (issue #177)
+# ---------------------------------------------------------------------------
+
+
+def test_run_all_counts_a_cancelled_extractor_as_cancelled():
+    summary = run_all_summary(
+        ["Chromium History"], [], [], [], True, [("Filesystem Images", "Extraction cancelled")]
+    )
+
+    assert summary.text == "Run All was cancelled."
+    assert summary.warning is True
+    assert summary.informative_text == "Succeeded: 1 | Skipped: 0 | Failed: 0 | Cancelled: 1"
+    assert summary.detailed_text == "\n".join([
+        "✅ Succeeded (1):",
+        "   • Chromium History",
+        "",
+        "⏹️ Cancelled (1):",
+        "   • Filesystem Images: Extraction cancelled",
+    ])
+
+
+def test_run_all_cancelled_group_comes_after_failed():
+    summary = run_all_summary(
+        [], [], [], [("X", "Extraction failed: e")], True,
+        [("Y", "Ingestion cancelled; the database was not changed")],
+    )
+
+    assert summary.detailed_text == "\n".join([
+        "❌ Failed (1):",
+        "   • X: Extraction failed: e",
+        "",
+        "⏹️ Cancelled (1):",
+        "   • Y: Ingestion cancelled; the database was not changed",
+    ])
+
+
+def test_run_all_cancelled_between_extractors_has_no_cancelled_group():
+    summary = run_all_summary(["File List"], [], [], [], True, [])
+
+    assert summary.text == "Run All was cancelled."
+    assert summary.informative_text == "Succeeded: 1 | Skipped: 0 | Failed: 0"
+    assert "Cancelled" not in summary.detailed_text
+
+
+def test_case_wide_counts_a_cancelled_evidence_as_cancelled():
+    summary = case_wide_summary({
+        "succeeded": [_evidence(1, "Laptop", succeeded=["File List"])],
+        "partial": [],
+        "failed": [],
+        "skipped": [],
+        "cancelled": [_evidence(
+            2, "Phone", cancelled=[("Filesystem Images", "Extraction cancelled")],
+            succeeded=[], partial=[], failed=[], skipped=[],
+        )],
+        "run_cancelled": True,
+    })
+
+    assert summary.title == "Cancelled"
+    assert summary.warning is True
+    assert summary.text == (
+        "Case-wide processing was cancelled.\n\n"
+        "✅ Succeeded: 1 evidence(s)\n"
+        "❌ Failed: 0 evidence(s)\n"
+        "⏭️ Skipped: 0 evidence(s)\n"
+        "⏹️ Cancelled: 1 evidence(s)"
+        "\n\nCancelled extractors:"
+        "\n   • Phone: Filesystem Images (Extraction cancelled)"
+    )
+
+
+def test_case_wide_cancelled_between_evidences_says_cancelled():
+    summary = case_wide_summary({
+        "succeeded": [_evidence(1, "Laptop", succeeded=["File List"])],
+        "failed": [],
+        "skipped": [],
+        "cancelled": [],
+        "run_cancelled": True,
+    })
+
+    assert summary.title == "Cancelled"
+    assert summary.text.startswith("Case-wide processing was cancelled.\n\n")
+    assert "Cancelled extractors" not in summary.text
+
+
+def test_case_wide_lists_the_partial_runs_of_a_cancelled_evidence():
+    summary = case_wide_summary({
+        "succeeded": [],
+        "partial": [_evidence(4, "Server", partial=["Jump Lists"])],
+        "failed": [],
+        "skipped": [],
+        "cancelled": [_evidence(
+            2, "Phone", cancelled=[("Filesystem Images", "Extraction cancelled")],
+            succeeded=[], partial=["File List"], failed=[], skipped=[],
+        )],
+        "run_cancelled": True,
+    })
+
+    assert summary.title == "Cancelled"
+    # Every evidence with partial runs is listed, also the cancelled one
+    assert summary.text.endswith(
+        "\n\nPartial runs:"
+        "\n   • Phone: File List"
+        "\n   • Server: Jump Lists"
+        f"\n\n{CASE_WIDE_PARTIAL_HINT}"
+    )

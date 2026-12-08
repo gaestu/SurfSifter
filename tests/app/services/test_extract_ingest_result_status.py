@@ -151,11 +151,12 @@ def test_success_counts_the_rows_in_the_database(case_context, tmp_path, evidenc
         add_url(conn, evidence_id, "https://b.example/")
         return {"urls": 2, "parsed": 50}
 
-    (succeeded, partial, skipped, failed, cancelled), log, phases = run_batch(
+    (succeeded, partial, skipped, failed, cancelled, cancelled_extractors), log, phases = run_batch(
         case_context, tmp_path, body, evidence_logger
     )
 
     assert (succeeded, partial, skipped, failed, cancelled) == ([DISPLAY], [], [], [], False)
+    assert cancelled_extractors == []
     assert phases[-1] == ("ingest", True, "")
     row = ingest_row(case_context)
     # 2 rows written: not the 52 of the extractor's own sums, not the 999 of the manifest
@@ -166,7 +167,7 @@ def test_success_counts_the_rows_in_the_database(case_context, tmp_path, evidenc
 
 def test_an_empty_dict_is_a_success(case_context, tmp_path, evidence_logger):
     """Nothing to ingest and nothing reported: not a failure because the dict is empty."""
-    (succeeded, _partial, _skipped, failed, _), _log, _ = run_batch(
+    (succeeded, _partial, _skipped, failed, _, _), _log, _ = run_batch(
         case_context, tmp_path, lambda conn, evidence_id, callbacks: {}, evidence_logger
     )
 
@@ -182,11 +183,12 @@ def test_partial_is_listed_as_partial_and_names_what_is_missing(
         callbacks.on_error("History of profile 2 could not be read", "database disk image is malformed")
         return {"urls": 1}
 
-    (succeeded, partial, skipped, failed, cancelled), log, phases = run_batch(
+    (succeeded, partial, skipped, failed, cancelled, cancelled_extractors), log, phases = run_batch(
         case_context, tmp_path, body, evidence_logger
     )
 
     assert (succeeded, partial, skipped, failed, cancelled) == ([], [DISPLAY], [], [], False)
+    assert cancelled_extractors == []
     assert phases[-1] == ("ingest", True, "")
     missing = "History of profile 2 could not be read: database disk image is malformed"
     assert (
@@ -203,12 +205,12 @@ def test_a_dict_with_entries_can_be_a_failure(case_context, tmp_path, evidence_l
         callbacks.on_error("No manifest found", "run the extraction first")
         return {"urls": 0, "records": 0}
 
-    (succeeded, partial, skipped, failed, cancelled), log, phases = run_batch(
+    (succeeded, partial, skipped, failed, cancelled, cancelled_extractors), log, phases = run_batch(
         case_context, tmp_path, body, evidence_logger
     )
 
     reason = "No manifest found: run the extraction first"
-    assert (succeeded, partial, skipped, cancelled) == ([], [], [], False)
+    assert (succeeded, partial, skipped, cancelled, cancelled_extractors) == ([], [], [], False, [])
     assert failed == [(DISPLAY, f"Ingestion failed: {reason}")]
     assert phases[-1] == ("ingest", False, reason)
     row = ingest_row(case_context)
@@ -221,7 +223,7 @@ def test_an_exception_is_a_failure_with_its_reason(case_context, tmp_path, evide
         add_url(conn, evidence_id, "https://a.example/")
         raise RuntimeError("database disk image is malformed")
 
-    (_succeeded, _partial, _skipped, failed, _), log, _ = run_batch(
+    (_succeeded, _partial, _skipped, failed, _, _), log, _ = run_batch(
         case_context, tmp_path, body, evidence_logger
     )
 
@@ -243,12 +245,15 @@ def test_a_cancelled_ingestion_is_not_a_failure_and_changes_nothing(
         callbacks.cancel()
         return {"urls": 1}
 
-    (succeeded, partial, skipped, failed, _cancelled), log, phases = run_batch(
+    (succeeded, partial, skipped, failed, cancelled, cancelled_extractors), log, phases = run_batch(
         case_context, tmp_path, body, evidence_logger
     )
 
     assert [result.status for result in RESULTS] == ["cancelled"]
     assert (succeeded, partial, skipped, failed) == ([], [], [], [])
+    # Counted as cancelled, not failed or skipped (#177)
+    assert cancelled is True
+    assert cancelled_extractors == [(DISPLAY, "Ingestion cancelled; the database was not changed")]
     assert phases[-1] == ("ingest", False, "Cancelled; the database was not changed")
     assert (
         f"❌ Ingestion cancelled for {DISPLAY} - the database was not changed, the rows of an earlier ingestion stay"

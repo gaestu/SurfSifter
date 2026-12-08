@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap, QColor
 from app.common.gui_text import PlainLabel, PlainMessageBox, plain_text
 from app.common.log_box import append_log_record
+from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
 from core.app_paths import app_root
 from core.config import AppConfig, load_app_config
@@ -3799,6 +3800,9 @@ class MainWindow(QMainWindow):
         )
         self._case_wide_progress.setWindowTitle("Case-Wide Extract & Ingest")
         self._case_wide_progress.setWindowModality(Qt.WindowModal)
+        # Open until the worker has ended, also after Cancel (#177)
+        keep_open_after_cancel(self._case_wide_progress)
+        self._case_wide_cancel_requested = False
         self._case_wide_progress.canceled.connect(self._on_case_wide_cancelled)
 
         # Connect signals
@@ -3833,7 +3837,10 @@ class MainWindow(QMainWindow):
             # Re-check: setValue() calls processEvents() internally, which may
             # deliver a queued batch_finished signal that sets _case_wide_progress
             # to None before we return here.
-            if self._case_wide_progress is not None:
+            # After Cancel the label keeps saying that the cancel is on its way
+            if self._case_wide_progress is not None and not getattr(
+                self, '_case_wide_cancel_requested', False
+            ):
                 self._case_wide_progress.setLabelText(plain_text(message))
 
     def _on_case_wide_log(self, evidence_id: int, message: str) -> None:
@@ -3842,9 +3849,20 @@ class MainWindow(QMainWindow):
         # Note: Could route to specific evidence tab's log widget if needed
 
     def _on_case_wide_cancelled(self) -> None:
-        """Handle cancel request for case-wide operation."""
+        """
+        Handle cancel request for case-wide operation (Cancel, or a close of
+        the dialog's window): the worker passes it on to the extraction or
+        ingestion that runs, and the dialog shows until the worker has ended
+        that the cancel is on its way (#177).
+        """
         if hasattr(self, '_case_wide_worker') and self._case_wide_worker:
+            self._case_wide_cancel_requested = True
             self._case_wide_worker.cancel()
+            progress = getattr(self, '_case_wide_progress', None)
+            if progress is not None:
+                show_cancel_pending(
+                    progress, "Cancelling case-wide processing...\nWaiting for the run to stop."
+                )
 
     def _close_case_wide_stats_scopes(self) -> None:
         """Close the statistics write scopes of the case-wide run (issue #63)."""

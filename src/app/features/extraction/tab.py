@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QFont, QTextDocumentFragment
 from app.common.gui_text import PlainLabel, PlainMessageBox, RichLabel, markup, plain_text
+from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
 from app.data import StatsWriteScope
 from app.data.case_data import CaseDataAccess
@@ -633,6 +634,8 @@ class ExtractionTab(QWidget):
         self._run_all_progress.setWindowTitle("Run All")
         self._run_all_progress.setMinimumDuration(0)
         self._run_all_progress.setMinimumWidth(500)
+        # Open until the worker has ended, also after Cancel All (#177)
+        keep_open_after_cancel(self._run_all_progress)
 
         # Create and start worker
         self._run_all_worker = ExtractAndIngestWorker(
@@ -654,6 +657,10 @@ class ExtractionTab(QWidget):
         self._run_all_failed = []
         self._run_all_total = total
         self._run_all_current_step = 0
+        # The extractor whose phase runs (display name), and whether Cancel
+        # All was pressed (#177)
+        self._run_all_running_display = None
+        self._run_all_cancel_requested = False
         # Track cumulative phase index for progress bar
         self._run_all_phase_index = {}  # meta.name -> cumulative_phase_start
         self._run_all_name_to_display = {}  # name -> display_name for reverse lookup
@@ -675,7 +682,7 @@ class ExtractionTab(QWidget):
         self._run_all_worker.log_message.connect(lambda msg: self.log_message.emit(self.evidence_id, msg))
 
         # Handle cancel button
-        self._run_all_progress.canceled.connect(self._run_all_worker.cancel)
+        self._run_all_progress.canceled.connect(self._on_run_all_cancel_requested)
 
         # Start worker (writes to the evidence DB; issue #63). The scope also
         # closes when the thread ends without reporting.
@@ -703,14 +710,19 @@ class ExtractionTab(QWidget):
 
         # Get display name for UI (reverse lookup)
         display_name = self._run_all_name_to_display.get(extractor_name, extractor_name)
+        self._run_all_running_display = display_name
 
-        self._run_all_progress.setLabelText(
-            plain_text(f"{phase_label} {display_name}...\n"
-            f"Phase {step + 1}/{self._run_all_progress.maximum()}\n"
-            f"✅ Succeeded: {len(self._run_all_succeeded)} | "
-            f"⚠️ Skipped: {len(self._run_all_skipped)} | "
-            f"❌ Failed: {len(self._run_all_failed)}")
-        )
+        if self._run_all_cancel_requested:
+            # A start the worker reported before it saw the cancel
+            show_cancel_pending(self._run_all_progress, self._run_all_cancel_text())
+        else:
+            self._run_all_progress.setLabelText(
+                plain_text(f"{phase_label} {display_name}...\n"
+                f"Phase {step + 1}/{self._run_all_progress.maximum()}\n"
+                f"✅ Succeeded: {len(self._run_all_succeeded)} | "
+                f"⚠️ Skipped: {len(self._run_all_skipped)} | "
+                f"❌ Failed: {len(self._run_all_failed)}")
+            )
 
         self._run_all_progress.setValue(step)
         self._run_all_current_step = step
@@ -727,6 +739,7 @@ class ExtractionTab(QWidget):
         """
         # Get display name for result tracking
         display_name = self._run_all_name_to_display.get(extractor_name, extractor_name)
+        self._run_all_running_display = None
 
         # Track results only after ingestion phase or if extraction skipped/failed
         if phase == "ingest" or (phase == "extract" and not success):
@@ -743,8 +756,28 @@ class ExtractionTab(QWidget):
         # Update progress
         self._run_all_progress.setValue(self._run_all_current_step + 1)
 
+    def _on_run_all_cancel_requested(self) -> None:
+        """
+        Cancel All, or a close of the dialog's window: tell the worker, which
+        passes it on to the extraction or ingestion that runs, and show until
+        the worker has ended that the cancel is on its way (#177).
+        """
+        worker = self._run_all_worker
+        if worker is None:
+            return
+        self._run_all_cancel_requested = True
+        worker.cancel()
+        show_cancel_pending(self._run_all_progress, self._run_all_cancel_text())
+
+    def _run_all_cancel_text(self) -> str:
+        """Label of the Run All dialog after Cancel All."""
+        if self._run_all_running_display:
+            return f"Cancelling Run All...\nWaiting for {self._run_all_running_display} to stop."
+        return "Cancelling Run All..."
+
     def _on_run_all_finished(
-        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool
+        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool,
+        cancelled_extractors: list = (),
     ):
         """Handle Run All completion signal."""
         self._run_all_progress.close()
@@ -756,7 +789,7 @@ class ExtractionTab(QWidget):
         self._run_all_worker = None
 
         # Show summary
-        self._show_run_all_summary(succeeded, partial, skipped, failed, cancelled)
+        self._show_run_all_summary(succeeded, partial, skipped, failed, cancelled, cancelled_extractors)
 
         # Emit data changed if any succeeded (a partial run also wrote data)
         if succeeded or partial:
@@ -767,10 +800,11 @@ class ExtractionTab(QWidget):
         self.refresh_status(status_rows=True)
 
     def _show_run_all_summary(
-        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool
+        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool,
+        cancelled_extractors: list = (),
     ):
-        """Show summary dialog after Run All; partial runs have their own group (#107)."""
-        summary = run_all_summary(succeeded, partial, skipped, failed, cancelled)
+        """Show summary dialog after Run All; partial (#107) and cancelled (#177) runs have their own group."""
+        summary = run_all_summary(succeeded, partial, skipped, failed, cancelled, cancelled_extractors)
         msg = PlainMessageBox(self)
         msg.setWindowTitle(summary.title)
         msg.setIcon(QMessageBox.Warning if summary.warning else QMessageBox.Information)

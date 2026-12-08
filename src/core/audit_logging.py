@@ -657,7 +657,10 @@ class EvidenceLogger:
         records: int,
         errors: int,
         elapsed_sec: float,
-        process_log_id: Optional[int] = None
+        process_log_id: Optional[int] = None,
+        *,
+        status: Optional[str] = None,
+        reason: Optional[str] = None,
     ):
         """
         Log extraction phase completion and finalize process_log entry.
@@ -669,12 +672,25 @@ class EvidenceLogger:
             errors: Number of errors
             elapsed_sec: Elapsed time in seconds
             process_log_id: process_log row ID (uses active if not provided)
+            status: How the extraction ended, stored in the ``status``
+                column of the row: **Run All** and the case-wide run pass
+                ``cancelled`` for a run that was cancelled (#177). Without
+                it the column is left as it is.
+            reason: Stored in ``stderr`` of the row (not written to the log
+                file here): the error an extraction ended with after the
+                cancel (#177).
         """
         extra = {"extractor": extractor}
-        self._logger.info(
-            f"Extraction completed: run_id={run_id}, {records} records, {errors} errors, {elapsed_sec:.1f}s elapsed",
-            extra=extra
-        )
+        if status == "cancelled":
+            self._logger.warning(
+                f"Extraction cancelled: run_id={run_id}, {elapsed_sec:.1f}s elapsed",
+                extra=extra
+            )
+        else:
+            self._logger.info(
+                f"Extraction completed: run_id={run_id}, {records} records, {errors} errors, {elapsed_sec:.1f}s elapsed",
+                extra=extra
+            )
 
         # Finalize process_log entry
         log_id = process_log_id or self._active_process_log_id
@@ -684,9 +700,11 @@ class EvidenceLogger:
                 finalize_process_log_enhanced(
                     conn, log_id,
                     exit_code=0 if errors == 0 else 1,
+                    stderr=reason or None,
                     records_extracted=records,
                     records_ingested=0,  # Updated by log_ingestion_result
-                    warnings_json=None
+                    warnings_json=None,
+                    status=status,
                 )
                 conn.commit()
             finally:

@@ -20,6 +20,8 @@ from extractors._shared.output_reuse import (
     last_run_notes,
     not_reused_message,
     last_run_status,
+    CancelledMark,
+    mark_run_cancelled,
     unusable_output_message,
     unusable_run_status,
 )
@@ -265,3 +267,168 @@ def test_every_extractor_follows_the_rule(name, extractor_registry, tmp_path):
 
 def test_known_exceptions_exist(extractor_registry_names):
     assert NO_MANIFEST_OUTPUT <= set(extractor_registry_names)
+
+
+# ---------------------------------------------------------------------------
+# A run cancelled while it ran (issue #177)
+# ---------------------------------------------------------------------------
+
+NOTE = "The run was cancelled while this extraction ran"
+
+
+def test_mark_run_cancelled_keeps_the_manifest_and_names_the_status_it_had(tmp_path):
+    path = write_manifest(tmp_path, "ok", run_id="r1", files=[{"name": "a"}], notes=["first"])
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r2")
+
+    assert mark == CancelledMark(path, "rewritten", written_status="ok")
+    manifest = json.loads(path.read_text())
+    assert manifest == {
+        "run_id": "r1",
+        "files": [{"name": "a"}],
+        "notes": ["first", f"{NOTE} (status written by the extractor: 'ok')"],
+        "status": "cancelled",
+        "status_written_by_extractor": "ok",
+    }
+    assert unusable_run_status(tmp_path) == "cancelled"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_mark_run_cancelled_names_a_missing_status(tmp_path):
+    path = write_manifest(tmp_path, files=[])
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r")
+
+    assert mark == CancelledMark(path, "rewritten", written_status=None)
+    manifest = json.loads(path.read_text())
+    assert manifest["status_written_by_extractor"] is None
+    assert manifest["notes"] == [f"{NOTE} (status written by the extractor: None)"]
+
+
+def test_mark_run_cancelled_leaves_a_cancelled_manifest_as_it_is(tmp_path):
+    path = write_manifest(tmp_path, "cancelled", notes=["Extraction cancelled by user"])
+    before = path.read_text()
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r")
+
+    assert mark == CancelledMark(path, "already_cancelled", written_status="cancelled")
+    assert path.read_text() == before
+
+
+def test_mark_run_cancelled_adds_the_error_also_to_a_cancelled_manifest(tmp_path):
+    path = write_manifest(tmp_path, "cancelled", notes=["Extraction cancelled by user"])
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r", error="source closed")
+
+    assert mark.action == "already_cancelled"
+    assert json.loads(path.read_text()) == {
+        "status": "cancelled",
+        "notes": [
+            "Extraction cancelled by user",
+            "The extractor ended with an error after the cancel: source closed",
+        ],
+    }
+
+
+def test_mark_run_cancelled_writes_a_manifest_where_there_is_none(tmp_path):
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    (output_dir / "part.bin").write_bytes(b"x")
+
+    mark = mark_run_cancelled(output_dir, NOTE, extractor_name="x", run_id="r")
+
+    assert mark == CancelledMark(output_dir / "manifest.json", "written")
+    assert json.loads(mark.path.read_text()) == {
+        "extractor": "x", "run_id": "r", "status": "cancelled", "notes": [NOTE],
+    }
+
+
+def test_mark_run_cancelled_writes_beside_a_run_folder_with_only_a_partial_manifest(tmp_path):
+    """Chromium and Firefox Cache write manifest.partial.json during the run: it is no manifest.json."""
+    run_dir = tmp_path / "20261201T090000_ab"
+    run_dir.mkdir()
+    partial = run_dir / "manifest.partial.json"
+    partial.write_text(json.dumps({"run_id": "20261201T090000_ab", "files": []}))
+    before = partial.read_bytes()
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r")
+
+    assert mark == CancelledMark(tmp_path / "manifest.json", "written")
+    assert json.loads((tmp_path / "manifest.json").read_text())["status"] == "cancelled"
+    assert partial.read_bytes() == before
+    assert sorted(path.name for path in run_dir.iterdir()) == ["manifest.partial.json"]
+
+
+@pytest.mark.parametrize("content", [b'{"status": "ok", "fil', b"\xff\xfe not utf-8", b"[1, 2]"])
+def test_mark_run_cancelled_keeps_the_bytes_of_an_unreadable_manifest(tmp_path, content):
+    (tmp_path / "manifest.json").write_bytes(content)
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r")
+
+    kept = tmp_path / "manifest.json.unreadable"
+    assert mark == CancelledMark(tmp_path / "manifest.json", "replaced_unreadable", unreadable_copy=kept)
+    assert kept.read_bytes() == content
+    assert json.loads((tmp_path / "manifest.json").read_text()) == {
+        "extractor": "x", "run_id": "r", "status": "cancelled",
+        "notes": [
+            NOTE,
+            "The manifest written by the extractor could not be read; "
+            "it was kept as manifest.json.unreadable",
+        ],
+    }
+    assert last_run_status(tmp_path) == "cancelled"
+    # The kept copy is not taken for the manifest of the run
+    assert last_run_manifest(tmp_path) == tmp_path / "manifest.json"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_mark_run_cancelled_overwrites_no_kept_copy(tmp_path):
+    (tmp_path / "manifest.json").write_bytes(b"{broken")
+    (tmp_path / "manifest.json.unreadable").write_bytes(b"there before")
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r")
+
+    assert mark.unreadable_copy == tmp_path / "manifest.json.unreadable.1"
+    assert (tmp_path / "manifest.json.unreadable").read_bytes() == b"there before"
+    assert (tmp_path / "manifest.json.unreadable.1").read_bytes() == b"{broken"
+    assert "it was kept as manifest.json.unreadable.1" in json.loads(
+        (tmp_path / "manifest.json").read_text()
+    )["notes"][1]
+
+
+def test_mark_run_cancelled_keeps_the_unreadable_manifest_in_its_run_folder(tmp_path):
+    """Extractors with one folder per run: the new manifest is written at the path of the unreadable one."""
+    run_dir = tmp_path / "20261201T090000_ab"
+    run_dir.mkdir()
+    (run_dir / "manifest.json").write_bytes(b"{broken")
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r")
+
+    assert mark.path == run_dir / "manifest.json"
+    assert mark.unreadable_copy == run_dir / "manifest.json.unreadable"
+    assert not (tmp_path / "manifest.json").exists()
+    assert last_run_status(tmp_path) == "cancelled"
+
+
+def test_mark_run_cancelled_that_cannot_write_leaves_the_unreadable_manifest(tmp_path, monkeypatch):
+    (tmp_path / "manifest.json").write_bytes(b"{broken")
+
+    def fail(self, *args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", fail)
+    with pytest.raises(OSError):
+        mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r")
+
+    assert (tmp_path / "manifest.json").read_bytes() == b"{broken"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["manifest.json"]
+
+
+def test_mark_run_cancelled_marks_the_manifest_of_the_last_run_folder(tmp_path):
+    """Extractors with one folder per run: the manifest of the run, not a new one beside it."""
+    path = write_manifest(tmp_path / "20261201T090000_ab", "ok")
+
+    assert mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r").path == path
+
+    assert json.loads(path.read_text())["status"] == "cancelled"
+    assert not (tmp_path / "manifest.json").exists()

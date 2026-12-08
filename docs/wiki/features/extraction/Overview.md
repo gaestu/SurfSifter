@@ -112,6 +112,26 @@ An ingestion runs when **Ingest Results** is clicked, and for every extractor of
 - A case can hold the rows of an extractor several times (one set per extraction that was ingested). They are removed the next time the extractor is ingested: one set stays.
 - 14 tables that several extractors write (Browser Config, Extensions, Favicons, Top Sites, Local Storage, IndexedDB, Storage Keys, Auth Tokens, Sync Data, OS Artifacts and the list of the Browser Inventory) did not record which extractor wrote a row. When the evidence database is opened with this version, each row is given its extractor where that is certain: the run of the row is recorded for exactly one extractor that writes the table. A row for which it is not certain is left as it is and is not replaced by a later ingestion; the application log says how many such rows a table has. To remove them, use **Purge Data** and ingest again.
 
+## Cancel in Run All and the case-wide run
+
+**Cancel All** in the **Run All** dialog, and **Cancel** in the dialog of the case-wide run, stop the run. Closing the window of the dialog does the same.
+
+- The extractor that is running is told at once and stops at its next check. No further extractor starts, and the case-wide run starts no further evidence.
+- Until the run has ended, the dialog stays open, its button says "Cancelling..." and cannot be pressed again. When an extractor is running, **Run All** names it ("Waiting for … to stop.").
+- Some extractors check only between two steps. Foremost and Scalpel carve until their tool has ended. Bulk Extractor and Swiftbeaver stop their tool when it writes its next line.
+- If Cancel comes while the next extractor is being prepared, that extractor is not started.
+
+What Cancel leaves:
+
+- An extraction that was cancelled: its run record in `process_log` has the status `cancelled` and exit code 1.
+- If the extractor had started, its `manifest.json` says `cancelled`, also when the extractor did not see the cancel and wrote another status: that status is kept in `status_written_by_extractor`, and a note names it. An extractor that wrote no `manifest.json` gets one with the status `cancelled`. A `manifest.json` that cannot be read is renamed to `manifest.json.unreadable` (with a number added if that name is taken) and a new one with the status `cancelled` is written in its place; a note in the new one names the renamed file. The evidence log says when the run gave the manifest the status `cancelled` or wrote a new one. The output is not reused and not ingested (see When output is reused).
+- If the manifest cannot be changed or written, the output is not deleted: the run log, the evidence log and the summary say that it may be reused or ingested by a later run as if it were complete.
+- An extractor that ends with an error after the cancel is still counted as cancelled. The error is in the run log, in the evidence log, in `stderr` of its `process_log` record and in a note of its manifest.
+- A statistics run that the cancelled extractor started shows the `CANCELLED` badge in **Audit → Statistics**, also when the extractor had finished it with another status.
+- An ingestion that was cancelled changed nothing: the rows of the earlier ingestion stay (see What an ingestion does with the earlier rows).
+- Extractions that ended before Cancel keep their output; those this run had not yet ingested are not ingested.
+- The run log names the extractor that was cancelled, for example `❌ Extraction cancelled for … - its output is not reused or ingested`, `❌ Extraction cancelled for … - it was not started` when Cancel came before it started, or `❌ Ingestion cancelled for … - the database was not changed, the rows of an earlier ingestion stay`.
+
 ## Run All summary
 
 When **Run All** ends, a dialog groups the extractors by how their run ended:
@@ -120,12 +140,13 @@ When **Run All** ends, a dialog groups the extractors by how their run ended:
 - **Partial**: the run did not extract everything it found, or its ingestion ended `partial` (the run log names what was not ingested). The `manifest.json` of the run says `partial`, for example because a file could not be copied, a partition could not be read, or `fls` failed on a partition (File List). The group lists the extractor names. The run log (for the case-wide run: the evidence log) and the notes of `manifest.json` say which files or partitions are missing; **Audit → Statistics** shows the run with the `PARTIAL` badge.
 - **Skipped**: the extractor could not run (for example nothing to extract), or its ingestion was skipped.
 - **Failed**: extraction or ingestion failed. A failed ingestion changed nothing: the rows of the earlier ingestion stay.
+- **Cancelled**: Cancel reached the extraction or the ingestion of the extractor while it ran, or came while its extraction was being prepared, so it was not started (see Cancel in Run All and the case-wide run). It is not listed under **Failed** or **Skipped**.
 
 An extractor whose output was reused keeps the outcome of the run that wrote it: reused output of a partial run is listed under **Partial**. A partial run whose ingestion failed is listed under **Failed**.
 
 The headline says "Run All completed with warnings." when there is a partial run but no failure, "Run All completed with some failures." when an extractor failed, and "Run All was cancelled." after Cancel. Without partial runs the dialog is the same as before.
 
-The case-wide run (Case tab → **Extract & Ingest All Selected**) counts evidences: an evidence with a partial run and no failed extractor is counted as **Partial**, not as succeeded. Below the counts, every evidence with partial runs is listed with the names of those extractors, also an evidence that has a failed extractor. The dialog is titled "Completed with Warnings" when there are partial runs but no failed evidence.
+The case-wide run (Case tab → **Extract & Ingest All Selected**) counts evidences: an evidence with a partial run and no failed extractor is counted as **Partial**, not as succeeded. Below the counts, every evidence with partial runs is listed with the names of those extractors, also an evidence that has a failed extractor or whose run was cancelled. The dialog is titled "Completed with Warnings" when there are partial runs but no failed evidence. After Cancel it is titled "Cancelled": the evidence whose run was cancelled is counted as **Cancelled**, not as skipped, and the extractors that Cancel stopped or kept from starting are listed with it.
 
 ## Outputs
 

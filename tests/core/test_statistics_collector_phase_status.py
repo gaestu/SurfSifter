@@ -218,3 +218,42 @@ class TestCollector:
         collector.complete_run(EXTRACTOR, case_context.evidence_id, "success", records=3)
 
         assert _row(case_context)["status"] == "partial"
+
+
+class TestCancelExtraction:
+    """The extraction of a run that Cancel reached is recorded as cancelled (issue #177)."""
+
+    def test_a_run_the_extractor_finished_itself_becomes_cancelled(self, collector, case_context):
+        _extract(collector, case_context, "success")
+        finished_at = collector.get_stats(case_context.evidence_id, EXTRACTOR).finished_at
+
+        previous = collector.cancel_extraction(case_context.evidence_id, EXTRACTOR)
+
+        assert previous == "success"
+        stats = collector.get_stats(case_context.evidence_id, EXTRACTOR)
+        assert (stats.status, stats.extraction_status) == ("cancelled", "cancelled")
+        # The time the extractor finished it is kept
+        assert stats.finished_at == finished_at
+        row = _row(case_context)
+        assert (row["status"], row["extraction_status"]) == ("cancelled", "cancelled")
+
+    def test_a_running_run_is_finished_as_cancelled(self, collector, case_context):
+        collector.start_run(case_context.evidence_id, case_context.evidence_label, EXTRACTOR, "run-1")
+
+        assert collector.cancel_extraction(case_context.evidence_id, EXTRACTOR) == "running"
+
+        stats = collector.get_stats(case_context.evidence_id, EXTRACTOR)
+        assert (stats.status, stats.extraction_status) == ("cancelled", "cancelled")
+        assert stats.finished_at is not None
+        assert _row(case_context)["status"] == "cancelled"
+
+    def test_a_cancelled_or_ingested_or_unknown_run_is_left_as_it_is(self, collector, case_context):
+        assert collector.cancel_extraction(case_context.evidence_id, EXTRACTOR) is None
+
+        _extract(collector, case_context, "cancelled")
+        assert collector.cancel_extraction(case_context.evidence_id, EXTRACTOR) is None
+
+        _extract(collector, case_context, "success")
+        _ingest(collector, case_context, "success")
+        assert collector.cancel_extraction(case_context.evidence_id, EXTRACTOR) is None
+        assert _row(case_context)["status"] == "success"

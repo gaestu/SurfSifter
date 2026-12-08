@@ -106,11 +106,12 @@ def failing_ingestion(callbacks):
 def test_failed_ingestion_names_its_reason(case_context, tmp_path, qtbot, evidence_logger):  # noqa: ARG001
     extractor = _FakeExtractor(tmp_path / "output", failing_ingestion)
 
-    (succeeded, partial, skipped, failed, cancelled), log = run_batch(
+    (succeeded, partial, skipped, failed, cancelled, cancelled_extractors), log = run_batch(
         case_context, tmp_path, extractor, evidence_logger
     )
 
     assert succeeded == [] and partial == [] and skipped == [] and cancelled is False
+    assert cancelled_extractors == []
     assert failed == [("Fake Extractor", "Ingestion failed: Image ingestion failed: disk I/O error")]
     # Log box: the error as reported, and the run's line with the reason after the dash
     assert log.count(f"[{NAME}] ❌ Image ingestion failed: disk I/O error") == 1, log
@@ -170,7 +171,7 @@ def test_ingestion_that_raises_without_a_report_has_its_reason_in_both_logs(
 
     extractor = _FakeExtractor(tmp_path / "output", ingestion)
 
-    (_, _, _, failed, _), log = run_batch(case_context, tmp_path, extractor, evidence_logger)
+    (_, _, _, failed, _, _), log = run_batch(case_context, tmp_path, extractor, evidence_logger)
 
     assert failed == [("Fake Extractor", "Ingestion failed: database disk image is malformed: History")]
     own = f"[{NAME}] ❌ Ingestion failed: RuntimeError: database disk image is malformed: History"

@@ -99,7 +99,7 @@ def test_partial_runs_are_shown_as_partial(tab, shown, qtbot):
     changed = []
     tab.data_changed.connect(lambda: changed.append(True))
 
-    finish(tab, ["Chromium History"], ["File List", "Firefox Cookies"], [], [], False)
+    finish(tab, ["Chromium History"], ["File List", "Firefox Cookies"], [], [], False, [])
 
     assert len(shown) == 1
     box = shown[0]
@@ -116,14 +116,14 @@ def test_only_partial_runs_still_refresh_the_data(tab, shown, qtbot):
     changed = []
     tab.data_changed.connect(lambda: changed.append(True))
 
-    finish(tab, [], ["File List"], [], [], False)
+    finish(tab, [], ["File List"], [], [], False, [])
 
     assert shown[0]["text"] == "Run All completed with warnings."
     assert changed == [True]
 
 
 def test_batch_without_partial_runs_is_unchanged(tab, shown, qtbot):
-    finish(tab, ["File List"], [], [], [], False)
+    finish(tab, ["File List"], [], [], [], False, [])
 
     box = shown[0]
     assert box["icon"] == QMessageBox.Information
