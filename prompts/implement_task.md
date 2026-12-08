@@ -60,7 +60,8 @@ For trivial single-file changes (typo fix, log message tweak), reviewers may be 
 
 ### 6. Finalize
 ```bash
-poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q
+poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q
+QT_QPA_PLATFORM=offscreen poetry run pytest -n auto -m gui_offscreen --override-ini addopts= -q
 ```
 
 ### 7. Return

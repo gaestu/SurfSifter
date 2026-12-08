@@ -231,18 +231,22 @@ def _loaded(tab) -> bool:
     )
 
 
-def _slow_page_loader(monkeypatch, delay_s: float):
+def _slow_page_loader(monkeypatch, delay_s: float) -> threading.Event:
+    """Delay the tab's page handler; the returned event is set once a page load has started."""
     import app.features.urls.tab as tab_module
 
     original = tab_module._load_url_page
+    started = threading.Event()
 
     def slow(case_data, request):
+        started.set()
         deadline = time.perf_counter() + delay_s
         while time.perf_counter() < deadline:
             time.sleep(0.01)
         return original(case_data, request)
 
     monkeypatch.setattr(tab_module, "_load_url_page", slow)
+    return started
 
 
 def test_initial_filter_navigation_refresh_run_no_gui_thread_queries(qtbot, make_tab, url_case, gui_thread_connects):
@@ -388,7 +392,7 @@ def test_refresh_marks_hidden_grouped_view_stale(qtbot, make_tab, url_case, monk
 
 def test_shutdown_during_loading_has_no_late_updates(qtbot, make_tab, url_case, monkeypatch):
     case, data = url_case
-    _slow_page_loader(monkeypatch, 0.5)
+    page_load_started = _slow_page_loader(monkeypatch, 0.5)
     closed_threads = []
     original_close = CaseDataAccess.close
 
@@ -403,6 +407,9 @@ def test_shutdown_during_loading_has_no_late_updates(qtbot, make_tab, url_case, 
     tab.show()
     qtbot.waitUntil(lambda: tab._url_loader is not None and tab._data_loading, timeout=10000)
     loader = tab._url_loader
+    # The worker has opened its connections: a worker that is stopped before
+    # it takes its first request opens none, and then closes none
+    qtbot.waitUntil(page_load_started.is_set, timeout=10000)
 
     tab.shutdown()
     assert tab._url_loader is None
@@ -498,11 +505,14 @@ def test_page_navigation_does_not_repeat_unchanged_count(qtbot, make_tab, url_ca
     qtbot.waitUntil(lambda: _loaded(tab) and tab.model.current_page() == 0, timeout=10000)
 
     # Filter change counts again; returning to cached filters does not.
-    tab.match_combo.setCurrentIndex(tab.match_combo.findData("matched"))
-    qtbot.waitUntil(lambda: _total_shown(tab, 63), timeout=10000)
+    # The filter gives more rows than one page: a page that holds the whole
+    # result cancels the count, and a count cancelled before it starts is
+    # not in ``calls`` (which of the two comes first is a matter of timing).
+    tab.match_combo.setCurrentIndex(tab.match_combo.findData("unmatched"))
+    qtbot.waitUntil(lambda: _total_shown(tab, 187), timeout=10000)
     tab.match_combo.setCurrentIndex(tab.match_combo.findData("all"))
     qtbot.waitUntil(lambda: _total_shown(tab, 250), timeout=10000)
-    assert [spec.match_filter for spec in calls] == [None, "matched"]
+    assert [spec.match_filter for spec in calls] == [None, "unmatched"]
 
 
 def test_walk_all_pages_forward_and_backward(qtbot, make_tab, url_case):

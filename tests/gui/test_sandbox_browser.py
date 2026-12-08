@@ -235,6 +235,8 @@ class TestProgramsStartedByFullPath:
         planted.write_text("#!/bin/sh\nexit 0\n")
         planted.chmod(0o755)
         monkeypatch.chdir(tmp_path)
+        # The profile folder of the started browser is made below the test folder
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
         with patch("platform.system", return_value="Windows"), patch("subprocess.Popen") as mock_popen:
             relative = open_url_external_sandboxed(

@@ -74,7 +74,8 @@ If any reviewer flags real issues → fix them and re-run **only the failed revi
 
 ### 7. Finalize
 ```bash
-poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q
+poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q
+QT_QPA_PLATFORM=offscreen poetry run pytest -n auto -m gui_offscreen --override-ini addopts= -q
 ```
 If tests fail: fix and re-run (max 3 attempts before escalating).
 

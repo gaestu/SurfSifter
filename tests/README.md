@@ -4,17 +4,17 @@
 
 ### Default (non-GUI, non-slow, non-compat)
 ```bash
-poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat"
-```
-
-### CI / Fast
-```bash
-poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" --tb=short -q
+poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q
 ```
 
 ### GUI Tests (offscreen)
 ```bash
-QT_QPA_PLATFORM=offscreen poetry run pytest -m gui_offscreen --override-ini addopts= -q
+QT_QPA_PLATFORM=offscreen poetry run pytest -n auto -m gui_offscreen --override-ini addopts= -q
+```
+
+### One File or One Test
+```bash
+poetry run pytest tests/path/to/test.py -v
 ```
 
 ### GUI Tests (live display)
@@ -45,6 +45,46 @@ poetry run pytest -m compat --override-ini addopts= -q
 A marker selects its tests in the whole tree: a GUI test or a compat test can
 live outside `tests/gui` or `tests/compat`, so do not narrow these commands to
 a folder.
+
+## Parallel Runs and Temporary Files
+
+`-n auto` (pytest-xdist) starts one worker process per processor core and
+hands the tests out to them. On 16 cores the default suite takes about
+2 minutes and the GUI suite under 1 minute; without `-n` they take about
+20 and 5 minutes. The CI jobs run without `-n`.
+
+- **While working on a change**, run the test files it touches. **Before a
+  commit**, run the default suite and the GUI suite.
+- Leave `-n` out for one file, for `--pdb` and for `-s`: starting the workers
+  costs a few seconds, and a worker has no terminal.
+- A test must not depend on another test or on the order of the tests: each
+  worker runs its own part, in an order of its own. A test writes only below
+  `tmp_path` (or another temporary folder), never into the source tree.
+- **Temporary files are in memory.** Where `/dev/shm` exists and has 2 GB
+  free, the root `conftest.py` sets `TMPDIR` to
+  `/dev/shm/surfsifter-tests-<user id>`, so `tmp_path` and the `tempfile`
+  module write there. Most tests create SQLite databases, and SQLite waits for
+  the disk after every transaction; in memory a run is about twice as fast.
+  A run on the disk: `TMPDIR=/tmp poetry run pytest ...` (a `TMPDIR` that is
+  set is left alone).
+- **The folder of a passed test is removed at once**, that of a failed test
+  is kept for the last three runs (`tmp_path_retention_policy = failed` in
+  `pytest.ini`). A run of all tests wrote about 11 GB otherwise; now it holds
+  about 150 MB at a time.
+- A file name read from a disk can hold a lone surrogate (`"name\udcff.jpg"`).
+  A worker cannot send such a text to the main process;
+  `tests/fixtures/parallel_report_text.py` writes it as an escape in the test
+  report. Without it the run stopped early with an `INTERNALERROR` and a
+  summary line that counted only the tests run until then.
+- A test process waits at its end for Qt threads of the application that
+  still run (`tests/fixtures/qt_threads_at_exit.py`) and names them
+  ("Waited for threads still running ..."). Qt ends a process in which a
+  thread object is destroyed while its thread runs; without the wait a run
+  could end with exit status 134 after all its tests had passed.
+- When a worker ends (`worker 'gw3' crashed while running ...`), the process
+  was ended from native code, for example by Qt (`QThread: Destroyed while
+  thread is still running`). The message is in the output of the worker: run
+  again with `--capture=no` to see it.
 
 ## Test Selection in CI
 

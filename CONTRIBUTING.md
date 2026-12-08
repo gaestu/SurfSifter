@@ -16,7 +16,7 @@
 
 - Fast default suite:
   ```bash
-  poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q
+  poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q
   ```
 - Compatibility tests:
   ```bash
@@ -28,7 +28,7 @@
   ```
 - GUI tests:
   ```bash
-  QT_QPA_PLATFORM=offscreen poetry run pytest -m gui_offscreen --override-ini addopts= -q
+  QT_QPA_PLATFORM=offscreen poetry run pytest -n auto -m gui_offscreen --override-ini addopts= -q
   ```
 - Every test must run in a CI job, or carry a marker of the "Run by hand" list; which job runs which marker is in `tests/README.md`. Check it after adding a marker or changing a job:
   ```bash

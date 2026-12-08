@@ -102,8 +102,10 @@ def safe_sqlite_connect(
     finally:
         if conn:
             conn.close()
-        if temp_copy and temp_copy.exists():
-            temp_copy.unlink()
+        if temp_copy:
+            # The folder copy_sqlite_for_reading() made, with the -wal,
+            # -journal and -shm copies beside the database
+            shutil.rmtree(temp_copy.parent, ignore_errors=True)
 
 
 class RolledBackCopyConnection(sqlite3.Connection):

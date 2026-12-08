@@ -250,10 +250,10 @@ Tool status visible in **Tools tab** (application GUI).
 ### Testing
 ```bash
 # Fast test suite (excludes GUI, slow and compat tests)
-poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q
+poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q
 
 # GUI tests (Qt on the offscreen platform)
-QT_QPA_PLATFORM=offscreen poetry run pytest -m gui_offscreen --override-ini addopts= -q
+QT_QPA_PLATFORM=offscreen poetry run pytest -n auto -m gui_offscreen --override-ini addopts= -q
 ```
 
 Which CI job runs which marker, and the tests that are run by hand: [tests/README.md](tests/README.md).

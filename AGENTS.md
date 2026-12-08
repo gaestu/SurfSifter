@@ -28,7 +28,7 @@ Used in legal proceedings — integrity violations can invalidate evidence.
 ## Critical Rules
 
 **DO:**
-- Run tests before committing: `poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q`
+- Run tests before committing: `poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q`, and the GUI suite (see "Testing")
 - Use `core.database.helpers.*` — never raw SQL in UI code
 - Use `core.evidence_fs` for evidence access
 - Show text in the GUI as plain text with `app.common.gui_text` (see "GUI Text")
@@ -173,14 +173,16 @@ Key evidence table groups: `urls`, `browser_*`, `cookies`, `bookmarks`, `session
 
 ```bash
 # Default (the CI job `test` also leaves out `e01`)
-poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q
+poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q
 
 # GUI (Qt on the offscreen platform; a marker selects in the whole tree, not only tests/gui)
-QT_QPA_PLATFORM=offscreen poetry run pytest -m gui_offscreen --override-ini addopts= -q
+QT_QPA_PLATFORM=offscreen poetry run pytest -n auto -m gui_offscreen --override-ini addopts= -q
 
-# Specific
+# Specific (one file or one test: without -n)
 poetry run pytest tests/path/to/test.py -v
 ```
+
+**Parallel runs:** `-n auto` starts one worker process per processor core (pytest-xdist); on 16 cores the default suite takes about 2 minutes and the GUI suite under 1 minute. While working on a change, run the test files it touches; before a commit, run both suites. A test must not depend on another test or on the order of the tests, and writes only below `tmp_path`. Leave `-n` out for one file and for `--pdb`. Details (temporary files in memory, what is kept of a failed test): `tests/README.md`.
 
 **Markers:** `gui_offscreen`, `gui_live`, `integration`, `e2e`, `slow`, `compat`, `e01`, `pyewf`.
 
@@ -206,7 +208,7 @@ Don't duplicate global rules in task prompts — reference this file.
 
 ## Pre-Commit Checklist
 
-1. Tests pass (default command above)
+1. Tests pass (default and GUI command above)
 2. Dependency direction respected
 3. DB changes have migration **and** helper
 4. UI uses `CaseDataAccess` / helpers (no raw SQL)
