@@ -1271,6 +1271,25 @@ def resolved_folder_path(folder: "os.PathLike[str] | str") -> str:
     return str(Path(os.path.realpath(folder)))
 
 
+# The mount table of Linux, as the running process sees it
+_MOUNT_TABLE = "/proc/mounts"
+_MOUNT_TABLE_ESCAPE = re.compile(rb"\\([0-3][0-7]{2})")
+
+
+def _mount_table_text(field: bytes) -> str:
+    """
+    One field of a line of ``/proc/mounts`` as text.
+
+    The kernel writes a space, a tab, a line break and a backslash in a
+    path of that file as an octal escape (``\\040`` for a space); these are
+    decoded. Bytes that are not valid in the file system encoding are
+    decoded as ``os.fsdecode`` does it, like the paths of ``os.path``.
+    """
+    return os.fsdecode(
+        _MOUNT_TABLE_ESCAPE.sub(lambda match: bytes([int(match.group(1), 8)]), field)
+    )
+
+
 def on_read_only_file_system(folder: "os.PathLike[str] | str") -> Optional[bool]:
     """
     True if the file system that holds the folder is mounted read-only,
@@ -1342,6 +1361,7 @@ class MountedFS(EvidenceFS):
         if not mount_point.exists():
             raise FileNotFoundError(f"Mount point {mount_point} does not exist.")
         self.mount_point = mount_point
+        self._fs_type: Optional[str] = None
         LOGGER.info("MountedFS bound to %s", mount_point)
 
     def iter_paths(self, glob_pattern: str) -> Iterator[str]:
@@ -1402,25 +1422,31 @@ class MountedFS(EvidenceFS):
     @property
     def fs_type(self) -> str:
         """
-        Return filesystem type (best-effort detection).
+        The type of the file system when the evidence folder is a mount
+        point itself, ``mounted_dir`` otherwise.
 
-        For mounted directories, attempts to detect from mount info or filesystem.
-        Week 0 infrastructure requirement for.
-
-        Returns:
-            Filesystem type string or "mounted_dir" if not detectable
+        On Linux the evidence folder is resolved and compared as text with
+        the mount points that ``/proc/mounts`` names; the mount points of the
+        table are not resolved or accessed. If the table names the folder more
+        than once, the first line counts. On other systems, and when the
+        table cannot be read, the value is ``mounted_dir``. The value is
+        found at the first call and kept for the life of the object.
         """
-        # For mounted directories, try to detect from mount info
-        # This is best-effort and may return "mounted_dir"
+        if self._fs_type is None:
+            self._fs_type = self._find_fs_type()
+        return self._fs_type
+
+    def _find_fs_type(self) -> str:
         try:
-            # Try to read filesystem type from /proc/mounts (Linux)
             import platform
             if platform.system() == "Linux":
-                with open("/proc/mounts", "r") as f:
-                    for line in f:
-                        parts = line.split()
-                        if len(parts) >= 3 and Path(parts[1]).resolve() == self.mount_point.resolve():
-                            fs_type = parts[2]
+                folder = resolved_folder_path(self.mount_point)
+                with open(_MOUNT_TABLE, "rb") as table:
+                    for line in table:
+                        # The fields are separated by one space each
+                        parts = line.rstrip(b"\n").split(b" ")
+                        if len(parts) >= 3 and _mount_table_text(parts[1]) == folder:
+                            fs_type = _mount_table_text(parts[2])
                             LOGGER.debug("Detected mounted filesystem type: %s", fs_type)
                             return fs_type
         except Exception as e:
