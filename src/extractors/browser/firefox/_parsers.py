@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Iterator, Optional, Dict, Any
 from urllib.parse import unquote
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from extractors._shared.timestamps import prtime_to_iso, unix_milliseconds_to_iso
 
 
@@ -284,7 +285,7 @@ def parse_history_visits(db_path: Path) -> Iterator[FirefoxVisit]:
         FirefoxVisit records ordered by visit_date DESC
     """
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return
@@ -364,7 +365,7 @@ def get_history_stats(db_path: Path) -> FirefoxHistoryStats:
     stats = FirefoxHistoryStats()
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return stats
@@ -485,7 +486,7 @@ def parse_cookies(db_path: Path) -> Iterator[FirefoxCookie]:
         FirefoxCookie records with parsed originAttributes
     """
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return
@@ -611,7 +612,7 @@ def get_cookie_stats(db_path: Path) -> FirefoxCookieStats:
     stats = FirefoxCookieStats()
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
     except sqlite3.Error:
         return stats
 
@@ -678,7 +679,7 @@ def parse_bookmarks(db_path: Path) -> Iterator[FirefoxBookmark]:
         FirefoxBookmark records
     """
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return
@@ -804,7 +805,7 @@ def get_bookmark_stats(db_path: Path) -> FirefoxBookmarkStats:
     stats = FirefoxBookmarkStats()
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
     except sqlite3.Error:
         return stats
 
@@ -1051,7 +1052,7 @@ def parse_downloads(db_path: Path) -> Iterator[FirefoxDownload]:
         FirefoxDownload records
     """
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return
@@ -1295,7 +1296,7 @@ def get_download_stats(db_path: Path) -> FirefoxDownloadStats:
     stats = FirefoxDownloadStats()
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return stats

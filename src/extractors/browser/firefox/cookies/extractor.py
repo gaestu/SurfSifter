@@ -33,6 +33,7 @@ from typing import Dict, Any, Optional, List
 
 from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
@@ -43,6 +44,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ....widgets import BrowserConfigWidget
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -287,6 +289,9 @@ class FirefoxCookiesExtractor(BaseExtractor):
                                     fs_to_use, file_info, output_dir, callbacks,
                                     partition_index=partition_index,
                                     output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted)
 
@@ -373,7 +378,9 @@ class FirefoxCookiesExtractor(BaseExtractor):
 
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
-        missing = missing_files((f.get("extracted_path") for f in files), output_dir)
+        missing = missing_files(
+            [*(f.get("extracted_path") for f in files), *companion_stored_paths(files)], output_dir
+        )
         if missing:
             report_missing_files(
                 callbacks, missing,
@@ -687,6 +694,9 @@ class FirefoxCookiesExtractor(BaseExtractor):
         *,
         partition_index: Optional[int] = None,
         output_names: Optional[OutputNames] = None,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with metadata.
@@ -721,21 +731,13 @@ class FirefoxCookiesExtractor(BaseExtractor):
         sha256 = hashlib.sha256(file_content).hexdigest()
         size = len(file_content)
 
-        # Copy companion files (WAL, journal, shm)
-        companion_files = []
-        for suffix in ["-wal", "-journal", "-shm"]:
-            companion_path = source_path + suffix
-            try:
-                companion_content = evidence_fs.read_file(companion_path)
-                companion_dest = Path(str(dest_path) + suffix)
-                companion_dest.write_bytes(companion_content)
-                companion_files.append({
-                    "suffix": suffix,
-                    "size_bytes": len(companion_content),
-                })
-                callbacks.on_log(f"Copied companion: {companion_path}", "info")
-            except Exception:
-                pass  # Companion doesn't exist
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
         return {
             "copy_status": "ok",
@@ -891,7 +893,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
             warning_collector: Collector for schema warnings
         """
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path)
             conn.row_factory = sqlite3.Row
         except sqlite3.Error as e:
             LOGGER.debug("Cannot open %s for schema check: %s", db_path, e)

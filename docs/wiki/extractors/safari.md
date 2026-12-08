@@ -14,8 +14,8 @@ Source: `src/extractors/browser/safari/`
 - Extraction (behavior): Copies matched files into a per-run output directory and writes manifest.json with hashes/metadata.
 - Ingestion (transform + store): Parses History.db (SQLite) joining history_items/history_visits and converts Cocoa timestamps to UTC ISO.
 - Ingestion (transform + store): Inserts visit records into the evidence DB and cross-posts URLs to a unified urls table.
-- Outputs: manifest.json plus copied History.db files (including WAL/journal/shm if present).
-- Notes: WAL/journal/shm files are not parsed; user/profile inferred from source path or "Default".
+- Outputs: manifest.json plus copied History.db files; the History.db-wal/-journal/-shm of a copied History.db lie beside its copy under its name plus the suffix and are listed under its `companion_files` (see Extraction → SQLite journal files). A -wal/-journal/-shm whose History.db was not copied is copied as a file of its own, as before.
+- Notes: History.db is opened read-only, so rows that are only in History.db-wal are read; user/profile inferred from source path or "Default".
 
 ### SafariCookiesExtractor
 - Purpose: Extract Safari cookies from Cookies.binarycookies on macOS (EXPERIMENTAL).
@@ -70,7 +70,7 @@ Source: `src/extractors/browser/safari/`
 
 ### SafariStorageExtractor
 - Purpose: Extract Safari browser web storage — LocalStorage and IndexedDB with optional deep value analysis (EXPERIMENTAL).
-- Extraction (source): LocalStorage/*.localstorage (legacy), WebsiteData LocalStorage paths (modern), Databases/___IndexedDB/v*/{origin}/*.sqlite (legacy IndexedDB), and WebsiteData/IndexedDB paths (modern); plus WAL/SHM companions.
+- Extraction (source): LocalStorage/*.localstorage (legacy), WebsiteData LocalStorage paths (modern), Databases/___IndexedDB/v*/{origin}/*.sqlite (legacy IndexedDB), and WebsiteData/IndexedDB paths (modern); plus the -wal/-journal/-shm of each database, beside its copy (see Extraction → SQLite journal files).
 - Extraction (behavior): Copies matched storage files with per-origin metadata into manifest.
 - Ingestion (transform + store): Parses legacy/modern LocalStorage (UTF-16LE encoded values) and IndexedDB (WebKit SQLite with ObjectStore/Records tables); optional deep scanning via StorageValueAnalyzer for URLs, emails, JWT tokens, and user identifiers; inserts into local_storages, indexeddb_databases, indexeddb_entries, storage_tokens, storage_identifiers, urls, and emails.
 - Outputs: manifest.json plus copied storage files; storage tables, token/identifier rows when analysis enabled.

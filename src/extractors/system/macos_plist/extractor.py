@@ -40,6 +40,7 @@ from ..._shared.file_list_discovery import (
     require_file_list,
 )
 from ..._shared.listed_file_copy import copy_listed_files, safe_name
+from ..._shared.sqlite_companions import companion_stored_paths
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 
@@ -120,6 +121,9 @@ def _manifest_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
             "md5": entry.get("md5"),
             "sha256": entry.get("sha256"),
         })
+        if "companion_files" in entry:
+            # Stored relative to the output folder, not the plists folder
+            result["companion_files"] = entry["companion_files"]
     else:
         result["error_message"] = entry.get("error_message")
         result["error"] = entry.get("error_message")
@@ -268,6 +272,11 @@ class SystemMacosPlistExtractor(BaseExtractor):
                 entries, cancelled = copy_listed_files(
                     evidence_fs, plists, output_dir, manifest, callbacks,
                     artifact="plist file",
+                    # QuarantineEventsV2 is SQLite: its journal files go
+                    # beside the copy (#151)
+                    is_sqlite=lambda plist: plist["parser"] == "quarantine_events",
+                    evidence_conn=evidence_conn,
+                    evidence_id=evidence_id,
                 )
                 manifest["files"] = [_manifest_entry(entry) for entry in entries]
                 if cancelled:
@@ -377,7 +386,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
                 if entry.get("copy_status", "ok") == "ok"
             ),
             output_dir / "plists",
-        )
+        ) + missing_files(companion_stored_paths(manifest_data.get("files", [])), output_dir)
         if missing:
             report_missing_files(
                 callbacks, missing,

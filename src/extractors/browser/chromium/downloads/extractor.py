@@ -39,6 +39,7 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
     discover_unknown_tables,
@@ -298,6 +299,10 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                                 extracted = self._extract_file_from_info(
                                     fs_to_use, file_info, output_dir, run_id,
                                     output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    callbacks=callbacks,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 extracted["partition_index"] = partition_index
                                 manifest_data["files"].append(extracted)
@@ -387,8 +392,9 @@ class ChromiumDownloadsExtractor(BaseExtractor):
 
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
+        files = manifest_data.get("files", [])
         missing = missing_files(
-            (f.get("local_filename") for f in manifest_data.get("files", [])), output_dir
+            [*(f.get("local_filename") for f in files), *companion_stored_paths(files)], output_dir
         )
         if missing:
             report_missing_files(
@@ -650,12 +656,19 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         output_dir: Path,
         run_id: str,
         output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Extract a single History file from evidence (dict-based API for multi-partition).
 
         ``output_names`` holds the names given in this run: two files of the
-        evidence never get the same copy.
+        evidence never get the same copy. The ``-wal``, ``-journal`` and
+        ``-shm`` files go beside the copy (#151); one that the file list has
+        and that cannot be copied is recorded in ``manifest_data``.
 
         Args:
             evidence_fs: Evidence filesystem handle
@@ -693,20 +706,13 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         sha256_hash = hashlib.sha256(file_content).hexdigest()
         size = len(file_content)
 
-        # Copy companion files (WAL, journal, shm) for SQLite recovery
-        companion_files = []
-        for suffix in ["-wal", "-journal", "-shm"]:
-            companion_path = source_path + suffix
-            try:
-                companion_content = evidence_fs.read_file(companion_path)
-                companion_dest = Path(str(dest_path) + suffix)
-                companion_dest.write_bytes(companion_content)
-                companion_files.append({
-                    "suffix": suffix,
-                    "size_bytes": len(companion_content),
-                })
-            except Exception:
-                pass  # Companion doesn't exist
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
         return {
             "copy_status": "ok",
@@ -814,7 +820,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         found_states = set()  # Track state values for schema warnings
         found_danger_types = set()  # Track danger_type values for schema warnings
 
-        with safe_sqlite_connect(local_path) as conn:
+        with safe_sqlite_connect(local_path, callbacks=callbacks) as conn:
             # Discover unknown tables (schema warnings)
             if warning_collector:
                 try:

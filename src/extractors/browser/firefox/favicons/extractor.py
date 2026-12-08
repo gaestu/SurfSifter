@@ -40,6 +40,7 @@ from urllib.parse import urlparse
 
 from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
@@ -56,6 +57,7 @@ from .._patterns import (
     get_profile_root_like_patterns,
 )
 from ....widgets import BrowserConfigWidget
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
@@ -235,6 +237,9 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                                 extracted = self._copy_database(
                                     part_fs, file_info, output_dir, callbacks,
                                     output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 if not extracted:
                                     raise RuntimeError("the copy could not be written")
@@ -319,7 +324,9 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
-        missing = missing_files((f.get("local_path") for f in files), output_dir)
+        missing = missing_files(
+            [*(f.get("local_path") for f in files), *companion_stored_paths(files)], output_dir
+        )
         if missing:
             report_missing_files(
                 callbacks, missing,
@@ -529,18 +536,38 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Optional[Dict]:
         """
         Copy a single database file and its journal files.
 
         Raises the error of a file that cannot be read: the caller records
-        the failed copy (#90).
+        the failed copy (#90). The ``-wal``, ``-journal`` and ``-shm`` files
+        go beside the copy (#151); one that the file list has and that cannot
+        be copied is recorded in ``manifest_data``.
         """
         source_path = file_info["logical_path"]
         content = evidence_fs.read_file(source_path)
-        return self._copy_database_from_content(
+        if output_names is None:
+            output_names = OutputNames(
+                output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
+            )
+        result = self._copy_database_from_content(
             file_info, content, output_dir, callbacks, output_names=output_names,
         )
+        if result:
+            result["companion_files"] = copy_sqlite_companions(
+                evidence_fs, source_path,
+                resolve_stored_path(result["local_path"], output_dir), output_dir,
+                output_names=output_names,
+                partition_index=file_info.get("partition_index", 0),
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
+        return result
 
     def _copy_database_from_content(
         self,
@@ -630,7 +657,9 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         image_count = 0
 
         try:
-            conn = sqlite3.connect(str(db_path))
+            # Read-only: an open that may write would move the -wal into the
+            # copy and delete it (#151)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
             conn.row_factory = sqlite3.Row
 
             source_file = file_info.get("source_path", str(db_path))

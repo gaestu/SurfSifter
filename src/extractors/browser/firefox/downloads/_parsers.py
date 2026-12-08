@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Iterator, Optional, Dict, Set, TYPE_CHECKING
 from urllib.parse import unquote
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from extractors._shared.timestamps import prtime_to_iso, unix_milliseconds_to_iso
 from ._schemas import (
     KNOWN_PLACES_TABLES,
@@ -113,7 +114,7 @@ def parse_downloads(
         FirefoxDownload records
     """
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error as e:
         if warning_collector:
@@ -175,7 +176,7 @@ def get_download_stats(
     stats = FirefoxDownloadStats()
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return stats

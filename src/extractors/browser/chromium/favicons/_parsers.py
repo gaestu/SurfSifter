@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from core.logging import get_logger
 
 from ._schemas import (
@@ -276,7 +277,9 @@ def parse_favicons_database(
     source_file = file_info.get("source_path", db_path.name)
 
     try:
-        conn = sqlite3.connect(str(db_path))
+        # Read-only: an open that may write would move the -wal into the
+        # copy and delete it (#151)
+        conn = open_copy_readonly(db_path, callbacks=callbacks)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -516,7 +519,9 @@ def parse_top_sites_database(
     source_file = file_info.get("source_path", db_path.name)
 
     try:
-        conn = sqlite3.connect(str(db_path))
+        # Read-only: an open that may write would move the -wal into the
+        # copy and delete it (#151)
+        conn = open_copy_readonly(db_path, callbacks=callbacks)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 

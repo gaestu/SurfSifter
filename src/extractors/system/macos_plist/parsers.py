@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from core.logging import get_logger
+from extractors._shared.sqlite_helpers import open_copy_readonly
 
 
 # ---------------------------------------------------------------------------
@@ -493,7 +494,7 @@ def parse_quarantine_events(db_path: str, source_path: str, run_id: str) -> List
     results: List[Dict[str, Any]] = []
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
         try:
             cursor = conn.execute(

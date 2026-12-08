@@ -43,6 +43,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ....widgets import BrowserConfigWidget
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
@@ -279,6 +280,10 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                                 extracted = self._extract_single_file(
                                     fs_to_use, file_info, output_dir, partition_index,
                                     output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    callbacks=callbacks,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted)
                                 file_index += 1
@@ -378,11 +383,10 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
         missing = missing_files(
-            (
-                f.get("extracted_path")
-                for f in files
-                if f.get("copy_status") != "error"
-            ),
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
             output_dir,
         )
         if missing:
@@ -704,6 +708,11 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         output_dir: Path,
         partition_index: int,
         output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """
         Extract a single permissions or content-prefs SQLite file.
@@ -711,7 +720,9 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         Filename includes partition index and content hash. Two files with
         the same profile name and content (under two users) get numbered
         copies (``output_names`` holds the names given in this run), so
-        that each keeps its own ``-wal`` and ``-shm`` files.
+        that each keeps its own ``-wal``, ``-journal`` and ``-shm`` files
+        (#151); one that the file list has and that cannot be copied is
+        recorded in ``manifest_data``.
         """
         logical_path = file_info["logical_path"]
         browser = file_info["browser"]
@@ -743,32 +754,13 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             output_path = output_names.unique(safe_name(local_name, 200), logical_path)
             output_path.write_bytes(content)
 
-            sidecar_files = []
-            for sidecar_suffix in ("-wal", "-shm"):
-                sidecar_logical = f"{logical_path}{sidecar_suffix}"
-                try:
-                    sidecar_content = evidence_fs.read_file(sidecar_logical)
-                except Exception:
-                    continue
-
-                sidecar_md5 = hashlib.md5(sidecar_content).hexdigest()
-                sidecar_sha256 = hashlib.sha256(sidecar_content).hexdigest()
-                sidecar_name = f"{output_path.name}{sidecar_suffix}"
-                sidecar_path = output_dir / sidecar_name
-
-                try:
-                    sidecar_path.write_bytes(sidecar_content)
-                    sidecar_files.append({
-                        "file_type": "sqlite_sidecar",
-                        "suffix": sidecar_suffix,
-                        "logical_path": sidecar_logical,
-                        "extracted_path": stored_path(sidecar_path, output_dir),
-                        "file_size_bytes": len(sidecar_content),
-                        "md5": sidecar_md5,
-                        "sha256": sidecar_sha256,
-                    })
-                except Exception as e:
-                    LOGGER.debug("Failed to extract sidecar %s: %s", sidecar_logical, e)
+            # The journal files of the database, beside its copy (#151)
+            companion_files = copy_sqlite_companions(
+                evidence_fs, logical_path, output_path, output_dir,
+                output_names=output_names, partition_index=partition_index,
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
 
             return {
                 "copy_status": "ok",
@@ -784,7 +776,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 "fs_type": file_info.get("fs_type"),
                 "forensic_path": file_info.get("forensic_path"),
                 "inode": file_info.get("inode"),
-                "sidecar_files": sidecar_files,
+                "companion_files": companion_files,
             }
 
         except Exception as e:

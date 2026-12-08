@@ -34,6 +34,7 @@ from typing import Dict, Any, Optional, List
 
 from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
@@ -44,6 +45,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ....widgets import BrowserConfigWidget
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
@@ -366,6 +368,9 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                                 extracted_file = self._extract_file(
                                     fs, file_info, output_dir, callbacks,
                                     output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -456,11 +461,10 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
         missing = missing_files(
-            (
-                f.get("extracted_path")
-                for f in files
-                if f.get("copy_status") != "error"
-            ),
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
             output_dir,
         )
         if missing:
@@ -899,6 +903,10 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with collision-safe naming.
@@ -966,21 +974,13 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 result["backup_date"] = file_info.get("backup_date")
                 result["original_filename"] = Path(source_path).name
             else:
-                # Copy companion files (WAL, journal, shm) for SQLite databases
-                companion_files = []
-                for suffix in ["-wal", "-shm"]:
-                    companion_path = source_path + suffix
-                    try:
-                        companion_content = evidence_fs.read_file(companion_path)
-                        companion_dest = Path(str(dest_path) + suffix)
-                        companion_dest.write_bytes(companion_content)
-                        companion_files.append({
-                            "suffix": suffix,
-                            "size_bytes": len(companion_content),
-                        })
-                        callbacks.on_log(f"Copied companion: {companion_path}", "info")
-                    except Exception:
-                        pass  # Companion doesn't exist
+                # The journal files of the database, beside its copy (#151)
+                companion_files = copy_sqlite_companions(
+                    evidence_fs, source_path, dest_path, output_dir,
+                    output_names=output_names, partition_index=partition_index,
+                    manifest_data=manifest_data, callbacks=callbacks,
+                    evidence_conn=evidence_conn, evidence_id=evidence_id,
+                )
 
                 result["companion_files"] = companion_files
 
@@ -1086,7 +1086,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 # Discover unknown tables for schema warnings
                 if warning_collector:
                     try:
-                        db_conn = sqlite3.connect(f"file:{file_path}?mode=ro", uri=True)
+                        db_conn = open_copy_readonly(file_path, callbacks=callbacks)
                         unknown_tables = discover_unknown_tables(
                             db_conn,
                             self.KNOWN_PLACES_TABLES,

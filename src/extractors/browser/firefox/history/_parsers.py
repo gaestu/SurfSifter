@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterator, Optional, Set, TYPE_CHECKING
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from extractors._shared.timestamps import prtime_to_iso
 from ._schemas import VISIT_TYPES, get_visit_type_label
 
@@ -148,7 +149,7 @@ def parse_history_visits(
         FirefoxVisit records ordered by visit_date DESC
     """
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return
@@ -245,7 +246,7 @@ def get_history_stats(db_path: Path) -> FirefoxHistoryStats:
     stats = FirefoxHistoryStats()
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return stats
@@ -321,7 +322,7 @@ def parse_search_queries(
         FirefoxSearchQuery records
     """
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return
@@ -420,7 +421,7 @@ def get_search_query_stats(db_path: Path) -> Dict[str, int]:
     stats = {"search_count": 0, "unique_terms": 0}
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return stats

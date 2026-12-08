@@ -36,6 +36,11 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
 )
+from ...._shared.sqlite_companions import (
+    COMPANION_SUFFIXES,
+    companion_stored_paths,
+    copy_sqlite_companions,
+)
 from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path, get_browser_display_name
 from .._parsers import parse_history_visits, get_history_stats, cocoa_to_iso
@@ -197,9 +202,18 @@ class SafariHistoryExtractor(BaseExtractor):
 
                 # Every file is read from the partition the file list gives
                 # for it. A partition that cannot be read is skipped (#79, #111).
+                # The -wal, -journal and -shm of a database that was copied
+                # lie beside its copy (#151); one whose database was not
+                # copied is copied as a file of its own, as before.
+                copied_databases = set()
                 try:
                     with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
-                        for file_data in partition_files:
+                        for file_data in sorted(
+                            partition_files,
+                            key=lambda f: _database_of(f["logical_path"]) is not None,
+                        ):
+                            if _database_of(file_data["logical_path"]) in copied_databases:
+                                continue
                             try:
                                 path_str = file_data["logical_path"]
                                 file_info = self._extract_file(
@@ -208,6 +222,11 @@ class SafariHistoryExtractor(BaseExtractor):
                                     output_names=output_names,
                                     # Relative to the output folder, not the run folder (#174)
                                     stored_base=output_dir,
+                                    manifest_data=manifest_data,
+                                    callbacks=callbacks,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
+                                    file_list_partition=partition_idx,
                                 )
                                 if file_info:
                                     file_info["partition_index"] = partition_idx
@@ -215,6 +234,8 @@ class SafariHistoryExtractor(BaseExtractor):
                                         file_info["inode"] = file_data["inode"]
                                     manifest_data["files"].append(file_info)
                                     callbacks.on_log(f"Copied: {path_str}", "info")
+                                    if file_info["artifact_type"] == "history_db":
+                                        copied_databases.add(path_str)
                             except Exception as e:
                                 record_failed_copy(
                                     manifest_data, callbacks, file_data["logical_path"],
@@ -284,8 +305,10 @@ class SafariHistoryExtractor(BaseExtractor):
 
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
+        manifest_files = manifest_data.get("files", [])
         missing = missing_files(
-            (f.get("local_path") for f in manifest_data.get("files", [])), output_dir
+            [*(f.get("local_path") for f in manifest_files), *companion_stored_paths(manifest_files)],
+            output_dir,
         )
         if missing:
             report_missing_files(
@@ -506,12 +529,21 @@ class SafariHistoryExtractor(BaseExtractor):
         partition_index: Optional[int] = None,
         output_names: Optional[OutputNames] = None,
         stored_base: Optional[Path] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
+        file_list_partition: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Extract a single file from evidence.
 
         Returns the file info. Raises if the file cannot be read or written;
-        the caller records the failed copy.
+        the caller records the failed copy. The ``-wal``, ``-journal`` and
+        ``-shm`` of ``History.db`` go beside its copy (#151); one that the
+        file list has (on ``file_list_partition``) and that cannot be copied
+        is recorded in ``manifest_data``.
         """
         content = evidence_fs.read_file(path_str)
 
@@ -549,7 +581,7 @@ class SafariHistoryExtractor(BaseExtractor):
         md5 = hashlib.md5(content).hexdigest()
         sha256 = hashlib.sha256(content).hexdigest()
 
-        return {
+        file_info = {
             "local_path": stored_path(dest_path, stored_base or output_dir),
             "source_path": path_str,
             "artifact_type": artifact_type,
@@ -559,3 +591,20 @@ class SafariHistoryExtractor(BaseExtractor):
             "sha256": sha256,
             "size_bytes": len(content),
         }
+        if artifact_type == "history_db":
+            # The journal files of the database, beside its copy (#151)
+            file_info["companion_files"] = copy_sqlite_companions(
+                evidence_fs, path_str, dest_path, stored_base or output_dir,
+                output_names=output_names, partition_index=file_list_partition,
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
+        return file_info
+
+
+def _database_of(path: str) -> Optional[str]:
+    """The database of a ``-wal``, ``-journal`` or ``-shm`` path, else None."""
+    for suffix in COMPANION_SUFFIXES:
+        if path.endswith(suffix):
+            return path[: -len(suffix)]
+    return None

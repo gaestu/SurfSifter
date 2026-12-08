@@ -104,6 +104,11 @@ def finish_status(collector) -> str:
     return call.kwargs["status"] if "status" in call.kwargs else call.args[2]
 
 
+def quarantine_companions(path: str) -> list[str]:
+    """QuarantineEventsV2 is SQLite: its journal files are read by their path beside it (#151)."""
+    return [path + suffix for suffix in ("-wal", "-journal", "-shm")]
+
+
 def files_below(folder: Path) -> list[str]:
     return sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file())
 
@@ -336,7 +341,9 @@ class TestTwoPartitions:
 
     def test_each_partition_is_read_only_for_its_own_files(self, run):
         assert sorted(run.open_fs.read_paths) == sorted([SYSTEM_VERSION, FINDER])
-        assert sorted(run.opened[2].read_paths) == sorted([SYSTEM_VERSION, FINDER, QUARANTINE])
+        assert sorted(run.opened[2].read_paths) == sorted(
+            [SYSTEM_VERSION, FINDER, QUARANTINE, *quarantine_companions(QUARANTINE)]
+        )
         # Listed on partition 2 only: never read from the open partition
         assert QUARANTINE not in run.open_fs.read_paths
         assert set(run.opened) == {2} and run.opened[2].closed is True
@@ -864,7 +871,10 @@ class TestSinglePartition:
         for path in NEAR_MISSES:
             assert path not in copied, path
             assert path not in extracted.open_fs.read_paths, path
-        assert sorted(extracted.open_fs.read_paths) == sorted(extracted.contents)
+        quarantine = next(path for path in extracted.contents if path.endswith("QuarantineEventsV2"))
+        assert sorted(extracted.open_fs.read_paths) == sorted(
+            [*extracted.contents, *quarantine_companions(quarantine)]
+        )
         assert files_below(extracted.output_dir / "plists") == sorted(f"p1{path}" for path in extracted.contents)
         assert extracted.open_fs.scanned_patterns == []
 

@@ -357,7 +357,10 @@ class TestSecondOfTwoQueries:
         )
 
         assert ok is True
-        assert len(conn.queries) == self.SECOND_DISCOVERY_QUERY
+        # Bookmarks then looks up the -wal, -journal and -shm of places.sqlite,
+        # which it could not read, in the file list (#151)
+        companion_lookup = 1 if extractor_class is FirefoxBookmarksExtractor else 0
+        assert len(conn.queries) == self.SECOND_DISCOVERY_QUERY + companion_lookup
         assert [entry["logical_path"] for entry in manifest["files"]] == [f"/{listed_file}"]
         assert partition.read_paths != []
         callbacks.on_error.assert_not_called()

@@ -37,6 +37,7 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -285,6 +286,9 @@ class FirefoxHistoryExtractor(BaseExtractor):
                                 extracted = self._extract_file(
                                     fs_to_use, file_info, output_dir, callbacks,
                                     output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 extracted["partition_index"] = partition_index
                                 manifest_data["files"].append(extracted)
@@ -379,7 +383,9 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
-        missing = missing_files((f.get("extracted_path") for f in files), output_dir)
+        missing = missing_files(
+            [*(f.get("extracted_path") for f in files), *companion_stored_paths(files)], output_dir
+        )
         if missing:
             report_missing_files(
                 callbacks, missing,
@@ -668,11 +674,18 @@ class FirefoxHistoryExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """Copy file from evidence to workspace with metadata.
 
         ``output_names`` holds the names given in this run: a second file
         that would get the same name (the hash is short) gets a numbered copy.
+        The ``-wal``, ``-journal`` and ``-shm`` files of a database go beside
+        its copy (#151); one that the file list has and that cannot be copied
+        is recorded in ``manifest_data``.
         """
         source_path = file_info["logical_path"]
         browser = file_info["browser"]
@@ -706,21 +719,13 @@ class FirefoxHistoryExtractor(BaseExtractor):
         if not isinstance(fs_type, str):
             fs_type = "unknown"
 
-        # Copy companion files (WAL, journal, shm)
-        companion_files = []
-        for suffix in ["-wal", "-journal", "-shm"]:
-            companion_path = source_path + suffix
-            try:
-                companion_content = evidence_fs.read_file(companion_path)
-                companion_dest = Path(str(dest_path) + suffix)
-                companion_dest.write_bytes(companion_content)
-                companion_files.append({
-                    "suffix": suffix,
-                    "size_bytes": len(companion_content),
-                })
-                callbacks.on_log(f"Copied companion: {companion_path}", "info")
-            except Exception:
-                pass  # Companion doesn't exist
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
         return {
             "copy_status": "ok",

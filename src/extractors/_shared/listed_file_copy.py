@@ -10,7 +10,9 @@ the rules of the file list extractors:
 - a partition that cannot be read is recorded with ``record_skipped_partition``
   and a file that cannot be copied with ``record_failed_copy``; both make the
   run ``partial`` (#111);
-- a cancel stops the loop, and the caller ends the run ``cancelled`` (#96).
+- a cancel stops the loop, and the caller ends the run ``cancelled`` (#96);
+- the ``-wal``, ``-journal`` and ``-shm`` of a file that ``is_sqlite`` names
+  go beside its copy (``copy_sqlite_companions``, #151).
 
 Usage:
     entries, cancelled = copy_listed_files(
@@ -25,7 +27,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from core.logging import get_logger
 from core.output_paths import contained_path, name_key, safe_name
@@ -36,6 +38,7 @@ from .file_list_discovery import (
     record_skipped_partition,
 )
 from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from .sqlite_companions import copy_sqlite_companions
 
 __all__ = ["copy_listed_files", "remove_partial_output", "safe_name"]
 
@@ -52,6 +55,9 @@ def copy_listed_files(
     callbacks,
     *,
     artifact: str = "file",
+    is_sqlite: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    evidence_conn=None,
+    evidence_id: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """
     Copy files from the partitions the file list gives for them.
@@ -69,6 +75,13 @@ def copy_listed_files(
         callbacks: Extractor callbacks (``on_log``, ``on_progress``,
             ``is_cancelled``)
         artifact: What the files are, for notes and progress texts
+        is_sqlite: True for a file (its input dict) that is an SQLite
+            database: its ``-wal``, ``-journal`` and ``-shm`` are copied
+            beside its copy and listed under ``companion_files`` of its
+            entry, with stored paths relative to ``output_dir`` (#151)
+        evidence_conn: Evidence database, for the file list lookup of a
+            companion file that cannot be read
+        evidence_id: Evidence of the file list rows
 
     Returns:
         ``(entries, cancelled)``. ``entries`` has one dict per file that was
@@ -127,6 +140,19 @@ def copy_listed_files(
                         record_failed_copy(
                             manifest_data, callbacks, source_path, partition_index, exc
                         )
+                    if (
+                        entry["copy_status"] == "ok"
+                        and is_sqlite is not None
+                        and is_sqlite(file_info)
+                    ):
+                        # The journal files of the database, beside its copy (#151)
+                        entry["companion_files"] = copy_sqlite_companions(
+                            partition_fs, source_path, dest_path, output_root,
+                            output_names=_Destinations(output_root, used_destinations),
+                            partition_index=partition_index,
+                            manifest_data=manifest_data, callbacks=callbacks,
+                            evidence_conn=evidence_conn, evidence_id=evidence_id,
+                        )
                     entries.append(entry)
         except PartitionUnavailable as exc:
             record_skipped_partition(
@@ -162,6 +188,26 @@ def _destination(
         )
     used_destinations[key] = source_path
     return dest_path, key
+
+
+class _Destinations:
+    """
+    The destinations of ``copy_listed_files`` in the form that
+    ``copy_sqlite_companions`` reserves names with (``root``, ``claim``,
+    ``release`` of ``core.output_paths.OutputNames``): a companion file is
+    reserved under the same rule as the files of the run.
+    """
+
+    def __init__(self, output_root: Path, used_destinations: Dict[str, str]):
+        self.root = output_root
+        self._used = used_destinations
+
+    def claim(self, relative: Union[str, Path], source: str = "") -> Path:
+        dest_path, _key = _destination(self.root, str(relative), source, self._used)
+        return dest_path
+
+    def release(self, dest_path: Union[str, Path]) -> None:
+        self._used.pop(name_key(str(Path(dest_path).resolve())), None)
 
 
 def remove_partial_output(output_path: Path) -> bool:

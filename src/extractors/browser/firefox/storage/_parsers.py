@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ._schemas import (
     KNOWN_WEBAPPSSTORE_TABLES,
     KNOWN_WEBAPPSSTORE_COLUMNS,
@@ -303,7 +304,7 @@ def parse_webappsstore(
     partition_index = loc.get("partition_index")
 
     try:
-        conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(sqlite_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -413,7 +414,7 @@ def parse_modern_localstorage(
     found_conversion_types: Set[int] = set()
 
     try:
-        conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(sqlite_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -568,7 +569,7 @@ def parse_indexeddb_sqlite(
     partition_index = loc.get("partition_index")
 
     try:
-        conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(sqlite_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 

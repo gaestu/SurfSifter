@@ -20,6 +20,7 @@ from core.output_paths import OutputNames, safe_name
 
 from ...._shared.extracted_paths import stored_path
 from ...._shared.file_list_discovery import require_file_list
+from ...._shared.sqlite_companions import copy_sqlite_companions
 from .._discovery import discover_safari_files
 from core.logging import get_logger
 
@@ -168,12 +169,17 @@ def extract_storage_file(
     output_dir: Path,
     callbacks: Any = None,
     output_names: Optional[OutputNames] = None,
+    *,
+    manifest_data: Optional[Dict[str, Any]] = None,
+    evidence_conn: Any = None,
+    evidence_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Extract (copy) a single storage file from evidence to workspace.
 
     Creates a safe filename incorporating the partition index and a path
-    hash for deduplication. Computes MD5 and SHA256 hashes.
+    hash for deduplication. Computes MD5 and SHA256 hashes. The ``-wal``,
+    ``-journal`` and ``-shm`` files go beside the copy (#151).
 
     Args:
         evidence_fs: Evidence filesystem to read from.
@@ -183,6 +189,10 @@ def extract_storage_file(
         output_names: The names given in this run. A second file that would
             get the same name (the hash in the name is short) gets a
             numbered copy.
+        manifest_data: Manifest of the run; gets a companion file that the
+            file list has and that cannot be copied.
+        evidence_conn: Evidence database (file list of the companion files).
+        evidence_id: Evidence of the file list rows.
 
     Returns:
         Enriched location dict with ``extracted_path``, ``md5``, ``sha256``,
@@ -219,6 +229,14 @@ def extract_storage_file(
 
         if callbacks:
             callbacks.on_log(f"Extracted: {path_str}", "debug")
+
+        # The journal files of the database, beside its copy (#151)
+        result["companion_files"] = copy_sqlite_companions(
+            evidence_fs, path_str, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_idx,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
     except Exception as e:
         LOGGER.warning("Failed to extract storage file %s: %s", path_str, e)

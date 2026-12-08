@@ -33,6 +33,7 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.sqlite_companions import companion_stored_paths
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -252,6 +253,9 @@ class SafariStorageExtractor(BaseExtractor):
                                 extracted = extract_storage_file(
                                     fs_to_use, loc, output_dir, callbacks,
                                     output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["storage_locations"].append(extracted)
                                 if extracted.get("copy_status") == "error":
@@ -355,7 +359,10 @@ class SafariStorageExtractor(BaseExtractor):
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
         missing = missing_files(
-            (loc.get("extracted_path") for loc in storage_locations if loc.get("copy_status") != "error"),
+            [
+                *(loc.get("extracted_path") for loc in storage_locations if loc.get("copy_status") != "error"),
+                *companion_stored_paths(storage_locations),
+            ],
             output_dir,
         )
         if missing:

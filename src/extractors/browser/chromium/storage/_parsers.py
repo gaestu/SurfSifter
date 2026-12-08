@@ -14,6 +14,7 @@ import sqlite3
 from pathlib import Path
 from typing import Dict, Any, Optional, List, TYPE_CHECKING
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from core.database.helpers.sql_utils import bindable_record
 from core.logging import get_logger
 from ....image_signatures import detect_image_type
@@ -212,7 +213,7 @@ def _parse_old_localstorage_files(
         file_records = 0
 
         try:
-            conn = sqlite3.connect(f"file:{ls_file}?mode=ro", uri=True)
+            conn = open_copy_readonly(ls_file)
             try:
                 cursor = conn.execute("SELECT key, value FROM ItemTable")
                 for key, value_blob in cursor:

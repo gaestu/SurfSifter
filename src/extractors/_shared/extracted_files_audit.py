@@ -132,6 +132,7 @@ def record_browser_files(
                 "metadata_json": _build_browser_metadata_json(file_info),
             }
             extracted_records.append(record)
+            extracted_records.extend(_companion_records(file_info, source_path))
 
         # Deduplicate by (source_path, dest_filename, partition) within the
         # same run: the same path on two partitions is two files (#115)
@@ -293,6 +294,41 @@ def record_carved_files(
         )
         LOGGER.warning("Failed to record extracted files: %s", exc, exc_info=True)
         return 0
+
+
+def _companion_records(file_info: Dict[str, Any], database_path: str) -> List[Dict[str, Any]]:
+    """
+    One audit record per ``-wal``, ``-journal`` and ``-shm`` of a database
+    (``companion_files`` of its manifest entry, #151): a copied one with its
+    path, size and hashes, a failed one with its error, as for the database.
+    """
+    records = []
+    for companion in file_info.get("companion_files") or []:
+        if not isinstance(companion, dict) or not companion.get("logical_path"):
+            continue
+        source_path = companion["logical_path"]
+        extracted_path = companion.get("extracted_path") or ""
+        name = Path(extracted_path).name if extracted_path else Path(source_path).name
+        records.append({
+            "dest_rel_path": Path(extracted_path).name if extracted_path else "",
+            "dest_filename": name,
+            "source_path": normalize_evidence_path(source_path),
+            "source_inode": None,
+            "partition_index": file_info.get("partition_index"),
+            "source_offset_bytes": None,
+            "source_block_size": None,
+            "size_bytes": companion.get("size_bytes"),
+            "file_type": "SQLite " + str(companion.get("suffix") or "").lstrip("-"),
+            "md5": companion.get("md5"),
+            "sha256": companion.get("sha256"),
+            "status": companion.get("copy_status", "ok"),
+            "error_message": companion.get("error"),
+            "metadata_json": json.dumps({
+                "database": normalize_evidence_path(database_path),
+                "suffix": companion.get("suffix"),
+            }),
+        })
+    return records
 
 
 def _build_browser_metadata_json(file_info: Dict[str, Any]) -> Optional[str]:

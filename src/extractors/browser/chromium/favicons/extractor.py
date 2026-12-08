@@ -41,6 +41,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
     require_file_list,
@@ -311,7 +312,9 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         named = []
         for file_info in files:
             named.append(file_info.get("local_path"))
+            # Paths of the journal files in a manifest of an earlier version
             named.extend(file_info.get("journal_files") or [])
+        named.extend(companion_stored_paths(files))
         missing = missing_files(named, output_dir)
         if missing:
             report_missing_files(
@@ -609,6 +612,9 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                             callbacks,
                             partition_index=partition_index,
                             output_names=output_names,
+                            manifest_data=manifest_data,
+                            evidence_conn=evidence_conn,
+                            evidence_id=evidence_id,
                         )
                         if file_info:
                             copied_paths.add((partition_index, path_str))
@@ -647,11 +653,17 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         partition_index: Optional[int] = None,
         output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Optional[Dict]:
         """Copy a single database file and its journal files.
 
         ``output_names`` holds the names given by this search: two databases
-        never get the same copy.
+        never get the same copy. The ``-wal``, ``-journal`` and ``-shm``
+        files go beside the copy (#151); one that the file list has and that
+        cannot be copied is recorded in ``manifest_data``.
         """
         try:
             content = evidence_fs.read_file(source_path)
@@ -680,24 +692,19 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 ),
                 source_path,
             )
-            filename = dest_path.name
             dest_path.write_bytes(content)
 
             # Calculate hashes
             md5 = hashlib.md5(content).hexdigest()
             sha256 = hashlib.sha256(content).hexdigest()
 
-            # Copy journal/wal files if they exist
-            journal_files = []
-            for suffix in ["-journal", "-wal", "-shm"]:
-                journal_path = source_path + suffix
-                try:
-                    journal_content = evidence_fs.read_file(journal_path)
-                    journal_dest = output_dir / (filename + suffix)
-                    journal_dest.write_bytes(journal_content)
-                    journal_files.append(stored_path(journal_dest, output_dir))
-                except Exception:
-                    pass
+            # The journal files of the database, beside its copy (#151)
+            companion_files = copy_sqlite_companions(
+                evidence_fs, source_path, dest_path, output_dir,
+                output_names=output_names, partition_index=partition_index,
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
 
             return {
                 "local_path": stored_path(dest_path, output_dir),
@@ -709,7 +716,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 "md5": md5,
                 "sha256": sha256,
                 "size_bytes": len(content),
-                "journal_files": journal_files,
+                "companion_files": companion_files,
             }
 
         except Exception as e:

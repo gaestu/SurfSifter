@@ -43,6 +43,7 @@ from typing import Dict, Any, Optional, List
 
 from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ....widgets import BrowserConfigWidget
@@ -53,6 +54,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
     require_file_list,
@@ -279,6 +281,9 @@ class ChromiumAutofillExtractor(BaseExtractor):
                                     callbacks,
                                     partition_index=partition_index,
                                     output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -357,7 +362,11 @@ class ChromiumAutofillExtractor(BaseExtractor):
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
         missing = missing_files(
-            (f.get("extracted_path") for f in files if f.get("copy_status") != "error"), output_dir
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
+            output_dir,
         )
         if missing:
             report_missing_files(
@@ -616,11 +625,18 @@ class ChromiumAutofillExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         partition_index: Optional[int] = None,
         output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """Copy file from evidence to workspace and collect metadata.
 
         ``output_names`` holds the names given in this run: two files of the
-        evidence never get the same copy.
+        evidence never get the same copy. The ``-wal``, ``-journal`` and
+        ``-shm`` files of the database go beside the copy (#151); one that the
+        file list has and that cannot be copied is recorded in
+        ``manifest_data``.
         """
         try:
             source_path = file_info["logical_path"]
@@ -648,6 +664,14 @@ class ChromiumAutofillExtractor(BaseExtractor):
             sha256 = hashlib.sha256(file_content).hexdigest()
             size = len(file_content)
 
+            # The journal files of the database, beside its copy (#151)
+            companion_files = copy_sqlite_companions(
+                evidence_fs, source_path, dest_path, output_dir,
+                output_names=output_names, partition_index=partition_index,
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
+
             return {
                 "copy_status": "ok",
                 "size_bytes": size,
@@ -661,6 +685,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 "logical_path": source_path,
                 "artifact_type": "autofill",
                 "partition_index": partition_index,
+                "companion_files": companion_files,
             }
 
         except Exception as e:
@@ -747,7 +772,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
         counts = {"autofill": 0, "profiles": 0, "credentials": 0, "credit_cards": 0, "ibans": 0, "search_engines": 0, "profile_tokens": 0, "block_list": 0}
 
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
             conn.row_factory = sqlite3.Row
         except Exception as e:
             LOGGER.error("Failed to open Web Data: %s", e)
@@ -859,7 +884,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
     ) -> int:
         """Parse Chromium Login Data SQLite database using modular parser."""
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
             conn.row_factory = sqlite3.Row
         except Exception as e:
             LOGGER.error("Failed to open Login Data: %s", e)

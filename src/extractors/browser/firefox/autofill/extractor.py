@@ -38,6 +38,7 @@ from typing import Dict, Any, Optional, List
 
 from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
@@ -48,6 +49,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ....widgets import BrowserConfigWidget
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
@@ -282,6 +284,9 @@ class FirefoxAutofillExtractor(BaseExtractor):
                                 extracted_file = self._extract_file(
                                     fs, file_info, output_dir, callbacks,
                                     output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -378,11 +383,10 @@ class FirefoxAutofillExtractor(BaseExtractor):
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
         missing = missing_files(
-            (
-                f.get("extracted_path")
-                for f in files
-                if f.get("copy_status") != "error"
-            ),
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
             output_dir,
         )
         if missing:
@@ -640,6 +644,10 @@ class FirefoxAutofillExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with collision-safe naming.
@@ -677,22 +685,17 @@ class FirefoxAutofillExtractor(BaseExtractor):
             sha256 = hashlib.sha256(file_content).hexdigest()
             size = len(file_content)
 
-            # Copy companion files (-wal, -shm) for SQLite databases
+            # The journal files of an SQLite database (formhistory.sqlite,
+            # signons.sqlite, key4.db; key3.db is Berkeley DB), beside its
+            # copy (#151)
             companion_files = []
-            if file_type in ("formhistory", "signons"):
-                for suffix in ["-wal", "-shm"]:
-                    companion_path = source_path + suffix
-                    try:
-                        companion_content = evidence_fs.read_file(companion_path)
-                        companion_dest = Path(str(dest_path) + suffix)
-                        companion_dest.write_bytes(companion_content)
-                        companion_files.append({
-                            "suffix": suffix,
-                            "size_bytes": len(companion_content),
-                        })
-                        callbacks.on_log(f"Copied companion: {companion_path}", "info")
-                    except Exception:
-                        pass  # Companion doesn't exist
+            if file_type in ("formhistory", "signons", "key4"):
+                companion_files = copy_sqlite_companions(
+                    evidence_fs, source_path, dest_path, output_dir,
+                    output_names=output_names, partition_index=partition_index,
+                    manifest_data=manifest_data, callbacks=callbacks,
+                    evidence_conn=evidence_conn, evidence_id=evidence_id,
+                )
 
             return {
                 "copy_status": "ok",
@@ -800,7 +803,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
         counts = {"autofill": 0, "deleted_form_history": 0}
 
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
             conn.row_factory = sqlite3.Row
         except Exception as e:
             LOGGER.error("Failed to open formhistory.sqlite: %s", e)
@@ -874,7 +877,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
     ) -> int:
         """Parse legacy Firefox signons.sqlite database."""
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
             conn.row_factory = sqlite3.Row
         except Exception as e:
             LOGGER.error("Failed to open signons.sqlite: %s", e)

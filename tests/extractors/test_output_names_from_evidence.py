@@ -311,7 +311,7 @@ class TestFirefoxPermissions:
         wal_files = [
             (work / sidecar["extracted_path"]).read_bytes()
             for entry in entries
-            for sidecar in entry["sidecar_files"]
+            for sidecar in entry["companion_files"]
         ]
         assert wal_files == [b"wal of alice", b"wal of bob"]
         assert len(files_below(work)) == 4

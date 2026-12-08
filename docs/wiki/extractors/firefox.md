@@ -4,7 +4,7 @@ Source: `src/extractors/browser/firefox/`
 
 ## Overview
 - Scope: Firefox family extractors for Firefox, Firefox ESR (label-only), and Tor Browser using firefox/_patterns.
-- Extraction: Uses the profile roots of firefox/_patterns to locate artifacts in the file list, on all partitions (every extractor with a browser selection searches the same roots, see Patterns); most extractors copy SQLite/JSON/LZ4 artifacts (plus WAL/journal/shm when present) and write per-run manifests. The filesystem is not searched: without a file list a run stops with "File list required" (see Workflow and Behavior → Partitions).
+- Extraction: Uses the profile roots of firefox/_patterns to locate artifacts in the file list, on all partitions (every extractor with a browser selection searches the same roots, see Patterns); most extractors copy SQLite/JSON/LZ4 artifacts (an SQLite database with its -wal/-journal/-shm beside the copy, see Extraction → SQLite journal files) and write per-run manifests. The filesystem is not searched: without a file list a run stops with "File list required" (see Workflow and Behavior → Partitions).
 - Ingestion: Parses Firefox artifacts (places.sqlite, cookies.sqlite, sessionstore.jsonlz4, etc.), converts PRTime/epoch timestamps, and inserts into evidence DB tables via core.database helpers (plus urls/images integrations where implemented).
 
 ## Extractors

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Set
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from core.logging import get_logger
 from .._parsers import cocoa_to_iso
 
@@ -47,7 +48,9 @@ def parse_cache_db(db_path: Path) -> List[SafariCacheEntry]:
         return entries
 
     try:
-        conn = sqlite3.connect(str(db_path))
+        # Read-only: an open that may write would move the -wal into the
+        # copy and delete it (#151)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -137,7 +140,9 @@ def get_cache_db_tables(
     """Return table names from a Cache.db SQLite file."""
     own_conn = False
     if conn is None:
-        conn = sqlite3.connect(str(db_path))
+        # Read-only: an open that may write would move the -wal into the
+        # copy and delete it (#151)
+        conn = open_copy_readonly(db_path)
         own_conn = True
     try:
         rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -156,7 +161,9 @@ def get_cache_db_columns(
     """Return column names for a specific table in Cache.db."""
     own_conn = False
     if conn is None:
-        conn = sqlite3.connect(str(db_path))
+        # Read-only: an open that may write would move the -wal into the
+        # copy and delete it (#151)
+        conn = open_copy_readonly(db_path)
         own_conn = True
     try:
         rows = conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()

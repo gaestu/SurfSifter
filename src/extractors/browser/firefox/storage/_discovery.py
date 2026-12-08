@@ -22,6 +22,7 @@ from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
 
 from core.output_paths import OutputNames, safe_name
 from ...._shared.extracted_paths import stored_path
+from ...._shared.sqlite_companions import copy_sqlite_companions
 
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -313,11 +314,16 @@ def extract_storage_file(
     output_dir: Path,
     callbacks: "ExtractorCallbacks",
     output_names: Optional[OutputNames] = None,
+    *,
+    manifest_data: Optional[Dict[str, Any]] = None,
+    evidence_conn=None,
+    evidence_id: Optional[int] = None,
 ) -> Dict:
     """
     Copy storage SQLite file from evidence to workspace.
 
     Includes partition_index AND path hash in output path to prevent overwrites.
+    The ``-wal``, ``-journal`` and ``-shm`` files go beside the copy (#151).
 
     Args:
         evidence_fs: Evidence filesystem handle
@@ -327,6 +333,10 @@ def extract_storage_file(
         output_names: The names given in this run. A second file that would
             get the same name (the hash in the name is short) gets a
             numbered copy.
+        manifest_data: Manifest of the run; gets a companion file that the
+            file list has and that cannot be copied
+        evidence_conn: Evidence database (file list of the companion files)
+        evidence_id: Evidence of the file list rows
 
     Returns:
         Dict with copy status and metadata
@@ -371,6 +381,14 @@ def extract_storage_file(
         sha256 = hashlib.sha256(file_content).hexdigest()
         size = len(file_content)
 
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
+
         return {
             "copy_status": "ok",
             "browser": browser,
@@ -384,6 +402,7 @@ def extract_storage_file(
             "md5": md5,
             "sha256": sha256,
             "partition_index": partition_index,
+            "companion_files": companion_files,
         }
 
     except Exception as e:

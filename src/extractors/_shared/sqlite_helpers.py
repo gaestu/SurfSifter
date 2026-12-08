@@ -2,7 +2,9 @@
 Safe SQLite helpers for browser extractors.
 
 Provides utilities for safely reading SQLite databases from evidence:
-- Read-only connections to prevent modification
+- Read-only connections to prevent modification (``open_copy_readonly``
+  for the copy of a database in the case folder, also with a hot rollback
+  journal beside it)
 - Automatic copying to handle locked databases
 - Error handling for corrupt/incomplete databases
 
@@ -20,6 +22,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, List, Optional, Tuple, Union
 
+from core.logging import get_logger
+from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
+
+LOGGER = get_logger("extractors._shared.sqlite_helpers")
+
 
 class SQLiteReadError(Exception):
     """Raised when SQLite database cannot be read."""
@@ -32,6 +39,7 @@ def safe_sqlite_connect(
     copy_first: bool = False,
     timeout: float = 5.0,
     text_factory: Optional[type] = None,
+    callbacks: Any = None,
 ) -> Iterator[sqlite3.Connection]:
     """
     Safely connect to SQLite database in read-only mode.
@@ -46,6 +54,9 @@ def safe_sqlite_connect(
             that contain raw binary data which would otherwise fail UTF-8
             decoding.  When *None* (the default) the stdlib default
             (``str``) is kept.
+        callbacks: Extractor callbacks; the run log says when a hot
+            rollback journal was rolled back in a temporary copy
+            (``open_copy_readonly``)
 
     Yields:
         sqlite3.Connection in read-only mode
@@ -76,9 +87,9 @@ def safe_sqlite_connect(
         else:
             target_path = db_path
 
-        # Open in read-only mode using URI
-        uri = f"file:{target_path}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+        # Open in read-only mode (a hot rollback journal is rolled back in
+        # a temporary copy, #151)
+        conn = open_copy_readonly(target_path, timeout=timeout, callbacks=callbacks)
         conn.row_factory = sqlite3.Row  # Enable column access by name
         if text_factory is not None:
             conn.text_factory = text_factory
@@ -93,6 +104,176 @@ def safe_sqlite_connect(
             conn.close()
         if temp_copy and temp_copy.exists():
             temp_copy.unlink()
+
+
+class RolledBackCopyConnection(sqlite3.Connection):
+    """
+    Connection to a temporary copy of a database whose rollback journal was
+    rolled back there (``open_copy_readonly``). ``close()`` removes the
+    temporary folder.
+    """
+
+    temp_dir: Optional[Path] = None
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._remove_temp_dir()
+
+    def _remove_temp_dir(self) -> None:
+        temp_dir, self.temp_dir = self.temp_dir, None
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def __del__(self) -> None:
+        # A connection that is not closed still leaves no folder behind. The
+        # handle is closed first: an open file cannot be removed everywhere.
+        try:
+            super().close()
+        except Exception:  # noqa: BLE001 - nothing can be reported from here
+            pass
+        try:
+            self._remove_temp_dir()
+        except Exception:  # noqa: BLE001 - nothing can be reported from here
+            pass
+
+
+# The magic of a rollback journal; at the end of the journal it closes the
+# record that names another journal file (pager.c, readSuperJournal)
+_JOURNAL_MAGIC = bytes((0xD9, 0xD5, 0x05, 0xF9, 0x20, 0xA1, 0x63, 0xD7))
+
+
+def _leave_out_super_journal_record(journal: Path) -> bool:
+    """
+    Make SQLite read no name of another file from ``journal`` (a temporary copy).
+
+    A rollback journal can end with a record that names another journal
+    file: the name, its length (4 bytes at size - 16), its checksum (4 bytes
+    at size - 12) and the journal magic (the last 8 bytes). SQLite reads the
+    record only if the last 8 bytes are the magic and the file has at least
+    16 bytes. The magic is overwritten with zeros, so the rollback reads and
+    changes only the files in the temporary folder; the size of the journal
+    and everything before the record stay as they are.
+
+    Returns:
+        True if the journal had such a record (with a name length that fits
+        in the file); a journal shorter than 16 bytes, or without the magic
+        at its end, is left as it is.
+    """
+    with open(journal, "r+b") as handle:
+        size = handle.seek(0, 2)
+        if size < 16:
+            return False
+        handle.seek(size - 16)
+        tail = handle.read(16)
+        if tail[8:] != _JOURNAL_MAGIC:
+            return False
+        handle.seek(size - 8)
+        handle.write(bytes(8))
+    length = int.from_bytes(tail[:4], "big")
+    return 0 < length <= size - 16
+
+
+def _is_hot_rollback_journal(error: sqlite3.Error, db_path: Path) -> bool:
+    """SQLite refused a read-only open because a rollback journal must be rolled back."""
+    name = getattr(error, "sqlite_errorname", None)
+    if name is not None:
+        return name == "SQLITE_READONLY_ROLLBACK"
+    # Python before 3.11 has no error name
+    return (
+        "attempt to write a readonly database" in str(error)
+        and Path(str(db_path) + "-journal").exists()
+    )
+
+
+def open_copy_readonly(
+    db_path: Union[str, Path],
+    *,
+    timeout: float = 5.0,
+    callbacks: Any = None,
+) -> sqlite3.Connection:
+    """
+    Open the copy of an evidence database for reading, without changing it.
+
+    The copy is opened with ``mode=ro``: SQLite reads its ``-wal`` beside it
+    and changes neither the database nor the log (#151).
+
+    A hot rollback journal beside the copy (the database was copied in the
+    middle of a write transaction) makes SQLite refuse a read-only open: it
+    would have to roll the journal back into the database. Then the database
+    and its ``-journal`` are copied into a new temporary folder, SQLite rolls
+    the transaction back there, and the connection to that copy is returned.
+    The copy in the case folder and its ``-journal`` stay as they were copied.
+    A warning in the application log, and with ``callbacks`` a line of the
+    run log, says so. Closing the connection removes the temporary folder.
+
+    The rollback reads and changes only the files in the temporary folder:
+    a record at the end of the journal that names another file (written for
+    a transaction over several databases) is left out of the temporary
+    ``-journal``, and the warning says so. The transaction is rolled back as
+    for any hot journal, not read as it is: a copy taken during such a
+    transaction is far more likely than one taken in the short moment after
+    its commit.
+
+    Every other error is left as it was: an error of ``connect`` is raised,
+    and a database that cannot be read gives its error at the first
+    statement of the caller, as before.
+
+    Args:
+        db_path: The copy of the database in the case folder
+        timeout: Busy timeout of the connection
+        callbacks: Extractor callbacks of the run, for the run log line
+
+    Returns:
+        A connection; for a rolled-back copy a ``RolledBackCopyConnection``
+    """
+    db_path = Path(db_path)
+    # Every character of the path is encoded: a name with "#", "?", "%" or a
+    # space opens that file and no other
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    try:
+        # The refusal comes at the first statement, not at connect
+        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        return conn
+    except sqlite3.Error as exc:
+        if not _is_hot_rollback_journal(exc, db_path):
+            # The caller meets this error at its own first statement
+            return conn
+    conn.close()
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="sqlite_rollback_"))
+    copy: Optional[RolledBackCopyConnection] = None
+    try:
+        temp_db = temp_dir / db_path.name
+        shutil.copyfile(db_path, temp_db)
+        temp_journal = Path(str(temp_db) + "-journal")
+        shutil.copyfile(Path(str(db_path) + "-journal"), temp_journal)
+        named_other_file = _leave_out_super_journal_record(temp_journal)
+        copy = sqlite3.connect(str(temp_db), timeout=timeout, factory=RolledBackCopyConnection)
+        copy.temp_dir = temp_dir
+        # SQLite rolls the journal back into the temporary copy here
+        copy.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except BaseException:
+        if copy is not None:
+            copy.close()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+    message = (
+        f"Hot rollback journal beside {db_path}: read from a rolled-back "
+        "temporary copy; the copy in the case folder is unchanged"
+    )
+    if named_other_file:
+        message += (
+            "; the journal named another file, and that record was left out "
+            "of the temporary copy"
+        )
+    LOGGER.warning("%s", log_safe(message, EVIDENCE_TEXT_LIMIT))
+    if callbacks is not None:
+        callbacks.on_log(message, "warning")
+    return copy
 
 
 def copy_sqlite_for_reading(
