@@ -216,12 +216,33 @@ class KeepAllRotatingFileHandler(RotatingFileHandler):
     file, so no record is lost. The application log gets one warning, and
     the rotation is tried again when the file has grown by another tenth of
     the size.
+
+    A handler that was closed does not open its file again. ``FileHandler``
+    opens a closed file again for the next record; a record that another
+    thread hands to the handler while it is closed is left out instead, so
+    the file of a log that was ended (the log of a removed evidence) stays
+    closed and its last line stays the last one.
     """
 
     def __init__(self, filename: os.PathLike | str, max_bytes: int, encoding: str = "utf-8"):
         super().__init__(filename, maxBytes=max_bytes, backupCount=0, encoding=encoding)
         self._retry_at = 0
         self._failure_reported = False
+        self._ended = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # Called with the lock of the handler held, as close() holds it
+        if self._ended:
+            return
+        super().emit(record)
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            self._ended = True
+            super().close()
+        finally:
+            self.release()
 
     def shouldRollover(self, record: logging.LogRecord) -> bool:
         if not super().shouldRollover(record):

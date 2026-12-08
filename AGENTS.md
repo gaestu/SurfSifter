@@ -88,7 +88,7 @@ One record of a log is one line. A log line can hold a file name, a path, a valu
 - Add a message to a log box with `app.common.log_box.append_log_record`, not with `QTextEdit.append`.
 - `extractors._shared.log_text.log_safe` stays for a line from which the exact text must be readable (it also escapes `\`, `<`, `>` and `&` and cuts at a short limit). `manifest.json` and the databases keep the unchanged values.
 
-`tests/core/test_log_one_record_one_line.py` scans the source and fails on a formatter that is not a `OneLineFormatter`. `tests/core/test_log_files_are_kept.py` fails on a file handler that is not a `KeepAllRotatingFileHandler`. `tests/core/test_log_reaches_processing_log.py` fails on a logger that is not got from `get_logger`.
+`tests/core/test_log_one_record_one_line.py` scans the source and fails on a formatter that is not a `OneLineFormatter`. `tests/core/test_log_files_are_kept.py` fails on a file handler that is not a `KeepAllRotatingFileHandler`, and on code that it finds deleting a log file or the `logs` folder or moving a log file away (the one place allowed is `core/logging.py::_keep_under_next_number`; what the scan cannot see is listed in the test). `tests/core/test_log_reaches_processing_log.py` fails on a logger that is not got from `get_logger`.
 
 ### Network
 All downloads route through `app.services.net_download.py`. URLs sanitized before fetch. `DownloadTask` writes outcomes to per-evidence `download_audit`.

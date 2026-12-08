@@ -7,15 +7,40 @@ file gets the next free number as ending and keeps that name; no file is
 deleted or replaced. ``RotatingFileHandler`` with a ``backupCount`` removed
 the oldest file at a rotation.
 
-What the scan at the end cannot see: a log file that is deleted by other
-code than a handler (``Path.unlink``). **Remove Evidence** deletes the log
-files of the evidence it removes, on purpose.
+The scans at the end read the source: every log file is written by that
+handler, and no code that the second scan finds deletes a log file or the
+``logs`` folder, or moves a log file away. **Remove Evidence** keeps the log
+files of the evidence it removes (versions up to 0.5.0-beta deleted them).
+The second scan follows a log name within one module only. What it does not
+see:
+
+- a file moved, renamed or copied onto a log file (only the source of
+  ``os.replace``, ``os.rename``, ``shutil.move``, ``QFile.rename``,
+  ``Path.replace`` and ``Path.rename`` is read; ``shutil.copy*`` is not
+  read);
+- a delete through a helper of another module (other than the helpers in
+  ``_DELETE_HELPERS``, such as ``core.safe_io.unlink_no_follow``), or a
+  log name that is built in another module and passed in;
+- ``QDir(folder).remove(name)`` (one argument, as ``list.remove``), and
+  ``QDir(folder).rmdir(name)`` where only ``name`` names the ``logs``
+  folder;
+- a call that names the file by keyword (``os.unlink(path=…)``,
+  ``shutil.rmtree(path=…)``) or calls the method on the class
+  (``Path.unlink(path)``);
+- an external program (``subprocess``);
+- a log that is emptied by opening it for writing or by ``truncate``;
+- a delete of a folder that holds the logs where no log name appears:
+  Import Case with Overwrite removes the whole case folder of an existing
+  case.
+
+``test_the_delete_scan_does_not_see_its_limits`` holds these cases.
 """
 from __future__ import annotations
 
 import ast
 import logging
 import os
+import re
 import sqlite3
 from pathlib import Path
 
@@ -209,6 +234,20 @@ def test_an_empty_file_is_not_set_aside(tmp_path):
 
     assert _numbered(log_file) == []
     assert log_file.read_text(encoding="utf-8") == _message(0) + "\n"
+
+
+def test_a_closed_handler_does_not_open_its_file_again(log):
+    """``FileHandler`` opens the file again for a record that reaches it after close() (#149)."""
+    logger, log_file = log
+    handler = logger.handlers[0]
+    _write(logger, 0, 3)
+    handler.close()
+    content = log_file.read_bytes()
+
+    handler.handle(logging.LogRecord("x", logging.INFO, "", 0, _message(3), None, None))
+
+    assert handler.stream is None
+    assert log_file.read_bytes() == content
 
 
 def test_the_handler_keeps_no_count_of_files(log):
@@ -505,3 +544,348 @@ def test_the_scan_sees_the_handlers_that_exist():
         count += sum(1 for _ in _file_handlers(tree))
 
     assert count == 3
+
+
+# --- the scan for code that deletes a log file -------------------------------
+
+# Calls that delete a file or a folder or move a file away, with the argument
+# or the object that names what is deleted or moved (of a move only the
+# source, not the target). A function of ``os`` or ``shutil`` is
+# also found when it is imported by its bare name or the module under another
+# name. ``remove`` only as ``os.remove``, ``QFile.remove`` or with no argument
+# (``QFile(path).remove()``; ``list.remove`` takes one); ``rename`` and
+# ``replace`` only with one positional argument, as ``Path.rename(target)``
+# (``str.replace`` takes two, ``datetime.replace`` keywords).
+_DELETE_FUNCTIONS = {
+    "os.remove", "os.unlink", "os.rmdir", "os.removedirs", "os.rename", "os.renames",
+    "os.replace", "shutil.rmtree", "shutil.move",
+    "QFile.remove", "QFile.rename", "QFile.moveToTrash",
+}
+# Helpers of the application that delete a file, by the last part of their name
+_DELETE_HELPERS = {"unlink_no_follow"}
+_DELETE_METHODS = {"unlink", "rmdir", "rmtree", "removeRecursively", "moveToTrash"}
+_MOVE_METHODS = {"rename", "replace"}
+_FILE_MODULES = ("os", "shutil")
+
+# A text or a name that points at a log file of a case or at the folder of
+# the logs: case_audit.log, logs/evidence_<id>.log, processing.log, and the
+# helper that lists the log files of an evidence
+_LOG_NAMES = {
+    "LOG_FILE_NAME", "log_path", "log_file", "logs_dir", "log_dir", "baseFilename", "evidence_log_files",
+}
+# ".log" at the end of a name or before a number or a wildcard, not ".login"
+_LOG_ENDING = re.compile(r"\.log(?![A-Za-z0-9_])")
+
+# The one place that renames a log file: a full file gets the next number as
+# its ending, once; it deletes only the empty file it made itself
+_ALLOWED = {("core/logging.py", "_keep_under_next_number")}
+
+
+def _file_module_names(tree: ast.AST) -> dict:
+    """Names of a module that stand for ``os`` and ``shutil`` or one of their functions."""
+    names = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _FILE_MODULES and alias.asname:
+                    names[alias.asname] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module in _FILE_MODULES:
+            for alias in node.names:
+                names[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return names
+
+
+def _deleted(node: ast.Call, module_names: dict):
+    """What the call deletes or moves away (an expression), or None if it is no such call."""
+    first, _, rest = _dotted(node.func).partition(".")
+    name = module_names.get(first, first) + (f".{rest}" if rest else "")
+    if name in _DELETE_FUNCTIONS or name.rsplit(".", 1)[-1] in _DELETE_HELPERS:
+        return node.args[0] if node.args else None
+    if not isinstance(node.func, ast.Attribute):
+        return None
+    method = node.func.attr
+    if (
+        method in _DELETE_METHODS
+        or (method == "remove" and not node.args and not node.keywords)
+        or (method in _MOVE_METHODS and len(node.args) == 1 and not node.keywords)
+    ):
+        return node.func.value
+    return None
+
+
+def _mentions_a_log(expression: ast.AST, log_variables: set) -> bool:
+    for node in ast.walk(expression):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+            if _LOG_ENDING.search(text) or text.strip("/\\") == "logs" or text.startswith(("logs/", "logs\\")):
+                return True
+        elif isinstance(node, ast.Name) and (node.id in _LOG_NAMES or node.id in log_variables):
+            return True
+        elif isinstance(node, ast.Attribute) and node.attr in _LOG_NAMES:
+            return True
+    return False
+
+
+def _target_names(target: ast.AST) -> set:
+    return {node.id for node in ast.walk(target) if isinstance(node, ast.Name)}
+
+
+def _log_variables(function: ast.AST, parameters: set) -> set:
+    """
+    The variables of a function that are set from a log name, also by a loop
+    over one, and ``parameters``: those it is given a log name in.
+    """
+    found: set = set(parameters)
+    while True:
+        before = len(found)
+        for node in ast.walk(function):
+            if isinstance(node, ast.Assign):
+                value, targets = node.value, node.targets
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and node.value is not None:
+                value, targets = node.value, [node.target]
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                value, targets = node.iter, [node.target]
+            else:
+                continue
+            if _mentions_a_log(value, found):
+                for target in targets:
+                    found |= _target_names(target)
+        if len(found) == before:
+            return found
+
+
+def _log_parameters(tree: ast.AST) -> dict:
+    """
+    The parameters of the functions of a module that another function of the
+    module gives a log name in (``_keep_under_next_number(self.baseFilename)``),
+    by function.
+    """
+    functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    by_name: dict = {}
+    for function in functions:
+        by_name.setdefault(function.name, []).append(function)
+    parameters: dict = {function: set() for function in functions}
+    while True:
+        before = sum(len(names) for names in parameters.values())
+        for function in functions:
+            log_variables = _log_variables(function, parameters[function])
+            for call in ast.walk(function):
+                if not isinstance(call, ast.Call):
+                    continue
+                for called in by_name.get(_dotted(call.func).rsplit(".", 1)[-1], []):
+                    names = [a.arg for a in [*called.args.posonlyargs, *called.args.args]]
+                    if names and names[0] in ("self", "cls") and isinstance(call.func, ast.Attribute):
+                        names = names[1:]
+                    given = list(zip(names, call.args))
+                    given += [(k.arg, k.value) for k in call.keywords if k.arg]
+                    for name, value in given:
+                        if _mentions_a_log(value, log_variables):
+                            parameters[called].add(name)
+        if sum(len(names) for names in parameters.values()) == before:
+            return parameters
+
+
+def _log_deletes(tree: ast.AST):
+    """(line, function) of every call that deletes a log file or the ``logs`` folder or moves a log file away."""
+    parameters = _log_parameters(tree)
+    module_names = _file_module_names(tree)
+    for function, given in parameters.items():
+        log_variables = _log_variables(function, given)
+        for node in ast.walk(function):
+            if isinstance(node, ast.Call):
+                deleted = _deleted(node, module_names)
+                if deleted is not None and _mentions_a_log(deleted, log_variables):
+                    yield node.lineno, function.name
+
+
+def test_no_code_deletes_a_log_file():
+    """
+    No code that the scan finds deletes a log file or the ``logs`` folder,
+    or moves a log file away. The log files of a case are kept, also those
+    of an evidence that was removed from the case (``logs/evidence_<id>.log``).
+
+    The scan finds such a call when what it deletes or moves away is named
+    by a log name (a text with ``.log`` or ``logs``, a name of
+    ``_LOG_NAMES``), directly or through a variable, a loop or a parameter
+    of a function of the same module that is given a log name.
+
+    What this scan does not see:
+
+    - a file moved, renamed or copied onto a log file (only the source of
+      ``os.replace``, ``os.rename``, ``shutil.move``, ``QFile.rename``,
+      ``Path.replace`` and ``Path.rename`` is read; ``shutil.copy*`` is not
+      read);
+    - a delete through a helper of another module (other than the helpers in
+      ``_DELETE_HELPERS``, such as ``core.safe_io.unlink_no_follow``), or a
+      log name that is built in another module and passed in;
+    - ``QDir(folder).remove(name)`` (one argument, as ``list.remove``), and
+      ``QDir(folder).rmdir(name)`` where only ``name`` names the ``logs``
+      folder;
+    - a call that names the file by keyword (``os.unlink(path=…)``,
+      ``shutil.rmtree(path=…)``) or calls the method on the class
+      (``Path.unlink(path)``);
+    - an external program (``subprocess``);
+    - a log that is emptied by opening it for writing or by ``truncate``;
+    - a delete of a folder that holds the logs where no log name appears:
+      Import Case with Overwrite removes the whole case folder of an existing
+      case.
+
+    ``test_the_delete_scan_does_not_see_its_limits`` holds these cases.
+    """
+    found = []
+    for path in sorted(SRC.rglob("*.py")):
+        relative = path.relative_to(SRC).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for line, function in _log_deletes(tree):
+            if (relative, function) not in _ALLOWED:
+                found.append(f"{relative}:{line}: {function}()")
+
+    assert found == []
+
+
+def test_the_delete_scan_finds_a_delete_of_an_evidence_log():
+    """The scan above would see the code that Remove Evidence had up to 0.5.0-beta."""
+    old_remove_evidence = '''
+def _remove_evidence(self, evidence_id, evidence_label):
+    evidence_log = self.case_path / "logs" / f"evidence_{evidence_id}.log"
+    if evidence_log.exists():
+        evidence_log.unlink()
+    for rotated_log in self.case_path.glob(f"logs/evidence_{evidence_id}.log.*"):
+        rotated_log.unlink()
+'''
+    others = '''
+def clean_logs(case_path):
+    shutil.rmtree(case_path / "logs")
+
+def move_the_application_log_away(folder, target):
+    path = folder / LOG_FILE_NAME
+    os.replace(path, target)
+
+def keep_text(text, started):
+    return text.replace("a", "b"), [1].remove(1), started.replace(microsecond=0)
+
+def remove_evidence_folder(case_path, slug, log_files):
+    log_files.append("logs/evidence_1.log")
+    shutil.rmtree(case_path / "evidences" / slug)
+
+def prune_carved_files(carve_output):
+    unused = {".ldb", ".log"}
+    for carved in carve_output.rglob("*"):
+        if carved.suffix in unused:
+            carved.unlink()
+
+def _drop(path):
+    path.unlink()
+
+def drop_case_log(case_path):
+    _drop(case_path / "case_audit.log")
+
+def drop_evidence_logs(case_path, evidence_id):
+    for path in evidence_log_files(case_path, evidence_id):
+        path.unlink()
+
+def drop_the_logs_folder(case_path):
+    QDir(str(case_path / "logs")).removeRecursively()
+    QFile.remove(str(case_path / "case_audit.log"))
+
+def drop_through_a_safe_helper(case_path):
+    unlink_no_follow(case_path / "logs" / "evidence_1.log", containment_root=case_path)
+
+def keep_a_login(settings_path, items):
+    settings_path.with_name("x.login").unlink()
+    items.remove()
+'''
+    bare_imports = '''
+from os import unlink
+from shutil import rmtree as remove_tree
+import os as system
+
+def drop_logs(case_path):
+    unlink(case_path / "case_audit.log")
+    remove_tree(case_path / "logs")
+    system.remove(case_path / LOG_FILE_NAME)
+'''
+
+    assert [function for _line, function in _log_deletes(ast.parse(old_remove_evidence))] == [
+        "_remove_evidence", "_remove_evidence",
+    ]
+    assert [function for _line, function in _log_deletes(ast.parse(others))] == [
+        "clean_logs", "move_the_application_log_away", "_drop", "drop_evidence_logs",
+        "drop_the_logs_folder", "drop_the_logs_folder", "drop_through_a_safe_helper",
+    ]
+    assert [function for _line, function in _log_deletes(ast.parse(bare_imports))] == ["drop_logs"] * 3
+
+
+def test_the_delete_scan_does_not_see_its_limits():
+    """
+    This test documents the limits of the scan (the list at
+    ``test_no_code_deletes_a_log_file``): none of these is found. When the
+    scan learns one of them, turn its assertion around and take it out of
+    the list.
+    """
+    limits = {
+        "moved onto a log": '''
+def f(self, tmp):
+    tmp.replace(self.log_path)
+''',
+        "os.replace onto a log": '''
+def f(src, case_path):
+    os.replace(src, case_path / "case_audit.log")
+''',
+        "shutil.move onto a log": '''
+def f(src, case_path):
+    shutil.move(src, case_path / "logs" / "evidence_1.log")
+''',
+        "copied onto a log": '''
+def f(src, case_path):
+    shutil.copy2(src, case_path / "case_audit.log")
+    shutil.copyfile(src, case_path / "logs" / "evidence_1.log")
+''',
+        "helper of another module": '''
+def f(case_path):
+    file_tools.delete_file(case_path / "case_audit.log")
+''',
+        "QDir.remove and QDir.rmdir by name": '''
+def f(case_path, logs_dir):
+    QDir(str(logs_dir)).remove("evidence_1.log")
+    QDir(str(case_path)).rmdir("logs")
+''',
+        "keyword argument": '''
+def f(case_path):
+    os.unlink(path=case_path / "case_audit.log")
+''',
+        "method on the class": '''
+def f(case_path):
+    Path.unlink(case_path / "case_audit.log")
+''',
+        "log name from another module": '''
+def f():
+    p = paths.case_audit_file()
+    p.unlink()
+''',
+        "external program": '''
+def f(case_path):
+    subprocess.run(["rm", "-rf", str(case_path / "logs")])
+''',
+        "emptied": '''
+def f(case_path, log_path):
+    open(case_path / "case_audit.log", "w").close()
+    with open(log_path, "r+") as log:
+        log.truncate(0)
+''',
+        "folder without a log name": '''
+def f(dest_case_folder):
+    shutil.rmtree(dest_case_folder)
+''',
+    }
+
+    assert {name: list(_log_deletes(ast.parse(code))) for name, code in limits.items()} == {
+        name: [] for name in limits
+    }
+
+
+def test_the_delete_scan_sees_the_rename_of_a_full_log_file():
+    """The one allowed place is found by the scan, so the list of exceptions is not empty by mistake."""
+    tree = ast.parse((SRC / "core" / "logging.py").read_text(encoding="utf-8"))
+
+    assert {function for _line, function in _log_deletes(tree)} == {"_keep_under_next_number"}

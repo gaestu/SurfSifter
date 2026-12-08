@@ -2152,8 +2152,9 @@ class MainWindow(QMainWindow):
         1. Cancel any running tasks on the evidence
         2. Close the evidence tab
         3. Delete the evidence folder (database, artifacts, downloads, thumbnails)
-        4. Delete the evidence log file
-        5. Remove the evidence record from the case database
+        4. Remove the evidence record from the case database
+        5. End the evidence log with a line about the removal and close it;
+           the log files stay
         6. Log the action to the case audit log
         """
         if not self.case_path or not self.case_data:
@@ -2235,6 +2236,13 @@ class MainWindow(QMainWindow):
             evidence_id: ID of the evidence to remove
             evidence_label: Label of the evidence (for paths and logging)
 
+        The log files of the evidence (``logs/evidence_<id>.log`` and the
+        full files beside it) stay: the log gets a last line about the
+        removal and is closed. If deleting the folder or the record fails,
+        the evidence log gets a line about the failure and what was already
+        deleted instead, and stays open, because the evidence is still in
+        the case.
+
         Raises:
             Exception: If removal fails
         """
@@ -2248,45 +2256,63 @@ class MainWindow(QMainWindow):
         if self.case_data is not None:
             self.case_data.drop_evidence_stats(int(evidence_id))
 
-        # 2. Close any cached database connections for this evidence
-        if self.db_manager:
-            # Close evidence logger first (releases file handle)
-            if hasattr(self, 'audit_logger') and evidence_id in self.audit_logger._evidence_loggers:
-                self.audit_logger._evidence_loggers[evidence_id].close()
-                del self.audit_logger._evidence_loggers[evidence_id]
+        # Note: the cached database connection of this evidence is not
+        # closed here (it cannot be closed alone); it is orphaned when the
+        # file is deleted
 
-            # Note: We can't selectively close just this evidence's connection
-            # but the connection will be orphaned when we delete the file
+        # Its image or folder, for the last line of its log (read before the
+        # record is deleted)
+        source_path = None
+        if self.case_data is not None:
+            try:
+                evidence = self.case_data.get_evidence(int(evidence_id))
+                source_path = evidence.get("source_path") if evidence else None
+            except Exception as exc:
+                self.logger.warning("Could not read the source of evidence id=%s: %s", evidence_id, exc)
 
-        # 3. Delete the evidence folder
         slug = slugify_label(evidence_label, evidence_id)
-        evidence_folder = self.case_path / "evidences" / slug
-        if evidence_folder.exists():
-            self.logger.info("Deleting evidence folder: %s", evidence_folder)
-            shutil.rmtree(evidence_folder)
+        folder_deleted = False
+        step = "folder"
+        try:
+            # 3. Delete the evidence folder
+            evidence_folder = self.case_path / "evidences" / slug
+            if evidence_folder.exists():
+                self.logger.info("Deleting evidence folder: %s", evidence_folder)
+                shutil.rmtree(evidence_folder)
+                folder_deleted = True
 
-        # 4. Delete the evidence log file
-        evidence_log = self.case_path / "logs" / f"evidence_{evidence_id}.log"
-        if evidence_log.exists():
-            self.logger.info("Deleting evidence log: %s", evidence_log)
-            evidence_log.unlink()
-        # And the full files kept beside it (evidence_1.log.1, evidence_1.log.2, etc.)
-        for rotated_log in self.case_path.glob(f"logs/evidence_{evidence_id}.log.*"):
-            self.logger.info("Deleting rotated log: %s", rotated_log)
-            rotated_log.unlink()
+            # 4. Remove from case database (cascades to report_sections)
+            step = "record"
+            if self.conn:
+                with self.conn:
+                    self.conn.execute(
+                        "DELETE FROM evidences WHERE id = ?",
+                        (evidence_id,)
+                    )
+                self.logger.info("Removed evidence record from database")
+        except Exception as exc:
+            self._log_failed_evidence_removal(
+                evidence_id, evidence_label, step, exc, f"evidences/{slug}", folder_deleted
+            )
+            raise
 
-        # 5. Remove from case database (cascades to report_sections)
-        if self.conn:
-            with self.conn:
-                self.conn.execute(
-                    "DELETE FROM evidences WHERE id = ?",
-                    (evidence_id,)
-                )
-            self.logger.info("Removed evidence record from database")
+        # 5. End the evidence log: a last line, then the file is closed; the
+        # log files stay (audit logs are kept). The removal is done, so a
+        # failure here is only logged.
+        log_files: Optional[List[str]] = None
+        try:
+            kept = self.audit_logger.end_removed_evidence_log(
+                evidence_id, evidence_label, source_path, f"evidences/{slug}", folder_deleted
+            )
+            log_files = [f"logs/{path.name}" for path in kept]
+        except Exception as exc:
+            self.logger.warning(
+                "Could not write the last line of the log of evidence id=%s: %s", evidence_id, exc
+            )
 
         # 6. Log to case audit
-        if hasattr(self, 'audit_logger') and self.audit_logger.case_logger:
-            self.audit_logger.case_logger.log_evidence_removed(evidence_id, evidence_label)
+        if self.audit_logger.case_logger:
+            self.audit_logger.case_logger.log_evidence_removed(evidence_id, evidence_label, log_files)
 
         # 7. Clean up in-memory state
         if evidence_id in self._evidence_log_widgets:
@@ -2297,6 +2323,31 @@ class MainWindow(QMainWindow):
             self.case_info_tab.load_evidences(self.case_data.list_evidences())
 
         self.logger.info("Evidence removal complete: %s (id=%d)", evidence_label, evidence_id)
+
+    def _log_failed_evidence_removal(
+        self,
+        evidence_id: int,
+        evidence_label: str,
+        step: str,
+        error: Exception,
+        evidence_folder: str,
+        folder_deleted: bool,
+    ) -> None:
+        """
+        Write a failed removal to the log of the evidence, which is still in
+        the case, with what was already deleted (see
+        ``EvidenceLogger.log_removal_failed``).
+        """
+        if not self.db_manager:
+            return
+        try:
+            evidence_db_path = self.db_manager.evidence_db_path(evidence_id, evidence_label, create_dirs=False)
+            evidence_logger = self.audit_logger.get_evidence_logger(evidence_id, evidence_db_path)
+            evidence_logger.log_removal_failed(step, error, evidence_folder, folder_deleted)
+        except Exception as exc:
+            self.logger.warning(
+                "Could not write the failed removal to the log of evidence id=%s: %s", evidence_id, exc
+            )
 
     def _close_evidence_tab_by_id(self, evidence_id: int) -> None:
         """

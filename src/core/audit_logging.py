@@ -54,6 +54,31 @@ class ExtractorLoggerAdapter(logging.LoggerAdapter):
         return msg, kwargs
 
 
+class EvidenceRemovedError(RuntimeError):
+    """The log of an evidence that was removed from the case is not opened again."""
+
+
+def evidence_log_files(case_path: Path, evidence_id: int) -> List[Path]:
+    """
+    The log files of an evidence: ``logs/evidence_<id>.log`` and the full
+    files kept beside it (``evidence_<id>.log.1``, ``.2``, ...), the oldest
+    first and the current file last. Only files that exist.
+    """
+    logs_dir = case_path / "logs"
+    name = f"evidence_{evidence_id}.log"
+    prefix = name + "."
+    numbered = []
+    if logs_dir.is_dir():
+        for path in logs_dir.iterdir():
+            ending = path.name[len(prefix):]
+            if path.name.startswith(prefix) and ending.isascii() and ending.isdecimal() and path.is_file():
+                numbered.append((int(ending), path))
+    files = [path for _number, path in sorted(numbered)]
+    if (logs_dir / name).is_file():
+        files.append(logs_dir / name)
+    return files
+
+
 class AuditLogger:
     """
     Central audit logging coordinator.
@@ -75,6 +100,8 @@ class AuditLogger:
         self.case_path: Optional[Path] = None
         self._case_logger: Optional[CaseLogger] = None
         self._evidence_loggers: Dict[int, EvidenceLogger] = {}
+        # Evidences removed from the open case: their logs are ended
+        self._removed_evidence_ids: set[int] = set()
 
     def set_case(self, case_path: Path, case_number: str, case_db_path: Path) -> CaseLogger:
         """
@@ -124,9 +151,20 @@ class AuditLogger:
 
         Returns:
             EvidenceLogger instance (cached per evidence_id)
+
+        Raises:
+            EvidenceRemovedError: The evidence was removed from the case
+                (``end_removed_evidence_log``). Its log ends with the line
+                of the removal and is not opened again; an evidence id is
+                not given out again, so nothing else writes to that file.
         """
         if self.case_path is None:
             raise RuntimeError("Cannot create evidence logger without case")
+
+        if evidence_id in self._removed_evidence_ids:
+            raise EvidenceRemovedError(
+                f"Evidence id={evidence_id} was removed from the case; its log is closed"
+            )
 
         if evidence_id not in self._evidence_loggers:
             self._evidence_loggers[evidence_id] = EvidenceLogger(
@@ -136,6 +174,62 @@ class AuditLogger:
                 max_bytes=self.config.get("evidence_log_max_mb", 100) * 1024 * 1024,
             )
         return self._evidence_loggers[evidence_id]
+
+    def end_removed_evidence_log(
+        self,
+        evidence_id: int,
+        label: str,
+        source_path: Optional[str],
+        evidence_folder: str,
+        folder_deleted: bool,
+    ) -> List[Path]:
+        """
+        End the log of an evidence that was removed from the case.
+
+        Writes the last line of ``logs/evidence_<id>.log`` (the evidence was
+        removed), closes the file and keeps it with the full files beside
+        it. From here on ``get_evidence_logger`` refuses the id, so nothing
+        in this session opens the file again; an ``EvidenceLogger`` that a
+        worker still holds writes nothing more to it. Call it after the
+        removal is done.
+
+        Args:
+            evidence_id: Id of the removed evidence
+            label: Its name
+            source_path: Its image or folder, None if not known
+            evidence_folder: Its folder, relative to the case folder
+                (``evidences/<name>``)
+            folder_deleted: True if the folder was deleted, False if it was
+                not there
+
+        Returns:
+            The log files of the evidence, the oldest first (they stay)
+
+        Raises:
+            OSError: The last line could not be written (a full disk, a
+                read-only log file, no log file yet in a ``logs`` folder that
+                cannot be written to); the file is closed and the id is
+                refused all the same
+        """
+        if self.case_path is None:
+            raise RuntimeError("Cannot end an evidence log without case")
+        case_path = self.case_path
+        self._removed_evidence_ids.add(evidence_id)
+        evidence_logger = self._evidence_loggers.pop(evidence_id, None)
+        try:
+            if evidence_logger is None:
+                # Not opened in this session: the file is opened to append the line
+                evidence_logger = EvidenceLogger(
+                    case_path,
+                    evidence_id,
+                    None,
+                    max_bytes=self.config.get("evidence_log_max_mb", 100) * 1024 * 1024,
+                )
+            evidence_logger.log_evidence_removed(label, source_path, evidence_folder, folder_deleted)
+        finally:
+            if evidence_logger is not None:
+                evidence_logger.close()
+        return evidence_log_files(case_path, evidence_id)
 
     def close(self):
         """Close all loggers (call on case close or app shutdown)."""
@@ -147,6 +241,7 @@ class AuditLogger:
         for logger in self._evidence_loggers.values():
             logger.close()
         self._evidence_loggers.clear()
+        self._removed_evidence_ids.clear()
         self.case_path = None
 
 
@@ -280,10 +375,25 @@ class CaseLogger:
                            "writable_when_added": writable_when_added,
                            "options_stored": bool(options_stored)})
 
-    def log_evidence_removed(self, evidence_id: int, label: str):
+    def log_evidence_removed(self, evidence_id: int, label: str, log_files: Optional[List[str]] = None):
+        """
+        Log the removal of an evidence.
+
+        Args:
+            evidence_id: Id of the removed evidence
+            label: Its name
+            log_files: The log files of the evidence that stay in the case,
+                relative to the case folder (``logs/evidence_<id>.log``);
+                None if not known
+        """
         msg = f"Evidence removed: {label} (id={evidence_id})"
+        details: Dict[str, Any] = {"label": label}
+        if log_files is not None:
+            kept = ", ".join(log_files) if log_files else "none"
+            msg += f"; log files kept: {kept}"
+            details["log_files"] = list(log_files)
         self._logger.info(msg)
-        self._write_to_db("INFO", "evidence", "removed", "evidence", evidence_id, {"label": label})
+        self._write_to_db("INFO", "evidence", "removed", "evidence", evidence_id, details)
 
     def log_case_opened(self):
         msg = f"Case opened: {self.case_number}"
@@ -356,9 +466,18 @@ class EvidenceLogger:
         self,
         case_path: Path,
         evidence_id: int,
-        evidence_db_path: Path,
+        evidence_db_path: Optional[Path],
         max_bytes: int = 100 * 1024 * 1024,
     ):
+        """
+        Args:
+            case_path: The case folder
+            evidence_id: Id of the evidence
+            evidence_db_path: Its database, for the ``process_log`` rows;
+                None for a logger that writes only the file (the last line
+                of the log of a removed evidence)
+            max_bytes: Size at which a new log file is started
+        """
         self.case_path = case_path
         self.evidence_id = evidence_id
         self.evidence_db_path = evidence_db_path
@@ -401,6 +520,8 @@ class EvidenceLogger:
         by DatabaseManager.get_evidence_conn(). This method creates a simple
         connection for writing to the existing schema.
         """
+        if self.evidence_db_path is None:
+            raise RuntimeError(f"The log of evidence id={self.evidence_id} has no evidence database")
         conn = sqlite3.connect(self.evidence_db_path)
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.row_factory = sqlite3.Row
@@ -629,6 +750,59 @@ class EvidenceLogger:
         hash_str = f", sha256={sha256[:16]}..." if sha256 else ""
         self._logger.info(f"Download acquired: {url} -> {local_path}{hash_str}", extra=extra)
 
+    def log_evidence_removed(
+        self, label: str, source_path: Optional[str], evidence_folder: str, folder_deleted: bool
+    ):
+        """
+        Log the removal of this evidence from the case: the last line of its log.
+
+        Written by ``AuditLogger.end_removed_evidence_log``, which closes the
+        log after it.
+        """
+        extra = {"extractor": "removal"}
+        folder = f"Its folder {evidence_folder} was {'deleted' if folder_deleted else 'not there'}"
+        self._logger.info(
+            f"Evidence removed from the case: {label} "
+            f"(id={self.evidence_id}, path={source_path if source_path is not None else 'unknown'}). "
+            f"{folder}; the log files of the evidence are kept and this is their last line.",
+            extra=extra,
+        )
+
+    def log_removal_failed(
+        self, step: str, error: BaseException, evidence_folder: str, folder_deleted: bool = False
+    ):
+        """
+        Log that a removal of this evidence failed, and what it had deleted.
+
+        Args:
+            step: ``"folder"`` (deleting the evidence folder failed, part of
+                it may be deleted) or ``"record"`` (deleting the row in the
+                case database failed, after the folder)
+            error: The error
+            evidence_folder: The folder, relative to the case folder
+                (``evidences/<name>``)
+            folder_deleted: For ``"record"``: True if the folder was deleted
+                before, False if it was not there
+        """
+        extra = {"extractor": "removal"}
+        failure = f"({type(error).__name__}: {error})"
+        if step == "folder":
+            text = (
+                f"Removal of the evidence failed while deleting its folder in the case {failure}. "
+                f"Part of the folder {evidence_folder} may be deleted; the evidence is still in the case."
+            )
+        elif folder_deleted:
+            text = (
+                f"Removal of the evidence failed while deleting its record in the case database {failure}. "
+                f"Its folder {evidence_folder} was deleted; the evidence is still in the case without it."
+            )
+        else:
+            text = (
+                f"Removal of the evidence failed while deleting its record in the case database {failure}. "
+                f"Its folder {evidence_folder} was not there; the evidence is still in the case."
+            )
+        self._logger.warning(text, extra=extra)
+
     def tail(self, lines: int = 100) -> List[str]:
         """
         Read last N lines from log file for UI display.
@@ -646,6 +820,7 @@ class EvidenceLogger:
             return []
 
     def close(self):
+        """Close the log file; a record logged after this is not written to it."""
         base_logger = self._logger.logger  # Get underlying logger from adapter
         for handler in base_logger.handlers[:]:
             handler.close()

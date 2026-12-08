@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from core.database import slugify_label
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -69,9 +70,10 @@ class RemoveEvidenceDialog(QDialog):
 
         # Warning header
         warning_label = RichLabel(markup(
-            "⚠️ <b>Warning:</b> Removing evidence will permanently delete all "
-            "extracted data, downloads, and logs associated with that evidence. "
-            "This action cannot be undone."
+            "⚠️ <b>Warning:</b> Removing evidence permanently deletes its evidence "
+            "folder: the evidence database, the extracted files, the downloads and "
+            "the thumbnails. This action cannot be undone. The log files of the "
+            "evidence stay in the case folder."
         ))
         warning_label.setWordWrap(True)
         warning_label.setStyleSheet("color: #d97000; padding: 10px; background: #fff8e6; border-radius: 4px;")
@@ -163,13 +165,13 @@ class RemoveEvidenceDialog(QDialog):
         # Get and display counts
         try:
             counts = self.get_counts_callback(ev_id)
-            self._update_summary(ev_label, counts)
+            self._update_summary(ev_label, counts, ev_id)
         except Exception as e:
             self.summary_label.setText(markup("Error loading data summary: {}", e))
             self.summary_label.setStyleSheet("color: red;")
 
-    def _update_summary(self, label: str, counts: Dict[str, int]) -> None:
-        """Update the summary label with deletion details."""
+    def _update_summary(self, label: str, counts: Dict[str, int], evidence_id: int) -> None:
+        """Update the summary label with what is deleted and what stays."""
         # Key tables to highlight
         key_tables = {
             "urls": "URLs",
@@ -205,12 +207,17 @@ class RemoveEvidenceDialog(QDialog):
             lines.append("  • No extracted data found")
 
         lines.append("")
-        lines.append(markup("<b>Also deleted:</b>"))
-        lines.append("  • Evidence database file")
-        lines.append("  • Extracted artifacts folder")
-        lines.append("  • Downloaded files")
-        lines.append("  • Thumbnails")
-        lines.append("  • Evidence log file")
+        lines.append(markup(
+            "<b>Also deleted, with the evidence folder</b> {}:",
+            f"evidences/{slugify_label(label, evidence_id)}/",
+        ))
+        lines.append("  • Evidence database, extracted files, downloaded files and thumbnails")
+        lines.append("")
+        lines.append(markup("<b>Kept:</b>"))
+        lines.append(
+            f"  • Evidence log files (logs/evidence_{evidence_id}.log and the numbered "
+            "files beside it), with a last line about the removal"
+        )
 
         self.summary_label.setText(markup("<br>").join(lines))
         self.summary_label.setStyleSheet("")  # Reset style
@@ -227,7 +234,9 @@ class RemoveEvidenceDialog(QDialog):
             "Confirm Evidence Removal",
             plain_text(f"Are you sure you want to permanently remove:\n\n"
             f"  {label}\n\n"
-            f"This will delete all associated data and cannot be undone."),
+            f"This deletes its evidence folder with the evidence database and the "
+            f"extracted files, and cannot be undone. The log files of the evidence "
+            f"(logs/evidence_{self.selected_evidence_id}.log) stay in the case folder."),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )

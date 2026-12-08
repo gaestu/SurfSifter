@@ -557,12 +557,13 @@ def test_every_line_of_the_case_audit_log_is_one_record(case_logger):
     case_logger.log_evidence_added(5, FORGED, f"/media/{FORGED}")
     case_logger.log_folder_evidence_options(5, FORGED, f"/media/{FORGED}", False, None, resolved_folder=f"/mnt/{FORGED}")
     case_logger.log_evidence_removed(5, FORGED)
+    case_logger.log_evidence_removed(5, FORGED, [f"logs/{FORGED}"])
     case_logger.log_settings_changed("label", FORGED, FORGED)
     case_logger.log_report_generated("pdf", f"/out/{FORGED}.pdf", evidence_id=5)
     case_logger._logger.handlers[0].flush()
 
     lines = _file_lines(case_logger.log_path)
-    assert len(lines) == 5
+    assert len(lines) == 6
     assert all(line.startswith("20") and "[case.TEST-001] " in line for line in lines)
     assert all("History\\n2026-12-06T10:00:00Z INFO" in line for line in lines)
     assert b"\r" not in case_logger.log_path.read_bytes()
@@ -593,12 +594,14 @@ def test_every_line_of_the_evidence_log_is_one_record(evidence_logger):
     evidence_logger.log_download_acquired(f"http://x/{FORGED}", f"/case/{FORGED}", sha256="ab" * 32)
     log_id = evidence_logger.log_extraction_start("chromium_history", "run1", config={"browsers": [FORGED]})
     evidence_logger.log_extraction_result("chromium_history", "run1", 1, 0, 0.1, process_log_id=log_id)
+    evidence_logger.log_removal_failed("record", OSError(FORGED), "evidences/x", folder_deleted=True)
+    evidence_logger.log_evidence_removed(FORGED, f"/media/{FORGED}", "evidences/x", folder_deleted=True)
     evidence_logger._logger.logger.handlers[0].flush()
 
     lines = _file_lines(evidence_logger.log_path)
-    assert len(lines) == 13
+    assert len(lines) == 15
     assert all(line.startswith("20") and "[evidence.1." in line for line in lines)
-    assert sum("Image hash verified" in line for line in lines) == 12
+    assert sum("Image hash verified" in line for line in lines) == 14
     assert b"\r" not in evidence_logger.log_path.read_bytes()
     # What the log tab loads again is the same lines
     assert evidence_logger.tail(100) == lines
