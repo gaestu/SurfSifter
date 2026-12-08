@@ -31,13 +31,13 @@
                     </tr>
                     <tr>
                         <th>{{ t.url_visit_timeline_visits | default('Visits') }}</th>
-                        <td class="col-visits">{{ block.visits }}</td>
+                        <td class="col-visits">{{ "{:,}".format(block.visits) }}</td>
                         <th>{{ t.url_visit_timeline_other_traces | default('Other traces') }}</th>
                         <td class="col-traces">
                             {% if not include_traces %}
                             {{ t.url_visit_timeline_traces_not_counted | default('not counted') }}
                             {% elif block.traces %}
-                            {% for trace in block.traces %}{{ trace.label }}: {{ trace.count }}{% if not loop.last %}, {% endif %}{% endfor %}
+                            {% for trace in block.traces %}{{ trace.label }}: {{ "{:,}".format(trace.count) }}{% if not loop.last %}, {% endif %}{% endfor %}
                             {% else %}
                             {{ t.url_visit_timeline_none | default('none') }}
                             {% endif %}
@@ -62,6 +62,14 @@
                         {% endfor %}
                     </div>
                 </div>
+                <div class="presence-row">
+                    <div class="presence-axis">&ge;1</div>
+                    <div class="presence-strip">
+                        {% for bar in block.bars %}
+                        <div class="presence-cell{% if bar.visits or bar.traces %} presence-on{% endif %}"></div>
+                        {% endfor %}
+                    </div>
+                </div>
                 <div class="chart-labels">
                     <span class="chart-label-start">{{ block.first_label }}</span>
                     <span class="chart-label-end">{{ block.last_label }}</span>
@@ -71,6 +79,7 @@
                     {% if block.has_traces %}
                     <span class="legend-item"><span class="legend-swatch swatch-traces"></span>{{ t.url_visit_timeline_other_traces | default('Other traces') }}</span>
                     {% endif %}
+                    <span class="legend-item"><span class="legend-swatch swatch-presence"></span>{{ t.url_visit_timeline_presence | default('Interval with at least one record') }}</span>
                     <span class="legend-interval">{{ t.url_visit_timeline_interval | default('Interval: {interval}') | replace('{interval}', block.interval_label) }}</span>
                     <span class="legend-interval">{{ t.url_visit_timeline_axis | default('Highest count per interval: {count}') | replace('{count}', block.max_count | string) }}</span>
                 </p>
@@ -87,6 +96,76 @@
 
             <p class="chart-note">{{ t.url_visit_timeline_note | default('Times are UTC. The chart counts the records the evidence still holds. Browsers delete old history (Chromium after about 90 days), so a stretch without records is not proof that the URL was not visited.') }}</p>
         </div>
+
+        {% if block.periods %}
+        <div class="periods-section">
+            <h5 class="sub-title">{{ t.url_visit_timeline_periods | default('Periods of activity') }}</h5>
+            <table class="periods-table">
+                <thead>
+                    <tr>
+                        <th class="col-time">{{ t.url_visit_timeline_period_from | default('From') }}</th>
+                        <th class="col-time">{{ t.url_visit_timeline_period_to | default('To') }}</th>
+                        <th class="col-num">{{ t.url_visit_timeline_period_records | default('Records') }}</th>
+                        <th class="col-num">{{ t.url_visit_timeline_visits | default('Visits') }}</th>
+                        <th class="col-num">{{ t.url_visit_timeline_period_days | default('Days with records') }}</th>
+                        <th class="col-num">{{ t.url_visit_timeline_period_gap | default('Days without records before') }}</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for period in block.periods %}
+                    <tr>
+                        <td class="col-time">{{ period.first }}</td>
+                        <td class="col-time">{{ period.last }}</td>
+                        <td class="col-num">{{ "{:,}".format(period.records) }}</td>
+                        <td class="col-num">{{ "{:,}".format(period.visits) }}</td>
+                        <td class="col-num">{{ "{:,}".format(period.days) }}</td>
+                        <td class="col-num">{% if period.gap_before is not none %}{{ "{:,}".format(period.gap_before) }}{% else %}&mdash;{% endif %}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            <p class="chart-note">{{ t.url_visit_timeline_periods_note | default('A stretch of more than {days} days without records starts a new period. The days are calendar days (UTC).') | replace('{days}', block.period_gap | string) }}</p>
+            {% if block.hidden_periods %}
+            <p class="truncation-info">{{ t.url_visit_timeline_periods_hidden | default('{count} more periods are not listed.') | replace('{count}', block.hidden_periods | string) }}</p>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        {% if block.calendar %}
+        <div class="calendar-section">
+            <h5 class="sub-title">{{ t.url_visit_timeline_calendar | default('Records per day') }}</h5>
+            <table class="calendar-table">
+                <thead>
+                    <tr>
+                        <th class="cal-month">{{ t.url_visit_timeline_calendar_month | default('Month') }}</th>
+                        {% for number in range(1, 32) %}<th class="cal-day">{{ number }}</th>{% endfor %}
+                        <th class="cal-total">{{ t.url_visit_timeline_calendar_total | default('Total') }}</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for row in block.calendar %}
+                    {% if row.kind == 'gap' %}
+                    <tr class="cal-gap">
+                        <td colspan="33">{{ t.url_visit_timeline_calendar_gap | default('{count} months without records') | replace('{count}', row.months | string) }}</td>
+                    </tr>
+                    {% else %}
+                    <tr>
+                        <th class="cal-month">{{ row.label }}</th>
+                        {% for cell in row.cells %}
+                        {% if cell.count is none %}<td class="cal-day cal-none"></td>{% elif cell.count %}<td class="cal-day cal-level-{{ cell.level }}">{{ cell.count }}</td>{% else %}<td class="cal-day"></td>{% endif %}
+                        {% endfor %}
+                        <td class="cal-total">{{ "{:,}".format(row.total) }}</td>
+                    </tr>
+                    {% endif %}
+                    {% endfor %}
+                </tbody>
+            </table>
+            {% if block.hidden_months %}
+            <p class="truncation-info">{{ t.url_visit_timeline_calendar_hidden | default('{count} more months with records are not shown.') | replace('{count}', block.hidden_months | string) }}</p>
+            {% endif %}
+            <p class="chart-note">{{ t.url_visit_timeline_calendar_note | default('Each cell is one day (UTC) with its number of records; the darker the cell, the closer to the busiest day. Runs of months without records are one line.') }}</p>
+        </div>
+        {% endif %}
 
         {% if show_records and block.records %}
         <table class="records-table">
@@ -249,6 +328,124 @@
 .module-url-visit-timeline .bar-traces,
 .module-url-visit-timeline .swatch-traces {
     background: #e8a33d;
+}
+
+.module-url-visit-timeline .presence-row {
+    display: flex;
+    margin-top: 2px;
+}
+
+.module-url-visit-timeline .presence-axis {
+    width: 3em;
+    padding-right: 4px;
+    text-align: right;
+    font-size: 0.6em;
+    line-height: 6px;
+    color: #555;
+}
+
+.module-url-visit-timeline .presence-strip {
+    flex: 1;
+    display: flex;
+    gap: 1px;
+    height: 6px;
+    border-left: 1px solid #999;
+}
+
+.module-url-visit-timeline .presence-cell {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 100%;
+    background: #eee;
+}
+
+.module-url-visit-timeline .presence-cell.presence-on,
+.module-url-visit-timeline .swatch-presence {
+    background: #222;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+
+.module-url-visit-timeline .sub-title {
+    margin: 0.6em 0 0.3em 0;
+    font-size: 0.9em;
+    color: #333;
+}
+
+.module-url-visit-timeline .periods-table,
+.module-url-visit-timeline .calendar-table {
+    border-collapse: collapse;
+    font-size: 0.8em;
+}
+
+.module-url-visit-timeline .periods-table {
+    width: 100%;
+}
+
+.module-url-visit-timeline .periods-table th,
+.module-url-visit-timeline .periods-table td {
+    padding: 0.25em 0.4em;
+    text-align: left;
+    border-bottom: 1px solid #eee;
+}
+
+.module-url-visit-timeline .periods-table th {
+    background: #f5f5f5;
+    font-weight: 500;
+}
+
+.module-url-visit-timeline .periods-table .col-num {
+    text-align: right;
+}
+
+.module-url-visit-timeline .periods-table .col-time {
+    white-space: nowrap;
+}
+
+.module-url-visit-timeline .calendar-table {
+    width: 100%;
+    table-layout: fixed;
+    font-size: 0.65em;
+}
+
+.module-url-visit-timeline .calendar-table th,
+.module-url-visit-timeline .calendar-table td {
+    border: 1px solid #e3e3e3;
+    padding: 1px 0;
+    text-align: center;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+
+.module-url-visit-timeline .calendar-table .cal-month {
+    width: 4.2em;
+    text-align: left;
+    padding-left: 2px;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.module-url-visit-timeline .calendar-table .cal-total {
+    width: 3.6em;
+    text-align: right;
+    padding-right: 2px;
+}
+
+.module-url-visit-timeline .calendar-table .cal-none {
+    background: #f3f3f3;
+}
+
+.module-url-visit-timeline .calendar-table .cal-level-1 { background: #c6dbef; }
+.module-url-visit-timeline .calendar-table .cal-level-2 { background: #6baed6; }
+.module-url-visit-timeline .calendar-table .cal-level-3 { background: #3182bd; color: #fff; }
+.module-url-visit-timeline .calendar-table .cal-level-4 { background: #08519c; color: #fff; }
+
+.module-url-visit-timeline .calendar-table .cal-gap td {
+    text-align: left;
+    padding-left: 0.5em;
+    font-style: italic;
+    color: #666;
+    background: #fafafa;
 }
 
 .module-url-visit-timeline .chart-labels {

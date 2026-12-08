@@ -16,15 +16,28 @@ from __future__ import annotations
 import html
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader
 
-from ...dates import format_date, format_datetime
+from ...dates import format_datetime
 from ...paths import get_module_template_dir
+from ...time_bins import (  # noqa: F401  (the names are also used by the tests)
+    INTERVAL_STEPS,
+    MAX_AUTO_BARS,
+    MAX_BARS,
+    choose_interval,
+    count_intervals,
+    fit_interval,
+    interval_label,
+    interval_start,
+    interval_starts,
+    next_interval,
+    parse_record_time,
+)
 from ..base import (
     BaseReportModule,
     FilterField,
@@ -82,18 +95,6 @@ KIND_FALLBACK_LABELS = {
     "cookie_created": "Cookie created",
     "cookie_accessed": "Cookie last access",
 }
-
-# The automatic interval keeps a chart at or below this number of bars, if
-# a year per bar is enough for that.
-MAX_AUTO_BARS = 120
-
-# No chart has more bars than this, whatever the interval. A time far off
-# (an evidence can hold a year like 2999) would otherwise make a chart of
-# many thousands of bars. Above it the next coarser interval is used.
-MAX_BARS = 1000
-
-# From fine to coarse. "year" is used only when month gives too many bars.
-INTERVAL_STEPS = ("day", "week", "month", "year")
 
 # Row ids of an IN (...) list per query, below SQLite's variable limit.
 _ID_CHUNK = 500
@@ -153,33 +154,6 @@ def url_domain(url: Optional[str]) -> Optional[str]:
     return registrable_domain(url_host(url))
 
 
-def parse_record_time(value: Any) -> Optional[datetime]:
-    """Read a stored time as UTC.
-
-    The time is read as ISO 8601. A time with an offset is converted to
-    UTC; a time without an offset is taken as UTC. Returns a naive datetime
-    in UTC, or None if the value is empty or cannot be read.
-    """
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is not None:
-        try:
-            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
-        except (OverflowError, ValueError):
-            # In UTC the time would be before the year 1 or after 9999
-            return None
-    return parsed
-
-
 def parse_config_date(value: Any) -> Tuple[Optional[date], bool]:
     """Read a from / to date of the settings.
 
@@ -201,61 +175,6 @@ def parse_config_date(value: Any) -> Tuple[Optional[date], bool]:
 def split_terms(text: Any) -> List[str]:
     """Split the comma-separated "URL contains" text into lower-case terms."""
     return [part.strip().casefold() for part in str(text or "").split(",") if part.strip()]
-
-
-def interval_start(day: date, interval: str) -> date:
-    """First day of the interval that holds ``day``."""
-    if interval == "week":
-        return day - timedelta(days=day.weekday())
-    if interval == "month":
-        return day.replace(day=1)
-    if interval == "year":
-        return date(day.year, 1, 1)
-    return day
-
-
-def next_interval(start: date, interval: str) -> date:
-    """First day of the interval after the one that starts on ``start``."""
-    if interval == "week":
-        return start + timedelta(days=7)
-    if interval == "month":
-        if start.month == 12:
-            return date(start.year + 1, 1, 1)
-        return date(start.year, start.month + 1, 1)
-    if interval == "year":
-        return date(start.year + 1, 1, 1)
-    return start + timedelta(days=1)
-
-
-def count_intervals(first: date, last: date, interval: str) -> int:
-    """Number of intervals from the one of ``first`` to the one of ``last``."""
-    start = interval_start(first, interval)
-    end = interval_start(last, interval)
-    if interval == "week":
-        return (end - start).days // 7 + 1
-    if interval == "month":
-        return (end.year - start.year) * 12 + (end.month - start.month) + 1
-    if interval == "year":
-        return end.year - start.year + 1
-    return (end - start).days + 1
-
-
-def choose_interval(first: date, last: date) -> str:
-    """The smallest of day, week and month that keeps the chart at
-    MAX_AUTO_BARS or fewer; year if none of them does."""
-    for interval in ("day", "week", "month"):
-        if count_intervals(first, last, interval) <= MAX_AUTO_BARS:
-            return interval
-    return "year"
-
-
-def fit_interval(first: date, last: date, interval: str) -> Optional[str]:
-    """``interval``, or the next coarser one that keeps the chart at
-    MAX_BARS or fewer. None if not even a year per bar does."""
-    for step in INTERVAL_STEPS[INTERVAL_STEPS.index(interval):]:
-        if count_intervals(first, last, step) <= MAX_BARS:
-            return step
-    return None
 
 
 @dataclass
@@ -289,21 +208,109 @@ def build_bars(records: Sequence[Record], interval: str) -> List[Dict[str, Any]]
         target = visits if record.is_visit else traces
         target[start] = target.get(start, 0) + 1
 
-    first = interval_start(min(r.time for r in timed).date(), interval)
-    last = interval_start(max(r.time for r in timed).date(), interval)
-    bars = []
-    current = first
-    while True:
-        bars.append({
-            "start": current,
-            "visits": visits.get(current, 0),
-            "traces": traces.get(current, 0),
+    first = min(r.time for r in timed).date()
+    last = max(r.time for r in timed).date()
+    return [
+        {"start": start, "visits": visits.get(start, 0), "traces": traces.get(start, 0)}
+        for start in interval_starts(first, last, interval)
+    ]
+
+
+def build_periods(records: Sequence[Record], gap_days: int) -> List[Dict[str, Any]]:
+    """Group the timed records into periods of activity.
+
+    A stretch of more than ``gap_days`` calendar days (UTC) without a record
+    starts a new period: records on 2 and 4 January have one day without
+    records between them. Returns the periods in time order, each with its
+    first and last record, the counts and ``gap_before``, the number of days
+    without records before it (None for the first).
+    """
+    timed = sorted((r for r in records if r.time is not None), key=lambda r: r.time)
+    periods: List[Dict[str, Any]] = []
+    for record in timed:
+        day = record.time.date()
+        current = periods[-1] if periods else None
+        empty_days = (day - current["last"].date()).days - 1 if current else None
+        if current is None or empty_days > gap_days:
+            current = {
+                "first": record.time,
+                "last": record.time,
+                "records": 0,
+                "visits": 0,
+                "days": set(),
+                "gap_before": empty_days,
+            }
+            periods.append(current)
+        current["last"] = record.time
+        current["records"] += 1
+        current["visits"] += 1 if record.is_visit else 0
+        current["days"].add(day)
+    for period in periods:
+        period["days"] = len(period["days"])
+    return periods
+
+
+def build_calendar(
+    records: Sequence[Record], max_months: Optional[int] = None
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Records per day (UTC), one row per month with records.
+
+    A run of months without records between two such months is one row of
+    kind ``"gap"`` with the number of months. A day cell holds its count and
+    a shade level from 1 (fewest) to 4 (as many as the busiest day); 0 is a
+    day without records, None a day the month does not have. At most
+    ``max_months`` months with records get a row, the first ones; returns
+    the rows and the number of months with records left out.
+    """
+    per_day: Dict[date, int] = {}
+    for record in records:
+        if record.time is not None:
+            day = record.time.date()
+            per_day[day] = per_day.get(day, 0) + 1
+    if not per_day:
+        return [], 0
+    with_records = sorted({day.replace(day=1) for day in per_day})
+    left_out = 0
+    if max_months is not None and len(with_records) > max_months:
+        left_out = len(with_records) - max_months
+        with_records = with_records[:max_months]
+    wanted = set(with_records)
+    # The shade scale is set by the busiest day that is shown
+    busiest = max(count for day, count in per_day.items() if day.replace(day=1) in wanted)
+
+    def level(count: int) -> int:
+        if count == 0:
+            return 0
+        if busiest == 1:
+            return 4
+        return 1 + (3 * (count - 1)) // (busiest - 1)
+
+    months = interval_starts(with_records[0], with_records[-1], "month")
+    rows: List[Dict[str, Any]] = []
+    empty_run = 0
+    for month in months:
+        if month not in wanted:
+            empty_run += 1
+            continue
+        if empty_run:
+            rows.append({"kind": "gap", "months": empty_run})
+            empty_run = 0
+        cells = []
+        for number in range(1, 32):
+            try:
+                day = month.replace(day=number)
+            except ValueError:
+                cells.append({"count": None, "level": None})
+                continue
+            count = per_day.get(day, 0)
+            cells.append({"count": count, "level": level(count)})
+        rows.append({
+            "kind": "month",
+            "month": month,
+            "cells": cells,
+            "total": sum(c["count"] or 0 for c in cells),
         })
-        if current >= last:
-            # Stop before the step: there is no interval after the year 9999
-            break
-        current = next_interval(current, interval)
-    return bars
+    return rows, left_out
 
 
 # =============================================================================
@@ -325,6 +332,12 @@ class UrlVisitTimelineModule(BaseReportModule):
 
     INTERVALS = ("auto", "day", "week", "month")
     LIMITS = ("10", "25", "50")
+    PERIODS_OFF = "off"
+    PERIOD_GAPS = ("1", "7", "30", "90")
+    # A block lists at most this many periods of activity
+    MAX_PERIODS = 100
+    # The day calendar of a block has at most this many months with records
+    MAX_CALENDAR_MONTHS = 120
 
     @property
     def metadata(self) -> ModuleMetadata:
@@ -464,6 +477,33 @@ class UrlVisitTimelineModule(BaseReportModule):
             ),
             # ── Display options ─────────────────────────────────────
             FilterField(
+                key="period_gap",
+                label="Periods of Activity",
+                filter_type=FilterType.DROPDOWN,
+                default="30",
+                options=[
+                    (self.PERIODS_OFF, "Off"),
+                    ("1", "New period after more than 1 day without records"),
+                    ("7", "New period after more than 7 days without records"),
+                    ("30", "New period after more than 30 days without records"),
+                    ("90", "New period after more than 90 days without records"),
+                ],
+                help_text=(
+                    "List the periods with records under each chart: from, to, "
+                    "number of records and days, and the gap before each period"
+                ),
+            ),
+            FilterField(
+                key="show_calendar",
+                label="Show Day Calendar",
+                filter_type=FilterType.CHECKBOX,
+                default=False,
+                help_text=(
+                    "Show the records per day: one row per month with records, "
+                    "one cell per day with its count"
+                ),
+            ),
+            FilterField(
                 key="show_records",
                 label="Show Table of Records",
                 filter_type=FilterType.CHECKBOX,
@@ -602,6 +642,9 @@ class UrlVisitTimelineModule(BaseReportModule):
         if interval_setting not in self.INTERVALS:
             interval_setting = "auto"
         show_records = bool(config.get("show_records", False))
+        gap_text = str(config.get("period_gap", "30"))
+        period_gap = int(gap_text) if gap_text in self.PERIOD_GAPS else None
+        show_calendar = bool(config.get("show_calendar", False))
         limit_text = str(config.get("limit", "10"))
         limit = int(limit_text) if limit_text in self.LIMITS else 10
         show_filter_info = bool(config.get("show_filter_info", False))
@@ -686,7 +729,8 @@ class UrlVisitTimelineModule(BaseReportModule):
         context["hidden_by_limit"] = max(0, len(ranked) - limit)
         context["blocks"] = [
             self._build_block(key, records_by_key[key], interval_setting,
-                              include_traces, show_records, grouping, date_format, t)
+                              include_traces, show_records, period_gap, show_calendar,
+                              grouping, date_format, t)
             for key in shown
         ]
         if not context["blocks"]:
@@ -901,6 +945,8 @@ class UrlVisitTimelineModule(BaseReportModule):
         interval_setting: str,
         include_traces: bool,
         show_records: bool,
+        period_gap: Optional[int],
+        show_calendar: bool,
         grouping: str,
         date_format: str,
         t: Dict[str, str],
@@ -966,9 +1012,32 @@ class UrlVisitTimelineModule(BaseReportModule):
                 bars = build_bars(timed, interval)
                 max_count = max(bar["visits"] + bar["traces"] for bar in bars)
                 for bar in bars:
-                    bar["label"] = self._interval_label(bar["start"], interval, date_format)
+                    bar["label"] = interval_label(bar["start"], interval, date_format)
                     bar["visit_pct"] = f"{bar['visits'] * 100 / max_count:.3f}"
                     bar["trace_pct"] = f"{bar['traces'] * 100 / max_count:.3f}"
+
+        periods: List[Dict[str, Any]] = []
+        hidden_periods = 0
+        if period_gap is not None and timed:
+            all_periods = build_periods(timed, period_gap)
+            hidden_periods = max(0, len(all_periods) - self.MAX_PERIODS)
+            for period in all_periods[:self.MAX_PERIODS]:
+                periods.append({
+                    "first": self._format_time(period["first"], date_format),
+                    "last": self._format_time(period["last"], date_format),
+                    "records": period["records"],
+                    "visits": period["visits"],
+                    "days": period["days"],
+                    "gap_before": period["gap_before"],
+                })
+
+        calendar: List[Dict[str, Any]] = []
+        hidden_months = 0
+        if show_calendar and timed:
+            calendar, hidden_months = build_calendar(timed, self.MAX_CALENDAR_MONTHS)
+            for row in calendar:
+                if row["kind"] == "month":
+                    row["label"] = interval_label(row["month"], "month", date_format)
 
         table_rows = []
         for record in (timed + untimed) if show_records else ():
@@ -993,6 +1062,11 @@ class UrlVisitTimelineModule(BaseReportModule):
             "interval": interval,
             "interval_label": self._interval_name(interval, t) if interval else "",
             "chart_notes": chart_notes,
+            "periods": periods,
+            "hidden_periods": hidden_periods,
+            "period_gap": period_gap,
+            "calendar": calendar,
+            "hidden_months": hidden_months,
             "first_label": bars[0]["label"] if bars else "",
             "last_label": bars[-1]["label"] if bars else "",
             "has_traces": include_traces,
@@ -1021,13 +1095,6 @@ class UrlVisitTimelineModule(BaseReportModule):
             text = text.replace(placeholder, value)
         return text
 
-    @staticmethod
-    def _interval_label(start: date, interval: str, date_format: str) -> str:
-        if interval == "year":
-            return str(start.year)
-        if interval == "month":
-            return start.strftime("%m/%Y" if date_format == "us" else "%m.%Y")
-        return format_date(start.isoformat(), date_format)
 
     # ------------------------------------------------------------------
     # Filter description

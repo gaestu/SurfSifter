@@ -55,13 +55,17 @@
     <div class="domains-section">
         <h4 class="section-title">{{ t.domain_activity | default('Domain Activity') }}</h4>
         
-        <table class="domains-table">
+        {% set mini = distribution and not distribution.too_long %}
+        <table class="domains-table{% if mini %} with-distribution{% endif %}">
             <thead>
                 <tr>
                     <th class="col-domain">{{ t.domain | default('Domain') }}</th>
                     <th class="col-count">{{ t.events | default('Events') }}</th>
                     <th class="col-first">{{ t.first_seen | default('First Seen') }}</th>
                     <th class="col-last">{{ t.last_seen | default('Last Seen') }}</th>
+                    {% if mini %}
+                    <th class="col-distribution">{{ t.url_activity_distribution | default('Distribution') }}</th>
+                    {% endif %}
                 </tr>
             </thead>
             <tbody>
@@ -72,13 +76,22 @@
                     <td class="col-count">{{ "{:,}".format(domain.count) }}</td>
                     <td class="col-first">{{ domain.first_seen }}</td>
                     <td class="col-last">{{ domain.last_seen }}</td>
+                    {% if mini %}
+                    <td class="col-distribution">
+                        {% if domain.mini_bars %}
+                        <div class="mini-chart">
+                            {% for bar in domain.mini_bars %}<div class="mini-bar">{% if bar.count %}<div class="mini-fill" style="height: {{ bar.height }}%;"></div>{% endif %}</div>{% endfor %}
+                        </div>
+                        {% endif %}
+                    </td>
+                    {% endif %}
                 </tr>
                 
                 {# URL detail rows (if enabled) #}
                 {% if show_urls and domain.url_details %}
                 {% for url_item in domain.url_details %}
                 <tr class="url-detail-row">
-                    <td class="col-url" colspan="3">
+                    <td class="col-url" colspan="{{ 4 if mini else 3 }}">
                         <span class="url-indent">↳</span>
                         <span class="url-text">{{ url_item.url }}</span>
                     </td>
@@ -87,7 +100,7 @@
                 {% endfor %}
                 {% if domain.hidden_url_count > 0 %}
                 <tr class="url-detail-row more-row">
-                    <td colspan="4" class="more-urls">
+                    <td colspan="{{ 5 if mini else 4 }}" class="more-urls">
                         <span class="url-indent">↳</span>
                         <em>... {{ t.and_more | default('and') }} {{ domain.hidden_url_count }} {{ t.more_urls | default('more URLs') }}</em>
                     </td>
@@ -97,7 +110,16 @@
                 {% endfor %}
             </tbody>
         </table>
-        
+
+        {% if mini %}
+        <p class="distribution-note">{{ t.url_activity_distribution_note | default('Distribution: one bar per {interval}, from {first} to {last}, the same time axis for every row. Every {interval} with events has a bar; its height grows with the number of events, relative to the busiest {interval} of the row. Small counts are drawn larger than to scale, so that a single event stays visible.') | replace('{interval}', distribution.interval_name) | replace('{first}', distribution.first) | replace('{last}', distribution.last) }}</p>
+        {% if distribution.rows_limited and shown_domains > distribution.rows %}
+        <p class="distribution-note">{{ t.url_activity_distribution_limited | default('The small charts are drawn for the first {count} domains.') | replace('{count}', distribution.rows | string) }}</p>
+        {% endif %}
+        {% elif distribution and distribution.too_long %}
+        <p class="distribution-note">{{ t.url_activity_distribution_too_long | default('No distribution is drawn: the events span {first} to {last}, too long for the small charts. Use the module URL Visit Timeline, or limit the period with From Date and To Date.') | replace('{first}', distribution.first) | replace('{last}', distribution.last) }}</p>
+        {% endif %}
+
         {% if shown_domains < total_domains %}
         <p class="truncation-note">
             {{ t.showing | default('Showing') }} {{ shown_domains }} {{ t.of | default('of') }} {{ total_domains }} {{ t.domains | default('domains') }}
@@ -200,6 +222,49 @@
     width: 160px;
     font-family: monospace;
     font-size: 0.9em;
+}
+
+/* Small distribution chart per domain */
+.domains-table .col-distribution {
+    width: 26%;
+}
+
+.domains-table.with-distribution .col-domain {
+    width: 26%;
+    word-break: normal;
+    overflow-wrap: anywhere;
+}
+
+.domains-table .mini-chart {
+    display: flex;
+    align-items: flex-end;
+    height: 18px;
+    gap: 1px;
+    background: #f5f5f5;
+    border-bottom: 1px solid #999;
+}
+
+.domains-table .mini-bar {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+}
+
+.domains-table .mini-fill {
+    width: 100%;
+    background: #357abd;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+
+.distribution-note {
+    color: #666;
+    font-size: 0.8em;
+    font-style: italic;
+    margin-top: 0.4em;
 }
 
 /* Domain row highlighting */

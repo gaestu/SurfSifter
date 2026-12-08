@@ -22,7 +22,10 @@ from reports.modules.url_visit_timeline.module import (
     MAX_AUTO_BARS,
     MAX_BARS,
     RECORD_SOURCES,
+    Record,
     build_bars,
+    build_calendar,
+    build_periods,
     choose_interval,
     count_intervals,
     fit_interval,
@@ -541,6 +544,127 @@ class TestIntervals:
 # =============================================================================
 # Helpers
 # =============================================================================
+
+
+def rec(ts: str, is_visit: bool = True) -> Record:
+    return Record(key="k", kind="visit" if is_visit else "bookmark", is_visit=is_visit,
+                  time=parse_record_time(ts), value="v", table="t", row_id=0)
+
+
+def grandx(conn) -> None:
+    """One visit in 2020, one in 2021, many from August 2025."""
+    visit(conn, "https://grandx.org/a", "2020-05-18T15:16:37Z")
+    visit(conn, "https://grandx.org/b", "2021-03-02T10:00:00Z")
+    for month in range(8, 13):
+        for day in range(1, 29):
+            visit(conn, "https://grandx.org/c", f"2025-{month:02d}-{day:02d}T10:00:00Z")
+
+
+class TestDistributionViews:
+    def test_presence_strip_marks_every_interval_with_records(self, db, module):
+        grandx(db)
+        [block] = blocks_of(module, db, url_contains="grandx", grouping="domain")
+        assert block["interval"] == "month"
+        html = module.render(db, EV, config(url_contains="grandx", grouping="domain"))
+        assert html.count('class="presence-cell presence-on"') == 7
+        assert html.count('class="presence-cell') == len(block["bars"]) == 68
+        assert "Interval with at least one record" in html
+
+    def test_periods_of_activity(self, db, module):
+        grandx(db)
+        [block] = blocks_of(module, db, url_contains="grandx", grouping="domain")
+        assert block["period_gap"] == 30
+        assert [(p["first"], p["records"], p["days"], p["gap_before"]) for p in block["periods"]] == [
+            ("18.05.2020 15:16:37", 1, 1, None),
+            ("02.03.2021 10:00:00", 1, 1, 287),
+            ("01.08.2025 10:00:00", 140, 140, 1612),
+        ]
+        assert block["periods"][-1]["last"] == "28.12.2025 10:00:00"
+        html = module.render(db, EV, config(url_contains="grandx", grouping="domain"))
+        assert "Periods of activity" in html
+        assert "more than 30 days without records" in html
+        assert "Days without records before" in html
+
+    def test_build_periods(self):
+        """The gap is the number of days without records between two records."""
+        records = [rec("2024-01-01T10:00:00"), rec("2024-01-02T23:00:00", is_visit=False),
+                   rec("2024-01-05T01:00:00"), rec("2024-01-05T02:00:00")]
+        # 3 and 4 January have no records: 2 days, more than 1
+        assert [(p["records"], p["visits"], p["days"], p["gap_before"])
+                for p in build_periods(records, 1)] == [(2, 1, 2, None), (2, 2, 1, 2)]
+        # 2 days are not more than 2
+        assert len(build_periods(records, 2)) == 1
+        # One day without records (3 January) is not more than 1
+        assert len(build_periods([rec("2024-01-02T10:00:00"), rec("2024-01-04T10:00:00")], 1)) == 1
+        # 30 days without records (2 to 31 January) are not more than 30
+        assert len(build_periods([rec("2024-01-01T10:00:00"), rec("2024-02-01T10:00:00")], 30)) == 1
+        assert len(build_periods([rec("2024-01-01T10:00:00"), rec("2024-02-02T10:00:00")], 30)) == 2
+        # Consecutive days are one period with no days in between
+        assert len(build_periods([rec("2024-01-01T23:59:59"), rec("2024-01-02T00:00:00")], 0)) == 1
+        assert build_periods([], 30) == []
+
+    def test_periods_off_and_capped(self, db, module):
+        # Two days without records between the records: a new period with gap 1
+        for day in range(0, 3 * (module.MAX_PERIODS + 5), 3):
+            visit(db, URL, f"{date(2024, 1, 1) + timedelta(days=day)}T10:00:00Z")
+        [off] = blocks_of(module, db, url_contains="casino", period_gap="off")
+        assert off["periods"] == []
+        assert "Periods of activity" not in module.render(
+            db, EV, config(url_contains="casino", period_gap="off"))
+        [capped] = blocks_of(module, db, url_contains="casino", period_gap="1")
+        assert len(capped["periods"]) == module.MAX_PERIODS
+        assert capped["hidden_periods"] == 5
+        assert "5 more periods are not listed." in module.render(
+            db, EV, config(url_contains="casino", period_gap="1"))
+
+    def test_build_calendar(self):
+        records = [rec("2024-01-05T10:00:00"), rec("2024-01-05T11:00:00"),
+                   rec("2024-01-05T12:00:00"), rec("2024-02-29T10:00:00"),
+                   rec("2024-06-01T10:00:00")]
+        rows, left_out = build_calendar(records)
+        assert left_out == 0
+        assert [r["kind"] for r in rows] == ["month", "month", "gap", "month"]
+        jan, feb, gap, jun = rows
+        assert jan["cells"][4] == {"count": 3, "level": 4}
+        assert jan["cells"][5] == {"count": 0, "level": 0}
+        assert jan["total"] == 3
+        assert feb["cells"][28] == {"count": 1, "level": 1}
+        assert feb["cells"][29] == {"count": None, "level": None}  # 30 February
+        assert gap["months"] == 3
+        assert len(jun["cells"]) == 31 and jun["cells"][30]["count"] is None
+        assert build_calendar([]) == ([], 0)
+
+    def test_calendar_is_capped(self, db, module):
+        for n in range(module.MAX_CALENDAR_MONTHS + 3):
+            visit(db, URL, f"{2000 + n // 12:04d}-{n % 12 + 1:02d}-15T10:00:00Z")
+        [block] = blocks_of(module, db, url_contains="casino", show_calendar=True)
+        months = [r for r in block["calendar"] if r["kind"] == "month"]
+        assert len(months) == module.MAX_CALENDAR_MONTHS
+        assert block["hidden_months"] == 3
+        # The shade scale is set by the busiest day shown
+        rows, _ = build_calendar([rec("2024-01-01T10:00:00"), rec("2024-02-01T10:00:00"),
+                                  rec("2024-02-01T11:00:00")], max_months=1)
+        assert rows[0]["cells"][0] == {"count": 1, "level": 4}
+        html = module.render(db, EV, config(url_contains="casino", show_calendar=True))
+        assert "3 more months with records are not shown." in html
+
+    def test_day_calendar(self, db, module):
+        grandx(db)
+        [block] = blocks_of(module, db, url_contains="grandx", grouping="domain")
+        assert block["calendar"] == []  # off by default
+        [block] = blocks_of(module, db, url_contains="grandx", grouping="domain",
+                            show_calendar=True)
+        months = [r for r in block["calendar"] if r["kind"] == "month"]
+        gaps = [r["months"] for r in block["calendar"] if r["kind"] == "gap"]
+        assert [m["label"] for m in months] == [
+            "05.2020", "03.2021", "08.2025", "09.2025", "10.2025", "11.2025", "12.2025",
+        ]
+        assert gaps == [9, 52]
+        assert sum(m["total"] for m in months) == block["visits"]
+        html = module.render(db, EV, config(url_contains="grandx", grouping="domain",
+                                            show_calendar=True))
+        assert "Records per day" in html
+        assert "52 months without records" in html
 
 
 class TestDatabaseReads:

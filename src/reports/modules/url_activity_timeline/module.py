@@ -21,6 +21,14 @@ from jinja2 import Environment, FileSystemLoader
 
 from ...dates import format_datetime
 from ...paths import get_module_template_dir
+from ...time_bins import (
+    choose_interval,
+    count_intervals,
+    interval_label,
+    interval_start,
+    interval_starts,
+    parse_record_time,
+)
 from ..base import (
     BaseReportModule,
     FilterField,
@@ -36,6 +44,15 @@ class UrlActivityTimelineModule(BaseReportModule):
     ALL = "all"
     ANY_TAG = "any_tag"
     ANY_MATCH = "any_match"
+
+    # Bars of the small distribution chart of a domain row, at most
+    MINI_BARS = 80
+    # Height (percent) of the bar of an interval with events, at least, so
+    # that one event next to hundreds can still be seen
+    MINI_MIN_HEIGHT = 20
+    # Small charts are drawn for at most this many domain rows, the first
+    # ones; a report of thousands of domains would otherwise take minutes
+    MINI_ROWS = 100
 
     @property
     def metadata(self) -> ModuleMetadata:
@@ -172,6 +189,17 @@ class UrlActivityTimelineModule(BaseReportModule):
                 required=False,
             ),
             FilterField(
+                key="show_distribution",
+                label="Show Distribution",
+                filter_type=FilterType.CHECKBOX,
+                default=True,
+                help_text=(
+                    "Show a small chart per domain: one bar per day, week, "
+                    "month or year on a time axis shared by all rows"
+                ),
+                required=False,
+            ),
+            FilterField(
                 key="sort_by",
                 label="Sort Domains By",
                 filter_type=FilterType.DROPDOWN,
@@ -275,6 +303,7 @@ class UrlActivityTimelineModule(BaseReportModule):
         domain_filter = config.get("domain_filter", "")
         min_occurrences = int(config.get("min_occurrences", 1))
         show_urls = config.get("show_urls", False)
+        show_distribution = bool(config.get("show_distribution", True))
         urls_per_domain = config.get("urls_per_domain", "5")
         sort_by = config.get("sort_by", "count_desc")
         max_domains = config.get("max_domains", "50")
@@ -302,6 +331,10 @@ class UrlActivityTimelineModule(BaseReportModule):
         if show_urls:
             self._add_url_details(domain_data, events, urls_per_domain)
 
+        distribution = None
+        if show_distribution:
+            distribution = self._add_distribution(domain_data, date_format, translations)
+
         # Calculate summary stats
         summary = self._calculate_summary(events, domain_data, total_domains, date_format)
 
@@ -324,6 +357,7 @@ class UrlActivityTimelineModule(BaseReportModule):
             summary=summary,
             filter_description=filter_desc,
             show_urls=show_urls,
+            distribution=distribution,
             total_domains=total_domains,
             shown_domains=len(domain_data),
             show_title=show_title,
@@ -529,11 +563,13 @@ class UrlActivityTimelineModule(BaseReportModule):
                     "first_seen": None,
                     "last_seen": None,
                     "urls": defaultdict(int),
+                    "times": [],
                 }
 
             d = domains[domain]
             d["count"] += 1
             d["urls"][url] += 1
+            d["times"].append(ts_str)
 
             # Track first/last seen (keep raw for sorting, format for display)
             if ts_str:
@@ -551,6 +587,67 @@ class UrlActivityTimelineModule(BaseReportModule):
         ]
 
         return result
+
+    def _add_distribution(
+        self,
+        domains: List[Dict[str, Any]],
+        date_format: str,
+        t: Dict[str, str],
+    ) -> Optional[Dict[str, Any]]:
+        """Add a small distribution chart to each shown domain.
+
+        All rows share one time axis, from the first to the last event of
+        the shown domains, so the rows can be compared. The height of a bar
+        is relative to the busiest interval of its own row; an interval with
+        events is drawn at least MINI_MIN_HEIGHT percent high, so a single
+        event stays visible. Returns the axis (interval, first and last
+        label), or None if no shown domain has an event with a usable time.
+        A span too long for MINI_BARS bars even per year is reported, and no
+        charts are drawn.
+        """
+        days_by_domain = []
+        domains = domains[:self.MINI_ROWS]
+        for domain in domains:
+            days = []
+            for ts in domain.get("times", []):
+                moment = parse_record_time(ts)
+                if moment is not None:
+                    days.append(moment.date())
+            days_by_domain.append(days)
+        all_days = [day for days in days_by_domain for day in days]
+        if not all_days:
+            return None
+        first, last = min(all_days), max(all_days)
+        interval = choose_interval(first, last, max_bars=self.MINI_BARS)
+        axis = {
+            "interval": interval,
+            "interval_name": t.get(f"url_activity_interval_{interval}", interval),
+            "first": interval_label(interval_start(first, interval), interval, date_format),
+            "last": interval_label(interval_start(last, interval), interval, date_format),
+            "too_long": False,
+            "rows": len(domains),
+            "rows_limited": len(domains) == self.MINI_ROWS,
+        }
+        if count_intervals(first, last, interval) > self.MINI_BARS:
+            axis["too_long"] = True
+            return axis
+
+        starts = interval_starts(first, last, interval)
+        for domain, days in zip(domains, days_by_domain):
+            counts: Dict[Any, int] = {}
+            for day in days:
+                start = interval_start(day, interval)
+                counts[start] = counts.get(start, 0) + 1
+            busiest = max(counts.values()) if counts else 0
+            bars = []
+            for start in starts:
+                count = counts.get(start, 0)
+                height = 0
+                if count:
+                    height = max(self.MINI_MIN_HEIGHT, round(count * 100 / busiest))
+                bars.append({"count": count, "height": height})
+            domain["mini_bars"] = bars
+        return axis
 
     def _sort_domains(
         self,
