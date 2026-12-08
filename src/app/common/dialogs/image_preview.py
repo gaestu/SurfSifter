@@ -26,7 +26,21 @@ from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 from app.common.local_files import open_file_or_explain
 
 from app.common.screen_fit import limit_to_screen
+from core.database.helpers.image_names import (
+    NAME_FROM_CACHE_URL,
+    NAME_FROM_CARVER,
+    NAME_FROM_FILE_SYSTEM,
+    NAME_OF_COPY,
+)
 
+
+# Where the name shown comes from, after the name (issue #158)
+_NAME_ORIGINS = {
+    NAME_FROM_FILE_SYSTEM: "name on the file system",
+    NAME_FROM_CACHE_URL: "file name of the cache URL",
+    NAME_FROM_CARVER: "name given by the carver",
+    NAME_OF_COPY: "name of the copy in the case folder",
+}
 
 # Maximum file size (in bytes) before requiring confirmation
 MAX_IMAGE_AUTO_LOAD_SIZE = 50 * 1024 * 1024  # 50 MB
@@ -277,7 +291,14 @@ class ImagePreviewDialog(QDialog):
                 all_fs_timestamps.append({'path': view_fs_path, 'mtime': None, 'crtime': None, 'atime': None, 'inode': None})
 
         # === HEADER SECTION ===
-        lines.append(markup("<b>Filename:</b> {}", self.image_data.get('filename', 'N/A')))
+        # The name shown, worked out from the finds (issue #158); the copy
+        # keeps its name in the Output Path below
+        name = self.image_data.get('display_name') or self.image_data.get('filename') or 'N/A'
+        origin = _NAME_ORIGINS.get(self.image_data.get('display_name_kind') or "")
+        if origin:
+            lines.append(markup("<b>Filename:</b> {} <small>({})</small>", name, origin))
+        else:
+            lines.append(markup("<b>Filename:</b> {}", name))
         lines.append("")
 
         # === DISCOVERED BY (with source count) ===

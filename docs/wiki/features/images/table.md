@@ -19,4 +19,5 @@ Table subtab - sortable table view of image metadata.
 - Tags and hash match results stored in the case database.
 
 ## Notes
-- Table view is useful for sorting by size, source, or timestamps.
+- **Filename** is the name shown (see the Name shown section of [[./Overview|Overview]]); where the copy in the case folder has another name, the tooltip names it too (`Copy in the case folder: 00123456.jpg`). **Original Path** is the first path on the file system, by partition and path, with the number of further paths: `Backup/IMG_7.jpg (+1 more)`.
+- A click on a column header sorts all images of the filter, not only the page shown, and goes back to the first page. **Filename** and **Original Path** sort without regard to the letter case of A to Z first, then by the exact text; **Sources** sorts by the number of extractors that found the image. Images with the same value keep a fixed order (by image id), so a page never repeats or skips an image.

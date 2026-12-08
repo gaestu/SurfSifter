@@ -45,6 +45,7 @@ from app.common.file_export import ExportItem, export_files, show_export_result
 from app.data import STATS_IMAGES, STATS_PROCESS_LOG
 from app.data.case_data import CaseDataAccess
 from app.features.images.models import ImagesListModel, ImageClustersModel, ImagesTableModel
+from app.features.images.models.image_rows import display_name, export_name
 from app.features.images.similar_dialog import SimilarImagesDialog
 from core.matching import ReferenceListManager
 from core.logging import get_logger
@@ -488,6 +489,8 @@ class ImagesTab(QWidget):
         self.table_view.setModel(self.table_model)
         self.table_view.setSelectionBehavior(QTableView.SelectRows)
         self.table_view.setSelectionMode(QTableView.ExtendedSelection)
+        # A sort shows the first page: the page label follows (issue #158)
+        self.table_model.sort_applied.connect(self._on_table_sorted)
         self.table_view.setSortingEnabled(True)
         self.table_view.setAlternatingRowColors(True)
         self.table_view.verticalHeader().setVisible(False)
@@ -1257,6 +1260,12 @@ class ImagesTab(QWidget):
         self._update_page_label()
         self._scroll_to_top()
 
+    def _on_table_sorted(self) -> None:
+        """A header click sorted the Table and went back to its first page."""
+        if self._view_mode == "table":
+            self._update_page_label()
+        self.table_view.scrollToTop()
+
     def _scroll_to_top(self) -> None:
         """Scroll the view to the top after pagination."""
         if self._view_mode == "grid":
@@ -1375,7 +1384,7 @@ class ImagesTab(QWidget):
                 continue
             rel_path = row.get("rel_path")
             if not rel_path:
-                name = row.get("filename") or f"image {row.get('id')}"
+                name = display_name(row) or f"image {row.get('id')}"
                 items.append(ExportItem(None, name, name))
                 continue
             # Support both aliased discovered_by and raw first_discovered_by
@@ -1385,7 +1394,9 @@ class ImagesTab(QWidget):
                 evidence_id=self.evidence_id,
                 discovered_by=discovered_by,
             )
-            items.append(ExportItem(source_path, Path(rel_path).name, rel_path))
+            # The copy gets the name shown (issue #158); safe_name in
+            # export_files makes it usable as a file name
+            items.append(ExportItem(source_path, export_name(row) or Path(rel_path).name, rel_path))
         result = export_files(items, Path(dest_dir))
         show_export_result(self, result, "image", "images")
 
@@ -1605,7 +1616,7 @@ class ImagesTab(QWidget):
         rows = []
         for img in similar_images:
             distance = img.get("hamming_distance", "?")
-            filename = img.get("filename", "Unknown")
+            filename = display_name(img) or "Unknown"
             rows.append((filename, distance, self._describe_similarity(distance)))
 
         dialog = SimilarImagesDialog(rows, threshold, parent=self)
@@ -1739,6 +1750,7 @@ class ImagesTab(QWidget):
         if image_id and self.evidence_id and self.case_data and self.case_data.db_manager:
             try:
                 from core.database import get_image_discoveries, get_hash_matches
+                from core.database.helpers.image_names import get_image_display_name
                 # Get evidence label for connection lookup
                 evidence = self.case_data.get_evidence(self.evidence_id)
                 label = evidence.get("label") if evidence else None
@@ -1748,6 +1760,11 @@ class ImagesTab(QWidget):
                     hash_matches = get_hash_matches(
                         conn, int(self.evidence_id), image_id=int(image_id)
                     )
+                    # The name shown and where it comes from (issue #158)
+                    shown = get_image_display_name(conn, int(self.evidence_id), int(image_id))
+                    if shown is not None:
+                        row = dict(row)
+                        row["display_name"], row["display_name_kind"] = shown
             except Exception as e:
                 # Gracefully handle missing table or connection issues
                 LOGGER.debug("Could not fetch image discoveries/hash matches: %s", e)

@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 from app.services.thumbnailer import ensure_thumbnail
 
+from .image_rows import display_name, first_path_text
+
 
 class ImagesListModel(QAbstractListModel):
     """
@@ -126,8 +128,11 @@ class ImagesListModel(QAbstractListModel):
         return None
 
     def _build_tooltip(self, row: Dict[str, Any]) -> str:
-        """Build rich tooltip with multi-source provenance info."""
-        lines = [row.get("filename", "")]
+        """Build rich tooltip with multi-source provenance info.
+
+        The first line is the name shown (issue #158).
+        """
+        lines = [display_name(row)]
 
         # Show source count and list
         source_count = row.get("source_count", 1) or 1
@@ -137,8 +142,8 @@ class ImagesListModel(QAbstractListModel):
         elif sources:
             lines.append(f"Source: {sources}")
 
-        # Show original filesystem path if available
-        fs_path = row.get("fs_path")
+        # First path on the file system and the number of further paths
+        fs_path = first_path_text(row)
         if fs_path:
             lines.append(f"📁 {fs_path}")
 

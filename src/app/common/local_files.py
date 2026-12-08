@@ -36,6 +36,7 @@ from app.common.gui_text import plain_text
 
 __all__ = [
     "NOT_VIEWABLE",
+    "PICTURE_EXTENSIONS",
     "VIEWABLE_EXTENSIONS",
     "is_viewable",
     "open_file_or_explain",
@@ -48,10 +49,12 @@ __all__ = [
 # office documents (macros), archives, .wmv and .wma (can make the player
 # open an address), .csv (a spreadsheet program reads formulas from it), and
 # every type that is run.
-VIEWABLE_EXTENSIONS = frozenset({
-    # pictures
+# Pictures: the first part of VIEWABLE_EXTENSIONS
+PICTURE_EXTENSIONS = frozenset({
     ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".gif", ".bmp", ".tif", ".tiff",
     ".webp", ".avif", ".heic", ".heif", ".ico",
+})
+VIEWABLE_EXTENSIONS = PICTURE_EXTENSIONS | frozenset({
     # video
     ".mp4", ".m4v", ".webm", ".mkv", ".avi", ".mov", ".flv", ".mpg", ".mpeg", ".3gp",
     # audio

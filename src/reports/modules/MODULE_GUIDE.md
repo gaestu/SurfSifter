@@ -483,6 +483,46 @@ Always handle the "no data" case gracefully:
 {% endif %}
 ```
 
+### Images: Name Shown and Sources
+
+A module that lists images names them by the name shown in the Images tab,
+not by `images.filename`. `images.filename` is the name of the copy in the
+case folder that the first ingestion wrote: a carver names a picture by its
+offset, a browser cache by a part of its hash. The name shown is worked out
+from all finds in `image_discoveries`, in this order:
+
+1. the name on the file system: the last part of the `fs_path` of a
+   `filesystem_images` find; of several, the first by partition (not
+   recorded last) and path
+2. the file name of the cache URL: the last part of the URL path of a
+   browser cache find (`CACHE_URL_SOURCES`), without query and fragment,
+   percent-encoding not decoded
+3. the name the carver gave: the last part of `carved_tool_output`; of
+   several, the first by extractor, offset and output name
+4. the name of the copy, `images.filename`
+
+The name is not stored. Select it with the SQL expression of
+`core.database.helpers.image_names`, which also works on a report database
+without `image_discoveries` or without `partition_index`:
+
+```python
+from core.database.helpers.image_names import image_name_sql_for
+
+name_sql = image_name_sql_for(db_conn, "i").name
+query = f"SELECT i.id, {name_sql} AS display_name FROM images i WHERE i.evidence_id = ?"
+```
+
+Sort by `display_name` and end the `ORDER BY` with `i.sha256, i.id`: the id
+depends on the order of the ingestions, the SHA-256 does not.
+
+The sources of a picture come from `reports.image_sources.image_source_lines`:
+one line per source, `"<extractor>: <fact>"` (path on the evidence, URL of
+the cache entry, offset of the carver), in a fixed order. A grid card is not
+split over two pages by WeasyPrint, and a card taller than a page is left out
+of the PDF: show the lines of `card_source_lines` on the card and list every
+line of a picture with lines left out after the grid, as the Images module
+and the Image List appendix do.
+
 ---
 
 ## Checklist

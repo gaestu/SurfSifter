@@ -5,6 +5,12 @@ Filters by tag and hash match.
 
 When the images shown were found by Filesystem Images on more than one
 partition, each card says on which partitions (issue #122).
+
+The name under an image is the name shown, worked out from the finds
+(``core.database.helpers.image_names``), and with "Include Sources" each card
+lists every source of its image with its fact: the path on the evidence, the
+URL of a cache entry, the offset of a carver (issue #158,
+``reports.image_sources``).
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ from typing import Any, Dict, List, Optional
 from jinja2 import Environment, FileSystemLoader
 
 from ...dates import format_datetime
+from ...image_sources import card_source_lines, image_source_lines
 from ...partitions import fetch_image_partitions, image_partition_labels
 from ..base import (
     BaseReportModule,
@@ -25,6 +32,7 @@ from ..base import (
     FilterType,
     ModuleMetadata,
 )
+from core.database.helpers.image_names import image_name_sql_for
 from core.image_codecs import PIL_AVAILABLE, thumbnail_to_jpeg_bytes
 from core.image_paths import evidence_workspace_root, resolve_case_image_path
 from reports.paths import get_module_template_dir
@@ -116,7 +124,22 @@ class ImagesModule(BaseReportModule):
                 label="Include Filename",
                 filter_type=FilterType.CHECKBOX,
                 default=True,
-                help_text="Show the filename under each image (often a hash)",
+                help_text=(
+                    "Show the name under each image: the name on the file system, "
+                    "else the file name of the cache URL, else the name the carver gave, "
+                    "else the name of the copy in the case folder"
+                ),
+                required=False,
+            ),
+            FilterField(
+                key="include_sources",
+                label="Include Sources",
+                filter_type=FilterType.CHECKBOX,
+                default=True,
+                help_text=(
+                    "List every source of each image: path on the evidence, "
+                    "URL of a cache entry, offset of a carver"
+                ),
                 required=False,
             ),
             FilterField(
@@ -124,7 +147,7 @@ class ImagesModule(BaseReportModule):
                 label="Include File Path",
                 filter_type=FilterType.CHECKBOX,
                 default=False,
-                help_text="Show the file path under each image",
+                help_text="Show the path of the copy in the case folder under each image",
                 required=False,
             ),
             FilterField(
@@ -267,6 +290,7 @@ class ImagesModule(BaseReportModule):
         tag_filter = config.get("tag_filter") or []
         match_filter = config.get("match_filter", self.ALL)
         include_filename = config.get("include_filename", True)
+        include_sources = config.get("include_sources", True)
         include_filepath = config.get("include_filepath", False)
         include_url = config.get("include_url", False)
         include_cache_key = config.get("include_cache_key", False)
@@ -284,12 +308,14 @@ class ImagesModule(BaseReportModule):
         case_folder = config.get("_case_folder")
         evidence_label = config.get("_evidence_label")
 
-        # Build query
+        # Build query; the name shown is worked out from the finds (#158)
+        name_sql = image_name_sql_for(db_conn, "i").name
         query, params = self._build_query(
-            evidence_id, tag_filter, match_filter, sort_by, limit
+            evidence_id, tag_filter, match_filter, sort_by, limit, name_sql=name_sql
         )
 
-        # Get total count (without limit) for display
+        # Get total count (without limit) for display; no filter uses the name
+        # shown, so the count does not compute it (the name of the copy stands in)
         count_query, count_params = self._build_query(
             evidence_id, tag_filter, match_filter, sort_by, "all"
         )
@@ -324,6 +350,11 @@ class ImagesModule(BaseReportModule):
             fetch_image_partitions(db_conn, image_ids), translations
         )
 
+        # Every source with its fact, in a fixed order (#158)
+        source_lines: Dict[int, List[str]] = {}
+        if include_sources:
+            source_lines = image_source_lines(db_conn, evidence_id, image_ids, translations)
+
         # Process images
         images = []
         for row in rows:
@@ -339,6 +370,12 @@ class ImagesModule(BaseReportModule):
                 cache_keys=image_cache_keys_map.get(row_dict["id"], []) if include_cache_key else [],
             )
             image_data["partition_label"] = partition_labels.get(row_dict["id"], "")
+            image_data["sources"] = source_lines.get(row_dict["id"], [])
+            # A card taller than a page is lost in the PDF: the card shows the
+            # first lines, the full list follows the grid
+            image_data["card_sources"], image_data["more_sources"] = card_source_lines(
+                image_data["sources"]
+            )
             images.append(image_data)
 
         # Build filter description
@@ -369,6 +406,7 @@ class ImagesModule(BaseReportModule):
                 total_count=total_count,
                 filter_description=filter_description,
                 include_filename=include_filename,
+                include_sources=include_sources,
                 include_filepath=include_filepath,
                 include_url=include_url,
                 include_cache_key=include_cache_key,
@@ -388,6 +426,7 @@ class ImagesModule(BaseReportModule):
         match_filter: str,
         sort_by: str,
         limit: str = "all",
+        name_sql: str = "i.filename",
     ) -> tuple[str, list]:
         """Build SQL query based on filters.
 
@@ -397,6 +436,7 @@ class ImagesModule(BaseReportModule):
             match_filter: Hash match filter value
             sort_by: Sort option
             limit: Maximum number of images to return
+            name_sql: SQL of the name shown (``image_name_sql_for``)
 
         Returns:
             Tuple of (query_string, parameters)
@@ -404,11 +444,12 @@ class ImagesModule(BaseReportModule):
         params: list = [evidence_id]
 
         # Base select
-        select = """
+        select = f"""
             SELECT DISTINCT
                 i.id,
                 i.rel_path,
                 i.filename,
+                {name_sql} AS display_name,
                 i.md5,
                 i.sha256,
                 i.ts_utc,
@@ -453,14 +494,15 @@ class ImagesModule(BaseReportModule):
             """)
             params.append(match_filter)
 
-        # Sort order
+        # Sort order: by the name shown; the SHA-256 breaks ties, as the image id
+        # depends on the order of the ingestions
         order_map = {
-            "date_desc": "i.ts_utc DESC NULLS LAST, i.filename ASC",
-            "date_asc": "i.ts_utc ASC NULLS FIRST, i.filename ASC",
-            "filename_asc": "i.filename ASC",
-            "filename_desc": "i.filename DESC",
+            "date_desc": "i.ts_utc DESC NULLS LAST, display_name ASC, i.sha256 ASC, i.id ASC",
+            "date_asc": "i.ts_utc ASC NULLS FIRST, display_name ASC, i.sha256 ASC, i.id ASC",
+            "filename_asc": "display_name ASC, i.sha256 ASC, i.id ASC",
+            "filename_desc": "display_name DESC, i.sha256 ASC, i.id ASC",
         }
-        order = order_map.get(sort_by, "i.ts_utc DESC NULLS LAST")
+        order = order_map.get(sort_by, order_map["date_desc"])
 
         # Build full query
         query = select
@@ -534,7 +576,8 @@ class ImagesModule(BaseReportModule):
 
         return {
             "id": row["id"],
-            "filename": row.get("filename", t.get("unknown", "Unknown")),
+            # The name shown (#158)
+            "filename": row.get("display_name") or row.get("filename") or t.get("unknown", "Unknown"),
             "rel_path": row.get("rel_path", ""),
             "md5": row.get("md5", ""),
             "sha256": row.get("sha256", ""),
@@ -584,7 +627,7 @@ class ImagesModule(BaseReportModule):
                     WHERE image_id IN ({placeholders})
                       AND cache_url IS NOT NULL
                       AND cache_url != ''
-                    ORDER BY image_id, discovered_at
+                    ORDER BY image_id, cache_url
                     """,
                     chunk,
                 )
@@ -618,7 +661,7 @@ class ImagesModule(BaseReportModule):
                     WHERE image_id IN ({placeholders})
                       AND cache_key IS NOT NULL
                       AND cache_key != ''
-                    ORDER BY image_id, discovered_at
+                    ORDER BY image_id, cache_key
                     """,
                     chunk,
                 )

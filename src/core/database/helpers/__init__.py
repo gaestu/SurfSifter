@@ -13,6 +13,7 @@ Exports:
 - Bookmarks: insert_bookmark*, get_bookmarks, delete_bookmarks_by_run
 - Browser Downloads: insert_browser_download*, get_browser_downloads, delete_browser_downloads_by_run
 - Images: insert_image*, get_image*, delete_images_by_run
+- Image names: image_name_sql*, get_image_display_name, fetch_image_sources
 - URLs: insert_url*, get_urls, delete_urls_by_run
 - URL search index: ensure_url_search_index, build_url_search_index_step, plan_url_search_candidates
 - Timeline: insert_timeline_*, get_timeline_*, delete_timeline_by_run
@@ -155,6 +156,26 @@ from .images import (
     get_image_sources,
     get_image_fs_path,
     delete_discoveries_by_run,
+)
+
+# Name shown and sources of an image (issue #158)
+from .image_names import (
+    FILE_SYSTEM_SOURCE,
+    CACHE_URL_SOURCES,
+    NAME_FROM_FILE_SYSTEM,
+    NAME_FROM_CACHE_URL,
+    NAME_FROM_CARVER,
+    NAME_OF_COPY,
+    SOURCE_FILE_SYSTEM,
+    SOURCE_CACHE_URL,
+    SOURCE_CARVER,
+    SOURCE_OTHER,
+    ImageNameSql,
+    ImageSource,
+    image_name_sql,
+    image_name_sql_for,
+    get_image_display_name,
+    fetch_image_sources,
 )
 
 # URLs
@@ -792,6 +813,23 @@ __all__ = [
     "get_image_sources",
     "get_image_fs_path",
     "delete_discoveries_by_run",
+    # Image names
+    "FILE_SYSTEM_SOURCE",
+    "CACHE_URL_SOURCES",
+    "NAME_FROM_FILE_SYSTEM",
+    "NAME_FROM_CACHE_URL",
+    "NAME_FROM_CARVER",
+    "NAME_OF_COPY",
+    "SOURCE_FILE_SYSTEM",
+    "SOURCE_CACHE_URL",
+    "SOURCE_CARVER",
+    "SOURCE_OTHER",
+    "ImageNameSql",
+    "ImageSource",
+    "image_name_sql",
+    "image_name_sql_for",
+    "get_image_display_name",
+    "fetch_image_sources",
     # URLs
     "insert_url_row",
     "insert_urls",

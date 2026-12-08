@@ -46,8 +46,18 @@
                     {% endfor %}
                 </div>
                 {% endif %}
+                {% if include_sources and image.sources %}
+                <div class="image-sources">
+                    {% for source in image.card_sources %}
+                    <div class="image-source">{{ source }}</div>
+                    {% endfor %}
+                    {% if image.more_sources %}
+                    <div class="image-sources-more">{% if image.card_sources %}{{ t.more_sources | default('and {count} more, listed after the images') | replace('{count}', image.more_sources|string) }}{% elif image.more_sources == 1 %}{{ t.source_after | default('1 source, listed after the images') }}{% else %}{{ t.sources_after | default('{count} sources, listed after the images') | replace('{count}', image.more_sources|string) }}{% endif %}</div>
+                    {% endif %}
+                </div>
+                {% endif %}
                 {% if include_filepath and image.rel_path %}
-                <div class="image-path" title="{{ image.rel_path }}">{{ image.rel_path }}</div>
+                <div class="image-path" title="{{ image.rel_path }}">{{ t.copy_path | default('Copy') }}: {{ image.rel_path }}</div>
                 {% endif %}
                 {% if include_url and image.urls %}
                 <div class="image-urls">
@@ -67,6 +77,21 @@
         </div>
         {% endfor %}
     </div>
+    {% set listed_after = images | selectattr("more_sources") | list %}
+    {% if include_sources and listed_after %}
+    {# A grid card is not split over two pages: a long list goes here #}
+    <div class="image-sources-after">
+        <div class="image-sources-after-title">{{ t.all_sources | default('Sources of images with long source lists') }}</div>
+        {% for image in listed_after %}
+        <div class="image-sources-entry">
+            <div class="image-sources-entry-name">{{ image.filename }}{% if image.md5 %} ({{ t.md5 | default('MD5') }}: {{ image.md5 }}){% endif %}</div>
+            {% for source in image.sources %}
+            <div class="image-source-listed">{{ source }}</div>
+            {% endfor %}
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
     {% else %}
     <p class="empty-message">{{ t.no_images_found | default('No images found matching the filter criteria.') }}</p>
     {% endif %}
@@ -211,6 +236,50 @@
     word-break: break-all;
     max-height: 2.4em;
     overflow: hidden;
+}
+
+.image-sources {
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px solid #eee;
+}
+
+.image-source {
+    color: #555;
+    font-size: 0.85em;
+    word-break: break-all;
+    margin-bottom: 2px;
+}
+
+.image-sources-more {
+    color: #888;
+    font-size: 0.85em;
+    font-style: italic;
+}
+
+.image-sources-after {
+    margin-top: 16px;
+    font-size: 0.85em;
+}
+
+.image-sources-after-title {
+    font-weight: bold;
+    margin-bottom: 6px;
+}
+
+.image-sources-entry {
+    margin-bottom: 8px;
+}
+
+.image-sources-entry-name {
+    font-weight: bold;
+    word-break: break-all;
+}
+
+.image-source-listed {
+    color: #555;
+    word-break: break-all;
+    padding-left: 12px;
 }
 
 .image-urls {

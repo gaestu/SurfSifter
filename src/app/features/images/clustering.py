@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, TYPE_CHECKING
 
+from core.database.helpers.image_names import image_name_sql
 from core.logging import get_logger
 from core.phash import hamming_distance, phash_to_int
 
@@ -49,9 +50,10 @@ def cluster_images(
     Use v_image_sources view for first_discovered_by.
     Extracted to separate module from case_data.py.
     """
-    # 1. Fetch all images with phash
-    sql = """
+    # 1. Fetch all images with phash; display_name is the name shown (#158)
+    sql = f"""
         SELECT i.id, i.rel_path, i.filename, i.md5, i.sha256, i.phash,
+               {image_name_sql("i").name} AS display_name,
                v.first_discovered_by as discovered_by, i.ts_utc, i.notes,
                COALESCE(v.has_browser_source, 0) AS has_browser_source,
                v.browser_sources

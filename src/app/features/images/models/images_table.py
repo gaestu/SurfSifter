@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from app.common.gui_text import plain_tooltips
 
@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
 from app.services.thumbnailer import ensure_thumbnail
 
+from .image_rows import display_name, first_path_text
+
 
 class ImagesTableModel(QAbstractTableModel):
     """
@@ -26,7 +28,15 @@ class ImagesTableModel(QAbstractTableModel):
 
     Columns: Thumbnail, Filename, Size, Sources, Original Path, Timestamp, MD5
     Supports checkbox selection for batch operations and sorting.
+
+    Filename is the name shown (``display_name`` of ``iter_images``), Original
+    Path the first path on the file system with the number of further paths
+    (issue #158). A sort is done by the query over all matching images and
+    starts at the first page; ``sort_applied`` tells the view that the page changed.
     """
+
+    # Emitted after a sort has reloaded the first page
+    sort_applied = Signal()
 
     HEADERS = [
         "",  # Thumbnail column (empty header)
@@ -38,7 +48,7 @@ class ImagesTableModel(QAbstractTableModel):
         "MD5",
     ]
 
-    # Column indices for sorting
+    # Column indices
     COL_THUMB = 0
     COL_FILENAME = 1
     COL_SIZE = 2
@@ -46,6 +56,16 @@ class ImagesTableModel(QAbstractTableModel):
     COL_PATH = 4
     COL_TIMESTAMP = 5
     COL_MD5 = 6
+
+    # Order of iter_images per sortable column
+    SORT_ORDERS = {
+        COL_FILENAME: "name",
+        COL_SIZE: "size",
+        COL_SOURCES: "sources",
+        COL_PATH: "path",
+        COL_TIMESTAMP: "timestamp",
+        COL_MD5: "md5",
+    }
 
     def __init__(
         self,
@@ -77,8 +97,8 @@ class ImagesTableModel(QAbstractTableModel):
             "min_size_bytes": None,
             "max_size_bytes": None,
         }
-        # Sorting state
-        self._sort_column: int = self.COL_FILENAME
+        # Sorting state: None until a column header is clicked (newest first)
+        self._sort_column: Optional[int] = None
         self._sort_order: Qt.SortOrder = Qt.AscendingOrder
         # Loading flag to prevent thumbnail generation during model reset
         self._loading = False
@@ -145,7 +165,7 @@ class ImagesTableModel(QAbstractTableModel):
 
         if role == Qt.DisplayRole:
             if col == self.COL_FILENAME:
-                return row.get("filename", "")
+                return display_name(row)
             elif col == self.COL_SIZE:
                 size_bytes = row.get("size_bytes")
                 if size_bytes is None:
@@ -163,7 +183,7 @@ class ImagesTableModel(QAbstractTableModel):
                     return f"{sources} ({source_count})"
                 return sources
             elif col == self.COL_PATH:
-                return row.get("fs_path", "") or "—"
+                return first_path_text(row) or "—"
             elif col == self.COL_TIMESTAMP:
                 return row.get("ts_utc", "") or "—"
             elif col == self.COL_MD5:
@@ -173,18 +193,22 @@ class ImagesTableModel(QAbstractTableModel):
         # Tooltip for full values
         if role == Qt.ToolTipRole:
             if col == self.COL_PATH:
-                return row.get("fs_path", "")
+                return first_path_text(row)
             elif col == self.COL_MD5:
                 return row.get("md5", "")
             elif col == self.COL_SOURCES:
                 sources = row.get("sources", "")
-                fs_path = row.get("fs_path", "")
+                fs_path = first_path_text(row)
                 lines = [f"Sources: {sources}"]
                 if fs_path:
                     lines.append(f"Path: {fs_path}")
                 return "\n".join(lines)
             elif col == self.COL_FILENAME:
-                return row.get("filename", "")
+                name = display_name(row)
+                copy_name = row.get("filename") or ""
+                if copy_name and copy_name != name:
+                    return f"{name}\nCopy in the case folder: {copy_name}"
+                return name
 
         if role == Qt.UserRole:
             return row
@@ -223,32 +247,19 @@ class ImagesTableModel(QAbstractTableModel):
         return flags
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.AscendingOrder) -> None:
-        """Sort the table by the given column."""
-        if column == self.COL_THUMB:
+        """Sort all matching images by the given column and show the first page.
+
+        The query sorts, so the order goes over every page, not only over
+        the rows on screen; the image id breaks ties (issue #158).
+        """
+        if column not in self.SORT_ORDERS:
             return  # Can't sort by thumbnail
 
         self._sort_column = column
         self._sort_order = order
-
-        # Define sort key based on column
-        def get_sort_key(row: Dict[str, Any]) -> Any:
-            if column == self.COL_FILENAME:
-                return (row.get("filename") or "").lower()
-            elif column == self.COL_SIZE:
-                return row.get("size_bytes") or 0
-            elif column == self.COL_SOURCES:
-                return row.get("source_count") or 0
-            elif column == self.COL_PATH:
-                return (row.get("fs_path") or "").lower()
-            elif column == self.COL_TIMESTAMP:
-                return row.get("ts_utc") or ""
-            elif column == self.COL_MD5:
-                return row.get("md5") or ""
-            return ""
-
-        self.layoutAboutToBeChanged.emit()
-        self._rows.sort(key=get_sort_key, reverse=(order == Qt.DescendingOrder))
-        self.layoutChanged.emit()
+        self.page = 0
+        self.reload()
+        self.sort_applied.emit()
 
     def set_case_data(self, case_data: Optional[CaseDataAccess], *, case_folder: Optional[Path] = None) -> None:
         self.case_data = case_data
@@ -335,6 +346,8 @@ class ImagesTableModel(QAbstractTableModel):
             max_size_bytes=self._filters.get("max_size_bytes"),
             limit=self.page_size,
             offset=self.page * self.page_size,
+            order_by=self.SORT_ORDERS.get(self._sort_column),
+            descending=self._sort_order == Qt.DescendingOrder,
         )
         self.endResetModel()
         self._loading = False

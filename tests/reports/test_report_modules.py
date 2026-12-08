@@ -448,8 +448,8 @@ class TestImagesModule:
         assert module is not None
         fields = module.get_filter_fields()
 
-        # Should have 13 filters: title, show_description, custom_description, tag_filter, match_filter, include_filename, include_filepath, include_url, include_cache_key, sort_by, show_filter_info, show_image_count, limit
-        assert len(fields) == 13
+        # Should have 14 filters: title, show_description, custom_description, tag_filter, match_filter, include_filename, include_sources, include_filepath, include_url, include_cache_key, sort_by, show_filter_info, show_image_count, limit
+        assert len(fields) == 14
 
         field_keys = [f.key for f in fields]
         assert "title" in field_keys
@@ -458,6 +458,7 @@ class TestImagesModule:
         assert "tag_filter" in field_keys
         assert "match_filter" in field_keys
         assert "include_filename" in field_keys
+        assert "include_sources" in field_keys
         assert "include_filepath" in field_keys
         assert "include_url" in field_keys
         assert "include_cache_key" in field_keys
@@ -476,6 +477,8 @@ class TestImagesModule:
 
         assert defaults["match_filter"] == "all"
         assert defaults["include_filepath"] is False
+        # Every source of an image with its fact (issue #158)
+        assert defaults["include_sources"] is True
         assert defaults["sort_by"] == "date_desc"
 
     def test_images_module_render_empty(self, db_conn: sqlite3.Connection) -> None:

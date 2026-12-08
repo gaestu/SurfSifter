@@ -93,6 +93,41 @@
     color: #333;
 }
 
+.appendix-image-source {
+    color: #333;
+    word-break: break-all;
+}
+
+.appendix-image-sources-more {
+    color: #888;
+    font-style: italic;
+}
+
+.appendix-image-sources-after {
+    margin-top: 12px;
+    font-size: 0.85em;
+}
+
+.appendix-image-sources-after-title {
+    font-weight: bold;
+    margin-bottom: 6px;
+}
+
+.appendix-image-sources-entry {
+    margin-bottom: 8px;
+}
+
+.appendix-image-sources-entry-name {
+    font-weight: bold;
+    word-break: break-all;
+}
+
+.appendix-image-source-listed {
+    color: #333;
+    word-break: break-all;
+    padding-left: 12px;
+}
+
 .appendix-image-exif {
     margin-top: 3px;
     padding-top: 3px;
@@ -180,7 +215,12 @@
                 {% if image.found_by %}
                 <div class="appendix-image-found-by">
                     <span class="appendix-found-by-label">{{ t.found_by | default('Found by') }}:</span>
-                    <span class="appendix-found-by-value">{{ image.found_by | join(', ') }}</span>
+                    {% for source in image.card_sources %}
+                    <div class="appendix-image-source">{{ source }}</div>
+                    {% endfor %}
+                    {% if image.more_sources %}
+                    <div class="appendix-image-sources-more">{% if image.card_sources %}{{ t.more_sources | default('and {count} more, listed after the images') | replace('{count}', image.more_sources|string) }}{% elif image.more_sources == 1 %}{{ t.source_after | default('1 source, listed after the images') }}{% else %}{{ t.sources_after | default('{count} sources, listed after the images') | replace('{count}', image.more_sources|string) }}{% endif %}</div>
+                    {% endif %}
                 </div>
                 {% endif %}
                 {% if image.partition_label %}
@@ -197,7 +237,7 @@
                 </div>
                 {% endif %}
                 {% if include_filepath and image.rel_path %}
-                <div class="appendix-image-path" title="{{ image.rel_path }}">{{ image.rel_path }}</div>
+                <div class="appendix-image-path" title="{{ image.rel_path }}"><span class="appendix-found-by-label">{{ t.copy_path | default('Copy') }}:</span> {{ image.rel_path }}</div>
                 {% endif %}
                 {% if include_url and image.urls %}
                 <div class="appendix-image-urls">
@@ -217,6 +257,21 @@
         </div>
         {% endfor %}
     </div>
+    {% set listed_after = images | selectattr("more_sources") | list %}
+    {% if listed_after %}
+    {# A grid card is not split over two pages: a long list goes here #}
+    <div class="appendix-image-sources-after">
+        <div class="appendix-image-sources-after-title">{{ t.all_sources | default('Sources of images with long source lists') }}</div>
+        {% for image in listed_after %}
+        <div class="appendix-image-sources-entry">
+            <div class="appendix-image-sources-entry-name">{{ image.filename }}{% if image.md5 %} ({{ t.md5 | default('MD5') }}: {{ image.md5 }}){% endif %}</div>
+            {% for source in image.found_by %}
+            <div class="appendix-image-source-listed">{{ source }}</div>
+            {% endfor %}
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
     <p class="image-count">{{ total_count }} {{ t.images | default('images') }}</p>
 {% else %}
     <p class="empty-message">{{ t.no_images_found | default('No images found matching the filter criteria.') }}</p>

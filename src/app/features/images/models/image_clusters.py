@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 from app.features.images.clustering import cluster_images
 from app.services.thumbnailer import ensure_thumbnail
 
+from .image_rows import display_name
+
 
 class ImageClustersModel(QAbstractListModel):
     """
@@ -189,7 +191,11 @@ class ImageClustersModel(QAbstractListModel):
         return self._clusters[index.row()]
 
     def export_to_csv(self, output_path: Path) -> None:
-        """Export clusters to CSV with representative and all members."""
+        """Export clusters to CSV with representative and all members.
+
+        The ``filename`` column holds the name shown (issue #158); ``rel_path``
+        and the hashes identify the copy in the case folder.
+        """
         if not self._clusters:
             return
 
@@ -220,7 +226,7 @@ class ImageClustersModel(QAbstractListModel):
                     cluster_id,
                     count,
                     "representative",
-                    representative.get("filename", ""),
+                    display_name(representative),
                     representative.get("rel_path", ""),
                     representative.get("phash", ""),
                     0,  # distance to itself is 0
@@ -234,7 +240,7 @@ class ImageClustersModel(QAbstractListModel):
                         cluster_id,
                         count,
                         "member",
-                        member.get("filename", ""),
+                        display_name(member),
                         member.get("rel_path", ""),
                         member.get("phash", ""),
                         member.get("hamming_distance", ""),
