@@ -40,6 +40,7 @@ MODULES = [
     "reports.appendix.image_list.module:AppendixImageListModule",
     "reports.appendix.jump_lists.module:AppendixJumpListsModule",
     "reports.appendix.search_terms.module:AppendixSearchTermsModule",
+    "reports.appendix.site_engagement.module:AppendixSiteEngagementModule",
     "reports.appendix.site_permissions.module:AppendixSitePermissionsModule",
     "reports.appendix.url_list.module:AppendixUrlListModule",
 ]

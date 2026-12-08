@@ -1,0 +1,173 @@
+<style>
+.appendix-se-table {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    margin-bottom: 8px;
+}
+.appendix-se-table th,
+.appendix-se-table td {
+    padding: 3px 5px;
+    font-size: 0.85em;
+    line-height: 1.2;
+    border: 1px solid #ddd;
+    vertical-align: top;
+    word-break: break-word;
+    overflow-wrap: break-word;
+}
+.appendix-se-table th {
+    background-color: #f5f5f5;
+    text-align: left;
+    font-weight: 600;
+}
+.appendix-se-table td.se-time,
+.appendix-se-table td.se-browser,
+.appendix-se-table td.se-number {
+    white-space: nowrap;
+}
+.appendix-se-table td.se-number {
+    text-align: right;
+}
+.appendix-se-table .se-origin {
+    color: #0066cc;
+    word-break: break-all;
+}
+.appendix-se-table .se-path {
+    font-family: monospace;
+    font-size: 0.9em;
+    word-break: break-all;
+}
+.appendix-se-group {
+    margin: 6px 0 3px 0;
+    font-size: 0.9em;
+    font-weight: 600;
+}
+.appendix-se-empty {
+    color: #888;
+    font-style: italic;
+}
+</style>
+
+{% macro header_row(kind) -%}
+<tr>
+    {% if group_by != group_origin %}
+    <th>{{ t.site_engagement_origin | default('Origin') }}</th>
+    {% endif %}
+    {% if kind == type_site %}
+        {% if show_score %}
+        <th style="width: 8%;">{{ t.site_engagement_score | default('Score') }}</th>
+        {% endif %}
+        {% if show_points_today %}
+        <th style="width: 8%;">{{ t.site_engagement_points_today | default('Points Today') }}</th>
+        {% endif %}
+        {% if show_last_engagement %}
+        <th style="width: 14%;">{{ t.site_engagement_last_engagement | default('Last Engagement') }}</th>
+        {% endif %}
+        {% if show_last_shortcut %}
+        <th style="width: 14%;">{{ t.site_engagement_last_shortcut | default('Last Shortcut Launch') }}</th>
+        {% endif %}
+    {% else %}
+        {% if show_visits %}
+        <th style="width: 8%;">{{ t.site_engagement_visits | default('Visits') }}</th>
+        {% endif %}
+        {% if show_playbacks %}
+        <th style="width: 8%;">{{ t.site_engagement_playbacks | default('Playbacks') }}</th>
+        {% endif %}
+        {% if show_last_playback %}
+        <th style="width: 14%;">{{ t.site_engagement_last_playback | default('Last Playback') }}</th>
+        {% endif %}
+    {% endif %}
+    {% if show_browser and group_by != group_browser %}
+    <th style="width: 9%;">{{ t.browser | default('Browser') }}</th>
+    {% endif %}
+    {% if show_profile %}
+    <th style="width: 9%;">{{ t.profile | default('Profile') }}</th>
+    {% endif %}
+    {% if show_source_path %}
+    <th style="width: 18%;">{{ t.site_engagement_source_path | default('Source Path') }}</th>
+    {% endif %}
+</tr>
+{%- endmacro %}
+
+{% macro entry_row(kind, entry) -%}
+<tr>
+    {% if group_by != group_origin %}
+    <td><span class="se-origin">{{ entry.origin }}</span></td>
+    {% endif %}
+    {% if kind == type_site %}
+        {% if show_score %}
+        <td class="se-number">{{ entry.score }}</td>
+        {% endif %}
+        {% if show_points_today %}
+        <td class="se-number">{{ entry.points_today }}</td>
+        {% endif %}
+        {% if show_last_engagement %}
+        <td class="se-time">{{ entry.last_engagement }}</td>
+        {% endif %}
+        {% if show_last_shortcut %}
+        <td class="se-time">{{ entry.last_shortcut }}</td>
+        {% endif %}
+    {% else %}
+        {% if show_visits %}
+        <td class="se-number">{{ entry.visits }}</td>
+        {% endif %}
+        {% if show_playbacks %}
+        <td class="se-number">{{ entry.playbacks }}</td>
+        {% endif %}
+        {% if show_last_playback %}
+        <td class="se-time">{{ entry.last_playback }}</td>
+        {% endif %}
+    {% endif %}
+    {% if show_browser and group_by != group_browser %}
+    <td class="se-browser">{{ entry.browser }}</td>
+    {% endif %}
+    {% if show_profile %}
+    <td>{{ entry.profile }}</td>
+    {% endif %}
+    {% if show_source_path %}
+    <td><span class="se-path">{{ entry.source_path }}</span></td>
+    {% endif %}
+</tr>
+{%- endmacro %}
+
+{% macro entry_table(kind, entries) -%}
+<table class="appendix-se-table">
+    <thead>{{ header_row(kind) }}</thead>
+    <tbody>
+        {% for entry in entries %}
+            {{ entry_row(kind, entry) }}
+        {% endfor %}
+    </tbody>
+</table>
+{%- endmacro %}
+
+{% if not tables %}
+<p class="appendix-se-empty">
+    {{ t.no_site_engagement_found | default('No site engagement data found matching the filter criteria.') }}
+</p>
+{% endif %}
+
+{% for table in tables %}
+    {% if table.kind == type_site %}
+    <h4 class="appendix-subheader">{{ t.site_engagement_table_site | default('Site Engagement') }} ({{ table.count }})</h4>
+    {% else %}
+    <h4 class="appendix-subheader">{{ t.site_engagement_table_media | default('Media Engagement') }} ({{ table.count }})</h4>
+    {% endif %}
+
+    {% if table.count == 0 %}
+        <p class="appendix-se-empty">
+        {% if table.kind == type_site %}
+            {{ t.no_site_engagement_found | default('No site engagement data found matching the filter criteria.') }}
+        {% else %}
+            {{ t.no_media_engagement_found | default('No media engagement data found matching the filter criteria.') }}
+        {% endif %}
+        </p>
+    {% elif table.grouped %}
+        {% for group in table.grouped %}
+            <p class="appendix-se-group">{{ group.label }} ({{ group.entries | length }})</p>
+            {{ entry_table(table.kind, group.entries) }}
+        {% endfor %}
+    {% else %}
+        {{ entry_table(table.kind, table.entries) }}
+    {% endif %}
+{% endfor %}
