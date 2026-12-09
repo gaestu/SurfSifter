@@ -177,6 +177,10 @@ _NOT_COMPARED_BY_TABLE: Dict[str, frozenset] = {
     "cookies": frozenset({"decrypted_value", "decrypt_status"}),
     "credentials": frozenset({"password_value_decrypted", "decrypt_status"}),
     "credit_cards": frozenset({"card_number_decrypted", "decrypt_status"}),
+    # context of the same visit from Chromium's context_annotations, added by
+    # #9: a visit ingested before has them empty, and its tag must reach the
+    # new row of the visit
+    "browser_history": frozenset({"foreground_duration_ms", "page_end_reason", "page_end_reason_name"}),
 }
 
 # Columns that hold the row id of another row, where the schema does not say

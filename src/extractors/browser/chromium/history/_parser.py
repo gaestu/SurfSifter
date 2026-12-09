@@ -27,13 +27,17 @@ Usage:
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from extractors._shared.timestamps import webkit_to_datetime, webkit_to_iso
 from extractors._shared.sqlite_helpers import safe_execute, table_exists
+from core.logging import get_logger
+
+LOGGER = get_logger("extractors.browser.chromium.history.parser")
 
 
 # =============================================================================
@@ -57,6 +61,15 @@ class HistoryVisit:
     # For forensic context
     url_id: int
     visit_id: int
+
+    # From the context_annotations row of the visit; None where the database
+    # has no such value (no table, column or row, NULL), where the table is
+    # not read (visit_id not its only key column or not an integer column, or
+    # the table cannot be read), where the value is not a number
+    # (page_end_reason: not an integer), or where the foreground time in ms
+    # is out of the range of a 64-bit integer
+    foreground_duration_ms: Optional[int] = None  # total_foreground_duration, μs → ms
+    page_end_reason: Optional[int] = None  # raw code
 
 
 @dataclass
@@ -90,37 +103,75 @@ def parse_history_visits(conn: sqlite3.Connection) -> Iterator[HistoryVisit]:
 
     Note:
         Chromium stores timestamps in WebKit format (microseconds since 1601-01-01).
+
+        ``total_foreground_duration`` and ``page_end_reason`` come from the
+        ``context_annotations`` row of the visit, read with a LEFT JOIN when
+        ``visit_id`` is the only key column of the table and an integer
+        column (its declared type contains "INT", SQLite's rule for INTEGER
+        affinity; then the key refuses a second value equal to a visit id,
+        so a visit matches at most one row) and the table has at least one
+        of the two columns. A column that is not there gives None. A table
+        in which ``visit_id`` is not the only key column or not an integer
+        column is not joined; a warning is logged when the visits have been
+        read. When the query with the join fails and the query without it
+        succeeds, the visits are read without it (both values None) and a
+        warning is logged; when that query fails too, no
+        visit is read and no such warning is logged.
     """
     # Verify required tables exist
     if not table_exists(conn, "visits") or not table_exists(conn, "urls"):
         return
 
-    # Join visits with urls to get per-visit records
-    # visit_duration is in microseconds, convert to milliseconds
-    query = """
-        SELECT
-            u.id as url_id,
-            u.url,
-            u.title,
-            u.visit_count,
-            u.typed_count,
-            COALESCE(u.hidden, 0) as hidden,
-            v.id as visit_id,
-            v.visit_time,
-            v.from_visit,
-            v.transition,
-            COALESCE(v.visit_duration, 0) as visit_duration
-        FROM visits v
-        JOIN urls u ON v.url = u.id
-        WHERE v.visit_time > 0
-        ORDER BY v.visit_time DESC
-    """
+    # Chromium added total_foreground_duration to context_annotations after
+    # the table, so an older database can have the table without the column
+    annotation_columns = _context_annotation_columns(conn)
+    foreground_expr = "NULL"
+    page_end_expr = "NULL"
+    annotation_join = ""
+    # visit_id must be the only key column and an integer column: a table
+    # without that key can hold two rows for one visit, and a key without
+    # INTEGER affinity can hold 1, '1', '01' and ' 1', which all equal the
+    # visit id 1 in the join; the join would give the visit twice
+    visit_id_type, visit_id_pk = annotation_columns.get("visit_id", ("", 0))
+    keyed_by_visit = (
+        visit_id_pk == 1
+        and "INT" in visit_id_type
+        and not any(pk for name, (_type, pk) in annotation_columns.items() if name != "visit_id")
+    )
+    not_keyed_by_visit = bool(annotation_columns) and not keyed_by_visit
+    if keyed_by_visit and (
+        {"total_foreground_duration", "page_end_reason"} & set(annotation_columns)
+    ):
+        annotation_join = "LEFT JOIN context_annotations ca ON ca.visit_id = v.id"
+        if "total_foreground_duration" in annotation_columns:
+            foreground_expr = "ca.total_foreground_duration"
+        if "page_end_reason" in annotation_columns:
+            page_end_expr = "ca.page_end_reason"
 
     try:
-        rows = safe_execute(conn, query)
-    except Exception:
-        # If query fails (corrupted DB), return empty
-        return
+        rows = safe_execute(conn, _visits_query(foreground_expr, page_end_expr, annotation_join))
+    except Exception as error:
+        if not annotation_join:
+            # If query fails (corrupted DB), return empty
+            return
+        # A damaged context_annotations must not cost the visits (#9)
+        try:
+            rows = safe_execute(conn, _visits_query("NULL", "NULL", ""))
+        except Exception:
+            return
+        LOGGER.warning(
+            "Chromium History %s: context_annotations could not be read (%s); "
+            "visits read without foreground duration and page end reason",
+            _database_file(conn),
+            error,
+        )
+    if not_keyed_by_visit:
+        LOGGER.warning(
+            "Chromium History %s: context_annotations not read, visit_id is not its "
+            "only key column or not an integer column; visits read without foreground "
+            "duration and page end reason",
+            _database_file(conn),
+        )
 
     for row in rows:
         visit_time_webkit = row["visit_time"]
@@ -140,7 +191,93 @@ def parse_history_visits(conn: sqlite3.Connection) -> Iterator[HistoryVisit]:
             hidden=bool(row["hidden"]),
             url_id=row["url_id"],
             visit_id=row["visit_id"],
+            foreground_duration_ms=_microseconds_to_ms(row["total_foreground_duration"]),
+            page_end_reason=_integer_or_none(row["page_end_reason"]),
         )
+
+
+def _visits_query(foreground_expr: str, page_end_expr: str, annotation_join: str) -> str:
+    """The query of the visits; "NULL", "NULL", "" give the query without
+    context_annotations."""
+    # Join visits with urls to get per-visit records
+    # visit_duration is in microseconds, convert to milliseconds
+    return f"""
+        SELECT
+            u.id as url_id,
+            u.url,
+            u.title,
+            u.visit_count,
+            u.typed_count,
+            COALESCE(u.hidden, 0) as hidden,
+            v.id as visit_id,
+            v.visit_time,
+            v.from_visit,
+            v.transition,
+            COALESCE(v.visit_duration, 0) as visit_duration,
+            {foreground_expr} as total_foreground_duration,
+            {page_end_expr} as page_end_reason
+        FROM visits v
+        JOIN urls u ON v.url = u.id
+        {annotation_join}
+        WHERE v.visit_time > 0
+        ORDER BY v.visit_time DESC
+    """
+
+
+def _database_file(conn: sqlite3.Connection) -> str:
+    """File of the main database of the connection, for a log line."""
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main":
+                return str(row[2])
+    except sqlite3.Error:
+        pass
+    return "(file not known)"
+
+
+def _context_annotation_columns(conn: sqlite3.Connection) -> Dict[str, Tuple[str, int]]:
+    """Columns of ``context_annotations``: name -> (declared type in upper
+    case, "" when none is declared; ``pk`` field, 0: no key column, 1 or
+    more: place in the key), both from ``PRAGMA table_info``; empty when the
+    table is not there or its columns cannot be read."""
+    if not table_exists(conn, "context_annotations"):
+        return {}
+    try:
+        rows = conn.execute("PRAGMA table_info(context_annotations)").fetchall()
+    except sqlite3.Error:
+        return {}
+    return {row[1]: (str(row[2] or "").upper(), row[5]) for row in rows}
+
+
+def _integer_or_none(value: Any) -> Optional[int]:
+    """The value if it is an integer, else None."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _microseconds_to_ms(value: Any) -> Optional[int]:
+    """
+    Microseconds to milliseconds, rounded toward zero as SQLite divides
+    integers, so -1000000 gives -1000 and -1500 gives -1 (``//`` would
+    give -2). None for a value that is not a number, and for a result
+    outside the range of a 64-bit integer (SQLite cannot store it).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        result = value // 1000 if value >= 0 else -(-value // 1000)
+    elif isinstance(value, float) and math.isfinite(value):
+        result = math.trunc(value / 1000)
+    else:
+        return None
+    if not _INT64_MIN <= result <= _INT64_MAX:
+        return None
+    return result
+
+
+_INT64_MIN = -(2 ** 63)
+_INT64_MAX = 2 ** 63 - 1
 
 
 def parse_history_urls(conn: sqlite3.Connection) -> Iterator[Dict[str, Any]]:

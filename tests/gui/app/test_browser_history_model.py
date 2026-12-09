@@ -84,7 +84,10 @@ class TestBrowserHistoryModelLoad:
                 hidden INTEGER DEFAULT 0,
                 chromium_visit_id INTEGER,
                 chromium_url_id INTEGER,
-                transition_type_name TEXT
+                transition_type_name TEXT,
+                foreground_duration_ms INTEGER,
+                page_end_reason INTEGER,
+                page_end_reason_name TEXT
             )
         """)
         # Insert test data (transition_type: 0=link, 1=typed, 2=auto_bookmark, 3=auto_subframe, etc.)
@@ -192,7 +195,10 @@ class TestBrowserHistoryModelData:
                 hidden INTEGER DEFAULT 0,
                 chromium_visit_id INTEGER,
                 chromium_url_id INTEGER,
-                transition_type_name TEXT
+                transition_type_name TEXT,
+                foreground_duration_ms INTEGER,
+                page_end_reason INTEGER,
+                page_end_reason_name TEXT
             )
         """)
         conn.execute("""
@@ -300,7 +306,10 @@ class TestBrowserHistoryModelFilters:
                 hidden INTEGER DEFAULT 0,
                 chromium_visit_id INTEGER,
                 chromium_url_id INTEGER,
-                transition_type_name TEXT
+                transition_type_name TEXT,
+                foreground_duration_ms INTEGER,
+                page_end_reason INTEGER,
+                page_end_reason_name TEXT
             )
         """)
         # Multiple browsers and profiles
@@ -389,7 +398,10 @@ class TestBrowserHistoryModelStats:
                 hidden INTEGER DEFAULT 0,
                 chromium_visit_id INTEGER,
                 chromium_url_id INTEGER,
-                transition_type_name TEXT
+                transition_type_name TEXT,
+                foreground_duration_ms INTEGER,
+                page_end_reason INTEGER,
+                page_end_reason_name TEXT
             )
         """)
         # Mix of typed and non-typed

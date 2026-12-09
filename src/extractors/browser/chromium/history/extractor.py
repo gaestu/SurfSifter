@@ -81,6 +81,7 @@ from ._schemas import (
     HISTORY_TABLE_PATTERNS,
     KNOWN_VISITS_COLUMNS,
     TRANSITION_CORE_TYPES,
+    decode_page_end_reason,
     decode_transition_type,
     get_transition_core_name,
 )
@@ -840,6 +841,10 @@ class ChromiumHistoryExtractor(BaseExtractor):
                         "hidden": 1 if visit.hidden else 0,
                         "chromium_visit_id": visit.visit_id,
                         "chromium_url_id": visit.url_id,
+                        # context_annotations of the visit (#9)
+                        "foreground_duration_ms": visit.foreground_duration_ms,
+                        "page_end_reason": visit.page_end_reason,
+                        "page_end_reason_name": decode_page_end_reason(visit.page_end_reason),
                     })
 
                 # Parse keyword search terms

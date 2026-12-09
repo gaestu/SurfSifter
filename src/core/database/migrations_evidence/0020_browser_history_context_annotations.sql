@@ -1,0 +1,28 @@
+-- Foreground time and page end reason of a Chromium visit in browser_history
+-- (issue #9).
+--
+-- The Chromium History database has a table context_annotations with at most
+-- one row per visit (key visit_id). Two of its values are stored with the
+-- visit:
+--
+--   browser_history.foreground_duration_ms   total_foreground_duration,
+--                                            microseconds converted to ms
+--   browser_history.page_end_reason          page_end_reason, the code
+--   browser_history.page_end_reason_name     the name of the code
+--
+-- NULL where the History database has no such value for the visit: no
+-- context_annotations row, no such column, NULL in the column, a value that
+-- is not a number (page_end_reason: not an integer), a foreground time in
+-- ms outside the range of a 64-bit integer, a context_annotations in which
+-- visit_id is not the only key column or not an integer column, or a
+-- context_annotations that cannot be read. Rows of other browsers and rows written before this migration
+-- keep NULL.
+--
+-- Marker migration: SQLite has no ADD COLUMN IF NOT EXISTS. The columns are
+-- added by
+-- core.database.manager._ensure_browser_history_context_annotation_columns,
+-- which runs after the migrations whenever an evidence database is opened.
+--
+-- Migration 0020: browser_history_context_annotations
+
+SELECT 1;

@@ -363,6 +363,10 @@ BROWSER_HISTORY_SCHEMA = TableSchema(
         Column("hidden", "INTEGER"),
         Column("chromium_visit_id", "INTEGER"),
         Column("chromium_url_id", "INTEGER"),
+        # Chromium context_annotations of the visit (issue #9)
+        Column("foreground_duration_ms", "INTEGER"),
+        Column("page_end_reason", "INTEGER"),
+        Column("page_end_reason_name", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["id", "ts_utc", "browser", "profile", "url", "visit_count", "typed_count", "transition_type", "visit_duration_ms"],

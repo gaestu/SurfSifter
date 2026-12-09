@@ -51,6 +51,29 @@ class HistoryDetailsDialog(QDialog):
         remaining_minutes = minutes % 60
         return f"{hours}h {remaining_minutes}m"
 
+    # Chromium writes -1 second into total_foreground_duration when it did
+    # not record the foreground time; stored converted to milliseconds
+    _FOREGROUND_NOT_RECORDED_MS = -1000
+
+    def _format_foreground_duration(self, duration_ms) -> str:
+        """Format the foreground time of a visit, in milliseconds."""
+        if duration_ms is None:
+            return "N/A"
+        if duration_ms == self._FOREGROUND_NOT_RECORDED_MS:
+            return f"Not recorded (stored as {duration_ms} ms)"
+        if duration_ms < 1000:
+            return f"{duration_ms} ms"
+        return f"{self._format_duration(duration_ms)} ({duration_ms} ms)"
+
+    @staticmethod
+    def _format_page_end_reason(code, name) -> str:
+        """Format a page end reason as its name and its code."""
+        if code is None:
+            return "N/A"
+        if name:
+            return f"{name} ({code})"
+        return str(code)
+
     def _setup_ui(self) -> None:
         """Create UI layout."""
         layout = add_dialog_body(self, read_only=True)
@@ -90,6 +113,19 @@ class HistoryDetailsDialog(QDialog):
         duration_ms = self.row_data.get("visit_duration_ms")
         duration_str = self._format_duration(duration_ms)
         form.addRow("Duration:", PlainLabel(duration_str))
+
+        # Chromium context_annotations of the visit (issue #9)
+        form.addRow(
+            "Foreground Duration:",
+            PlainLabel(self._format_foreground_duration(self.row_data.get("foreground_duration_ms"))),
+        )
+        form.addRow(
+            "Page End Reason:",
+            PlainLabel(self._format_page_end_reason(
+                self.row_data.get("page_end_reason"),
+                self.row_data.get("page_end_reason_name"),
+            )),
+        )
 
         # Hidden flag stores hidden as integer column
         hidden = self.row_data.get("hidden")

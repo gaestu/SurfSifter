@@ -583,6 +583,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_process_log_status_column(conn)
         # Whether the run of a download verified TLS certificates (issue #183)
         _ensure_download_tls_verified_columns(conn)
+        # Foreground time and page end reason of a Chromium visit (issue #9)
+        _ensure_browser_history_context_annotation_columns(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -1224,6 +1226,38 @@ def _ensure_download_tls_verified_columns(conn: sqlite3.Connection) -> None:
         if "tls_verified" not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN tls_verified INTEGER DEFAULT NULL")
             LOGGER.info("Added tls_verified column to %s", table)
+            needs_commit = True
+
+    if needs_commit:
+        conn.commit()
+
+
+def _ensure_browser_history_context_annotation_columns(conn: sqlite3.Connection) -> None:
+    """
+    Ensure browser_history has the columns of the Chromium context annotations
+    (marker migration 0020, issue #9).
+
+    ``foreground_duration_ms`` and ``page_end_reason`` hold the values of
+    ``context_annotations`` of the Chromium History database,
+    ``page_end_reason_name`` the name of the code. Rows written before the
+    migration keep NULL.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "browser_history" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(browser_history)")}
+    needs_commit = False
+    for col_name, col_type in (
+        ("foreground_duration_ms", "INTEGER"),
+        ("page_end_reason", "INTEGER"),
+        ("page_end_reason_name", "TEXT"),
+    ):
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE browser_history ADD COLUMN {col_name} {col_type} DEFAULT NULL")
+            LOGGER.info("Added %s column to browser_history", col_name)
             needs_commit = True
 
     if needs_commit:
