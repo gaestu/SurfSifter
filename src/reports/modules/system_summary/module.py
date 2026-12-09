@@ -36,6 +36,7 @@ from ...partitions import (
     split_by_partition,
 )
 from ...paths import get_module_template_dir
+from ...user_assist import user_assist_times
 from ..base import (
     BaseReportModule,
     FilterField,
@@ -1131,8 +1132,10 @@ class SystemSummaryModule(BaseReportModule):
         """Build execution history section data.
 
         Collects UserAssist entries showing program execution evidence.
-        Parses extra_json for run_count, focus_count, focus_time, last_run,
-        and decoded_path.
+        Parses extra_json for run_count, focus_count and decoded_path; the
+        focus time and the last run are read and formatted by
+        ``reports.user_assist.user_assist_times``, as in the Application
+        Execution module.
 
         Returns dict with 'entries' list sorted by run_count descending.
         """
@@ -1147,31 +1150,26 @@ class SystemSummaryModule(BaseReportModule):
             decoded_path = ind["value"] or ""
             run_count = None
             focus_count = None
-            focus_time = None
-            last_run = None
+            focus_time = ""
+            last_run = ""
 
             if ind.get("extra_json"):
                 try:
                     extra = json.loads(ind["extra_json"])
+                except (json.JSONDecodeError, TypeError):
+                    extra = None
+                if isinstance(extra, dict):
                     decoded_path = extra.get("decoded_path", decoded_path)
                     run_count = extra.get("run_count")
                     focus_count = extra.get("focus_count")
-                    focus_time = extra.get("focus_time")
-                    last_run = extra.get("last_run")
-                    if last_run:
-                        last_run = format_datetime(
-                            last_run, date_format,
-                            include_time=True, include_seconds=True,
-                        )
-                except (json.JSONDecodeError, TypeError):
-                    pass
+                    focus_time, last_run = user_assist_times(extra, date_format)
 
             entries.append({
                 "decoded_path": decoded_path,
                 "run_count": run_count,
                 "focus_count": focus_count,
                 "focus_time": focus_time,
-                "last_run": last_run or "",
+                "last_run": last_run,
                 "path": ind.get("path", ""),
             })
 

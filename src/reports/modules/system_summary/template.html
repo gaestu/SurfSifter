@@ -602,7 +602,7 @@
                     <td class="col-exec-path">{{ entry.decoded_path }}</td>
                     <td class="col-run-count">{{ entry.run_count if entry.run_count is not none else '—' }}</td>
                     <td class="col-focus-count">{{ entry.focus_count if entry.focus_count is not none else '—' }}</td>
-                    <td class="col-focus-time">{{ entry.focus_time if entry.focus_time is not none else '—' }}</td>
+                    <td class="col-focus-time">{{ entry.focus_time if entry.focus_time else '—' }}</td>
                     <td class="col-last-run">{{ entry.last_run if entry.last_run else '—' }}</td>
                     {% if show_paths %}<td class="col-path">{{ entry.path if entry.path else '—' }}</td>{% endif %}
                 </tr>
