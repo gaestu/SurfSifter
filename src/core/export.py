@@ -13,7 +13,9 @@ import getpass
 import hashlib
 import json
 import os
+import re
 import sqlite3
+import stat
 import time
 import zipfile
 from dataclasses import dataclass, field
@@ -94,6 +96,76 @@ class FileEntry:
     category: str
 
 
+# Why the source of an evidence is not in the package: the ``reason`` of an
+# entry of ``evidence_sources`` in export_manifest.json (None: included).
+# SOURCE_INCOMPLETE: a numbered segment of an E01, Ex01 or S01 image is
+# missing between the first one and the highest one found.
+SOURCE_NOT_SELECTED = "not_selected"
+SOURCE_FOLDER = "folder"
+SOURCE_NOT_FOUND = "not_found"
+SOURCE_NOT_READABLE = "not_readable"
+SOURCE_NOT_A_FILE = "not_a_file"
+SOURCE_INCOMPLETE = "incomplete"
+
+SOURCE_REASON_TEXTS = {
+    SOURCE_NOT_SELECTED: "the option Source evidence files was not chosen",
+    SOURCE_FOLDER: "a folder (folders are not exported)",
+    SOURCE_NOT_FOUND: "not found at this path",
+    SOURCE_NOT_READABLE: "not readable",
+    SOURCE_NOT_A_FILE: "not a regular file",
+    SOURCE_INCOMPLETE: "incomplete (a segment of the image is missing)",
+}
+
+# Images whose segments are collected from their folder
+_MULTI_SEGMENT_SUFFIXES = ('.e01', '.ex01', '.s01')
+# A segment extension that ends in two digits: .E01-.E99, .Ex01-.Ex99, .S01-.S99
+_NUMBERED_SEGMENT = re.compile(r"^(\.(?:e|ex|s))(\d\d)$", re.IGNORECASE)
+
+
+class SourceEvidenceError(Exception):
+    """A file of a source evidence could not be copied into the package."""
+
+
+@dataclass
+class SourceEvidence:
+    """
+    Whether the source of one evidence goes into the package.
+
+    Made by plan_source_evidence(); the dialog, both writers and the manifest
+    use the same list.
+
+    Attributes:
+        evidence_id: Id of the evidence in the case database
+        label: Evidence label (``evidence_<id>`` if the label is empty)
+        source_path: Source path as stored in the case database
+        reason: None if the source is included, else one of the SOURCE_* codes
+        files: (path, arcname, "evidence") tuples of the files to copy
+    """
+    evidence_id: int
+    label: str
+    source_path: str
+    reason: Optional[str] = None
+    files: List[tuple] = field(default_factory=list)
+
+    @property
+    def included(self) -> bool:
+        return self.reason is None
+
+    @property
+    def reason_text(self) -> str:
+        return SOURCE_REASON_TEXTS.get(self.reason, self.reason or "")
+
+    def to_manifest_dict(self) -> dict:
+        return {
+            "evidence_id": self.evidence_id,
+            "label": self.label,
+            "source_path": self.source_path,
+            "included": self.included,
+            "reason": self.reason,
+            "files": [arcname for _path, arcname, _category in self.files],
+        }
+
+
 @dataclass
 class ExportManifest:
     """
@@ -113,6 +185,8 @@ class ExportManifest:
         evidence_count: Number of evidences in case
         file_list: List of all files with checksums
         total_size_bytes: Total size of all files
+        evidence_sources: One entry per evidence: whether its source is
+            included, and if not, why
     """
     export_version: str
     case_id: str
@@ -124,6 +198,7 @@ class ExportManifest:
     evidence_count: int
     file_list: List[FileEntry]
     total_size_bytes: int
+    evidence_sources: List[SourceEvidence] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         """Convert manifest to dictionary for JSON serialization."""
@@ -146,6 +221,7 @@ class ExportManifest:
                 for entry in self.file_list
             ],
             "total_size_bytes": self.total_size_bytes,
+            "evidence_sources": [source.to_manifest_dict() for source in self.evidence_sources],
         }
 
 
@@ -161,6 +237,7 @@ class ExportResult:
         total_size_bytes: Total size of exported data
         duration_seconds: Time taken to complete export
         error_message: Error message if failed (None if succeeded)
+        source_evidence: The source plan the export used (set on success)
     """
     success: bool
     export_path: Optional[Path] = None
@@ -168,6 +245,7 @@ class ExportResult:
     total_size_bytes: int = 0
     duration_seconds: float = 0.0
     error_message: Optional[str] = None
+    source_evidence: List[SourceEvidence] = field(default_factory=list)
 
 
 def estimate_export_size(
@@ -223,20 +301,10 @@ def estimate_export_size(
 
     # Optional: Source evidence files
     if options.include_source_evidence:
-        # Query case database for evidence source paths
+        # The files the export will copy (an image with its segments)
         try:
-            # Use the detected case database path
-            if case_db:
-                db_mgr = DatabaseManager(case_folder, case_db_path=case_db)
-                conn = db_mgr.get_case_conn()
-            else:
-                raise FileNotFoundError("No case database found")
-            cursor = conn.execute("SELECT source_path FROM evidences")
-            for row in cursor:
-                source_path = Path(row[0])
-                if source_path.exists():
-                    files_to_scan.append(source_path)
-            conn.close()
+            for source in plan_source_evidence(case_folder, options):
+                files_to_scan.extend(path for path, _arcname, _category in source.files)
         except Exception as exc:
             LOGGER.warning("Failed to query evidence source paths: %s", exc)
 
@@ -414,6 +482,116 @@ def _collect_multi_segment_evidence(
     return files_to_export
 
 
+def _has_segment_gap(source_path: Path, files: List[tuple]) -> bool:
+    """True if a numbered segment of an E01, Ex01 or S01 image is missing.
+
+    Looks at the collected files whose extension is that of the source path
+    with other two digits (``.E02`` for ``.E01``, case ignored): a number
+    missing between 01 and the highest one found is a gap. Extensions with
+    letters (``.EAA``) are not looked at, and a missing last segment cannot
+    be seen.
+    """
+    source = _NUMBERED_SEGMENT.match(source_path.suffix)
+    if source is None or source_path.suffix.lower() not in _MULTI_SEGMENT_SUFFIXES:
+        return False
+    prefix = source.group(1).lower()
+    numbers = set()
+    for path, _arcname, _category in files:
+        match = _NUMBERED_SEGMENT.match(path.suffix)
+        if match and match.group(1).lower() == prefix:
+            numbers.add(int(match.group(2)))
+    first = int(source.group(2))
+    return any(number not in numbers for number in range(first, max(numbers, default=first) + 1))
+
+
+def _check_source(source_path: Path, label: str) -> tuple[Optional[str], List[tuple]]:
+    """Return (reason, files) for one source path; reason None means included.
+
+    The path is looked at with stat. For an E01, Ex01 or S01 image its folder
+    is listed (_collect_multi_segment_evidence()) and a gap in the numbered
+    segments gives SOURCE_INCOMPLETE. Each collected file is opened for
+    reading and closed again.
+    """
+    try:
+        mode = source_path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return SOURCE_NOT_FOUND, []
+    except OSError as exc:
+        LOGGER.warning("Source evidence %s is not readable: %s", source_path, exc)
+        return SOURCE_NOT_READABLE, []
+
+    if stat.S_ISDIR(mode):
+        return SOURCE_FOLDER, []
+    if not stat.S_ISREG(mode):
+        return SOURCE_NOT_A_FILE, []
+
+    try:
+        files = _collect_multi_segment_evidence(source_path, label)
+        if _has_segment_gap(source_path, files):
+            return SOURCE_INCOMPLETE, []
+        for path, _arcname, _category in files:
+            with open(path, "rb"):
+                pass
+    except OSError as exc:
+        LOGGER.warning("Source evidence %s is not readable: %s", source_path, exc)
+        return SOURCE_NOT_READABLE, []
+    return None, files
+
+
+def plan_source_evidence(case_folder: Path, options: ExportOptions) -> List[SourceEvidence]:
+    """
+    Work out for each evidence of the case whether its source goes into the package.
+
+    Without the option include_source_evidence each evidence gets the reason
+    SOURCE_NOT_SELECTED and no source path is looked at. With it, a source
+    is included when its path is a regular file whose files can be opened
+    for reading and, for an E01/Ex01/S01 image, whose folder can be listed
+    and whose numbered segments have no gap; otherwise the reason is
+    SOURCE_FOLDER, SOURCE_NOT_FOUND (also for an empty path),
+    SOURCE_NOT_A_FILE, SOURCE_NOT_READABLE or SOURCE_INCOMPLETE.
+
+    Args:
+        case_folder: Path to case workspace
+        options: Export options
+
+    Returns:
+        One SourceEvidence per evidence, ordered by evidence id
+
+    Raises:
+        FileNotFoundError: If the case database doesn't exist
+        sqlite3.DatabaseError: If the query of the evidences fails
+    """
+    case_db = _find_case_database(case_folder)
+    if not case_db:
+        raise FileNotFoundError(f"No case database found in {case_folder}")
+
+    db_mgr = DatabaseManager(case_folder, case_db_path=case_db)
+    conn = db_mgr.get_case_conn()
+    try:
+        rows = conn.execute("SELECT id, label, source_path FROM evidences ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+    plan: List[SourceEvidence] = []
+    for evidence_id, label, source_path in rows:
+        label = label or f"evidence_{evidence_id}"
+        if not options.include_source_evidence:
+            reason, files = SOURCE_NOT_SELECTED, []
+        elif not (source_path or "").strip():
+            # Path("") is ".", the working directory of the process
+            reason, files = SOURCE_NOT_FOUND, []
+        else:
+            reason, files = _check_source(Path(source_path), label)
+        plan.append(SourceEvidence(
+            evidence_id=evidence_id,
+            label=label,
+            source_path=source_path,
+            reason=reason,
+            files=files,
+        ))
+    return plan
+
+
 def _get_schema_version(case_folder: Path) -> int:
     """
     Get current schema version from case database.
@@ -444,6 +622,7 @@ def generate_export_manifest(
     case_folder: Path,
     file_list: List[FileEntry],
     options: ExportOptions,
+    source_evidence: Optional[List[SourceEvidence]] = None,
 ) -> ExportManifest:
     """
     Generate export manifest with metadata and file checksums.
@@ -454,6 +633,8 @@ def generate_export_manifest(
         case_folder: Path to case workspace
         file_list: List of files included in export (with checksums)
         options: Export options used
+        source_evidence: The source plan of the export; made with
+            plan_source_evidence() if None
 
     Returns:
         ExportManifest ready for JSON serialization
@@ -465,6 +646,9 @@ def generate_export_manifest(
     db_path = _find_case_database(case_folder)
     if not db_path:
         raise FileNotFoundError(f"No case database found in {case_folder}")
+
+    if source_evidence is None:
+        source_evidence = plan_source_evidence(case_folder, options)
 
     try:
         # Pass the detected database path to DatabaseManager
@@ -516,6 +700,7 @@ def generate_export_manifest(
             evidence_count=evidence_count,
             file_list=file_list,
             total_size_bytes=total_size,
+            evidence_sources=source_evidence,
         )
 
         LOGGER.info(
@@ -536,6 +721,7 @@ def create_export_package(
     options: ExportOptions,
     *,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    source_plan: Optional[List[SourceEvidence]] = None,
 ) -> ExportResult:
     """
     Create ZIP export package with manifest and checksums.
@@ -544,11 +730,16 @@ def create_export_package(
     checksums for integrity verification. Generates export_manifest.json
     and includes it in the package root.
 
+    A file of a source evidence that cannot be copied ends the export with
+    an error, and the partial ZIP file is removed.
+
     Args:
         case_folder: Path to case workspace
         dest_path: Destination path for ZIP file (e.g., /exports/CASE-001.zip)
         options: Export options controlling what to include
         progress_callback: Optional callback(current_bytes, total_bytes, current_file)
+        source_plan: The sources to take, from plan_source_evidence() with the
+            same options; made here if None
 
     Returns:
         ExportResult with success status and metadata
@@ -619,26 +810,11 @@ def create_export_package(
                 arcname = str(rel_path)
                 _add_sqlite_with_companions(files_to_export, evidence_db, arcname, "database")
 
-        # Optional: Source evidence files (with multi-segment support)
-        if options.include_source_evidence:
-            try:
-                if case_db:
-                    db_mgr = DatabaseManager(case_folder, case_db_path=case_db)
-                    conn = db_mgr.get_case_conn()
-                else:
-                    raise FileNotFoundError("No case database found")
-                cursor = conn.execute("SELECT id, label, source_path FROM evidences")
-                for row in cursor:
-                    source_path = Path(row[2])
-                    if source_path.exists() and source_path.is_file():
-                        evidence_id = row[0]
-                        label = row[1] or f"evidence_{evidence_id}"
-                        # Use helper for multi-segment support
-                        segment_files = _collect_multi_segment_evidence(source_path, label)
-                        files_to_export.extend(segment_files)
-                conn.close()
-            except Exception as exc:
-                LOGGER.warning("Failed to include source evidence files: %s", exc)
+        # The files of the sources the plan includes (an image with its segments)
+        if source_plan is None:
+            source_plan = plan_source_evidence(case_folder, options)
+        for source in source_plan:
+            files_to_export.extend(source.files)
 
         # Optional: Cached artifacts (all extractor outputs and thumbnails)
         if options.include_cached_artifacts:
@@ -699,16 +875,25 @@ def create_export_package(
 
         with zipfile.ZipFile(dest_path, "w", zipfile.ZIP_DEFLATED) as zipf:
             for source_path, arcname, category in files_to_export:
-                if not source_path.is_file():
-                    continue
+                try:
+                    if not source_path.is_file():
+                        if category == "evidence":
+                            raise SourceEvidenceError(f"Source evidence file not found: {source_path}")
+                        continue
 
-                # Calculate checksum while reading file
-                LOGGER.debug("Adding to ZIP: %s -> %s", source_path, arcname)
-                sha256 = _calculate_file_sha256(source_path)
-                size_bytes = source_path.stat().st_size
+                    # Calculate checksum while reading file
+                    LOGGER.debug("Adding to ZIP: %s -> %s", source_path, arcname)
+                    sha256 = _calculate_file_sha256(source_path)
+                    size_bytes = source_path.stat().st_size
 
-                # Add to ZIP
-                zipf.write(source_path, arcname)
+                    # Add to ZIP
+                    zipf.write(source_path, arcname)
+                except OSError as exc:
+                    if category == "evidence":
+                        raise SourceEvidenceError(
+                            f"Could not copy source evidence file {source_path}: {exc}"
+                        ) from exc
+                    raise
 
                 # Record in manifest
                 file_entries.append(FileEntry(
@@ -724,7 +909,7 @@ def create_export_package(
                     progress_callback(current_bytes, total_bytes, arcname)
 
             # Generate and add manifest
-            manifest = generate_export_manifest(case_folder, file_entries, options)
+            manifest = generate_export_manifest(case_folder, file_entries, options, source_plan)
             manifest_json = json.dumps(manifest.to_dict(), indent=2, sort_keys=True)
             zipf.writestr("export_manifest.json", manifest_json)
 
@@ -741,7 +926,20 @@ def create_export_package(
             exported_files=len(file_entries),
             total_size_bytes=total_bytes,
             duration_seconds=duration,
+            source_evidence=source_plan,
         )
+
+    except SourceEvidenceError as exc:
+        error_msg = f"Export failed: {exc}"
+        LOGGER.error(error_msg)
+        # Clean up partial ZIP file
+        if dest_path.exists():
+            try:
+                dest_path.unlink()
+                LOGGER.info("Cleaned up partial export file: %s", dest_path)
+            except Exception:
+                pass
+        return ExportResult(success=False, error_message=error_msg, duration_seconds=time.time() - start_time)
 
     except PermissionError as exc:
         error_msg = f"Permission denied writing to {dest_path}: {exc}"
@@ -779,6 +977,7 @@ def create_export_package_cancellable(
     *,
     cancel_check: Callable[[], bool],
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    source_plan: Optional[List[SourceEvidence]] = None,
 ) -> ExportResult:
     """Create ZIP export package with cancellation support.
 
@@ -791,6 +990,8 @@ def create_export_package_cancellable(
         options: Export options controlling what to include
         cancel_check: Callable that returns True if cancellation requested
         progress_callback: Optional callback(current_bytes, total_bytes, current_file)
+        source_plan: The sources to take, from plan_source_evidence() with the
+            same options; made here if None
 
     Returns:
         ExportResult with success=False and error_message="Cancelled by user" if cancelled
@@ -824,21 +1025,10 @@ def create_export_package_cancellable(
                 arcname = str(rel_path)
                 _add_sqlite_with_companions(files_to_export, evidence_db, arcname, "database")
 
-        if options.include_source_evidence:
-            try:
-                if case_db:
-                    db_mgr = DatabaseManager(case_folder, case_db_path=case_db)
-                    conn = db_mgr.get_case_conn()
-                    cursor = conn.execute("SELECT id, label, source_path FROM evidences")
-                    for row in cursor:
-                        source_path = Path(row[2])
-                        if source_path.exists() and source_path.is_file():
-                            label = row[1] or f"evidence_{row[0]}"
-                            segment_files = _collect_multi_segment_evidence(source_path, label)
-                            files_to_export.extend(segment_files)
-                    conn.close()
-            except Exception as exc:
-                LOGGER.warning("Failed to include source evidence files: %s", exc)
+        if source_plan is None:
+            source_plan = plan_source_evidence(case_folder, options)
+        for source in source_plan:
+            files_to_export.extend(source.files)
 
         if options.include_cached_artifacts:
             # Case-level artifact directories (carved, cache, thumbnails, .thumbs)
@@ -901,13 +1091,22 @@ def create_export_package_cancellable(
                         duration_seconds=time.time() - start_time
                     )
 
-                if not source_path.is_file():
-                    continue
+                try:
+                    if not source_path.is_file():
+                        if category == "evidence":
+                            raise SourceEvidenceError(f"Source evidence file not found: {source_path}")
+                        continue
 
-                LOGGER.debug("Adding to ZIP: %s -> %s", source_path, arcname)
-                sha256 = _calculate_file_sha256(source_path)
-                size_bytes = source_path.stat().st_size
-                zipf.write(source_path, arcname)
+                    LOGGER.debug("Adding to ZIP: %s -> %s", source_path, arcname)
+                    sha256 = _calculate_file_sha256(source_path)
+                    size_bytes = source_path.stat().st_size
+                    zipf.write(source_path, arcname)
+                except OSError as exc:
+                    if category == "evidence":
+                        raise SourceEvidenceError(
+                            f"Could not copy source evidence file {source_path}: {exc}"
+                        ) from exc
+                    raise
 
                 file_entries.append(FileEntry(
                     rel_path=arcname,
@@ -920,7 +1119,7 @@ def create_export_package_cancellable(
                 if progress_callback:
                     progress_callback(current_bytes, total_bytes, arcname)
 
-            manifest = generate_export_manifest(case_folder, file_entries, options)
+            manifest = generate_export_manifest(case_folder, file_entries, options, source_plan)
             manifest_json = json.dumps(manifest.to_dict(), indent=2, sort_keys=True)
             zipf.writestr("export_manifest.json", manifest_json)
 
@@ -933,6 +1132,7 @@ def create_export_package_cancellable(
             exported_files=len(file_entries),
             total_size_bytes=total_bytes,
             duration_seconds=duration,
+            source_evidence=source_plan,
         )
 
     except Exception as exc:

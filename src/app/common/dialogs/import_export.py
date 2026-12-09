@@ -4,10 +4,11 @@ Export and Import dialogs for case packages.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QProgressDialog,
     QPushButton,
     QRadioButton,
@@ -27,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.screen_fit import limit_to_screen
 
 from .utils import show_error_dialog
 
@@ -57,6 +60,103 @@ class SizeEstimateWorker(QThread):
             self.error.emit(str(exc))
 
 
+# Source checks that were started. A check stays here until a later check
+# finds its thread ended, so its signals still have their object when the
+# dialog was closed before the check ended.
+_SOURCE_CHECKS: list = []
+
+
+class SourceCheckWorker(QObject):
+    """Works out in a daemon thread which source evidence files the export takes.
+
+    The check runs in a ``threading.Thread`` with ``daemon=True``: on a drive
+    that does not answer, ``stat`` or ``open`` can wait without end, and the
+    program can still close while the check waits (a QThread that still runs
+    when it is destroyed ends the program). The object lives in the GUI
+    thread; its signals reach the dialog there.
+    """
+
+    checked = Signal(object)  # List[SourceEvidence]
+    failed = Signal(str)      # Error message
+
+    def __init__(self, case_folder: Path, options: Any) -> None:
+        super().__init__()
+        self.case_folder = case_folder
+        self.options = options
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self.run, name="export-source-check", daemon=True)
+        self._thread.start()
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def run(self) -> None:
+        try:
+            from core.export import plan_source_evidence
+
+            self.checked.emit(plan_source_evidence(self.case_folder, self.options))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+def _left_out_lines(left_out: list) -> str:
+    """One entry per evidence whose source is not in the package."""
+    return "\n".join(
+        f"- {source.label}: {source.reason_text}\n  {source.source_path}" for source in left_out
+    )
+
+
+def _show_scrolling_text(
+    parent: QWidget, title: str, text: str, *, before: str = "", after: str = "", question: bool
+) -> bool:
+    """Show a text in a read-only field that scrolls, in a dialog limited to the screen.
+
+    For the list of the sources left out: a message box does not scroll, so
+    with many evidences or long paths its buttons would lie outside the screen.
+
+    Args:
+        parent: Parent widget
+        title: Window title
+        text: Text of the scrolling field (shown as plain text)
+        before: Text above the field (empty: none)
+        after: Text below the field (empty: none)
+        question: Yes and No buttons with No as default; otherwise OK
+
+    Returns:
+        True if Yes or OK was chosen
+    """
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(title)
+    layout = QVBoxLayout(dialog)
+    if before:
+        intro = PlainLabel(before)
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+    field = QPlainTextEdit()
+    field.setReadOnly(True)
+    field.setPlainText(text)
+    layout.addWidget(field, 1)
+    if after:
+        outro = PlainLabel(after)
+        outro.setWordWrap(True)
+        layout.addWidget(outro)
+    if question:
+        buttons = QDialogButtonBox(QDialogButtonBox.Yes | QDialogButtonBox.No)
+        buttons.button(QDialogButtonBox.Yes).setAutoDefault(False)
+        no_button = buttons.button(QDialogButtonBox.No)
+        no_button.setDefault(True)
+        no_button.setFocus()
+    else:
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    limit_to_screen(dialog, 640, 420)
+    return dialog.exec() == QDialog.Accepted
+
+
 class ExportWorker(QThread):
     """Background worker for creating export package."""
 
@@ -65,11 +165,14 @@ class ExportWorker(QThread):
     progress = Signal(object, object, str)  # current_bytes, total_bytes, filename (object to avoid 32-bit overflow)
     cancelled = Signal()       # Emitted when cancelled
 
-    def __init__(self, case_folder: Path, dest_path: Path, options: Any) -> None:
+    def __init__(
+        self, case_folder: Path, dest_path: Path, options: Any, source_plan: Optional[list] = None
+    ) -> None:
         super().__init__()
         self.case_folder = case_folder
         self.dest_path = dest_path
         self.options = options
+        self.source_plan = source_plan
         self._cancel_requested = False
 
     def request_cancel(self) -> None:
@@ -85,7 +188,8 @@ class ExportWorker(QThread):
                 self.dest_path,
                 self.options,
                 cancel_check=lambda: self._cancel_requested,
-                progress_callback=lambda cur, tot, file: self.progress.emit(cur, tot, file)
+                progress_callback=lambda cur, tot, file: self.progress.emit(cur, tot, file),
+                source_plan=self.source_plan,
             )
 
             # Check result for cancellation
@@ -324,6 +428,75 @@ class ExportDialog(QDialog):
             include_reports=self.include_reports_checkbox.isChecked()
         )
 
+        if not options.include_source_evidence:
+            self._start_export(dest_path, options, None)
+            return
+
+        # Work out in a thread which sources the export takes: a source on a
+        # drive that does not answer must not hold the window.
+        self._pending_export = (dest_path, options)
+        self._set_inputs_enabled(False)
+        self.export_button.setText("Checking sources...")
+        _SOURCE_CHECKS[:] = [worker for worker in _SOURCE_CHECKS if worker.is_running()]
+        self.source_check_worker = SourceCheckWorker(self.case_folder, options)
+        _SOURCE_CHECKS.append(self.source_check_worker)
+        self.source_check_worker.checked.connect(self._on_source_check_finished)
+        self.source_check_worker.failed.connect(self._on_source_check_failed)
+        self.source_check_worker.start()
+
+    def _set_inputs_enabled(self, enabled: bool) -> None:
+        """Enable or disable the destination, the options and Export.
+
+        Disabled while the sources are checked: the export uses the values
+        of the click.
+        """
+        for widget in (
+            self.export_button,
+            self.dest_edit,
+            self.browse_button,
+            self.include_evidence_checkbox,
+            self.include_artifacts_checkbox,
+            self.include_reports_checkbox,
+            self.include_logs_checkbox,
+        ):
+            widget.setEnabled(enabled)
+
+    def _end_source_check(self) -> None:
+        self.export_button.setText("Export")
+        self._set_inputs_enabled(True)
+
+    def _on_source_check_finished(self, plan: list) -> None:
+        """Ask before an export that leaves the source of an evidence out."""
+        self._end_source_check()
+        if not self.isVisible():  # the dialog was closed while the check ran
+            return
+        dest_path, options = self._pending_export
+        left_out = [source for source in plan if not source.included]
+        if left_out and not _show_scrolling_text(
+            self,
+            "Source Evidence Files",
+            _left_out_lines(left_out),
+            before="The source of these evidences will not be in the package:",
+            after="The manifest of the package (export_manifest.json) lists them "
+            "with the reason. Export without them?",
+            question=True,
+        ):
+            return
+        self._start_export(dest_path, options, plan)
+
+    def _on_source_check_failed(self, error_msg: str) -> None:
+        self._end_source_check()
+        if not self.isVisible():  # the dialog was closed while the check ran
+            return
+        show_error_dialog(
+            self,
+            "Export Failed",
+            "Could not check the source evidence files. Nothing was exported.",
+            details=error_msg
+        )
+
+    def _start_export(self, dest_path: Path, options: Any, source_plan: Optional[list]) -> None:
+        """Start the export worker with a progress dialog."""
         # Create progress dialog
         progress = QProgressDialog(
             "Exporting case...",
@@ -338,7 +511,7 @@ class ExportDialog(QDialog):
         progress.show()
 
         # Start export worker
-        self.export_worker = ExportWorker(self.case_folder, dest_path, options)
+        self.export_worker = ExportWorker(self.case_folder, dest_path, options, source_plan)
 
         def update_progress(current_bytes: int, total_bytes: int, filename: str) -> None:
             if total_bytes > 0:
@@ -361,14 +534,26 @@ class ExportDialog(QDialog):
         progress.close()
 
         if result.success:
-            QMessageBox.information(
-                self,
-                "Export Complete",
-                plain_text(f"Successfully exported {result.exported_files} files "
+            summary = (
+                f"Successfully exported {result.exported_files} files "
                 f"({result.total_size_bytes / (1024*1024):.1f} MB) "
                 f"in {result.duration_seconds:.1f}s\n\n"
-                f"Output: {result.export_path}"),
+                f"Output: {result.export_path}"
             )
+            from core.export import SOURCE_NOT_SELECTED
+
+            left_out = [
+                source for source in result.source_evidence
+                if not source.included and source.reason != SOURCE_NOT_SELECTED
+            ]
+            if left_out:
+                summary += (
+                    "\n\nThe source of these evidences is not in the package:\n\n"
+                    f"{_left_out_lines(left_out)}"
+                )
+                _show_scrolling_text(self, "Export Complete", summary, question=False)
+            else:
+                QMessageBox.information(self, "Export Complete", plain_text(summary))
             self.accept()
         else:
             show_error_dialog(

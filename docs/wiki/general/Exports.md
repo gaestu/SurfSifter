@@ -14,12 +14,28 @@ Opens the **Export Case** dialog. A case must be open first. The export always i
 
 | Option | Description |
 |--------|-------------|
-| **Source evidence files** | Original image files (E01 segments, DD, etc.). May be very large. A folder that was added as evidence is not included; keep or copy the folder yourself. |
+| **Source evidence files** | Original image files (E01 segments, DD, etc.). May be very large. A folder that was added as evidence is not included; keep or copy the folder yourself. See **Sources that are not exported** below. |
 | **Cached artifacts** | Extracted files from `carved/`, `cache/`, and `thumbnails/` folders. |
 | **Reports** | Generated PDF reports from `reports/`. Included by default. |
 | **Audit logs** | Case audit log and evidence logs, every file of each (`case_audit.log`, `logs/evidence_<id>.log` and the numbered full files), also the logs of an evidence that was removed from the case. |
 
 A live **size estimate** updates as options change. Export runs in the background with a progress indicator and can be cancelled at any time.
+
+**Sources that are not exported.** With **Source evidence files** chosen, **Export** first checks the source of each evidence in the background (the button reads *Checking sources...*). An image file is copied when its path is found and its files can be opened for reading (and its numbered segments have no gap, see *incomplete* below); for an E01, Ex01 or S01 image these are the files in its folder with the same name (case ignored) and an extension of `.E` with two digits or letters, or one that begins with `.S` or `.Ex`: its segments, and also files such as `disk.sha256` beside them. If one of these files cannot be opened, the image is left out as not readable. A source is left out when its path is:
+
+- a folder (a folder that was added as evidence is not exported),
+- not found at this path (for example the drive is not attached or the image was moved),
+- not readable (the path cannot be looked at, the folder of an E01, Ex01 or S01 image cannot be listed, or the image or one of the files taken with it cannot be opened for reading),
+- not a regular file,
+- incomplete: an E01, Ex01 or S01 image of which a numbered segment is missing between the first one and the highest numbered one found, for example `.E02` when `.E01` and `.E03` are there (only extensions with the same letters as the image's own and two digits count; `.EAA` and the like are not looked at).
+
+If a source will be left out, the dialog names each such evidence with its path and the reason and asks whether to export without them; **No** starts no export. The summary at the end of the export names them again.
+
+The package records this in `export_manifest.json` under `evidence_sources`, one entry per evidence: `evidence_id`, `label`, `source_path`, `included`, `reason` and `files` (the names of its files in the package). `reason` is `null` for a source that is included, otherwise `folder`, `not_found`, `not_readable`, `not_a_file` or `incomplete`; without **Source evidence files** every evidence has `not_selected`.
+
+`included` means the files listed under `files` were copied; whether the last segment of the image is there is not checked.
+
+A file of a source that cannot be found or read while it is copied ends the export with an error, and the partial ZIP file is removed.
 
 ### Import Case (`Ctrl+Shift+I`)
 
