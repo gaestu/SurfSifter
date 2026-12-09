@@ -605,7 +605,7 @@ class SwiftbeaverExtractor(BaseExtractor):
         Ingest carved images from SwiftBeaver JSONL metadata.
 
         Parses carved_files.jsonl, processes images with ParallelImageProcessor
-        for phash/EXIF/thumbnail, then ingests via ingest_with_enrichment using
+        for phash/EXIF, then ingests via ingest_with_enrichment using
         pre-computed hashes from SwiftBeaver.
 
         Returns:
@@ -681,7 +681,7 @@ class SwiftbeaverExtractor(BaseExtractor):
         # Capture start time for manifest
         processing_started_at = datetime.now(timezone.utc).isoformat()
 
-        # Process images for phash, EXIF, thumbnails
+        # Process images for phash, EXIF
         # Pass run_dir.parent (the swiftbeaver/ output dir) so that rel_path
         # includes the run timestamp component: {run_timestamp}/carved/...
         processor = ParallelImageProcessor(enable_parallel=True)

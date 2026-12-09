@@ -38,7 +38,7 @@ def run_image_ingestion(
 
     Workflow:
         1. Collect carved image files
-        2. Process in parallel (phash, EXIF, thumbnails)
+        2. Process in parallel (hashes, phash, EXIF)
         3. Insert to images table with enrichment (handles duplicates)
         4. Return statistics
 
@@ -85,7 +85,7 @@ def run_image_ingestion(
     callbacks.on_step(f"Processing {total_files} images")
     LOGGER.info("Processing %d carved images", total_files)
 
-    # Process images in parallel (CPU-bound: phash, EXIF, thumbnails)
+    # Process images in parallel (CPU-bound: hashes, phash, EXIF)
     parallel_cfg = ParallelConfig.from_environment()
     enable_parallel = parallel_cfg.enable_parallel
     if enable_parallel and total_files >= LARGE_IMAGE_THRESHOLD:

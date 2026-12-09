@@ -2,7 +2,7 @@
 Parallel image processing worker for forensic analysis.
 
 This module provides parallel processing of images using ProcessPoolExecutor for CPU-bound
-operations (hashing, perceptual hashing, EXIF extraction, thumbnail generation).
+operations (hashing, perceptual hashing, EXIF extraction).
 
 Maintains forensic integrity through:
 - Deterministic ordering (results sorted by input path)
@@ -25,7 +25,7 @@ from core.hashing import hash_file
 from core.image_codecs import ensure_pillow_heif_registered
 from core.phash import compute_phash
 from core.logging import get_logger
-from .exif import extract_exif, generate_thumbnail
+from .exif import extract_exif
 
 LOGGER = get_logger("extractors._shared.carving.processor")
 DEFAULT_MAX_IMAGE_PIXELS = 175_000_000  # keep below Pillow default to retain safety margin
@@ -44,7 +44,6 @@ class ImageProcessResult:
     sha256: Optional[str] = None
     phash: Optional[str] = None
     exif_json: str = "{}"
-    thumbnail_path: Optional[Path] = None
     size_bytes: Optional[int] = None
     error: Optional[str] = None
     notes: Optional[str] = None  # For fallback/warning messages
@@ -85,7 +84,7 @@ def safe_probe_image(image_path: Path, max_pixels: int = DEFAULT_MAX_IMAGE_PIXEL
         return width, height
 
 
-def process_image_worker(image_path: Path, out_dir: Path, thumb_size: tuple[int, int] = (256, 256)) -> ImageProcessResult:
+def process_image_worker(image_path: Path, out_dir: Path) -> ImageProcessResult:
     """
     Worker function to process a single image (CPU-bound operations).
 
@@ -94,15 +93,13 @@ def process_image_worker(image_path: Path, out_dir: Path, thumb_size: tuple[int,
     Args:
         image_path: Path to the image file
         out_dir: Output directory for carved files (for relative path calculation)
-        thumb_size: Thumbnail dimensions (width, height)
 
     Returns:
-        ImageProcessResult with computed hashes, EXIF, and thumbnail path
+        ImageProcessResult with computed hashes and EXIF
 
     Notes:
         - Computes MD5, SHA256, perceptual hash
         - Extracts EXIF metadata
-        - Generates thumbnail (I/O operation, but small)
         - Returns error message if processing fails
         - Results are deterministic given the same input
     """
@@ -168,12 +165,6 @@ def process_image_worker(image_path: Path, out_dir: Path, thumb_size: tuple[int,
         exif = extract_exif(image_path)
         exif_json = json.dumps(exif, sort_keys=True)
 
-        # I/O-bound but small: thumbnail generation
-        thumb_dir = out_dir / "thumbnails"
-        thumb_dir.mkdir(exist_ok=True, parents=True)
-        thumb_path = thumb_dir / f"{image_path.stem}_thumb.jpg"
-        generate_thumbnail(image_path, thumb_path, size=thumb_size)
-
         # Calculate relative path
         try:
             rel_path = image_path.relative_to(out_dir).as_posix()
@@ -189,7 +180,6 @@ def process_image_worker(image_path: Path, out_dir: Path, thumb_size: tuple[int,
             sha256=sha256,
             phash=phash,
             exif_json=exif_json,
-            thumbnail_path=thumb_path,
             size_bytes=size_bytes,
         )
 
@@ -275,7 +265,6 @@ class ParallelImageProcessor:
         self,
         image_paths: List[Path],
         out_dir: Path,
-        thumb_size: tuple[int, int] = (256, 256),
     ) -> List[ImageProcessResult]:
         """
         Process multiple images in parallel.
@@ -283,7 +272,6 @@ class ParallelImageProcessor:
         Args:
             image_paths: List of image paths to process
             out_dir: Output directory for carved files
-            thumb_size: Thumbnail dimensions
 
         Returns:
             List of ImageProcessResult in deterministic order (sorted by path)
@@ -306,7 +294,7 @@ class ParallelImageProcessor:
         if not self.enable_parallel:
             # Sequential processing for debugging
             results = [
-                process_image_worker(img_path, out_dir, thumb_size)
+                process_image_worker(img_path, out_dir)
                 for img_path in sorted_paths
             ]
         else:
@@ -316,7 +304,7 @@ class ParallelImageProcessor:
                 with ProcessPoolExecutor(max_workers=self.max_workers) as executor:
                     # Submit all tasks
                     future_to_path = {
-                        executor.submit(process_image_worker, img_path, out_dir, thumb_size): img_path
+                        executor.submit(process_image_worker, img_path, out_dir): img_path
                         for img_path in sorted_paths
                     }
 
@@ -388,7 +376,7 @@ class ParallelImageProcessor:
                     exc,
                 )
                 results = [
-                    process_image_worker(img_path, out_dir, thumb_size)
+                    process_image_worker(img_path, out_dir)
                     for img_path in sorted_paths
                 ]
                 completed_count = len(results)

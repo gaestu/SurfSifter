@@ -73,8 +73,45 @@ def test_process_single_image_worker(temp_images):
     assert result.rel_path == "test_image_00.jpg"
     # Synthetic images may not have EXIF data
     assert result.exif_json is not None
-    assert result.thumbnail_path is not None
-    assert result.thumbnail_path.exists()
+    # No thumbnail is written and the result has no field for one (#172)
+    assert not hasattr(result, "thumbnail_path")
+    assert not (images_dir / "thumbnails").exists()
+
+
+@pytest.mark.parametrize("enable_parallel", [True, False])
+def test_processing_writes_no_thumbnail_and_keeps_hashes_exif_phash(tmp_path, enable_parallel):
+    """The processing writes no thumbnails folder; hashes, EXIF and the perceptual hash are computed as before (#172)."""
+    import json
+    from core.hashing import hash_file
+    from core.phash import compute_phash
+    from extractors._shared.carving.exif import extract_exif
+
+    out_dir = tmp_path / "out"
+    carved = out_dir / "carved"
+    carved.mkdir(parents=True)
+    exif = Image.Exif()
+    exif[0x010F] = "TestMake"
+    exif[0x0110] = "TestModel"
+    jpeg = carved / "photo.jpg"
+    Image.new("RGB", (120, 80), color=(10, 120, 200)).save(jpeg, exif=exif.tobytes())
+    png = carved / "photo.png"
+    Image.new("RGB", (64, 64), color=(200, 20, 20)).save(png)
+
+    processor = ParallelImageProcessor(max_workers=2, enable_parallel=enable_parallel)
+    results = processor.process_images([png, jpeg], out_dir)
+
+    assert [r.rel_path for r in results] == ["carved/photo.jpg", "carved/photo.png"]
+    for result in results:
+        assert result.error is None and result.notes is None
+        assert result.md5 == hash_file(result.path, alg="md5")
+        assert result.sha256 == hash_file(result.path, alg="sha256")
+        assert result.phash is not None and result.phash == compute_phash(result.path)
+        assert result.exif_json == json.dumps(extract_exif(result.path), sort_keys=True)
+        assert not hasattr(result, "thumbnail_path")
+    assert json.loads(results[0].exif_json)[str(0x010F)] == "TestMake"
+    assert sorted(p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*")) == [
+        "carved", "carved/photo.jpg", "carved/photo.png",
+    ]
 
 
 def test_process_corrupted_image_worker(corrupted_image, tmp_path):
@@ -319,7 +356,7 @@ def test_process_image_worker_decompression_bomb_skips(temp_images, monkeypatch)
 
 
 def test_exif_helpers_handle_decompression_bomb(monkeypatch, tmp_path):
-    """EXIF and thumbnail helpers should swallow DecompressionBombError."""
+    """EXIF and thumbnail helpers should swallow DecompressionBombError (generate_thumbnail stays for Firefox Favicons)."""
     from extractors._shared.carving import exif as exif_mod
     bomb_path = tmp_path / "bomb.jpg"
     bomb_path.write_bytes(b"fake")

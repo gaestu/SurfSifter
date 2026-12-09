@@ -5,7 +5,7 @@ Source: `src/extractors/media/`
 ## Overview
 - Scope: Filesystem image extraction plus image carving (Foremost, Scalpel).
 - Extraction: FilesystemImages copies images discovered via `file_list`; carvers run external tools against mounted/EWF sources.
-- Ingestion: Computes perceptual hashes/EXIF (and thumbnails) and stores images with discovery records in the evidence DB; writes extracted_files audit records when available.
+- Ingestion: Computes perceptual hashes/EXIF and stores images with discovery records in the evidence DB; writes extracted_files audit records when available. The ingestion writes no thumbnails; the Images tab and the reports make their own (#172). Cases ingested by an earlier version can have a `thumbnails` folder in the output folder of the extractor, written by the ingestion of that time; the ingestion leaves it as it is.
 
 ## Extractors
 ### FilesystemImagesExtractor
@@ -14,7 +14,7 @@ Source: `src/extractors/media/`
 - Extraction (selection): Filters by extension list (config or `SUPPORTED_IMAGE_EXTENSIONS`), include/exclude glob patterns, and min/max size; normalizes Windows backslashes for pattern matching.
 - Extraction (processing): Copies files to `output_dir/extracted`, computes MD5/SHA256, records MACB timestamps/inode, optional signature verification, and skips sparse/OneDrive placeholders.
 - Outputs: `manifest.json`, `files_to_extract.csv`, `discovery_summary.json`, extracted files under `extracted/`, plus `extracted_files` audit rows.
-- Ingestion (transform + store): Loads manifest, computes pHash/EXIF/thumbnail via `ParallelImageProcessor`, inserts/enriches via `insert_image_with_discovery` (images + image_discoveries), updates manifest ingestion stats.
+- Ingestion (transform + store): Loads manifest, computes pHash/EXIF via `ParallelImageProcessor`, inserts/enriches via `insert_image_with_discovery` (images + image_discoveries), updates manifest ingestion stats.
 - Partitions and failures: each image is read from the partition the file list gives for it. A partition that cannot be opened, or that opens as another partition, is skipped: a note `Skipped N image(s) on partition P: …`, the images under `skipped_files`, and the run ends with `partial` (see Workflow and Behavior → Partitions). An image that cannot be copied also makes the run end with `partial`: one note `Failed to copy N image(s); they are listed under failed_files`, and the images under `failed_files` (path, partition, inode, reason). **Audit → Statistics** shows `PARTIAL`; the run is still ingested. Before, such a run ended with `success`, and the images were only counted in `error_count`.
 - Partition records: every entry under `files` in `manifest.json` has `partition_index`, the partition the image was read from, and its `extracted_files` row and `files_to_extract.csv` row give the same partition. A file list row without a partition number (-1, older file lists only) is read from the automatically selected partition: its entry and `extracted_files` row record that partition, the entry keeps `listed_partition_index: -1`, and `files_to_extract.csv` keeps -1. The same path on two partitions is copied twice, into `partition_1/…` and `partition_2/…`, and recorded with partition 1 and partition 2. Ingestion stores the partition in `image_discoveries.partition_index`. An image with the same content at the same path on two partitions is one image with one discovery per partition. Before, its `extracted_files` rows both named the last partition, and only the first discovery was kept (#122). Rows ingested before that change have no partition, and neither has their `manifest.json`; purge the data, then extract and ingest again to fill it.
 - Notes: Parallel extraction is supported for `PyEwfTskFS` with multiple workers; run IDs are generated per extraction run.
@@ -24,7 +24,7 @@ Source: `src/extractors/media/`
 - Extraction (source): Runs `foremost` on mounted paths or EWF images (via ewfmount when available) with a generated config from `DEFAULT_FILE_TYPES` signatures.
 - Extraction (processing): Writes to `carved/`, collects carved files by image extension, verifies with Pillow, computes MD5/SHA256, and builds a validated manifest.
 - Outputs: `manifest.json`, `carved/` tree, `carver.conf`, and `carved/audit.txt` when produced by Foremost.
-- Ingestion (transform + store): `run_image_ingestion` computes pHash/EXIF/thumbnails and inserts/enriches images via `insert_image_with_discovery`; manifest updated with ingestion stats.
+- Ingestion (transform + store): `run_image_ingestion` computes pHash/EXIF and inserts/enriches images via `insert_image_with_discovery`; manifest updated with ingestion stats.
 - Notes: Records `extracted_files` audit rows with byte offsets derived from Foremost audit data; requires the `foremost` tool.
 
 Pay attention this extractor is working single threathed an is slow for that reason.
@@ -34,7 +34,7 @@ Pay attention this extractor is working single threathed an is slow for that rea
 - Extraction (source): Runs `scalpel` on mounted paths or EWF images (via ewfmount when available) using a config file (default `default.conf` or configured).
 - Extraction (processing): Writes to `carved/`, collects carved files by image extension, verifies with Pillow, computes MD5/SHA256, and builds a validated manifest.
 - Outputs: `manifest.json`, `carved/` tree, and `carver.conf` (copy of the config used).
-- Ingestion (transform + store): `run_image_ingestion` computes pHash/EXIF/thumbnails and inserts/enriches images via `insert_image_with_discovery`; manifest updated with ingestion stats.
+- Ingestion (transform + store): `run_image_ingestion` computes pHash/EXIF and inserts/enriches images via `insert_image_with_discovery`; manifest updated with ingestion stats.
 - Notes: Records `extracted_files` audit rows with offsets stored in manifest entries; requires the `scalpel` tool.
 
 Pay attention:

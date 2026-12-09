@@ -1554,7 +1554,7 @@ class FilesystemImagesExtractor(BaseExtractor):
         1. Load manifest.json
         2. For each image:
            - Check if SHA256 exists in DB
-           - If not: process (pHash, EXIF, thumbnail), insert image + discovery
+           - If not: process (pHash, EXIF), insert image + discovery
            - If exists: add discovery record only (enrichment)
         3. Update manifest with ingestion stats
         4. Return statistics
@@ -1608,7 +1608,7 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         callbacks.on_step(f"Processing {total} images")
 
-        # Prepare image processor for pHash/EXIF/thumbnail
+        # Prepare image processor for pHash/EXIF
         from core.config import ParallelConfig
         parallel_cfg = ParallelConfig.from_environment()
         processor = ParallelImageProcessor(
@@ -1643,7 +1643,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                 level="warning",
             )
 
-        # Process images (pHash, EXIF, thumbnail)
+        # Process images (pHash, EXIF)
         callbacks.on_step("Computing perceptual hashes and EXIF")
         try:
             results = processor.process_images(image_paths, output_dir)

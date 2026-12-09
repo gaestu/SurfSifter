@@ -318,7 +318,7 @@ class ImageCarvingExtractor(BaseExtractor):
 
         Workflow:
             1. Read manifest.json
-            2. Process images in parallel (phash, EXIF, thumbnails)
+            2. Process images in parallel (hashes, phash, EXIF)
             3. Insert to images table with forensic fields
             4. Log ingestion completion
 
