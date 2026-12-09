@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -36,7 +37,7 @@ from app.common.local_files import open_file_or_explain, open_folder
 from app.data.case_data import CaseDataAccess
 from core.file_classifier import FILE_TYPE_LABELS
 from app.features.downloads.workers import DownloadsListWorker
-from app.features.downloads.helpers import get_downloads_folder
+from app.features.downloads.helpers import get_downloads_folder, tls_state_text
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -106,9 +107,9 @@ class DownloadedFilesPanel(QWidget):
 
         # Table
         self.table = QTableWidget()
-        self.table.setColumnCount(6)
+        self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels([
-            "Filename", "Type", "Size", "Domain", "Downloaded", "SHA256"
+            "Filename", "Type", "Size", "Domain", "Downloaded", "SHA256", "TLS"
         ])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.setColumnWidth(1, 80)
@@ -116,6 +117,7 @@ class DownloadedFilesPanel(QWidget):
         self.table.setColumnWidth(3, 120)
         self.table.setColumnWidth(4, 140)
         self.table.setColumnWidth(5, 120)
+        self.table.setColumnWidth(6, 90)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
@@ -307,6 +309,16 @@ class DownloadedFilesPanel(QWidget):
                 sha256 = sha256[:16] + "..."
             self.table.setItem(row, 5, QTableWidgetItem(sha256))
 
+            # Whether the run verified TLS certificates (#183)
+            tls_item = QTableWidgetItem(tls_state_text(download.get("tls_verified")))
+            if download.get("tls_verified") == 0:
+                tls_item.setForeground(QColor("#c62828"))
+                tls_item.setToolTip(
+                    "Downloaded without verifying the TLS certificate: the file may not "
+                    "come from the host in the URL."
+                )
+            self.table.setItem(row, 6, tls_item)
+
     @staticmethod
     def _format_size(size_bytes: int) -> str:
         if size_bytes <= 0:
@@ -466,6 +478,7 @@ class DownloadedFilesPanel(QWidget):
         props.append(f"Downloaded: {download.get('completed_at_utc', 'N/A')}")
         props.append(f"Duration: {download.get('duration_seconds', 0):.2f}s")
         props.append(f"Path: {download.get('dest_path', 'N/A')}")
+        props.append(f"TLS: {tls_state_text(download.get('tls_verified'))}")
 
         QMessageBox.information(self, "File Properties", plain_text("\n".join(props)))
 

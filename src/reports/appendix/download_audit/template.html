@@ -74,6 +74,21 @@
     font-family: monospace;
 }
 
+.appendix-audit-table .tls-cell {
+    white-space: nowrap;
+}
+
+.appendix-audit-table .tls-not_verified {
+    color: #b71c1c;
+    font-weight: 600;
+}
+
+.appendix-audit .audit-tls-note {
+    font-size: 0.78em;
+    color: #b71c1c;
+    margin-top: 4px;
+}
+
 .appendix-audit .audit-count {
     font-size: 0.78em;
     color: #666;
@@ -98,7 +113,7 @@
 
 <div class="appendix-audit">
 {% if entries %}
-    {% set col_count = 7 %}
+    {% set col_count = 8 %}
     {% if include_reason %}{% set col_count = col_count + 1 %}{% endif %}
     {% if include_caller %}{% set col_count = col_count + 1 %}{% endif %}
 
@@ -112,6 +127,7 @@
                 <th>{{ t.audit_duration | default('Duration') }}</th>
                 <th>{{ t.size | default('Size') }}</th>
                 <th>{{ t.audit_content_type | default('Content Type') }}</th>
+                <th>{{ t.audit_tls | default('TLS') }}</th>
                 {% if include_reason %}
                 <th>{{ t.audit_reason | default('Reason') }}</th>
                 {% endif %}
@@ -134,6 +150,7 @@
                 <td style="text-align:right;">{{ entry.duration }}</td>
                 <td style="text-align:right;">{{ entry.bytes_written }}</td>
                 <td>{{ entry.content_type }}</td>
+                <td class="tls-cell tls-{{ entry.tls_state }}">{{ entry.tls }}</td>
                 {% if include_reason %}
                 <td class="reason-cell">{{ entry.reason }}</td>
                 {% endif %}
@@ -148,6 +165,12 @@
         </tbody>
     </table>
     <p class="audit-count">{{ total_count }} {{ t.audit_entries | default('entries') }}</p>
+    {% if any_verified %}
+    <p class="audit-tls-note">{{ t.audit_tls_verified_note | default("'verified' means that the download run checked the TLS certificate of every https:// connection. It does not mean that a certificate was accepted or that the file came over TLS: a download whose certificate failed the check has the outcome 'Error' and a reason that starts with 'TLS certificate not verified', and a download from an http:// address, also after a redirect, used a connection without a certificate.") }}</p>
+    {% endif %}
+    {% if any_unverified %}
+    <p class="audit-tls-note">{{ t.audit_tls_note | default("Downloads marked 'not verified' were made without checking the TLS certificate of the server.") }}</p>
+    {% endif %}
 {% else %}
     <p class="empty-message">{{ t.appendix_download_audit_empty | default('No download audit entries found.') }}</p>
 {% endif %}

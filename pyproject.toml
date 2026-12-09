@@ -54,6 +54,10 @@ ccl-chromium-reader = { git = "https://github.com/cclgroupltd/ccl_chromium_reade
 libesedb-python = ">=20240420"
 cryptography = "^46.0.5"
 
+# Downloads verify TLS certificates against the trust store of the system
+# MIT License - https://github.com/sethmlarson/truststore
+truststore = "^0.10.5"
+
 [tool.poetry.group.dev.dependencies]
 pytest = "^7.4.4"
 pytest-qt = "^4.4.0"

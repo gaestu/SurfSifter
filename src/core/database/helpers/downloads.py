@@ -95,6 +95,7 @@ def update_download_status(
     error_message: Optional[str] = None,
     duration_seconds: Optional[float] = None,
     attempts: Optional[int] = None,
+    tls_verified: Optional[bool] = None,
 ) -> None:
     """
     Update download status and metadata.
@@ -117,6 +118,8 @@ def update_download_status(
         error_message: Error message (for failed status)
         duration_seconds: Download duration
         attempts: Number of download attempts
+        tls_verified: Whether the run verified TLS certificates (its
+            setting; stored as 1 or 0)
     """
     updates = ["status = ?"]
     params: List[Any] = [status]
@@ -151,6 +154,9 @@ def update_download_status(
     if attempts is not None:
         updates.append("attempts = ?")
         params.append(attempts)
+    if tls_verified is not None:
+        updates.append("tls_verified = ?")
+        params.append(1 if tls_verified else 0)
 
     # Set timestamp based on status
     now_utc = datetime.now(timezone.utc).isoformat()
@@ -330,7 +336,8 @@ def get_downloads(
             status, dest_path, filename, size_bytes, md5, sha256, content_type,
             phash, exif_json, width, height,
             queued_at_utc, started_at_utc, completed_at_utc,
-            response_code, error_message, attempts, duration_seconds, notes
+            response_code, error_message, attempts, duration_seconds, notes,
+            tls_verified
         FROM downloads
         WHERE {where_clause}
         ORDER BY queued_at_utc DESC

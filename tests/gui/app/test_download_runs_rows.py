@@ -58,7 +58,7 @@ class _Response:
 def window(qtbot, case_context, monkeypatch):
     """What the download flow of MainWindow uses, around a real case."""
     bodies = []
-    monkeypatch.setattr(requests, "get", lambda url, stream=True, timeout=10: _Response(bodies.pop(0)))
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kwargs: _Response(bodies.pop(0)))
     # The task runs in this thread, after the press of Start has returned
     started = []
     monkeypatch.setattr(main_module, "start_task", lambda task, pool=None: started.append(task))

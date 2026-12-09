@@ -3609,6 +3609,18 @@ files = [
 ]
 
 [[package]]
+name = "truststore"
+version = "0.10.5"
+description = "Verify certificates using native system trust stores"
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "truststore-0.10.5-py3-none-any.whl", hash = "sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c"},
+    {file = "truststore-0.10.5.tar.gz", hash = "sha256:30d36967ccaded5cbb38d602c433f53600036c79d502f4533a49b60a03bbefcd"},
+]
+
+[[package]]
 name = "typer"
 version = "0.20.1"
 description = "Typer, build great CLIs. Easy to code. Based on Python type hints."
@@ -3928,4 +3940,4 @@ cffi = ["cffi (>=1.11)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<3.14"
-content-hash = "f45fb83ba479dfaf6e0a1d643bc28e2673aa02ad1cd13782782343cdbbc96d5d"
+content-hash = "cdc3ccf8016e61cf993852c58012113720d069c0211ae93404d88b6e4c223e4b"

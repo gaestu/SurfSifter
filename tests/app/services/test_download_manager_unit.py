@@ -278,3 +278,61 @@ def test_download_without_a_usable_folder_is_reported_and_the_others_go_on(case_
     assert finished[0][8] == 7
     assert list(elsewhere.iterdir()) == []
 
+
+
+def _result(request, **fields) -> DownloadResult:
+    values = dict(
+        item_id=request.item_id, url=request.url, dest_path=None, ok=False, status_code=None,
+        bytes_written=0, sha256=None, md5=None, error=None, duration_s=0.0, attempts=1, content_type=None,
+    )
+    values.update(fields)
+    return DownloadResult(**values)
+
+
+@pytest.mark.parametrize("verify_tls, stored, shown", [(True, 1, "tls=verified"), (False, 0, "tls=unverified")])
+def test_every_audit_row_of_a_run_records_its_tls_setting(case_context, monkeypatch, verify_tls, stored, shown):
+    """Also the rows of downloads that failed before a connection was made (#183)."""
+    seen = {}
+
+    def fake_download_items(requests_list, **kwargs):  # noqa: ANN001
+        seen.update(kwargs)
+        first, second, third = requests_list
+        return [
+            _result(first, ok=True, status_code=200, bytes_written=3, sha256="a" * 64, md5="b" * 32,
+                    content_type="image/jpeg", dest_path=first.dest_path),
+            _result(second, error="Failed to resolve 'b.test'"),
+            _result(third, error="cancelled", attempts=0),
+        ]
+
+    monkeypatch.setattr("app.services.workers.download_items", fake_download_items)
+    task = DownloadTask(
+        DownloadTaskConfig(
+            case_root=case_context.case_dir,
+            case_db_path=case_context.case_db_path,
+            evidence_id=case_context.evidence_id,
+            items=[{"url": f"https://{n}.test/{n}.jpg", "domain": f"{n}.test", "filename": f"{n}.jpg"} for n in "abc"],
+            network=NetworkSettings(concurrency=1, retries=0, timeout_s=5, max_bytes=1024 * 1024),
+            db_manager=case_context.manager,
+            evidence_label=case_context.evidence_label,
+            verify_tls=verify_tls,
+        )
+    )
+    task.run_task()
+
+    assert seen["verify_tls"] is verify_tls
+    conn = case_context.manager.get_evidence_conn(case_context.evidence_id, case_context.evidence_label)
+    try:
+        assert [row[0] for row in conn.execute("SELECT tls_verified FROM download_audit ORDER BY id")] == [stored] * 3
+        stdout = conn.execute(
+            "SELECT stdout FROM process_log WHERE task = 'download' ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    lines = stdout.splitlines()[1:]
+    assert len(lines) == 3
+    assert all(f" {shown}" in line for line in lines)
+
+
+def test_a_tls_error_is_an_error_with_its_reason():
+    reason = "TLS certificate not verified: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"
+    assert DownloadTask._map_download_outcome(reason, False, None) == ("error", False, reason)

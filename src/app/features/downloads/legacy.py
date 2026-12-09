@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QHBoxLayout,
     QPushButton,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtWidgets import QApplication
 from app.common.local_files import open_folder
 from app.common.gui_text import PlainLabel
+from app.features.downloads.helpers import tls_state_text
 
 
 @dataclass
@@ -37,6 +39,8 @@ class DownloadQueueItem:
     # New fields for database wiring
     url_id: Optional[int] = None  # FK to urls table
     download_id: Optional[int] = None  # FK to downloads table (set after insert)
+    # Whether the run of the download was set to verify TLS certificates (None: not run)
+    tls_verified: Optional[bool] = None
 
 
 class DownloadManagerDialog(QDialog):
@@ -50,9 +54,11 @@ class DownloadManagerDialog(QDialog):
         self._download_root: Optional[Path] = None
         self._last_queue_count: Optional[int] = None
         self._row_ids: List[int] = []
+        self._tls_failures = 0
 
         layout = QVBoxLayout()
         self.info_label = PlainLabel("Downloads pending…")
+        self.info_label.setWordWrap(True)
         layout.addWidget(self.info_label)
 
         self.table = QTableWidget(0, 7)
@@ -74,6 +80,15 @@ class DownloadManagerDialog(QDialog):
 
         button_layout = QHBoxLayout()
         self.start_button = QPushButton("Start")
+        # Off each time the dialog opens, and not a setting: a switch left on
+        # would turn verification off for every later download
+        self.no_tls_verify_checkbox = QCheckBox("Do not verify TLS certificates")
+        self.no_tls_verify_checkbox.setChecked(False)
+        self.no_tls_verify_checkbox.setToolTip(
+            "Downloads from sites with an invalid, expired or self-signed certificate. "
+            "The identity of the server is not checked, so the file may not come from "
+            "the host in the URL. Each download is marked as unverified in the download audit."
+        )
         self.pause_button = QPushButton("Pause")
         self.cancel_button = QPushButton("Cancel")
         self.open_folder_button = QPushButton("Open downloads folder")
@@ -92,11 +107,53 @@ class DownloadManagerDialog(QDialog):
         button_layout.addWidget(self.copy_sha_button)
         button_layout.addWidget(self.copy_button)
         button_layout.addWidget(self.cancel_button)
+        # On a line of its own, just above Start: in the row of the buttons
+        # the dialog would not fit a screen 800 pixels wide
+        layout.addWidget(self.no_tls_verify_checkbox)
         layout.addLayout(button_layout)
 
         self.setLayout(layout)
 
         self._update_action_states()
+
+    @property
+    def verify_tls(self) -> bool:
+        """Whether a run started now verifies TLS certificates."""
+        return not self.no_tls_verify_checkbox.isChecked()
+
+    def set_run_active(self, active: bool) -> None:
+        """While a run is going, Start and the TLS checkbox cannot be used."""
+        self.start_button.setEnabled(not active)
+        self.no_tls_verify_checkbox.setEnabled(not active)
+
+    def clear_tls_states(self) -> None:
+        """At a start: a row shows a TLS state only after it finished in the run that is going."""
+        for row, item_id in enumerate(self._row_ids):
+            item = self._items[item_id]
+            item.tls_verified = None
+            self._last_snapshot[item_id] = replace(item)
+            self._set_row(row, item)
+
+    def set_tls_failures(self, count: int) -> None:
+        """The number of downloads of the last run that failed on the TLS certificate."""
+        self._tls_failures = count
+
+    def tls_failure_text(self) -> str:
+        """What the info label adds after a run with TLS failures; empty without one."""
+        count = self._tls_failures
+        if not count:
+            return ""
+        downloads = "1 download" if count == 1 else f"{count} downloads"
+        return (
+            f"{downloads} failed because the TLS certificate could not be verified. "
+            "If the system trusts the issuer, check that its CA is installed. "
+            "To download anyway, tick 'Do not verify TLS certificates' and start again."
+        )
+
+    def set_info(self, text: str) -> None:
+        """Show text in the info label, followed by the TLS failures of the last run."""
+        note = self.tls_failure_text()
+        self.info_label.setText(f"{text} {note}" if note else text)
 
     def set_queue(self, items: List[DownloadQueueItem]) -> None:
         merged: List[DownloadQueueItem] = []
@@ -107,6 +164,8 @@ class DownloadManagerDialog(QDialog):
                 cached_copy.url = item.url
                 cached_copy.domain = item.domain
                 cached_copy.filename = item.filename
+                # The TLS state is that of a run of this dialog only
+                cached_copy.tls_verified = None
                 merged.append(cached_copy)
             else:
                 merged.append(item)
@@ -135,6 +194,7 @@ class DownloadManagerDialog(QDialog):
         sha256: Optional[str] = None,
         content_type: Optional[str] = None,
         duration_s: Optional[float] = None,
+        tls_verified: Optional[bool] = None,
     ) -> None:
         if item_id not in self._items:
             return
@@ -155,6 +215,8 @@ class DownloadManagerDialog(QDialog):
             item.content_type = content_type
         if duration_s is not None:
             item.duration_s = duration_s
+        if tls_verified is not None:
+            item.tls_verified = tls_verified
         self._last_snapshot[item_id] = replace(item)
         row = self._row_ids.index(item_id)
         self._set_row(row, item)
@@ -187,6 +249,7 @@ class DownloadManagerDialog(QDialog):
             f"Content-Type: {item.content_type or 'unknown'}",
             f"Duration(s): {item.duration_s:.2f}",
             f"Destination: {item.dest_path or '—'}",
+            f"TLS: {tls_state_text(item.tls_verified)}",
         ]
         if item.error:
             details.append(f"Error: {item.error}")

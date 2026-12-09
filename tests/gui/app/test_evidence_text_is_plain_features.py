@@ -188,5 +188,6 @@ def test_a_message_box_shows_the_evidence_text_as_it_is(qtbot, monkeypatch):
         "Downloaded: 2026-12-06T00:00:00",
         "Duration: 1.50s",
         "Path: <b>downloads</b>/x.html",
+        "TLS: –",
     ])
     panel.shutdown()

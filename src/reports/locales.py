@@ -369,6 +369,12 @@ TRANSLATIONS: Dict[str, TranslationDict] = {
         "audit_blocked": "Blocked",
         "audit_entries": "entries",
         "audit_total": "Total",
+        "audit_tls": "TLS",
+        "audit_tls_verified": "verified",
+        "audit_tls_not_verified": "not verified",
+        "audit_tls_unknown": "–",
+        "audit_tls_note": "Downloads marked 'not verified' were made without checking the TLS certificate of the server.",
+        "audit_tls_verified_note": "'verified' means that the download run checked the TLS certificate of every https:// connection. It does not mean that a certificate was accepted or that the file came over TLS: a download whose certificate failed the check has the outcome 'Error' and a reason that starts with 'TLS certificate not verified', and a download from an http:// address, also after a redirect, used a connection without a certificate.",
 
         # ===================
         # Browser Downloads module
@@ -993,6 +999,12 @@ TRANSLATIONS: Dict[str, TranslationDict] = {
         "audit_blocked": "Blockiert",
         "audit_entries": "Einträge",
         "audit_total": "Gesamt",
+        "audit_tls": "TLS",
+        "audit_tls_verified": "geprüft",
+        "audit_tls_not_verified": "nicht geprüft",
+        "audit_tls_unknown": "–",
+        "audit_tls_note": "Downloads mit dem Vermerk \"nicht geprüft\" wurden ohne Prüfung des TLS-Zertifikats des Servers gemacht.",
+        "audit_tls_verified_note": "\"geprüft\" bedeutet, dass der Download-Lauf das TLS-Zertifikat jeder https://-Verbindung geprüft hat. Es bedeutet nicht, dass ein Zertifikat angenommen wurde oder dass die Datei über TLS kam: Ein Download, dessen Zertifikat die Prüfung nicht bestanden hat, hat das Ergebnis \"Error\" und einen Grund, der mit \"TLS certificate not verified\" beginnt, und ein Download von einer http://-Adresse, auch nach einer Weiterleitung, lief über eine Verbindung ohne Zertifikat.",
 
         # ===================
         # Browser Downloads module

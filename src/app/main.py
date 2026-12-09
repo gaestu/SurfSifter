@@ -3117,7 +3117,12 @@ class MainWindow(QMainWindow):
         def start_download() -> None:
             if self._download_task is not None:
                 return
-            dialog.info_label.setText(dialog.tr("Starting downloads…"))
+            # Read at every start: Start again can repeat a run with the
+            # box ticked or not
+            verify_tls = dialog.verify_tls
+            dialog.set_tls_failures(0)
+            dialog.clear_tls_states()
+            dialog.set_info(dialog.tr("Starting downloads…"))
             dialog.cancel_button.setText(dialog.tr("Cancel"))
             images_to_process.clear()  # Reset for new download run
 
@@ -3140,6 +3145,7 @@ class MainWindow(QMainWindow):
                 items=urls_for_download,
                 network=network,
                 db_manager=self.db_manager,
+                verify_tls=verify_tls,
             )
             task = DownloadTask(config)
             self._download_task = task
@@ -3172,6 +3178,7 @@ class MainWindow(QMainWindow):
                     sha256=sha256,
                     content_type=content_type,
                     duration_s=duration,
+                    tls_verified=verify_tls,
                 )
 
                 # Update downloads table
@@ -3197,6 +3204,7 @@ class MainWindow(QMainWindow):
                                 sha256=sha256,
                                 content_type=content_type,
                                 duration_seconds=duration,
+                                tls_verified=verify_tls,
                             )
 
                             # Copy tags from source URL
@@ -3225,26 +3233,30 @@ class MainWindow(QMainWindow):
                                 "failed",
                                 error_message=err,
                                 duration_seconds=duration,
+                                tls_verified=verify_tls,
                             )
                     except Exception as e:
                         self.logger.warning("Failed to update download status: %s", e)
 
             task.signals.item_progress.connect(handle_progress)
             task.signals.item_finished.connect(handle_finished)
-            task.signals.result.connect(
-                lambda summary: dialog.info_label.setText(
+
+            def handle_result(summary: Dict[str, Any]) -> None:
+                dialog.set_tls_failures(sum(1 for r in summary["results"] if r.get("tls_error")))
+                dialog.set_info(
                     dialog.tr("Completed {success}/{total}").format(
                         success=sum(1 for r in summary["results"] if r["ok"]),
                         total=len(queue),
                     )
                 )
-            )
+
+            task.signals.result.connect(handle_result)
             task.signals.error.connect(self._on_task_error)
             task.signals.finished.connect(
                 lambda: self._on_download_tab_finished(evidence_tab_widget, int(evidence_id), images_to_process)
             )
             start_task(task, self.thread_pool)
-            dialog.start_button.setEnabled(False)
+            dialog.set_run_active(True)
 
         def cancel_download() -> None:
             if self._download_task:
@@ -3269,8 +3281,8 @@ class MainWindow(QMainWindow):
         Extended to accept list of image downloads for pHash/EXIF processing.
         """
         if self._download_dialog:
-            self._download_dialog.info_label.setText(self._download_dialog.tr("Downloads finished."))
-            self._download_dialog.start_button.setEnabled(True)
+            self._download_dialog.set_info(self._download_dialog.tr("Downloads finished."))
+            self._download_dialog.set_run_active(False)
             self._download_dialog.cancel_button.setText(self._download_dialog.tr("Close"))
         self._download_task = None
 
@@ -3329,7 +3341,7 @@ class MainWindow(QMainWindow):
                 processed, failed,
             )
             if self._download_dialog:
-                self._download_dialog.info_label.setText(
+                self._download_dialog.set_info(
                     self._download_dialog.tr("Post-processing complete ({processed} images)").format(
                         processed=processed
                     )

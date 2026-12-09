@@ -581,6 +581,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_discovered_by_on_shared_tables(conn)
         # How a step ended, in process_log (issue #155)
         _ensure_process_log_status_column(conn)
+        # Whether the run of a download verified TLS certificates (issue #183)
+        _ensure_download_tls_verified_columns(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -1200,6 +1202,31 @@ def _ensure_process_log_status_column(conn: sqlite3.Connection) -> None:
     if "status" not in existing:
         conn.execute("ALTER TABLE process_log ADD COLUMN status TEXT DEFAULT NULL")
         LOGGER.info("Added status column to process_log")
+        conn.commit()
+
+
+def _ensure_download_tls_verified_columns(conn: sqlite3.Connection) -> None:
+    """
+    Ensure download_audit and downloads have ``tls_verified`` (marker
+    migration 0019, issue #183).
+
+    1 = the run verified TLS certificates, 0 = it did not. Rows written
+    before the migration keep NULL.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    needs_commit = False
+    for table in ("download_audit", "downloads"):
+        if table not in tables:
+            continue
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "tls_verified" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN tls_verified INTEGER DEFAULT NULL")
+            LOGGER.info("Added tls_verified column to %s", table)
+            needs_commit = True
+
+    if needs_commit:
         conn.commit()
 
 

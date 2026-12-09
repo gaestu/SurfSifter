@@ -502,6 +502,7 @@ class DownloadQueryMixin(BaseDataAccess):
         error_message: Optional[str] = None,
         duration_seconds: Optional[float] = None,
         attempts: Optional[int] = None,
+        tls_verified: Optional[bool] = None,
     ) -> None:
         """Update download status and metadata."""
         with self._use_evidence_conn(evidence_id):
@@ -521,6 +522,7 @@ class DownloadQueryMixin(BaseDataAccess):
                     error_message=error_message,
                     duration_seconds=duration_seconds,
                     attempts=attempts,
+                    tls_verified=tls_verified,
                 )
                 conn.commit()
 

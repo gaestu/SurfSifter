@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sqlite3
 from typing import Generator
 
@@ -41,7 +42,8 @@ def test_db() -> Generator[sqlite3.Connection, None, None]:
             bytes_written INTEGER,
             content_type TEXT,
             caller_info TEXT,
-            created_at_utc TEXT
+            created_at_utc TEXT,
+            tls_verified INTEGER
         );
         """
     )
@@ -98,7 +100,8 @@ def empty_db() -> Generator[sqlite3.Connection, None, None]:
             ts_utc TEXT, url TEXT, method TEXT, outcome TEXT,
             blocked INTEGER DEFAULT 0, reason TEXT, status_code INTEGER,
             attempts INTEGER DEFAULT 1, duration_s REAL, bytes_written INTEGER,
-            content_type TEXT, caller_info TEXT, created_at_utc TEXT
+            content_type TEXT, caller_info TEXT, created_at_utc TEXT,
+            tls_verified INTEGER
         );
         """
     )
@@ -428,3 +431,148 @@ class TestTranslations:
         assert "audit_method" in t
         assert "audit_total" in t
         assert "audit_entries" in t
+
+
+# ── TLS certificate state (#183) ──────────────────────────────────────
+
+TLS_NOTE = {
+    "en": "Downloads marked 'not verified' were made without checking the TLS certificate of the server.",
+    "de": 'Downloads mit dem Vermerk "nicht geprüft" wurden ohne Prüfung des TLS-Zertifikats des Servers gemacht.',
+}
+TLS_VALUES = {"en": ("verified", "not verified"), "de": ("geprüft", "nicht geprüft")}
+VERIFIED_NOTE = {
+    "en": (
+        "'verified' means that the download run checked the TLS certificate of every https:// connection. "
+        "It does not mean that a certificate was accepted or that the file came over TLS: a download whose "
+        "certificate failed the check has the outcome 'Error' and a reason that starts with 'TLS certificate "
+        "not verified', and a download from an http:// address, also after a redirect, used a connection "
+        "without a certificate."
+    ),
+    "de": (
+        '"geprüft" bedeutet, dass der Download-Lauf das TLS-Zertifikat jeder https://-Verbindung geprüft hat. '
+        "Es bedeutet nicht, dass ein Zertifikat angenommen wurde oder dass die Datei über TLS kam: Ein Download, "
+        'dessen Zertifikat die Prüfung nicht bestanden hat, hat das Ergebnis "Error" und einen Grund, der mit '
+        '"TLS certificate not verified" beginnt, und ein Download von einer http://-Adresse, auch nach einer '
+        "Weiterleitung, lief über eine Verbindung ohne Zertifikat."
+    ),
+}
+
+
+@pytest.fixture
+def tls_db(test_db: sqlite3.Connection) -> sqlite3.Connection:
+    """Row 1 verified, row 2 not verified (blocked), the others written before the column."""
+    test_db.execute("UPDATE download_audit SET tls_verified = 1 WHERE id = 1")
+    test_db.execute("UPDATE download_audit SET tls_verified = 0 WHERE id = 2")
+    test_db.commit()
+    return test_db
+
+
+def _render_locale(module, db, locale: str, **overrides) -> str:
+    config = {
+        "_locale": locale,
+        "_translations": get_translations(locale),
+        "_date_format": "eu",
+        **overrides,
+    }
+    return module.render(db, evidence_id=1, config=config)
+
+
+def _tls_cells(html: str) -> list:
+    import re
+
+    return re.findall(r'<td class="tls-cell tls-(\w+)">([^<]*)</td>', html)
+
+
+@pytest.mark.parametrize("locale", ["en", "de"])
+def test_the_tls_column_shows_each_state(module, tls_db, locale):
+    verified, not_verified = TLS_VALUES[locale]
+    html = _render_locale(module, tls_db, locale, sort_by="date_asc")
+
+    assert "<th>TLS</th>" in html
+    assert _tls_cells(html) == [
+        ("verified", verified),
+        ("not_verified", not_verified),
+        ("unknown", "–"),
+        ("unknown", "–"),
+        ("unknown", "–"),
+    ]
+
+
+@pytest.mark.parametrize("locale", ["en", "de"])
+def test_the_note_appears_with_an_unverified_row(module, tls_db, locale):
+    import html as html_lib
+
+    html = _render_locale(module, tls_db, locale)
+    assert html_lib.unescape(html).count(TLS_NOTE[locale]) == 1
+
+
+@pytest.mark.parametrize("locale", ["en", "de"])
+def test_no_note_without_an_unverified_row_in_the_report(module, tls_db, locale):
+    import html as html_lib
+
+    # The unverified row is blocked: a report of the successes leaves it out
+    html = _render_locale(module, tls_db, locale, outcome_filter="success")
+    assert ("not_verified", TLS_VALUES[locale][1]) not in _tls_cells(html)
+    assert TLS_NOTE[locale] not in html_lib.unescape(html)
+    # Rows written before the column are not unverified ones
+    tls_db.execute("UPDATE download_audit SET tls_verified = NULL WHERE id = 2")
+    assert TLS_NOTE[locale] not in html_lib.unescape(_render_locale(module, tls_db, locale))
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("weasyprint") is None, reason="WeasyPrint not installed",
+)
+@pytest.mark.parametrize("locale", ["en", "de"])
+def test_the_tls_state_and_the_note_are_in_the_pdf(module, tls_db, locale):
+    """The text WeasyPrint lays out on the pages of the PDF."""
+    import weasyprint
+
+    from reports.generator import TEMPLATES_DIR, ReportBuilder
+
+    html = _render_locale(module, tls_db, locale)
+    builder = ReportBuilder(tls_db, 1)
+    builder.set_title("Test")
+    builder.add_section("Appendix", modules=[{"title": "Download Audit Log", "rendered_html": html}])
+    document = weasyprint.HTML(string=builder.render_report_html(), base_url=str(TEMPLATES_DIR)).render()
+
+    texts: list = []
+
+    def walk(box) -> None:
+        text = getattr(box, "text", None)
+        if isinstance(text, str):
+            texts.append(text)
+        for child in getattr(box, "children", None) or []:
+            walk(child)
+
+    for page in document.pages:
+        walk(page._page_box)
+    laid_out = " ".join(" ".join(texts).split())
+
+    verified, not_verified = TLS_VALUES[locale]
+    assert f" {not_verified} " in f" {laid_out} "
+    assert TLS_NOTE[locale] in laid_out
+    assert VERIFIED_NOTE[locale] in laid_out
+
+
+@pytest.mark.parametrize("locale", ["en", "de"])
+def test_the_meaning_of_verified_follows_a_verified_row(module, tls_db, locale):
+    import html as html_lib
+
+    shown = html_lib.unescape(_render_locale(module, tls_db, locale))
+    assert shown.count(VERIFIED_NOTE[locale]) == 1
+    # Both sentences when both kinds of row are in the report
+    assert TLS_NOTE[locale] in shown
+    # The outcome as the report names it
+    assert "Error" in shown and "outcome-error" in _render_locale(module, tls_db, locale)
+
+
+@pytest.mark.parametrize("locale", ["en", "de"])
+@pytest.mark.parametrize("others", [0, None])
+def test_no_meaning_of_verified_without_a_verified_row(module, tls_db, locale, others):
+    """A report with only 'not verified' rows, or only rows written before the column."""
+    import html as html_lib
+
+    tls_db.execute("UPDATE download_audit SET tls_verified = ?", (others,))
+    shown = html_lib.unescape(_render_locale(module, tls_db, locale))
+    assert VERIFIED_NOTE[locale] not in shown
+    assert (TLS_NOTE[locale] in shown) is (others == 0)

@@ -8,6 +8,15 @@ import requests
 from app.services.net_download import DownloadRequest, download_items
 
 
+def _as_session_get(fake):  # noqa: ANN001
+    """The fake fetch as requests.Session.get, which net_download calls."""
+
+    def get(self, url, **kwargs):  # noqa: ANN001
+        return fake(url, stream=kwargs.get("stream", True), timeout=kwargs.get("timeout", 10))
+
+    return get
+
+
 class MockResponse:
     def __init__(self, status_code: int, content: bytes, headers=None):
         self.status_code = status_code
@@ -39,7 +48,7 @@ def test_download_respects_size_limit(monkeypatch, tmp_path: Path) -> None:
     def mock_get(url, stream=True, timeout=10):  # noqa: ANN001
         return responses.pop(0)
 
-    monkeypatch.setattr(requests, "get", mock_get)
+    monkeypatch.setattr(requests.Session, "get", _as_session_get(mock_get))
     req = DownloadRequest(item_id=1, url="http://example.com/file", dest_path=tmp_path / "file.bin", domain="example")
     results = download_items(
         [req],
@@ -61,7 +70,7 @@ def test_download_filters_content_type(monkeypatch, tmp_path: Path) -> None:
     def mock_get(url, stream=True, timeout=10):  # noqa: ANN001
         return responses.pop(0)
 
-    monkeypatch.setattr(requests, "get", mock_get)
+    monkeypatch.setattr(requests.Session, "get", _as_session_get(mock_get))
     req = DownloadRequest(item_id=1, url="http://example.com/file", dest_path=tmp_path / "file.bin", domain="example")
     results = download_items(
         [req],
@@ -82,7 +91,7 @@ def test_download_captures_sha(monkeypatch, tmp_path: Path) -> None:
     def mock_get(url, stream=True, timeout=10):  # noqa: ANN001
         return responses.pop(0)
 
-    monkeypatch.setattr(requests, "get", mock_get)
+    monkeypatch.setattr(requests.Session, "get", _as_session_get(mock_get))
     req = DownloadRequest(item_id=1, url="http://example.com/file", dest_path=tmp_path / "file.bin", domain="example")
     results = download_items(
         [req],
@@ -106,7 +115,7 @@ def test_download_retries(monkeypatch, tmp_path: Path) -> None:
             raise requests.exceptions.ConnectionError("boom")
         return MockResponse(200, b"ok")
 
-    monkeypatch.setattr(requests, "get", failing_then_success)
+    monkeypatch.setattr(requests.Session, "get", _as_session_get(failing_then_success))
     monkeypatch.setattr("app.services.net_download.time.sleep", lambda _: None)
 
     req = DownloadRequest(item_id=1, url="http://example.com/file", dest_path=tmp_path / "file.bin", domain="example")
@@ -148,7 +157,7 @@ def test_a_part_that_cannot_be_removed_ends_the_download_without_a_retry(monkeyp
         calls.append(url)
         return _BrokenResponse(200, b"")
 
-    monkeypatch.setattr(requests, "get", broken)
+    monkeypatch.setattr(requests.Session, "get", _as_session_get(broken))
     monkeypatch.setattr("app.services.net_download.time.sleep", lambda _: None)
     dest = tmp_path / "file.bin"
     _unlink_refused(monkeypatch, dest)
@@ -177,7 +186,7 @@ def test_a_part_that_cannot_be_removed_at_the_size_limit_is_named(monkeypatch, t
         calls.append(url)
         return MockResponse(200, b"a" * (1024 * 1024 + 1))
 
-    monkeypatch.setattr(requests, "get", large)
+    monkeypatch.setattr(requests.Session, "get", _as_session_get(large))
     dest = tmp_path / "file.bin"
     _unlink_refused(monkeypatch, dest)
 

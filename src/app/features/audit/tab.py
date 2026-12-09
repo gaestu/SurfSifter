@@ -669,6 +669,7 @@ class DownloadAuditSubtab(QWidget):
             self._table.setColumnWidth(7, 140)  # ctype
             self._table.setColumnWidth(8, 90)   # duration
             self._table.setColumnWidth(9, 140)  # caller
+            self._table.setColumnWidth(10, 90)  # tls
 
         outcome = self._outcome_combo.currentData() or ""
         search_text = self._search_edit.text().strip()

@@ -39,9 +39,13 @@ def insert_download_audit(
     content_type: Optional[str] = None,
     caller_info: Optional[str] = None,
     ts_utc: Optional[str] = None,
+    tls_verified: Optional[bool] = None,
 ) -> int:
     """
     Insert a final download audit row.
+
+    ``tls_verified`` says whether the run verified TLS certificates (its
+    setting): stored as 1 (verified) or 0 (not verified), NULL when None.
 
     Returns the inserted row ID.
     """
@@ -52,8 +56,9 @@ def insert_download_audit(
         """
         INSERT INTO download_audit (
             evidence_id, ts_utc, url, method, outcome, blocked, reason,
-            status_code, attempts, duration_s, bytes_written, content_type, caller_info
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            status_code, attempts, duration_s, bytes_written, content_type, caller_info,
+            tls_verified
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             evidence_id,
@@ -69,6 +74,7 @@ def insert_download_audit(
             bytes_written,
             content_type,
             caller_info,
+            None if tls_verified is None else (1 if tls_verified else 0),
         ),
     )
     return int(cursor.lastrowid)
@@ -104,7 +110,7 @@ def get_download_audit(
         SELECT
             id, evidence_id, ts_utc, url, method, outcome, blocked, reason,
             status_code, attempts, duration_s, bytes_written, content_type,
-            caller_info, created_at_utc
+            caller_info, created_at_utc, tls_verified
         FROM download_audit
         WHERE {' AND '.join(conditions)}
         ORDER BY ts_utc DESC, id DESC

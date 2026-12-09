@@ -28,7 +28,7 @@ from core.database import (
 )
 from core.database import DatabaseManager, slugify_label
 from core.output_paths import OutputNames, OutputPathError
-from app.services.net_download import DownloadRequest, download_items, sanitize_filename
+from app.services.net_download import TLS_ERROR_PREFIX, DownloadRequest, download_items, sanitize_filename
 from app.config.settings import NetworkSettings
 from app.data.case_data import CaseDataAccess
 from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
@@ -472,6 +472,9 @@ class DownloadTaskConfig:
     db_manager: Optional[DatabaseManager] = None
     evidence_label: Optional[str] = None  # Required for evidence DB connection
     caller_info: str = "download_tab"
+    # False: the run does not verify TLS certificates ("Do not verify TLS
+    # certificates" in the Download dialog); every audit row says so
+    verify_tls: bool = True
 
 
 class DownloadTask(BaseTask):
@@ -499,6 +502,9 @@ class DownloadTask(BaseTask):
 
         if lower_reason.startswith("blocked content-type"):
             return ("blocked", True, reason)
+
+        if lower_reason.startswith(TLS_ERROR_PREFIX.lower()):
+            return ("error", False, reason)
 
         if status_code is not None:
             return ("failed", False, reason or f"HTTP {status_code}")
@@ -614,6 +620,7 @@ class DownloadTask(BaseTask):
                 allowed_content_types=self.config.network.allowed_content_types,
                 progress_cb=progress_cb,
                 should_cancel=self.is_cancelled,
+                verify_tls=self.config.verify_tls,
             )
             ok = sum(1 for res in results if res.ok)
             for res in results:
@@ -650,16 +657,21 @@ class DownloadTask(BaseTask):
                     bytes_written=res.bytes_written,
                     content_type=res.content_type,
                     caller_info=self.config.caller_info,
+                    # What the run was set to, also for a download that
+                    # failed before a connection was made
+                    tls_verified=self.config.verify_tls,
                 )
             conn.commit()
             log_lines = []
+            tls_display = "verified" if self.config.verify_tls else "unverified"
             for res in results:
                 dest_display = str(res.dest_path) if res.dest_path else "-"
                 status_display = res.status_code if res.status_code is not None else "NA"
                 line = (
                     f"id={res.item_id} url={res.url} status={status_display} "
                     f"bytes={res.bytes_written} sha={res.sha256 or '-'} md5={res.md5 or '-'} "
-                    f"ctype={res.content_type or '-'} dur={res.duration_s:.2f}s dest={dest_display}"
+                    f"ctype={res.content_type or '-'} dur={res.duration_s:.2f}s dest={dest_display} "
+                    f"tls={tls_display}"
                 )
                 if res.error:
                     line += f" error={res.error}"

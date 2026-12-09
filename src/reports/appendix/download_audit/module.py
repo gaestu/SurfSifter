@@ -1,7 +1,8 @@
 """Appendix Download Audit Module.
 
 Displays the download audit log table for traceability and forensic auditing.
-Shows every download attempt with outcome, HTTP status, duration, and reason.
+Shows every download attempt with outcome, HTTP status, duration, and reason,
+and whether the run verified TLS certificates.
 """
 
 from __future__ import annotations
@@ -161,6 +162,8 @@ class AppendixDownloadAuditModule(BaseAppendixModule):
         return template.render(
             entries=entries,
             total_count=len(entries),
+            any_unverified=any(entry["tls_state"] == "not_verified" for entry in entries),
+            any_verified=any(entry["tls_state"] == "verified" for entry in entries),
             include_reason=include_reason,
             include_caller=include_caller,
             outcome_styles=self.OUTCOME_STYLES,
@@ -196,7 +199,7 @@ class AppendixDownloadAuditModule(BaseAppendixModule):
             SELECT
                 id, evidence_id, ts_utc, url, method, outcome, blocked,
                 reason, status_code, attempts, duration_s, bytes_written,
-                content_type, caller_info, created_at_utc
+                content_type, caller_info, created_at_utc, tls_verified
             FROM download_audit
             WHERE {' AND '.join(where)}
             ORDER BY {order}
@@ -237,6 +240,19 @@ class AppendixDownloadAuditModule(BaseAppendixModule):
         bytes_written = row.get("bytes_written")
         bytes_display = self._format_size(bytes_written) if bytes_written else ""
 
+        # Whether the run verified TLS certificates: 1, 0, or NULL for rows
+        # written before the column existed
+        tls_verified = row.get("tls_verified")
+        if tls_verified is None:
+            tls_state = "unknown"
+            tls_display = t.get("audit_tls_unknown", "–")
+        elif int(tls_verified):
+            tls_state = "verified"
+            tls_display = t.get("audit_tls_verified", "verified")
+        else:
+            tls_state = "not_verified"
+            tls_display = t.get("audit_tls_not_verified", "not verified")
+
         return {
             "id": row["id"],
             "timestamp": ts_display,
@@ -253,6 +269,8 @@ class AppendixDownloadAuditModule(BaseAppendixModule):
             "bytes_written": bytes_display,
             "content_type": row.get("content_type", ""),
             "caller_info": row.get("caller_info", ""),
+            "tls_state": tls_state,
+            "tls": tls_display,
         }
 
     @staticmethod

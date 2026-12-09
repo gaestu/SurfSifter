@@ -53,7 +53,7 @@ class _Response:
 @pytest.fixture
 def bodies(monkeypatch) -> List[bytes]:
     queue: List[bytes] = []
-    monkeypatch.setattr(requests, "get", lambda url, stream=True, timeout=10: _Response(queue.pop(0)))
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kwargs: _Response(queue.pop(0)))
     monkeypatch.setattr("app.services.net_download.time.sleep", lambda _: None)
     return queue
 

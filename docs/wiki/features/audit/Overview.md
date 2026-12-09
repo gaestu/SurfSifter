@@ -26,7 +26,7 @@ Audit Tab - forensic audit data with subtabs.
 ## Outputs
 - Extraction: View all files extracted by any extractor (extracted_files table)
 - Warnings: View extraction warnings collected during extraction.
-- Download Audit: View final download outcomes (success/failed/blocked/cancelled/error).
+- Download Audit: View final download outcomes (success/failed/blocked/cancelled/error). The **TLS** column says whether the run verified TLS certificates: `verified`, `not verified` (started with **Do not verify TLS certificates**), or `–` for a row written before this was recorded. It is the setting of the run: a download from an `http://` address (no certificate), or one redirected to one, is also `verified` in a run that verifies (see Certificates in the [[features/downloads/Overview|Downloads overview]]). A download whose certificate could not be verified has the outcome `error`, a reason that starts with `TLS certificate not verified:`, and `verified` in the TLS column (the run verified).
 - Statistics: View extractor run statistics (summary cards)
 - Logs: View persisted and current evidence logs.
 

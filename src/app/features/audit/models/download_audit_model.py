@@ -36,6 +36,7 @@ class DownloadAuditTableModel(QAbstractTableModel):
         "content_type",
         "duration_s",
         "caller_info",
+        "tls_verified",
         "reason",
     ]
 
@@ -50,6 +51,7 @@ class DownloadAuditTableModel(QAbstractTableModel):
         "Content-Type",
         "Duration",
         "Caller",
+        "TLS",
         "Reason",
     ]
 
@@ -64,6 +66,7 @@ class DownloadAuditTableModel(QAbstractTableModel):
     COL_OUTCOME = 3
     COL_BYTES = 6
     COL_DURATION = 8
+    COL_TLS = 10
 
     def __init__(
         self,
@@ -189,6 +192,11 @@ class DownloadAuditTableModel(QAbstractTableModel):
                 if value is None:
                     return ""
                 return f"{float(value):.2f}s"
+            if col == self.COL_TLS:
+                # NULL: written before the column existed (#183)
+                if value is None:
+                    return "–"
+                return "verified" if int(value) else "not verified"
             if value is None:
                 return ""
             return str(value)
