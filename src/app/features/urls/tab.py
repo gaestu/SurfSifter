@@ -51,6 +51,7 @@ from app.services.query_loader import (
     QueryRequest,
     QueryResult,
     background_read_limiter,
+    wait_or_retire,
 )
 from app.services.url_search_index_worker import UrlSearchIndexWorker
 from app.common import add_sandbox_url_actions
@@ -2148,9 +2149,7 @@ class UrlsTab(QWidget):
         if dlg is not None:
             dlg.close()
             dlg.deleteLater()
-        if self.match_worker is not None:
-            self.match_worker.deleteLater()
-            self.match_worker = None
+        self._release_match_worker()
 
         total_matches = sum(results.values())
         message = f"Matching completed!\n\nTotal matches found: {total_matches:,}\n\n"
@@ -2171,6 +2170,21 @@ class UrlsTab(QWidget):
         self._invalidate_match_stats()
         self.refresh()
 
+    def _release_match_worker(self) -> None:
+        """Drop the match worker, keeping it referenced until its thread ends.
+
+        Its result signal is emitted from inside run(), so the thread may still
+        be running when the result arrives; dropping the last reference then
+        would destroy a running QThread (Qt aborts).
+        """
+        worker, self.match_worker = self.match_worker, None
+        if worker is None:
+            return
+        if worker.isRunning():
+            self._pending_match_workers.append(worker)
+        else:
+            worker.deleteLater()
+
     def _invalidate_match_stats(self) -> None:
         """URL list matching wrote url_matches (and process_log) (issue #63)."""
         if self.case_data is not None and self.evidence_id is not None:
@@ -2189,9 +2203,7 @@ class UrlsTab(QWidget):
         if dlg is not None:
             dlg.close()
             dlg.deleteLater()
-        if self.match_worker is not None:
-            self.match_worker.deleteLater()
-            self.match_worker = None
+        self._release_match_worker()
 
         QMessageBox.critical(
             self,
@@ -2230,13 +2242,15 @@ class UrlsTab(QWidget):
             except (RuntimeError, TypeError, AttributeError):
                 pass
 
+            # The workers use database connections: one that does not stop
+            # in time is kept until it has ended (``wait_or_retire``), not
+            # terminated, where a change of case and Remove Evidence wait for
+            # it (issue #185)
             if worker.isRunning():
                 worker.requestInterruption()
                 worker.quit()
-                if not worker.wait(timeout_ms):
-                    logger.warning("%s did not stop in %dms, terminating", worker_name, timeout_ms)
-                    worker.terminate()
-                    worker.wait(500)
+                if not wait_or_retire(worker, timeout_ms, worker_name):
+                    return
             worker.deleteLater()
 
         # Stop current workers.

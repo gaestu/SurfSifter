@@ -95,6 +95,18 @@ class BaseTask(QRunnable):
         super().__init__()
         self.signals = TaskSignals()
         self._cancelled = False
+        # Set by the pool thread as the last statement of run(), after
+        # ``finished`` was emitted (issue #185): read while the GUI thread
+        # waits for the pool and handles no ``finished`` signal
+        self._run_ended = False
+
+    def run_ended(self) -> bool:
+        """
+        True once ``run()`` has done its work and emitted ``finished`` (the
+        last statement of ``run()`` sets it), also before ``finished`` is
+        handled.
+        """
+        return self._run_ended
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -155,6 +167,7 @@ class BaseTask(QRunnable):
             self._safe_emit_result(result)
         finally:
             self._safe_emit_finished()
+            self._run_ended = True
 
     def _safe_emit_result(self, result: Any) -> None:
         """Safely emit result signal, ignoring if receiver deleted."""

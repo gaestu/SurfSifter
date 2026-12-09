@@ -290,6 +290,8 @@ class ImagesTab(QWidget):
 
         # Background filter loading worker
         self._filter_worker: Optional[ImageFilterLoadWorker] = None
+        # Filter workers replaced by a newer load, kept until their thread has ended
+        self._ended_filter_workers: List[ImageFilterLoadWorker] = []
 
         # Background cluster loading worker
         self._cluster_worker: Optional[ClusterLoadWorker] = None
@@ -828,9 +830,29 @@ class ImagesTab(QWidget):
         self.hash_match_combo.blockSignals(False)
 
         # Start background worker
+        self._release_filter_worker()
         self._filter_worker = ImageFilterLoadWorker(self.case_data, int(self.evidence_id))
         self._filter_worker.finished.connect(self._on_filters_loaded)
         self._filter_worker.start()
+
+    def _release_filter_worker(self) -> None:
+        """
+        Stop listening to the filter worker without destroying a running thread.
+
+        Qt ends the application when a thread object is destroyed while its
+        thread runs: a worker that still runs is kept until its thread has
+        ended (as in the File List tab).
+        """
+        worker, self._filter_worker = self._filter_worker, None
+        self._ended_filter_workers = [w for w in self._ended_filter_workers if w.isRunning()]
+        if worker is None:
+            return
+        try:
+            worker.finished.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        if worker.isRunning():
+            self._ended_filter_workers.append(worker)
 
     def _on_filters_loaded(self, data: dict) -> None:
         """
@@ -1187,10 +1209,18 @@ class ImagesTab(QWidget):
         if not self.case_data or self.evidence_id is None:
             return
 
-        # Cancel any running cluster worker
+        # Cancel any running cluster worker: it is disconnected, and if it
+        # still runs after 1 s it is kept until it has ended
+        # (``wait_or_retire``), not destroyed with its thread running
         if self._cluster_worker and self._cluster_worker.isRunning():
-            self._cluster_worker.quit()
-            self._cluster_worker.wait(1000)
+            old_worker = self._cluster_worker
+            try:
+                old_worker.finished.disconnect()
+                old_worker.error.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            old_worker.quit()
+            wait_or_retire(old_worker, 1000, "ClusterLoadWorker")
 
         # Show loading state
         self.cluster_members_label.setText("Loading clusters...")
@@ -2153,20 +2183,17 @@ class ImagesTab(QWidget):
         """
         logger = get_logger(__name__)
 
-        # Stop filter worker
-        if self._filter_worker is not None:
-            try:
-                self._filter_worker.finished.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            if self._filter_worker.isRunning():
-                self._filter_worker.requestInterruption()
-                self._filter_worker.quit()
-                if not self._filter_worker.wait(2000):
-                    logger.warning("ImageFilterLoadWorker did not stop in 2s, terminating")
-                    self._filter_worker.terminate()
-                    self._filter_worker.wait(500)
-            self._filter_worker = None
+        # Stop the filter worker and the replaced ones that still run. They
+        # read through a database connection: one that does not end in time
+        # is kept until it has ended (``wait_or_retire``), not terminated,
+        # where a change of case and Remove Evidence wait for it (issue #185)
+        self._release_filter_worker()
+        for worker in self._ended_filter_workers:
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.quit()
+                wait_or_retire(worker, 2000, "ImageFilterLoadWorker")
+        self._ended_filter_workers.clear()
 
         # Stop the cluster worker: it cannot be interrupted, so it is waited
         # for and otherwise kept alive until it ends (``wait_or_retire``),
@@ -2188,13 +2215,12 @@ class ImagesTab(QWidget):
                 self._hash_check_worker.error.disconnect()
             except (RuntimeError, TypeError):
                 pass
+            # Kept until it has ended if it does not stop in time, not
+            # terminated: it writes through a database connection (issue #185)
             if self._hash_check_worker.isRunning():
                 self._hash_check_worker.requestInterruption()
                 self._hash_check_worker.quit()
-                if not self._hash_check_worker.wait(2000):
-                    logger.warning("HashCheckWorker did not stop in 2s, terminating")
-                    self._hash_check_worker.terminate()
-                    self._hash_check_worker.wait(500)
+                wait_or_retire(self._hash_check_worker, 2000, "HashCheckWorker")
             self._hash_check_worker = None
 
         # Compute Missing Hashes: cancelled; the task ends before its next

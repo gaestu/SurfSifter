@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import shutil
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -556,8 +556,9 @@ def test_case_switch_and_close_shut_down_never_opened_tabs(qtbot, open_window, s
 
     caplog.clear()
     open_window(second_case, window)
-    assert set(shutdowns) == expected
-    assert len(shutdowns) == len(expected)  # each exactly once
+    # Each twice: before the case is closed, and again when its tabs are
+    # replaced by those of the new case (issue #185)
+    assert Counter(shutdowns) == {name: 2 for name in expected}
     # Beyond URLs: downloads, file list, extraction ... are shut down too.
     assert any(name.endswith(":DownloadTab") for name in shutdowns)
     assert any(name.endswith(":UrlsTab") for name in shutdowns)

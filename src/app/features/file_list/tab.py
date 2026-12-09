@@ -43,6 +43,7 @@ from app.data.case_data import CaseDataAccess
 from app.services.matching_workers import FileListMatchWorker as MatchWorker
 from app.services.evidence_access import evidence_has_source
 from app.services.file_export_worker import FileExportRequest, FileExportTask
+from app.services.query_loader import wait_or_retire
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -930,14 +931,31 @@ class FileListTab(QWidget):
             dialog.setLabelText(plain_text(f"Matching... {progress}%"))
             dialog.setValue(progress)
 
-    def _match_finished(self, results):
-        """Handle match completion."""
+    def _close_match_progress(self) -> None:
+        """
+        Close the progress dialog of the match after its result.
+
+        ``close()`` of a progress dialog emits ``canceled``, which would stop
+        the worker that has just reported by force (``_cancel_match_worker``):
+        that connection is removed first (issue #185).
+        """
+        try:
+            self.progress_dialog.canceled.disconnect(self._cancel_match_worker)
+        except (RuntimeError, TypeError):
+            pass
         self.progress_dialog.close()
 
-        # Clean up worker thread
+    def _match_finished(self, results):
+        """Handle match completion."""
+        self._close_match_progress()
+
+        # Clean up worker thread: its thread can still run a moment after the
+        # result; it is kept until it has ended if it still runs after
+        # 1 second, as a thread object is not destroyed with its thread
+        # running (issue #185)
         if hasattr(self, 'match_worker') and self.match_worker is not None:
-            self.match_worker.wait(1000)  # Wait up to 1 second for thread to finish
-            self.match_worker.deleteLater()
+            if wait_or_retire(self.match_worker, 1000, "MatchWorker"):
+                self.match_worker.deleteLater()
             self.match_worker = None
 
         total_matches = sum(results.values())
@@ -983,10 +1001,11 @@ class FileListTab(QWidget):
         """Handle model refresh completion."""
         self._refresh_progress.close()
 
-        # Clean up worker
+        # Clean up worker (kept until it has ended if it still runs after
+        # 1 second, as the match worker)
         if hasattr(self, '_refresh_worker') and self._refresh_worker is not None:
-            self._refresh_worker.wait(1000)
-            self._refresh_worker.deleteLater()
+            if wait_or_retire(self._refresh_worker, 1000, "ModelRefreshWorker"):
+                self._refresh_worker.deleteLater()
             self._refresh_worker = None
 
         # Update model with loaded data
@@ -1003,22 +1022,22 @@ class FileListTab(QWidget):
         """Handle model refresh error."""
         self._refresh_progress.close()
 
-        # Clean up worker
+        # Clean up worker (kept until it has ended, as in _on_refresh_finished)
         if hasattr(self, '_refresh_worker') and self._refresh_worker is not None:
-            self._refresh_worker.wait(1000)
-            self._refresh_worker.deleteLater()
+            if wait_or_retire(self._refresh_worker, 1000, "ModelRefreshWorker"):
+                self._refresh_worker.deleteLater()
             self._refresh_worker = None
 
         QMessageBox.warning(self, "Refresh Error", plain_text(f"Failed to refresh file list: {error_msg}"))
 
     def _match_error(self, error_msg):
         """Handle match error."""
-        self.progress_dialog.close()
+        self._close_match_progress()
 
-        # Clean up worker thread
+        # Clean up worker thread (kept until it has ended, as in _match_finished)
         if hasattr(self, 'match_worker') and self.match_worker is not None:
-            self.match_worker.wait(1000)  # Wait up to 1 second for thread to finish
-            self.match_worker.deleteLater()
+            if wait_or_retire(self.match_worker, 1000, "MatchWorker"):
+                self.match_worker.deleteLater()
             self.match_worker = None
 
         QMessageBox.critical(self, "Match Error", plain_text(f"Matching failed: {error_msg}"))
@@ -1294,16 +1313,17 @@ class FileListTab(QWidget):
         Called by MainWindow.closeEvent() and _on_close_evidence_tab() to prevent
         Qt abort from destroying QThread while still running.
         """
-        # Stop the filter worker, and the earlier ones whose thread has not ended yet
+        # Stop the filter worker, and the earlier ones whose thread has not
+        # ended yet. The workers use database connections: one that does not
+        # stop in time is kept until it has ended (``wait_or_retire``), not
+        # terminated, where a change of case and Remove Evidence wait for it
+        # (issue #185)
         self._release_filter_worker()
         for worker in self._ended_filter_workers:
             if worker.isRunning():
                 worker.requestInterruption()
                 worker.quit()
-                if not worker.wait(2000):
-                    logger.warning("FileListFilterLoadWorker did not stop in 2s, terminating")
-                    worker.terminate()
-                    worker.wait(500)
+                wait_or_retire(worker, 2000, "FileListFilterLoadWorker")
         self._ended_filter_workers.clear()
 
         # Stop import worker
@@ -1317,10 +1337,7 @@ class FileListTab(QWidget):
             if self.import_worker.isRunning():
                 self.import_worker.requestInterruption()
                 self.import_worker.quit()
-                if not self.import_worker.wait(2000):
-                    logger.warning("ImportWorker did not stop in 2s, terminating")
-                    self.import_worker.terminate()
-                    self.import_worker.wait(500)
+                wait_or_retire(self.import_worker, 2000, "ImportWorker")
             self.import_worker = None
 
         # Stop match worker
@@ -1334,10 +1351,7 @@ class FileListTab(QWidget):
             if self.match_worker.isRunning():
                 self.match_worker.requestInterruption()
                 self.match_worker.quit()
-                if not self.match_worker.wait(2000):
-                    logger.warning("MatchWorker did not stop in 2s, terminating")
-                    self.match_worker.terminate()
-                    self.match_worker.wait(500)
+                wait_or_retire(self.match_worker, 2000, "MatchWorker")
             self.match_worker = None
 
         # Close progress dialog if open

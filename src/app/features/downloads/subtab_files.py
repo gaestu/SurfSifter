@@ -38,6 +38,7 @@ from app.data.case_data import CaseDataAccess
 from core.file_classifier import FILE_TYPE_LABELS
 from app.features.downloads.workers import DownloadsListWorker
 from app.features.downloads.helpers import get_downloads_folder, tls_state_text
+from app.services.query_loader import wait_or_retire
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -525,13 +526,14 @@ class DownloadedFilesPanel(QWidget):
                 self._worker.error.disconnect()
             except (RuntimeError, TypeError):
                 pass
+            # The workers read through database connections: one that does
+            # not stop in time is kept until it has ended (``wait_or_retire``),
+            # not terminated, where a change of case and Remove Evidence wait
+            # for it (issue #185)
             if self._worker.isRunning():
                 self._worker.requestInterruption()
                 self._worker.quit()
-                if not self._worker.wait(2000):
-                    logger.warning("DownloadsListWorker did not stop in 2s, terminating")
-                    self._worker.terminate()
-                    self._worker.wait(500)
+                wait_or_retire(self._worker, 2000, "DownloadsListWorker")
             self._worker = None
 
         # Stop all pending workers
@@ -544,10 +546,7 @@ class DownloadedFilesPanel(QWidget):
             if worker.isRunning():
                 worker.requestInterruption()
                 worker.quit()
-                if not worker.wait(1000):
-                    logger.warning("Pending DownloadsListWorker did not stop, terminating")
-                    worker.terminate()
-                    worker.wait(500)
+                wait_or_retire(worker, 1000, "Pending DownloadsListWorker")
         self._pending_workers.clear()
 
         logger.debug("DownloadedFilesPanel shutdown complete")

@@ -39,7 +39,7 @@ A file of a source that cannot be found or read while it is copied ends the expo
 
 ### Import Case (`Ctrl+Shift+I`)
 
-Opens the **Import Case** dialog. Select a previously exported `.zip` file — SurfSifter validates the archive before importing. After import you are offered to open the case immediately.
+Opens the **Import Case** dialog. Select a previously exported `.zip` file — SurfSifter validates the archive before importing. After import you are offered to open the case immediately. If the case that is open cannot be closed yet (see [[general/evidence-and-cases|Evidence and Cases]] → Opening another case), the imported case is not opened; it stays where it was imported, and the message names its database.
 
 The case is imported into a folder named after its case id. A case id that is not usable as a folder name (for example one with `/` or `:`) is changed as described under [[features/extraction/Overview|Extraction → Names of the copies]], and the case is imported under the changed id.
 

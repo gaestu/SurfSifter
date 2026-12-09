@@ -436,3 +436,111 @@ def test_shutdown_leaves_a_running_cluster_load_to_be_waited_for(qtbot, make_tab
     release.set()
     assert wait_for_retiring_threads(10000)
     assert worker.isFinished()
+
+
+def _hold_filter_workers(monkeypatch):
+    """Every filter worker stays in ``run()`` after its result, until the event is set."""
+    import threading
+
+    release = threading.Event()
+    workers = []
+    real_run = tab_module.ImageFilterLoadWorker.run
+
+    def run_and_stay(self):
+        workers.append(self)
+        real_run(self)
+        release.wait(TIMEOUT_MS / 1000)
+
+    monkeypatch.setattr(tab_module.ImageFilterLoadWorker, "run", run_and_stay)
+    return workers, release
+
+
+def test_a_replaced_filter_load_is_kept_while_its_thread_runs(qtbot, make_tab, monkeypatch):
+    """A new load drops the running worker without destroying its thread (issue #185)."""
+    from app.services.query_loader import wait_for_retiring_threads
+
+    tab = make_tab()
+    workers, release = _hold_filter_workers(monkeypatch)
+    try:
+        tab._populate_filters()
+        qtbot.waitUntil(lambda: len(workers) == 1, timeout=TIMEOUT_MS)
+        first = workers[0]
+        tab._populate_filters()  # replaces the first load while its thread runs
+
+        assert first.isRunning()
+        assert first in tab._ended_filter_workers
+        assert tab._filter_worker is not first
+    finally:
+        release.set()
+    for worker in workers:
+        assert worker.wait(TIMEOUT_MS)
+    qtbot.waitUntil(lambda: tab.source_combo.isEnabled(), timeout=TIMEOUT_MS)
+    tab._populate_filters()
+    _wait_filters(qtbot, tab)
+    assert tab._ended_filter_workers == []
+    assert wait_for_retiring_threads(TIMEOUT_MS)
+
+
+def test_shutdown_leaves_a_running_filter_load_to_be_waited_for(qtbot, make_tab, monkeypatch):
+    """Not terminated after 2 s: kept until it ends, where a change of case waits (issue #185)."""
+    from app.services.query_loader import wait_for_retiring_threads
+
+    tab = make_tab()
+    workers, release = _hold_filter_workers(monkeypatch)
+    terminated = []
+    monkeypatch.setattr(tab_module.ImageFilterLoadWorker, "terminate", lambda self: terminated.append(self))
+    try:
+        tab._populate_filters()
+        qtbot.waitUntil(lambda: len(workers) == 1, timeout=TIMEOUT_MS)
+        (worker,) = workers
+
+        tab.shutdown()
+
+        assert terminated == []
+        assert tab._filter_worker is None and tab._ended_filter_workers == []
+        assert worker.isRunning()
+        assert not wait_for_retiring_threads(100)
+    finally:
+        release.set()
+    assert wait_for_retiring_threads(TIMEOUT_MS)
+    assert worker.isFinished()
+
+
+def test_a_replaced_cluster_load_is_kept_while_its_thread_runs(qtbot, make_tab, monkeypatch):
+    """A cluster load that does not end within 1 s of a new load is kept, and disconnected (issue #185)."""
+    import threading
+
+    import app.features.images.workers as workers_module
+    from app.services.query_loader import wait_for_retiring_threads
+
+    started, release = threading.Event(), threading.Event()
+
+    def slow_clusters(case_data, evidence_id, threshold=10):
+        if not started.is_set():
+            started.set()
+            release.wait(TIMEOUT_MS / 1000)
+        return []
+
+    monkeypatch.setattr(workers_module, "cluster_images", slow_clusters)
+    tab = make_tab()
+    handled = []
+    monkeypatch.setattr(tab, "_on_clusters_loaded", lambda *args: handled.append("loaded"))
+    monkeypatch.setattr(tab, "_on_clusters_error", lambda *args: handled.append("error"))
+    try:
+        tab._load_clusters_async()
+        first = tab._cluster_worker
+        assert started.wait(TIMEOUT_MS / 1000)
+
+        tab._load_clusters_async()
+
+        assert tab._cluster_worker is not first
+        assert first.isRunning()
+        assert not wait_for_retiring_threads(100)
+        # Disconnected: a result it still sends is not handled
+        first.finished.emit([], 0, 0, 0)
+        first.error.emit("late")
+        assert handled == []
+    finally:
+        release.set()
+    assert wait_for_retiring_threads(TIMEOUT_MS)
+    assert tab._cluster_worker.wait(TIMEOUT_MS)

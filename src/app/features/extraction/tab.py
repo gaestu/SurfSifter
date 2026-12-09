@@ -46,6 +46,7 @@ from app.data import StatsWriteScope
 from app.data.case_data import CaseDataAccess
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import ExtractorRunStatusWidget, CollapsibleSection, wrap_in_scroll_area
+from app.services.query_loader import wait_or_retire
 from extractors import ExtractorRegistry
 from extractors.workers import ExtractionWorker, IngestionWorker
 from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
@@ -251,13 +252,24 @@ class ExtractionTab(QWidget):
         if hasattr(self, '_run_all_worker') and self._run_all_worker is not None:
             if hasattr(self._run_all_worker, 'cancel'):
                 self._run_all_worker.cancel()
+            # It writes through database connections: if it does not stop in
+            # time it is kept until it has ended (``wait_or_retire``), not
+            # terminated (issue #185). Its statistics write scope stays open
+            # until then, so a change of case and Remove Evidence refuse; the
+            # tab no longer takes its progress and result.
             if self._run_all_worker.isRunning():
                 self._run_all_worker.requestInterruption()
                 self._run_all_worker.quit()
-                if not self._run_all_worker.wait(2000):
-                    LOGGER.warning("ExtractAndIngestWorker did not stop in 2s, terminating")
-                    self._run_all_worker.terminate()
-                    self._run_all_worker.wait(500)
+                if not wait_or_retire(self._run_all_worker, 2000, "ExtractAndIngestWorker"):
+                    for signal in (
+                        self._run_all_worker.extractor_started,
+                        self._run_all_worker.extractor_finished,
+                        self._run_all_worker.batch_finished,
+                    ):
+                        try:
+                            signal.disconnect()
+                        except (RuntimeError, TypeError):
+                            pass
             self._run_all_worker = None
 
         # Writers that have stopped no longer hold their statistics scope
