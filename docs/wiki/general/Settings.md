@@ -85,12 +85,18 @@ Hash Lists and URL Lists also support **Import Folder**:
 
 ## Sandbox settings
 Controls for the secure URL preview feature (right-click → "Open in Sandbox Browser"):
-- **Prefer external browser** — use Firejail-sandboxed external browser instead of built-in WebEngine (Linux only; requires Firejail).
+- **Prefer external browser** — use an external browser instead of the built-in WebEngine: inside Firejail when the system is Linux, Firejail is found and no **External browser** is set, otherwise with only a temporary profile (see **External browser starts** below).
 - **JavaScript enabled** — enable JavaScript in the built-in preview (disabled by default for security).
 - **External browser** — path to the browser executable for sandboxed preview (auto-detected if empty).
 - **Log opens** — write an audit log entry each time a URL is opened in the sandbox (default: enabled).
 
 The sandbox opens only `http` and `https` addresses. For any other text of the evidence (a file path, another scheme) a message says so and nothing is opened.
+
+### External browser starts
+An external browser is started with one of two methods: inside Firejail with a temporary profile, or with only a temporary profile and without Firejail. In both methods the browser gets a new temporary profile folder.
+
+- **Open with Firejail** (context menu of an address) starts the browser inside Firejail or not at all. Firejail is looked up once for the start, as the Tools tab shows it (the custom path, else the program on `PATH`), and that program is started. When the system is not Linux, Firejail is not found, no browser that works with Firejail is found (a browser whose program is a small wrapper script that starts a snap is skipped), or the start fails, a message says so and nothing is started. The log entry of the start (`Sandbox URL open:` in `processing.log`) names the method `firejail` and ends with `firejail=` and the path of the Firejail program that was started.
+- **Open External** (button of the Sandbox Viewer) starts the browser inside Firejail when the system is Linux and Firejail is found, otherwise with only a temporary profile. When the button is enabled, its tooltip names the method a start uses, as found when the viewer opens and again after each start. After a start, the status line names the method that was used.
 
 ## Restoring defaults
 Click **Restore Defaults** in the Preferences dialog to reset all settings to their default values. The defaults are defined in `config/settings.defaults.json`.

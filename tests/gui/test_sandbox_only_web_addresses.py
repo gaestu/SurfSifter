@@ -167,7 +167,12 @@ def test_the_viewer_hands_only_a_web_address_to_the_external_browser(qtbot, monk
     qtbot.addWidget(dialog)
     shown, started = [], []
     monkeypatch.setattr(sandbox_browser.QMessageBox, "information", lambda parent, title, text: shown.append(text))
-    monkeypatch.setattr(sandbox_browser, "open_url_external_sandboxed", lambda *a, **k: started.append(a) or True)
+    monkeypatch.setattr(
+        sandbox_browser,
+        "start_external_browser",
+        lambda *a, **k: started.append(a)
+        or sandbox_browser.ExternalStart("disposable-profile", "firefox", "/usr/bin/firefox", None),
+    )
 
     class View:
         def __init__(self, address):
