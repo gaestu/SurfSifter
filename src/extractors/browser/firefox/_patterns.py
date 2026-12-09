@@ -125,6 +125,11 @@ FIREFOX_BROWSERS: Dict[str, Dict[str, Any]] = {
     },
     "tor": {
         "display_name": "Tor Browser",
+        # Tor State takes its Tor data folders from these roots (#170, see
+        # tor_state/_patterns.py): a root that ends in Data/Browser or
+        # TorBrowser-Data/Browser gives Data/Tor or TorBrowser-Data/Tor; any
+        # other root needs an entry in OTHER_TOR_DATA_FOLDERS or
+        # NO_TOR_DATA_FOLDER there, or a test fails.
         "profile_roots": [
             # Windows (portable bundle)
             "Users/*/Desktop/Tor Browser/Browser/TorBrowser/Data/Browser",

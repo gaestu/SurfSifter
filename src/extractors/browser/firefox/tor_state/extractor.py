@@ -62,9 +62,10 @@ from ...._shared.file_list_discovery import (
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ._patterns import (
-    TOR_DATA_ROOTS,
     TOR_ARTIFACT_PATTERNS,
     get_all_tor_patterns,
+    get_tor_data_like_patterns,
+    in_tor_data_folder,
     classify_tor_file,
 )
 from extractors._shared.file_unit import file_unit
@@ -587,16 +588,12 @@ class FirefoxTorStateExtractor(BaseExtractor):
         # match everything). Instead, add dedicated path patterns that
         # constrain matches to the correct subdirectories.
         filename_patterns = []
-        nested_path_patterns = []
+        nested_subdirs = []
         for artifact in TOR_ARTIFACT_PATTERNS:
             if "/" in artifact:
-                # Nested pattern like "pt_state/*" or "keys/*"
-                # Add path-based matching for each root
-                subdir = artifact.split("/")[0]  # "pt_state" or "keys"
-                for root in TOR_DATA_ROOTS:
-                    nested_path_patterns.append(
-                        f"%{root.replace('*', '%')}/{subdir}/%"
-                    )
+                # Nested pattern like "pt_state/*" or "keys/*": path-based
+                # matching below each root
+                nested_subdirs.append(artifact.split("/")[0])  # "pt_state" or "keys"
             elif "*" in artifact:
                 # Glob pattern like "cached-*"
                 filename_patterns.append(artifact)
@@ -604,40 +601,59 @@ class FirefoxTorStateExtractor(BaseExtractor):
                 # Exact filename like "torrc", "state", "geoip"
                 filename_patterns.append(artifact)
 
-        # Build path patterns from TOR_DATA_ROOTS
-        path_patterns = [f"%{root.replace('*', '%')}%" for root in TOR_DATA_ROOTS]
+        # The Tor data folders, wherever the bundle lies (#170). The LIKE
+        # patterns find more than these folders; in_tor_data_folder() keeps
+        # the paths in which a root starts the path or follows a "/".
 
         # For nested patterns, we do a separate discovery call with
         # only path constraints (no filename patterns)
         all_nested_results = []
-        if nested_path_patterns:
+        if nested_subdirs:
             nested_result = discover_from_file_list(
                 evidence_conn,
                 evidence_id,
-                path_patterns=nested_path_patterns,
+                path_patterns=[
+                    pattern for subdir in nested_subdirs for pattern in get_tor_data_like_patterns(subdir)
+                ],
+                path_patterns_are_like=True,
             )
-            if not nested_result.is_empty:
-                for partition_idx, matches in nested_result.matches_by_partition.items():
-                    all_nested_results.extend(
-                        (partition_idx, m) for m in matches
-                    )
+            for partition_idx, matches in nested_result.matches_by_partition.items():
+                all_nested_results.extend(
+                    (partition_idx, m) for m in matches
+                    if any(in_tor_data_folder(m.file_path, subdir) for subdir in nested_subdirs)
+                )
 
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=filename_patterns,
-            path_patterns=path_patterns,
+            path_patterns=get_tor_data_like_patterns(),
+            path_patterns_are_like=True,
         )
 
-        LOGGER.info("discover_from_file_list: %s", result.get_partition_summary())
+        matches_by_partition = {
+            partition_idx: [m for m in matches if in_tor_data_folder(m.file_path)]
+            for partition_idx, matches in result.matches_by_partition.items()
+        }
 
-        if result.is_empty and not all_nested_results:
+        # The matches of the file name query that are taken, in the form of
+        # get_partition_summary(); the keys/pt_state files are logged one by
+        # one below
+        kept = {idx: found for idx, found in sorted(matches_by_partition.items()) if found}
+        kept_total = sum(len(found) for found in kept.values())
+        summary = (
+            f"{kept_total} matches ({', '.join(f'partition {idx}: {len(found)}' for idx, found in kept.items())})"
+            if kept_total else "No matches found"
+        )
+        LOGGER.info("discover_from_file_list: %s", summary)
+
+        if not any(matches_by_partition.values()) and not all_nested_results:
             callbacks.on_log("No Tor files found via file_list discovery", "info")
             return files_by_partition
 
         # Process matches by partition
         seen_paths = set()
-        for partition_idx, matches in result.matches_by_partition.items():
+        for partition_idx, matches in matches_by_partition.items():
             partition_files = []
             for match in matches:
                 # The same path on another partition is another file (#90)
