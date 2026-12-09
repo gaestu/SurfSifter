@@ -672,6 +672,8 @@ class MainWindow(QMainWindow):
         images_tab = ImagesTab()
         with self._discard_sub_tab_on_failure(images_tab):
             images_tab.set_thumbnail_size(self.settings.general.thumbnail_size)
+            # For the line of Compute Missing Hashes in the evidence log (#164)
+            images_tab.set_audit_logger(self.audit_logger)
             images_tab.hashLookupFinished.connect(
                 lambda tabs=evidence_tabs: self._on_hash_lookup_finished(tabs)
             )

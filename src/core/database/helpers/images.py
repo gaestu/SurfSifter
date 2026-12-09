@@ -21,6 +21,9 @@ __all__ = [
     "get_image_by_md5",
     "get_image_by_sha256",
     "get_image_stats",
+    "count_images_without_phash",
+    "list_images_without_phash",
+    "set_missing_image_phash",
     "delete_images_by_run",
     "update_image_tags",
     "update_image_notes",
@@ -282,6 +285,63 @@ def get_image_stats(conn: sqlite3.Connection, evidence_id: int) -> Dict[str, Any
         "total_size": total_size,
         "unique_phash": unique_phash,
     }
+
+
+# An image without a perceptual hash: NULL or an empty text (Find Similar and
+# Clusters leave out both)
+_WITHOUT_PHASH = "(phash IS NULL OR phash = '')"
+
+
+def count_images_without_phash(conn: sqlite3.Connection, evidence_id: int) -> int:
+    """Number of images of the evidence that have no perceptual hash (#164)."""
+    row = conn.execute(
+        f"SELECT COUNT(*) FROM images WHERE evidence_id = ? AND {_WITHOUT_PHASH}",
+        (evidence_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def list_images_without_phash(conn: sqlite3.Connection, evidence_id: int) -> List[Dict[str, Any]]:
+    """
+    The images of the evidence that have no perceptual hash, in the order of their ids (#164).
+
+    Returns:
+        Dicts with ``id``, ``rel_path``, ``first_discovered_by`` and ``sha256``
+    """
+    rows = conn.execute(
+        f"SELECT id, rel_path, first_discovered_by, sha256 FROM images "
+        f"WHERE evidence_id = ? AND {_WITHOUT_PHASH} ORDER BY id",
+        (evidence_id,),
+    ).fetchall()
+    return [
+        {"id": int(row[0]), "rel_path": row[1], "first_discovered_by": row[2], "sha256": row[3]}
+        for row in rows
+    ]
+
+
+def set_missing_image_phash(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    image_id: int,
+    phash: str,
+) -> bool:
+    """
+    Write the perceptual hash of an image that has none (#164).
+
+    Sets ``phash`` and ``phash_prefix`` (from ``compute_phash_prefix``). A row
+    that has a hash already is not changed. Not committed.
+
+    Returns:
+        True if the row was changed
+    """
+    from core.phash import compute_phash_prefix
+
+    cursor = conn.execute(
+        f"UPDATE images SET phash = ?, phash_prefix = ? "
+        f"WHERE id = ? AND evidence_id = ? AND {_WITHOUT_PHASH}",
+        (phash, compute_phash_prefix(phash), image_id, evidence_id),
+    )
+    return cursor.rowcount > 0
 
 
 def delete_images_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:

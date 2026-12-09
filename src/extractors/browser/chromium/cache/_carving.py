@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from core.logging import get_logger
+from core.phash import compute_phash
 from ....image_signatures import detect_image_type, get_extension_for_format
 
 if TYPE_CHECKING:
@@ -68,18 +69,9 @@ def carve_and_hash_image(
         md5 = hashlib.md5(body).hexdigest()
         sha256 = hashlib.sha256(body).hexdigest()
 
-        # Compute pHash
-        phash = None
-        try:
-            from PIL import Image
-            import imagehash
-            from core.image_codecs import ensure_pillow_heif_registered
-
-            ensure_pillow_heif_registered()
-            img = Image.open(io.BytesIO(body))
-            phash = str(imagehash.phash(img))
-        except Exception as e:
-            LOGGER.debug("pHash computation failed for %s: %s", entry.url, e)
+        # Perceptual hash with the shared method (core.phash), with its pixel
+        # limit: None for a picture it cannot read or that is too large (#164)
+        phash = compute_phash(io.BytesIO(body))
 
         # Save carved image under run_id directory to avoid cross-run collisions
         carved_dir = output_dir / run_id / "carved_images"
@@ -138,18 +130,9 @@ def carve_blockfile_image(
         md5 = hashlib.md5(body).hexdigest()
         sha256 = hashlib.sha256(body).hexdigest()
 
-        # Compute pHash
-        phash = None
-        try:
-            from PIL import Image
-            import imagehash
-            from core.image_codecs import ensure_pillow_heif_registered
-
-            ensure_pillow_heif_registered()
-            img = Image.open(io.BytesIO(body))
-            phash = str(imagehash.phash(img))
-        except Exception as e:
-            LOGGER.debug("pHash computation failed for blockfile entry: %s", e)
+        # Perceptual hash with the shared method (core.phash), with its pixel
+        # limit: None for a picture it cannot read or that is too large (#164)
+        phash = compute_phash(io.BytesIO(body))
 
         # Save carved image under run_id directory
         carved_dir = extraction_dir / run_id / "carved_images"

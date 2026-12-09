@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core.database.helpers.image_names import ImageNameSql, image_name_sql
+from core.database.helpers.images import count_images_without_phash
 from core.database.helpers.sql_utils import LIKE_ESCAPE_CHAR, escape_like
 from core.image_paths import resolve_case_image_path, safe_relative_artifact_path
 from core.logging import get_logger
@@ -401,6 +402,14 @@ class ImageQueryMixin(BaseDataAccess):
                     (size_bytes, image_id)
                 )
                 conn.commit()
+
+    def count_images_without_phash(self, evidence_id: int) -> int:
+        """Number of images of the evidence that have no perceptual hash (#164)."""
+        if not self._evidence_db_exists(evidence_id):
+            return 0
+        with self._use_evidence_conn(evidence_id):
+            with self._connect() as conn:
+                return count_images_without_phash(conn, evidence_id)
 
     def list_image_sources(self, evidence_id: int, use_cache: bool = True) -> List[str]:
         """

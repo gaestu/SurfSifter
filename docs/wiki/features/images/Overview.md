@@ -15,7 +15,7 @@
 ## Key controls
 - Filters: tags, source, extension, size, hash match status, URL text, and cache key text, each text field with an Exclude field next to it (see [Filters](#filters)).
 - Subtabs: Grid, Clusters, Table views.
-- Actions: Tag Selected/Checked, Export Selected, Export Clusters CSV, Check Known Hashes.
+- Actions: Tag Selected/Checked, Export Selected, Export Clusters CSV, Check Known Hashes, Compute Missing Hashes (shown only when images have no perceptual hash, see [Images without a perceptual hash](#images-without-a-perceptual-hash)).
 
 ## Filters
 The filters apply to the Grid and Table views (not to Clusters) and combine with each other. **↻ Reset** clears them all.
@@ -25,6 +25,16 @@ The filters apply to the Grid and Table views (not to Clusters) and combine with
 - **URL exclude** / **Cache Key exclude**: hide images with any discovery whose cache URL / cache key contains the text, for example `favicon`. Images without a URL / cache key (carved or filesystem images) are kept, so URL `X` and URL exclude `X` together show every image exactly once. URL `cdn` with URL exclude `favicon` shows images from a `cdn` URL, none of whose URLs contains `favicon`.
 - The four text fields match one literal substring: ASCII letter case is ignored, `%`, `_` and `\` are ordinary characters, and leading and trailing spaces are ignored. They apply 400 ms after you stop typing; an empty field filters nothing.
 - An image found several times (several discoveries) matches URL / Cache Key if **any** discovery matches, and is hidden by an Exclude field if **any** discovery contains the text.
+
+## Images without a perceptual hash
+**Find Similar** and **Clusters** compare images by their perceptual hash. An image without one is left out of both. When the evidence has such images, a line above the Grid, Clusters and Table subtabs says how many, next to the button **Compute Missing Hashes**. An image can be without a hash because its copy could not be read as a picture, because it is larger than the pixel limit of the hash, because the extractor that stored it computes none (Media History, Chromium Browser Storage), or because the hash was removed by the upgrade described below.
+
+- **Compute Missing Hashes** computes the hash of each image of the evidence that has none, from its copy in the case folder (the copy the preview shows), with the method the extractors use. An image that has a hash is not changed. The hash is written only when the SHA-256 of the copy is the SHA-256 stored for the image: a later run of an extractor can put another picture at the same path, and an image without a stored SHA-256 cannot be checked.
+- It runs on a worker thread; a progress dialog with **Cancel** blocks the window until the run has ended. **Cancel**, or closing the dialog, stops it before the next image: the dialog stays open and says that it is cancelling until the image in work is finished. The hashes computed up to then are kept, and so are those computed before an error.
+- When it ends or is cancelled, a message gives the numbers: hashes computed, copies not found in the case folder (or whose path could not be checked), copies that are not the stored picture (their SHA-256 differs, or the image has no SHA-256 to compare), and copies that could not be read, could not be read as a picture or are too large; when it stops with an error, the message names the error. These images stay without a hash. The log of the evidence (`logs/evidence_<id>.log`) gets one line with the numbers in every case. The run is also recorded in the process log of the evidence database (`process_log`, task `compute_missing_phash`) with the same line; a cancelled run or one stopped by an error has exit code 1 there.
+- While the evidence is being extracted or ingested, a click on the button shows a message that says so, and nothing is started.
+- The count is read with the lists of the filters: when the tab is first shown, after **Check Known Hashes** and after **Compute Missing Hashes**. After an extraction it is read again when the tab of the evidence is opened anew, for example when the case is opened.
+- Cases of earlier versions: the Chromium Cache computed its hashes with another method, which cannot be compared with the hashes of the other sources. When the evidence database of such a case is opened, the hashes of the images the Chromium Cache stored first are removed (migration 0018). Click **Compute Missing Hashes** to compute them again. A cluster CSV exported before the upgrade, and a hash copied from the preview before it, hold the old value of such a picture, which cannot be compared with the new one.
 
 ## Name shown
 A picture is stored once per evidence (one SHA-256), however often it was found. The copy in the case folder keeps the name the first ingestion gave it: a carver names it by its offset (`00123456.jpg`), a browser cache by a part of its hash. The Grid, the Table, the preview, Find Similar, **Export Selected**, the cluster CSV, the **Images** report module and the **Image List** appendix do not show that name but one worked out from all finds of the picture, in this order:

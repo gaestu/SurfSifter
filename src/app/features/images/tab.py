@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import Qt, QSize, Signal, QPoint, QModelIndex, QRect, QTimer
+from PySide6.QtCore import Qt, QSize, Signal, QPoint, QModelIndex, QRect, QThreadPool, QTimer
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QPainter, QPalette, QPen
 from app.common.gui_text import PlainLabel, markup, plain_text
 from app.common.local_files import open_folder
+from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
 from app.common.dialogs import TagArtifactsDialog, HashListSelectorDialog, ImagePreviewDialog
 from app.common.file_export import ExportItem, export_files, show_export_result
@@ -51,7 +52,12 @@ from core.matching import ReferenceListManager
 from core.logging import get_logger
 from core.enums import BROWSER_IMAGE_SOURCES
 
-from app.features.images.workers import ClusterLoadWorker, ImageFilterLoadWorker
+from app.features.images.workers import (
+    ClusterLoadWorker,
+    ImageFilterLoadWorker,
+    MissingPhashResult,
+    MissingPhashTask,
+)
 from app.services.matching_workers import HashCheckWorker
 from app.services.query_loader import wait_or_retire
 
@@ -282,6 +288,13 @@ class ImagesTab(QWidget):
         # Total image count for pagination display
         self._total_image_count: int = 0
 
+        # Compute Missing Hashes (issue #164): the task while it runs, its
+        # progress dialog, and the audit logger for the line in the evidence log
+        self._phash_task: Optional[MissingPhashTask] = None
+        self._phash_progress: Optional[QProgressDialog] = None
+        self._phash_cancelling = False
+        self.audit_logger = None
+
         layout = QVBoxLayout()
 
         # Filters row (shared across all tabs)
@@ -396,6 +409,24 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.reset_filters_button, 2, 8)
 
         layout.addLayout(filter_layout)
+
+        # Images without a perceptual hash (issue #164): shown only when the
+        # evidence has some, with the action that computes them
+        self.missing_phash_row = QWidget()
+        missing_phash_layout = QHBoxLayout(self.missing_phash_row)
+        missing_phash_layout.setContentsMargins(0, 0, 0, 0)
+        self.missing_phash_label = PlainLabel()
+        self.missing_phash_label.setWordWrap(True)
+        missing_phash_layout.addWidget(self.missing_phash_label, 1)
+        self.compute_phash_button = QPushButton("Compute Missing Hashes")
+        self.compute_phash_button.setToolTip(
+            "Compute the perceptual hash of each image of this evidence that has none, "
+            "from its copy in the case folder. Images that have a hash are not changed."
+        )
+        self.compute_phash_button.clicked.connect(self._compute_missing_hashes)
+        missing_phash_layout.addWidget(self.compute_phash_button)
+        self.missing_phash_row.hide()
+        layout.addWidget(self.missing_phash_row)
 
         # === Subtabs: Grid, Clusters, Table ===
         self.view_tabs = QTabWidget()
@@ -872,6 +903,7 @@ class ImagesTab(QWidget):
 
         self._on_filters_changed()
         self._update_source_counts_label(sources_with_counts)
+        self._update_missing_phash_hint(int(data.get("missing_phash") or 0))
 
     def _update_source_counts_label(self, sources_with_counts: List[Tuple[str, Optional[int]]]) -> None:
         """Update tooltip with provenance counts for quick glance."""
@@ -1577,6 +1609,143 @@ class ImagesTab(QWidget):
             plain_text(f"Hash check failed: {error_msg}")
         )
 
+    # Compute Missing Hashes (issue #164) ----------------------------------
+
+    def set_audit_logger(self, audit_logger) -> None:
+        """The audit logger of the main window, for the line in the evidence log."""
+        self.audit_logger = audit_logger
+
+    def _update_missing_phash_hint(self, count: int) -> None:
+        """Show how many images have no perceptual hash; hide the row when none has."""
+        if count <= 0:
+            self.missing_phash_row.hide()
+            return
+        if count == 1:
+            text = (
+                "1 image of this evidence has no perceptual hash, so Find Similar and Clusters "
+                "leave it out. Compute Missing Hashes tries to compute it from its copy in the case folder."
+            )
+        else:
+            text = (
+                f"{count:,} images of this evidence have no perceptual hash, so Find Similar and Clusters "
+                "leave them out. Compute Missing Hashes tries to compute them from their copies in the case folder."
+            )
+        self.missing_phash_label.setText(text)
+        self.missing_phash_row.show()
+
+    def _evidence_logger(self):
+        """The logger of the evidence log, or None (no audit logger, or it cannot be had)."""
+        if self.audit_logger is None or self.case_data is None or self.evidence_id is None:
+            return None
+        try:
+            label = self.case_data.get_evidence_label(int(self.evidence_id))
+            db_path = self.case_data.db_manager.evidence_db_path(
+                int(self.evidence_id), label, create_dirs=False
+            )
+            return self.audit_logger.get_evidence_logger(int(self.evidence_id), db_path)
+        except Exception:
+            LOGGER.warning("Could not get the log of evidence id=%s", self.evidence_id, exc_info=True)
+            return None
+
+    def _compute_missing_hashes(self) -> None:
+        """Compute the perceptual hashes of the images that have none, on the thread pool."""
+        if self._phash_task is not None:
+            return
+        if not self.case_data or self.evidence_id is None:
+            QMessageBox.warning(self, "Compute Missing Hashes", "Please select an evidence first.")
+            return
+        stats_cache = getattr(self.case_data, "stats_cache", None)
+        if stats_cache is not None and stats_cache.writes_open(int(self.evidence_id)):
+            QMessageBox.information(
+                self,
+                "Compute Missing Hashes",
+                "This evidence is being extracted or ingested. Wait until the run has ended, "
+                "then compute the missing hashes.",
+            )
+            return
+
+        task = MissingPhashTask(self.case_data, int(self.evidence_id), self._evidence_logger())
+        progress = QProgressDialog("Computing perceptual hashes...", "Cancel", 0, 100, self)
+        progress.setWindowTitle("Compute Missing Hashes")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(0)
+        # Open until the task has ended, also after Cancel (as Run All, #177):
+        # until then the window takes no input that could close its connection
+        keep_open_after_cancel(progress)
+        progress.canceled.connect(self._on_missing_phash_cancel)
+        task.signals.progress.connect(self._on_missing_phash_progress)
+        task.signals.result.connect(self._on_missing_phash_result)
+        task.signals.error.connect(self._on_missing_phash_error)
+        task.signals.finished.connect(self._on_missing_phash_finished)
+        self._phash_task = task
+        self._phash_progress = progress
+        self._phash_cancelling = False
+        self.compute_phash_button.setEnabled(False)
+        progress.show()
+        # The pool Remove Evidence waits for (issue #175)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_missing_phash_cancel(self) -> None:
+        """Cancel (or a close of the dialog's window): the task stops before its next image."""
+        task, dialog = self._phash_task, self._phash_progress
+        if task is None or dialog is None:
+            return
+        self._phash_cancelling = True
+        task.cancel()
+        show_cancel_pending(dialog, "Cancelling...\nThe image that is being computed is finished first.")
+
+    def _on_missing_phash_progress(self, percent: int, message: str) -> None:
+        dialog = self._phash_progress
+        if dialog is None or self._phash_cancelling:
+            return
+        # setValue() of a modal dialog processes events: label first
+        dialog.setLabelText(plain_text(message))
+        dialog.setValue(percent)
+
+    def _close_missing_phash_progress(self) -> None:
+        dialog, self._phash_progress = self._phash_progress, None
+        if dialog is not None:
+            try:
+                # Its close() would send canceled() again
+                dialog.blockSignals(True)
+                dialog.close()
+                dialog.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _missing_phash_written(self) -> None:
+        """Hashes were written: statistics and the hint and lists are read again."""
+        self._close_missing_phash_progress()
+        if self.case_data is not None and self.evidence_id is not None:
+            try:
+                # The run wrote hashes and a process_log row
+                self.case_data.invalidate_stats(int(self.evidence_id), (STATS_IMAGES, STATS_PROCESS_LOG))
+            except Exception:  # pragma: no cover - defensive
+                LOGGER.warning("Failed to invalidate image statistics", exc_info=True)
+        self._populate_filters()
+
+    def _on_missing_phash_result(self, result: MissingPhashResult) -> None:
+        self._missing_phash_written()
+        QMessageBox.information(self, "Compute Missing Hashes", plain_text(result.message()))
+
+    def _on_missing_phash_error(self, error: str, _traceback: str) -> None:
+        self._missing_phash_written()
+        QMessageBox.critical(
+            self,
+            "Compute Missing Hashes",
+            plain_text(
+                f"Computing the missing hashes stopped with an error:\n{error}\n\n"
+                "The hashes computed before the error are kept."
+            ),
+        )
+
+    def _on_missing_phash_finished(self) -> None:
+        self._close_missing_phash_progress()
+        self._phash_task = None
+        self.compute_phash_button.setEnabled(True)
+
     def _find_similar(self) -> None:
         """Find images similar to the currently selected image using perceptual hash."""
         if not self._current_phash:
@@ -1968,6 +2137,18 @@ class ImagesTab(QWidget):
                     self._hash_check_worker.terminate()
                     self._hash_check_worker.wait(500)
             self._hash_check_worker = None
+
+        # Compute Missing Hashes: cancelled; the task ends before its next
+        # image, and Remove Evidence waits for the thread pool (issue #175)
+        if self._phash_task is not None:
+            task, self._phash_task = self._phash_task, None
+            for signal in (task.signals.progress, task.signals.result, task.signals.error, task.signals.finished):
+                try:
+                    signal.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+            task.cancel()
+        self._close_missing_phash_progress()
 
         # Close hash check progress dialog if open
         if hasattr(self, '_hash_check_progress') and self._hash_check_progress is not None:
