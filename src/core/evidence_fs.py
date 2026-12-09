@@ -140,6 +140,98 @@ def pytsk3_sleuthkit_version() -> Optional[str]:
         return None
 
 
+# Signatures of BitLocker and LUKS volumes, read from the first 512 bytes of
+# a volume by detect_volume_encryption().
+_VOLUME_HEADER_SIZE = 512
+# BitLocker: "-FVE-FS-" at offset 3 (Windows Vista, Windows 7 and later,
+# Used Disk Space Only).
+_BITLOCKER_SIGNATURE = b"-FVE-FS-"
+# BitLocker To Go on a FAT volume: OEM id "MSWIN4.1" at offset 3 and the
+# BitLocker identifier GUID 4967d63b-2e29-4ad8-8399-f6a339e3d001 at offset
+# 424, in the byte order in which it is stored (as libbde compares it).
+_BITLOCKER_TO_GO_OEM_ID = b"MSWIN4.1"
+_BITLOCKER_TO_GO_IDENTIFIER_OFFSET = 424
+_BITLOCKER_IDENTIFIER = bytes((
+    0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A,
+    0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01,
+))
+# LUKS1 and LUKS2: magic "LUKS\xba\xbe" at offset 0 (primary header).
+_LUKS_MAGIC = b"LUKS\xba\xbe"
+
+
+def detect_volume_encryption(handle: Any, partition_offset: int) -> str:
+    """
+    Look for the signature of a BitLocker or LUKS volume at a partition offset.
+
+    Reads the first 512 bytes of the volume through the open pyewf handle
+    (``seek`` and ``read``); nothing is written. Returns:
+
+    - ``"bitlocker"``: bytes 3-10 are ``-FVE-FS-`` (BitLocker volume header
+      of Windows Vista, Windows 7 and later), or the volume header is that
+      of BitLocker To Go on a FAT volume: bytes 3-10 are ``MSWIN4.1`` and
+      bytes 424-439 are the BitLocker identifier GUID
+      4967d63b-2e29-4ad8-8399-f6a339e3d001. ``MSWIN4.1`` alone is the OEM id
+      of an ordinary FAT32 volume and gives ``"none"``.
+      Source: libbde, "BitLocker Drive Encryption (BDE) format
+      specification" (Joachim Metz), section "Volume header", and the check
+      of the identifier in ``libbde/libbde_volume_header.c``.
+    - ``"luks"``: bytes 0-5 are ``LUKS\\xba\\xbe``. Source: "LUKS1 On-Disk
+      Format Specification" 1.2.3 (``LUKS_MAGIC``) and "LUKS2 On-Disk Format
+      Specification" 1.1.5 (``MAGIC_1ST``, the primary header), cryptsetup.
+    - ``"none"``: the 512 bytes were read and hold no BitLocker or LUKS
+      signature. This does not mean that the volume is not encrypted:
+      encryption of another kind is not checked.
+    - ``"unreadable"``: the 512 bytes could not be read, so nothing was
+      checked: the read raised an error or gave fewer than 512 bytes (pyewf
+      gives 0 bytes without an error at an offset past the end of the
+      media, for example for a partition that the partition table places
+      past the end of a truncated image). A debug log line says which.
+
+    A signature shows the header of such a volume, not that its data is
+    encrypted now. The function never raises, so the detection never makes
+    the listing of the partitions fail.
+    """
+    try:
+        handle.seek(partition_offset)
+        header = handle.read(_VOLUME_HEADER_SIZE)
+    except Exception as exc:
+        LOGGER.debug(
+            "Encryption check at offset %d: the volume header could not be read: %s",
+            partition_offset, exc,
+        )
+        return "unreadable"
+    if not isinstance(header, (bytes, bytearray)) or len(header) < _VOLUME_HEADER_SIZE:
+        LOGGER.debug(
+            "Encryption check at offset %d: short read of the volume header (%s bytes)",
+            partition_offset,
+            len(header) if isinstance(header, (bytes, bytearray)) else "no",
+        )
+        return "unreadable"
+    header = bytes(header)
+    if header[3:11] == _BITLOCKER_SIGNATURE:
+        return "bitlocker"
+    if (
+        header[3:11] == _BITLOCKER_TO_GO_OEM_ID
+        and header[
+            _BITLOCKER_TO_GO_IDENTIFIER_OFFSET:_BITLOCKER_TO_GO_IDENTIFIER_OFFSET + 16
+        ] == _BITLOCKER_IDENTIFIER
+    ):
+        return "bitlocker"
+    if header[0:6] == _LUKS_MAGIC:
+        return "luks"
+    return "none"
+
+
+# What the error names when a partition of a partition table could not be
+# opened and has a signature (PyEwfTskFS)
+_SIGNATURE_PARTITION_TEXT = {
+    "bitlocker": "The partition has a BitLocker signature. "
+                 "SurfSifter cannot decrypt BitLocker volumes.",
+    "luks": "The partition has a LUKS signature. "
+            "SurfSifter cannot decrypt LUKS volumes.",
+}
+
+
 def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
     """
     List all partitions in an E01 image with metadata.
@@ -154,6 +246,7 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
             'block_size': 512,  # sector/block size in bytes
             'description': 'NTFS',
             'filesystem_readable': True,
+            'encryption_type': 'none',
             'root_file_count': 42
         },
         ...
@@ -161,6 +254,15 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
 
     Note: block_size is detected from volume info (typically 512 or 4096).
     For direct filesystems (no partition table), block_size comes from FS_Info.
+
+    encryption_type is the result of detect_volume_encryption() at the
+    offset of the partition ("bitlocker", "luks", "none" or "unreadable";
+    "none" means that the header was read and no signature was found,
+    "unreadable" that the header could not be read and nothing was
+    checked). Every partition is checked, also one
+    whose file system pytsk3 could open, and the one entry of an image
+    without a partition table (offset 0). Partition info stored before this
+    key existed has no encryption_type.
     """
     try:
         import pyewf  # type: ignore
@@ -192,6 +294,7 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
             except Exception:
                 pass
 
+            encryption_type = detect_volume_encryption(handle, 0)
             handle.close()
             return [{
                 'index': 0,
@@ -201,6 +304,7 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
                 'block_size': fs_block_size,
                 'description': 'Direct Filesystem',
                 'filesystem_readable': True,
+                'encryption_type': encryption_type,
                 'root_file_count': None
             }]
 
@@ -244,6 +348,7 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
                 'block_size': volume_block_size,
                 'description': desc,
                 'filesystem_readable': fs_readable,
+                'encryption_type': detect_volume_encryption(handle, offset),
                 'root_file_count': root_count
             })
             partition_index += 1
@@ -581,10 +686,14 @@ class PyEwfTskFS(EvidenceFS):
         try:
             return self._pytsk3.FS_Info(self._img_info, offset=offset)
         except OSError as exc:
+            cause = _SIGNATURE_PARTITION_TEXT.get(
+                detect_volume_encryption(self._handle, offset),
+                "The partition may be encrypted, corrupted, or in an unsupported format.",
+            )
             raise RuntimeError(
                 f"Unable to open filesystem on partition {selected.addr} "
                 f"at offset {offset}: {exc}\n"
-                "The partition may be encrypted, corrupted, or in an unsupported format."
+                f"{cause}"
             ) from exc
 
     @property

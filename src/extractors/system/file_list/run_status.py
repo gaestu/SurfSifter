@@ -10,9 +10,13 @@ example the Microsoft reserved partition of a Windows GPT disk, which has
 no file system): there is nothing to list. Such an error is still named in
 the run log and in manifest.json, but does not make the run partial.
 
-Known gap: a BitLocker or damaged partition cannot be opened either and
-looks the same in the records, although it holds files. The status row
-therefore names every partition that is not in the file list.
+An encrypted or damaged partition that pytsk3 cannot open and that has no
+entries is treated the same, although it can hold files. When the partition
+has a BitLocker or LUKS signature (``encryption_type`` of the record, from
+core.evidence_fs), its reason and the status row name the signature. A
+damaged partition, or an encrypted one without such a signature, looks like
+a partition without a file system in the records. The status row therefore
+names every partition that is not in the file list.
 
 Directory evidence (a folder) is listed by a folder walk, not by fls. Its
 manifest.json has ``source: folder_walk`` and, in place of partitions and
@@ -30,6 +34,7 @@ from ..._shared.log_text import log_safe
 
 __all__ = [
     "MANIFEST_NAME",
+    "ENCRYPTION_SIGNATURE_NAMES",
     "partitions_with_missing_entries",
     "read_manifest",
     "coverage_text",
@@ -64,6 +69,12 @@ LEFT_OUT_KINDS = tuple(_LEFT_OUT_TEXT)
 # Kinds after which files can be missing from the list (the run is partial).
 # A link or a special file is not a file of the evidence folder to list.
 INCOMPLETE_KINDS = ("unreadable", "name")
+
+# Names of the signatures that a partition record can carry (encryption_type,
+# from core.evidence_fs.detect_volume_encryption); "none" (no signature
+# found), "unreadable" (nothing checked) and a record without the key have
+# none.
+ENCRYPTION_SIGNATURE_NAMES = {"bitlocker": "BitLocker", "luks": "LUKS"}
 
 # Partitions named in the status row and in a dialog; an image can declare
 # many partitions. The run log and manifest.json name every one.
@@ -135,11 +146,26 @@ def _name(record: dict) -> str:
     return f"{index} ({description})" if description else index
 
 
+def _signature_name(record: dict) -> Optional[str]:
+    """BitLocker or LUKS when the record has that signature, else None."""
+    value = record.get("encryption_type")
+    return ENCRYPTION_SIGNATURE_NAMES.get(value) if isinstance(value, str) else None
+
+
+def _not_listed_name(record: dict) -> str:
+    """_name() of a partition that is not listed, with its BitLocker or LUKS signature if it has one."""
+    signature = _signature_name(record)
+    if signature is None:
+        return _name(record)
+    return f"{_name(record)} [{signature} signature]"
+
+
 def coverage_text(manifest: dict, limit: Optional[int] = MAX_PARTITIONS_SHOWN) -> Optional[str]:
     """
     How many partitions are in the file list, naming the others.
 
-    Example: "4 of 5 partitions listed; not listed: 2 (Microsoft reserved partition)".
+    Example: "4 of 5 partitions listed; not listed: 2 (Microsoft reserved partition)",
+    "...; not listed: 3 (Basic data partition) [BitLocker signature]".
     At most ``limit`` partitions are named (None: all). None when the
     manifest has no partition records (written before #104).
     """
@@ -151,7 +177,7 @@ def coverage_text(manifest: dict, limit: Optional[int] = MAX_PARTITIONS_SHOWN) -
     not_listed = [record for record in records if not record.get("listed")]
     if not_listed:
         shown = not_listed if limit is None else not_listed[:limit]
-        text += "; not listed: " + ", ".join(_name(record) for record in shown)
+        text += "; not listed: " + ", ".join(_not_listed_name(record) for record in shown)
         text += _more(len(not_listed), limit)
     return text
 

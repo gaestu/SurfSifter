@@ -14,6 +14,37 @@ from PySide6.QtWidgets import (
 )
 from app.common.gui_text import PlainLabel, RichLabel, markup
 
+# What the signature check of a partition (encryption_type of
+# core.evidence_fs.list_ewf_partitions) is shown as. "none" means that the
+# first 512 bytes were read and hold no BitLocker or LUKS signature (not that
+# the partition is not encrypted: encryption of another kind is not checked);
+# "unreadable" that they could not be read, so nothing was checked. Partition
+# info stored before the check existed has no encryption_type.
+_ENCRYPTION_TEXT = {
+    "bitlocker": "BitLocker",
+    "luks": "LUKS",
+    "none": "Not detected",
+    "unreadable": "Could not be read",
+}
+ENCRYPTION_NOT_CHECKED = "Not checked"
+
+# Colour of a partition with a BitLocker or LUKS signature in the bar; no
+# other partition is red
+SIGNATURE_COLOR = (211, 47, 47)  # Red
+
+
+def encryption_text(partition: Dict[str, Any]) -> str:
+    """The signature check of a partition as the Disk tab and the disk layout show it."""
+    value = partition.get("encryption_type")
+    if not isinstance(value, str):
+        return ENCRYPTION_NOT_CHECKED
+    return _ENCRYPTION_TEXT.get(value, ENCRYPTION_NOT_CHECKED)
+
+
+def has_encryption_signature(partition: Dict[str, Any]) -> bool:
+    """True when a BitLocker or LUKS signature was found on the partition."""
+    return partition.get("encryption_type") in ("bitlocker", "luks")
+
 
 class DiskLayoutWidget(QWidget):
     """Visual representation of disk partitions."""
@@ -94,7 +125,8 @@ class DiskLayoutWidget(QWidget):
             details_html.append(markup("<tr><th align='left'>ID</th>"))
             details_html.append(markup("<th align='left'>Size</th>"))
             details_html.append(markup("<th align='left'>Type</th>"))
-            details_html.append(markup("<th align='left'>Offset</th></tr>"))
+            details_html.append(markup("<th align='left'>Offset</th>"))
+            details_html.append(markup("<th align='left'>Encryption</th></tr>"))
 
             for part in self.partitions:
                 part_id = part.get('index', part.get('addr', '?'))
@@ -102,7 +134,8 @@ class DiskLayoutWidget(QWidget):
                 desc = part.get('description', 'Unknown')
                 offset = self._format_size(part.get('offset', 0))
                 details_html.append(markup(
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", part_id, size, desc, offset
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    part_id, size, desc, offset, encryption_text(part),
                 ))
 
             details_html.append(markup("</table>"))
@@ -197,6 +230,10 @@ class PartitionBarWidget(QFrame):
     @staticmethod
     def _get_partition_color(partition: Dict[str, Any]) -> QColor:
         """Get color for partition based on type."""
+        # A BitLocker or LUKS signature, whatever the description says
+        if has_encryption_signature(partition):
+            return QColor(*SIGNATURE_COLOR)
+
         desc = partition.get('description', '').lower()
 
         # NTFS partitions (typical Windows system)

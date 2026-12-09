@@ -93,6 +93,34 @@ def test_coverage_names_the_partitions_not_listed():
     )
 
 
+@pytest.mark.parametrize(("encryption_type", "name"), [("bitlocker", "BitLocker"), ("luks", "LUKS")])
+def test_coverage_names_the_encryption_signature_of_a_partition_not_listed(encryption_type, name):
+    """Issue #43: a partition with a signature is told apart from one without a file system."""
+    signed = dict(record(3, "Basic data partition", listed=False, readable=False, fls_failed=True),
+                     encryption_type=encryption_type)
+    reserved = dict(GPT[1], encryption_type="none")
+    parts = [GPT[0], reserved, signed, dict(record(4), encryption_type="bitlocker")]
+    assert coverage_text({"partitions": parts}) == (
+        "2 of 4 partitions listed; not listed: 2 (Microsoft reserved partition), "
+        f"3 (Basic data partition) [{name} signature]"
+    )
+    # The signature also without a description
+    no_description = dict(record(5, listed=False), encryption_type=encryption_type)
+    assert coverage_text({"partitions": [no_description]}) == (
+        f"0 of 1 partitions listed; not listed: 5 [{name} signature]"
+    )
+    # Other values ("unreadable": nothing was checked), and a record without the key, name no signature
+    others = [
+        dict(record(index, "Basic data partition", listed=False), encryption_type=value)
+        for index, value in enumerate(["none", "unreadable", None, "veracrypt", ["bitlocker"], 1], start=6)
+    ]
+    assert coverage_text({"partitions": others + [record(12, listed=False)]}) == (
+        "0 of 7 partitions listed; not listed: 6 (Basic data partition), 7 (Basic data partition), "
+        "8 (Basic data partition), 9 (Basic data partition), 10 (Basic data partition), "
+        "11 (Basic data partition), 12"
+    )
+
+
 def test_coverage_without_description_gives_the_number_only():
     parts = [record(1), record(2, listed=False), record(3, listed=False)]
     assert coverage_text({"partitions": parts}) == "1 of 3 partitions listed; not listed: 2, 3"

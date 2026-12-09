@@ -235,6 +235,7 @@ def test_fls_runs_on_a_partition_without_recognised_file_system(generator, fake_
         "length": 2048 * 512,
         "block_size": 512,
         "filesystem_readable": False,
+        "encryption_type": "none",
         "entries_added": 0,
         "entries": 0,
         "listed": False,
@@ -263,6 +264,75 @@ def test_fls_runs_on_a_partition_without_recognised_file_system(generator, fake_
     assert listed["listed"] is True
     assert listed["fls_failed"] is False
     assert listed["reason"] is None
+
+
+@pytest.mark.parametrize(("encryption_type", "name"), [("bitlocker", "BitLocker"), ("luks", "LUKS")])
+def test_partition_with_an_encryption_signature_names_it_in_record_and_reason(
+    generator, fake_fls, detected, encryption_type, name
+):
+    """Issue #43: the record carries encryption_type, and the reason names the signature first."""
+    detected.partitions = [
+        partition(1, EFI, "EFI system partition"),
+        partition(2, WINDOWS, readable=False, encryption_type=encryption_type),
+    ]
+    fake_fls.set_listing(EFI, allocated=["/EFI/a.efi"])
+    fake_fls.set_failure(WINDOWS, exit_code=1, stderr="Possible encryption detected (High entropy (8.00))")
+
+    result = generator.generate()
+
+    assert result.success is True
+    signed = record(result, 2)
+    assert signed["encryption_type"] == encryption_type
+    assert signed["listed"] is False
+    assert signed["reason"] == (
+        f"the partition has a {name} signature; "
+        "pytsk3 could not open a file system on the partition; fls failed ("
+        "allocated pass: exit code 1: Possible encryption detected (High entropy (8.00)); "
+        "deleted pass: exit code 1: Possible encryption detected (High entropy (8.00)))"
+    )
+    assert record(result, 1)["encryption_type"] == "none"
+
+
+def test_listed_partition_with_a_signature_keeps_it_in_the_record_without_reason(generator, fake_fls, detected):
+    """A BitLocker To Go volume can be readable as FAT: listed, so no reason."""
+    detected.partitions = [partition(1, EFI, "FAT32", encryption_type="bitlocker")]
+    fake_fls.set_listing(EFI, allocated=["/BitLockerToGo.exe"])
+
+    result = generator.generate()
+
+    only = record(result, 1)
+    assert (only["listed"], only["encryption_type"], only["reason"]) == (True, "bitlocker", None)
+
+
+def test_partition_info_without_encryption_type_gives_none_in_the_record(generator, fake_fls, detected):
+    """A detection that gives no encryption_type: the record says so (None), and the reason names no signature."""
+    without_key = partition(1, EFI, readable=False)
+    del without_key["encryption_type"]
+    detected.partitions = [without_key, partition(2, WINDOWS)]
+    fake_fls.set_failure(EFI, exit_code=1)
+    fake_fls.set_listing(WINDOWS, allocated=["/a.txt"])
+
+    result = generator.generate()
+
+    only = record(result, 1)
+    assert only["encryption_type"] is None
+    assert "signature" not in only["reason"]
+
+
+def test_partition_whose_header_could_not_be_read_carries_it_and_names_no_signature(generator, fake_fls, detected):
+    """"unreadable": nothing was checked; the record has the value as given, the reason no signature."""
+    detected.partitions = [partition(1, EFI), partition(2, WINDOWS, readable=False, encryption_type="unreadable")]
+    fake_fls.set_listing(EFI, allocated=["/a.txt"])
+    fake_fls.set_failure(WINDOWS, exit_code=1)
+
+    result = generator.generate()
+
+    unread = record(result, 2)
+    assert unread["encryption_type"] == "unreadable"
+    assert unread["reason"] == (
+        "pytsk3 could not open a file system on the partition; "
+        "fls failed (allocated pass: exit code 1; deleted pass: exit code 1)"
+    )
 
 
 def test_readable_partition_on_which_fls_fails_names_only_fls(generator, fake_fls, detected):

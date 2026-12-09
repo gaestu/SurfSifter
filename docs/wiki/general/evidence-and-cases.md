@@ -23,6 +23,19 @@ A file name without a letter or digit from a-z and 0-9 (`___.E01`, or `диск.
 
 An image added under another name than its file name has a tab with that name. The name is checked again when the evidence is written to the case database, so no way of adding an evidence can give two evidences one folder.
 
+### Partitions of an image
+When an image is added, SurfSifter detects its partitions. The **Overview** tab of the evidence shows them under **Disk & Partitions**: a bar that shows the partitions by size (a partition whose size is recorded as 0 has no block in it), a table with number, size, type, offset and encryption of each partition, and a second table with the columns **Partition**, **Size**, **Type**, **Filesystem** (whether pytsk3 could open a file system on it; always `Yes` for an image without a partition table), **Encryption** and **Files** (entries in its root folder). **Rescan Partitions** detects the partitions of the image again.
+
+**Encryption** says whether the first 512 bytes of the partition hold the signature of a BitLocker or a LUKS volume. An image without a partition table is checked at its start. A partition with such a signature is usually an encrypted volume, but the signature alone does not show that its data is encrypted now (for example a BitLocker volume whose decryption had not ended). This is detection only: SurfSifter cannot decrypt BitLocker or LUKS volumes.
+
+- `BitLocker`: the BitLocker signature `-FVE-FS-`, or the header of BitLocker To Go on a FAT volume (the OEM id `MSWIN4.1` together with the BitLocker identifier). Such a partition can show **Filesystem** `Yes`: a BitLocker To Go volume has an unencrypted FAT part (according to the libbde format description, with the BitLocker To Go reader), and an image without a partition table always shows `Yes`.
+- `LUKS`: the LUKS signature (LUKS1 and LUKS2).
+- `Not detected`: the 512 bytes were read and hold no BitLocker or LUKS signature. This does not mean that the partition is not encrypted: encryption of another kind is not checked.
+- `Could not be read`: the first 512 bytes of the partition could not be read from the image, so nothing was checked (for example for a partition that the partition table places past the end of a truncated image).
+- `Not checked`: the partitions were detected before this check existed (an image added with an earlier version). **Rescan Partitions** checks them.
+
+A partition with a BitLocker or LUKS signature is red in the bar; no other partition is red. When SurfSifter cannot open the file system of a partition of a partition table and the partition has a signature, the error names it: "The partition has a BitLocker signature. SurfSifter cannot decrypt BitLocker volumes." (for LUKS: "The partition has a LUKS signature. SurfSifter cannot decrypt LUKS volumes.").
+
 ## Adding a folder
 **Add Folder** (beside **Add Evidence**, with a case open) opens a form:
 

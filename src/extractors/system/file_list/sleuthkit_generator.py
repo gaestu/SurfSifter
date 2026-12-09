@@ -37,6 +37,7 @@ from .table_writer import (
     ensure_unique_index,
     insert_rows,
 )
+from .run_status import ENCRYPTION_SIGNATURE_NAMES
 from .sleuthkit_utils import (
     NO_STDERR,
     first_error_line,
@@ -198,6 +199,7 @@ class SleuthKitFileListGenerator:
                 'block_size': p.get('block_size', 512),
                 'description': p.get('description', ''),
                 'filesystem_readable': bool(p.get('filesystem_readable', True)),
+                'encryption_type': p.get('encryption_type'),
             }
             for p in raw_partitions or []
         ]
@@ -240,6 +242,13 @@ class SleuthKitFileListGenerator:
             reason = f"the generation stopped before the partition was listed completely ({stopped or 'error'})"
         elif entries == 0:
             reasons = []
+            encryption_type = partition.get('encryption_type')
+            signature = (
+                ENCRYPTION_SIGNATURE_NAMES.get(encryption_type)
+                if isinstance(encryption_type, str) else None
+            )
+            if signature:
+                reasons.append(f"the partition has a {signature} signature")
             if not partition.get('filesystem_readable', True):
                 reasons.append("pytsk3 could not open a file system on the partition")
             if pass_errors:
@@ -260,6 +269,7 @@ class SleuthKitFileListGenerator:
             'length': partition.get('length', 0),
             'block_size': partition.get('block_size', 512),
             'filesystem_readable': bool(partition.get('filesystem_readable', True)),
+            'encryption_type': partition.get('encryption_type'),
             'entries_added': entries_added,
             'entries': entries,
             'listed': entries > 0,
