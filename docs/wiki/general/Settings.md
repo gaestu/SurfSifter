@@ -18,18 +18,23 @@ Settings are auto-saved when you click **Save** in the Preferences dialog. Unkno
 - **Open config directory** — opens the configuration folder in your file manager.
 
 ### Tools
-Configure paths for optional external tools. Each tool has:
-- **Browse** — select the executable path manually.
-- **Test** — verify the tool is functional and meets the minimum version.
-- **Reset** — clear the custom path and revert to PATH-based discovery.
+Shows the optional external tools under **FORENSIC TOOLS** and the Python libraries `pytsk3` and `pyewf` under **PYTHON LIBRARIES**, each with status, version and path. For the selected tool:
+- **Test Tool** — for a program, runs its version command and says whether it answered; for a Python library, says that the module can be imported, as found when the tools were discovered. Only for a tool that was found.
+- **Set Custom Path...** — select the executable manually.
+- **Reset to Auto** — clear the custom path and revert to PATH-based discovery.
 
 Supported tools:
 | Tool | Minimum version | Purpose |
 | --- | --- | --- |
 | bulk_extractor | 1.6.0 | URL/email/crypto/domain bulk extraction |
+| swiftbeaver | 0.4.0 | Image carving and URL extraction |
 | foremost | 1.5.0 | File carving (images, documents) |
-| exiftool | 12.0.0 | EXIF/metadata extraction |
+| scalpel | 1.0.0 | File carving (alternative to foremost) |
+| firejail | 0.9.60 | Sandboxed browser preview |
 | ewfmount | 20140608 | E01 image mounting (carving fallback) |
+| fusermount | — | Unmounts the E01 image mounted by ewfmount (`fusermount3`, then `fusermount`) |
+
+A tool whose version is below the minimum is shown with the status Error. A custom path is used if it is an absolute path that exists; otherwise the tool is looked up on `PATH`. The path shown is found by the same rule as the path the tool is started with.
 
 Custom paths are saved in `~/.config/surfsifter/tool_paths.json` and persist across sessions. See the **External Tools** page for installation guides.
 

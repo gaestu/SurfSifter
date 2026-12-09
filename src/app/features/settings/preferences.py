@@ -144,7 +144,6 @@ class PreferencesDialog(QDialog):
 
         self.bulk_edit = self._create_path_row("bulk_extractor", settings.tools.bulk_extractor, form)
         self.foremost_edit = self._create_path_row("foremost / scalpel", settings.tools.foremost, form)
-        self.exiftool_edit = self._create_path_row("exiftool", settings.tools.exiftool, form)
         self.ewfmount_edit = self._create_path_row("ewfmount", settings.tools.ewfmount, form)
 
         widget.setLayout(form)
@@ -1439,7 +1438,6 @@ class PreferencesDialog(QDialog):
             for name, widget in [
                 ("bulk_extractor", self.bulk_edit),
                 ("foremost / scalpel", self.foremost_edit),
-                ("exiftool", self.exiftool_edit),
                 ("ewfmount", self.ewfmount_edit),
             ]:
                 path = widget.text().strip()
@@ -1472,14 +1470,12 @@ class PreferencesDialog(QDialog):
             tools = ToolPaths(
                 bulk_extractor="",
                 foremost="",
-                exiftool="",
                 ewfmount="",
             )
         else:
             tools = ToolPaths(
                 bulk_extractor=self.bulk_edit.text().strip(),
                 foremost=self.foremost_edit.text().strip(),
-                exiftool=self.exiftool_edit.text().strip(),
                 ewfmount=self.ewfmount_edit.text().strip(),
             )
 

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any, Generator, Tuple
 
 from extractors.callbacks import ExtractorCallbacks
-from core import executable_lookup
+from core.tool_registry import find_tool
 from core.logging import get_logger
 from core.subprocess_env import clean_subprocess_env
 
@@ -62,47 +62,68 @@ def _resolve_input_source(evidence_fs) -> Generator[Tuple[str, str], None, None]
     # Try E01 segments (PyEwfTskFS)
     ewf_paths = getattr(evidence_fs, "ewf_paths", None)
     if ewf_paths and isinstance(ewf_paths, (list, tuple)) and ewf_paths:
-        # Check for ewfmount
-        ewfmount_path = executable_lookup.find_executable("ewfmount")
+        # ewfmount and fusermount: the custom path of the Tools tab if it is
+        # an absolute path that exists, else PATH (fusermount3 first)
+        ewfmount_path = find_tool("ewfmount")
         if ewfmount_path:
+            fusermount_path = find_tool("fusermount")
             temp_mount = Path(tempfile.mkdtemp(prefix="waba_ewf_"))
             mounted = False
+            start_failed = False
             try:
                 LOGGER.info("Mounting E01 for carving: %s -> %s", ewf_paths[0], temp_mount)
-                subprocess.run(
-                    [ewfmount_path, str(ewf_paths[0]), str(temp_mount)],
-                    check=True,
-                    capture_output=True,
-                    env=clean_subprocess_env(),
-                )
-                mounted = True
+                try:
+                    subprocess.run(
+                        [ewfmount_path, str(ewf_paths[0]), str(temp_mount)],
+                        check=True,
+                        capture_output=True,
+                        env=clean_subprocess_env(),
+                    )
+                except OSError as exc:
+                    # A custom path can be a folder or a file that cannot be
+                    # executed: the E01 is read directly, as after a failed mount
+                    LOGGER.error("ewfmount could not be started (%s): %s", ewfmount_path, exc)
+                    start_failed = True
 
-                # Find raw image (usually 'ewf1')
-                raw_files = list(temp_mount.iterdir())
-                if raw_files:
-                    # Prefer 'ewf1' if present, else first file
-                    ewf1 = temp_mount / "ewf1"
-                    input_path = str(ewf1) if ewf1.exists() else str(raw_files[0])
-                    LOGGER.info("Using mounted raw image: %s", input_path)
-                    yield input_path, "ewf_mount"
-                else:
-                    raise RuntimeError("ewfmount created empty directory")
+                if not start_failed:
+                    mounted = True
+
+                    # Find raw image (usually 'ewf1')
+                    raw_files = list(temp_mount.iterdir())
+                    if raw_files:
+                        # Prefer 'ewf1' if present, else first file
+                        ewf1 = temp_mount / "ewf1"
+                        input_path = str(ewf1) if ewf1.exists() else str(raw_files[0])
+                        LOGGER.info("Using mounted raw image: %s", input_path)
+                        yield input_path, "ewf_mount"
+                    else:
+                        raise RuntimeError("ewfmount created empty directory")
             except subprocess.CalledProcessError as exc:
                 LOGGER.error("Failed to mount E01: %s", exc.stderr)
                 # Fallback to direct E01
                 yield str(ewf_paths[0]), "ewf"
             finally:
                 # Unmount
-                fusermount_path = executable_lookup.find_executable("fusermount")
                 if fusermount_path:
-                    subprocess.run([fusermount_path, "-u", str(temp_mount)], check=False,
-                                   env=clean_subprocess_env())
+                    try:
+                        subprocess.run([fusermount_path, "-u", str(temp_mount)], check=False,
+                                       env=clean_subprocess_env())
+                    except OSError as exc:
+                        if mounted:
+                            LOGGER.warning("%s could not be started (%s); %s stays mounted",
+                                           fusermount_path, exc, temp_mount)
+                        else:
+                            LOGGER.warning("%s could not be started: %s", fusermount_path, exc)
                 elif mounted:
-                    LOGGER.warning("fusermount not found; %s stays mounted", temp_mount)
+                    LOGGER.warning("fusermount3 or fusermount not found; %s stays mounted", temp_mount)
                 try:
                     temp_mount.rmdir()
                 except OSError:
                     pass
+            if start_failed:
+                # Outside the try above: an exception the caller raises here
+                # is not taken for a failed mount
+                yield str(ewf_paths[0]), "ewf"
         else:
             LOGGER.warning("ewfmount not found. Foremost may fail on E01 files.")
             yield str(ewf_paths[0]), "ewf"

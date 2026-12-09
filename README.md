@@ -234,7 +234,6 @@ Discovered automatically on `PATH`:
 - **scalpel** — Advanced file carving
 - **bulk_extractor** — URL/email/crypto extraction
 - **swiftbeaver** — Image carving and URL extraction (native E01 support)
-- **exiftool** — EXIF metadata extraction
 - **firejail** — Browser sandboxing (security feature)
 
 Tool status visible in **Tools tab** (application GUI).

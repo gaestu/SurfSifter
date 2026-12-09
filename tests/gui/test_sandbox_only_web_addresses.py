@@ -1,6 +1,7 @@
 """The sandbox opens only http and https addresses from the evidence."""
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,15 @@ from app.common import sandbox_helpers
 from app.common.dialogs import sandbox_browser
 from app.common.dialogs.sandbox_browser import SandboxSettings, open_url_external_sandboxed
 from app.common.web_links import NOT_A_WEB_ADDRESS
+
+
+@pytest.fixture(autouse=True)
+def _home_of_the_test(tmp_path, monkeypatch):
+    """find_tool reads tool_paths.json below the home folder: not the real one (#169)."""
+    home = tmp_path / "home_of_the_test"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
 
 NOT_WEB = [
     "--renderer-cmd-prefix=/tmp/tool",

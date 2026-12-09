@@ -103,18 +103,6 @@ class ToolRegistry:
             ],
             "required_by": ["foremost_carver extractor (alternative to foremost)"],
         },
-        "exiftool": {
-            "executable": "exiftool",
-            "min_version": "12.0.0",
-            "version_command": ["-ver"],
-            "version_parser": lambda out: out.strip(),
-            "capabilities": [
-                "exif_extraction",
-                "metadata_reading",
-                "image_analysis",
-            ],
-            "required_by": ["image postprocessing"],
-        },
         "ewfmount": {
             "executable": "ewfmount",
             "min_version": "20140608",
@@ -125,6 +113,17 @@ class ToolRegistry:
                 "mounted_fs",
             ],
             "required_by": ["image carving worker (E01 mount fallback)"],
+        },
+        "fusermount": {
+            # Tried in this order: a system with FUSE 3 may have only fusermount3
+            "executables": ("fusermount3", "fusermount"),
+            "version_command": ["-V"],
+            # "fusermount3 version: 3.14.0"
+            "version_parser": lambda out: out.split()[-1] if out.split() else None,
+            "capabilities": [
+                "fuse_unmount",
+            ],
+            "required_by": ["image carving worker (unmounts the E01 mounted by ewfmount)"],
         },
         "pytsk3": {
             "import_check": "pytsk3",
@@ -230,19 +229,7 @@ class ToolRegistry:
         if "import_check" in tool_spec:
             return self._check_python_module(tool_name, tool_spec)
 
-        # Check for custom path first
-        if tool_name in self._custom_paths:
-            tool_path = self._custom_paths[tool_name]
-            # A path that is not absolute would be read below the folder
-            # the application was started from: it is not used
-            if tool_path.is_absolute() and tool_path.exists():
-                return self._check_tool_version(tool_name, tool_path, tool_spec)
-            else:
-                LOGGER.warning(f"Custom path for {tool_name} is not an absolute path or does not exist: {tool_path}")
-
-        # Try to find executable on PATH
-        executable = tool_spec["executable"]
-        tool_path = executable_lookup.find_executable(executable)
+        tool_path = self.find_path(tool_name)
 
         if tool_path is None:
             return ToolInfo(
@@ -254,7 +241,47 @@ class ToolRegistry:
                 error_message=f"Not found on PATH"
             )
 
-        return self._check_tool_version(tool_name, Path(tool_path), tool_spec)
+        return self._check_tool_version(tool_name, tool_path, tool_spec)
+
+    def find_path(self, tool_name: str) -> Optional[Path]:
+        """Return the path of the program of a tool, or None if none is found.
+
+        The custom path of the tool is used if it is an absolute path that
+        exists. Otherwise the program names of the tool are looked up with
+        ``executable_lookup.find_executable``, in their order (fusermount:
+        ``fusermount3``, then ``fusermount``). Nothing is started here, so
+        no version is checked. None for an unknown tool and for a Python
+        module.
+        """
+        tool_spec = self.KNOWN_TOOLS.get(tool_name)
+        if tool_spec is None or "import_check" in tool_spec:
+            return None
+
+        if tool_name in self._custom_paths:
+            tool_path = self._custom_paths[tool_name]
+            # A path that is not absolute would be read below the folder
+            # the application was started from: it is not used
+            if tool_path.is_absolute() and tool_path.exists():
+                return tool_path
+            LOGGER.warning(f"Custom path for {tool_name} is not an absolute path or does not exist: {tool_path}")
+
+        return self.find_on_search_path(tool_name)
+
+    @classmethod
+    def find_on_search_path(cls, tool_name: str) -> Optional[Path]:
+        """Look up the program names of a tool with ``find_executable``, in their order.
+
+        The custom path is not asked. None for an unknown tool, for a Python
+        module and when no program name is found.
+        """
+        tool_spec = cls.KNOWN_TOOLS.get(tool_name)
+        if tool_spec is None or "import_check" in tool_spec:
+            return None
+        for program_name in tool_spec.get("executables", (tool_spec.get("executable"),)):
+            found = executable_lookup.find_executable(program_name)
+            if found is not None:
+                return Path(found)
+        return None
 
     def _check_tool_version(self, tool_name: str, tool_path: Path, tool_spec: dict) -> ToolInfo:
         """Check tool version and validate against minimum version."""
@@ -500,3 +527,26 @@ class ToolRegistry:
 
         except Exception as e:
             return False, f"Test failed: {e}"
+
+
+def find_tool(tool_name: str) -> Optional[str]:
+    """Return the full path of the program of a tool of ``KNOWN_TOOLS``, or None.
+
+    For code that starts a tool outside the tool discovery of the carvers
+    (firejail, ewfmount, fusermount). The custom path saved in
+    ``tool_paths.json`` is used as described in ``ToolRegistry.find_path``,
+    the code that also gives the path shown in the Tools tab of Preferences.
+    ``tool_paths.json`` is read on each call; no program is started.
+    If the registry cannot be built or a custom path cannot be checked (for
+    example when ``~/.config/surfsifter`` cannot be created), a warning is
+    logged and the program names of the tool are looked up as without a
+    custom path. A ``tool_paths.json`` that cannot be read or parsed is
+    logged as an error by ``ToolRegistry`` and treated as empty. No exception
+    is raised.
+    """
+    try:
+        tool_path = ToolRegistry().find_path(tool_name)
+    except Exception as exc:
+        LOGGER.warning("Custom path of %s not read (%s); looking it up on PATH", tool_name, exc)
+        tool_path = ToolRegistry.find_on_search_path(tool_name)
+    return str(tool_path) if tool_path is not None else None

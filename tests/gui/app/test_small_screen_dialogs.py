@@ -47,6 +47,15 @@ from extractors import ExtractorRegistry
 
 pytestmark = pytest.mark.gui_offscreen
 
+
+@pytest.fixture(autouse=True)
+def _home_of_the_test(tmp_path, monkeypatch):
+    """find_tool reads tool_paths.json below the home folder: not the real one (#169)."""
+    home = tmp_path / "home_of_the_test"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+
 SRC = Path(__file__).resolve().parents[3] / "src"
 MAX_HEIGHT = 600
 MAX_WIDTH = 1280

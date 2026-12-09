@@ -14,6 +14,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _home_of_the_test(tmp_path, monkeypatch):
+    """find_tool reads tool_paths.json below the home folder: not the real one (#169)."""
+    home = tmp_path / "home_of_the_test"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+
 class TestSandboxAvailability:
     """Tests for sandbox method detection."""
 

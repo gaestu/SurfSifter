@@ -17,6 +17,14 @@ import pytest
 from core.tool_discovery import ToolInfo
 
 
+@pytest.fixture(autouse=True)
+def _home_of_the_test(tmp_path, monkeypatch):
+    """find_tool reads tool_paths.json below the home folder: not the real one (#169)."""
+    home = tmp_path / "home_of_the_test"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+
 class Stop(Exception):
     """Raised by the fake process start, after it has recorded the command."""
 

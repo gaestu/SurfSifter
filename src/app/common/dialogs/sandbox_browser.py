@@ -30,6 +30,7 @@ from app.common.screen_fit import limit_to_screen
 from app.common.web_links import NOT_A_WEB_ADDRESS, web_url
 from core import executable_lookup
 from core.subprocess_env import clean_subprocess_env
+from core.tool_registry import find_tool
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtWidgets import (
     QDialog,
@@ -172,8 +173,12 @@ def detect_browser(for_firejail: bool = False) -> Optional[str]:
 
 
 def has_firejail() -> bool:
-    """Check if firejail is available (Linux only)."""
-    return platform.system() == "Linux" and executable_lookup.find_executable("firejail") is not None
+    """Check if firejail is available (Linux only).
+
+    firejail is found as the Tools tab of Preferences shows it: its custom
+    path there if that is an absolute path that exists, else on PATH.
+    """
+    return platform.system() == "Linux" and find_tool("firejail") is not None
 
 
 def has_firejail_compatible_browser() -> bool:
@@ -237,7 +242,7 @@ def open_url_external_sandboxed(
     if not browser_path:
         logger.error("Browser for external sandbox not found: %s", browser)
         return False
-    firejail_path = executable_lookup.find_executable("firejail") if use_firejail else None
+    firejail_path = find_tool("firejail") if use_firejail else None
     if use_firejail and not firejail_path:
         logger.error("firejail not found")
         return False
