@@ -17,6 +17,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Dict, List, Sequence, Tuple
 
+from .image_names import image_name_sql_for
+
 __all__ = [
     "ARTIFACT_EXPORT_SPECS",
     "REFERENCE_LIST_SPECS",
@@ -37,6 +39,16 @@ __all__ = [
 #   - "ts_expr":   SQL expression used for "most recent timestamp"
 #                  ordering (NULLs sort last)
 #   - "tie_expr":  SQL expression used as alphabetical tiebreaker
+#   - "tie_break_expr" (optional): SQL expression that breaks ties of
+#                  "tie_expr" before the primary key
+#
+# ``_IMAGE_NAME`` in "columns" or "tie_expr" of a spec, and ``{image_name}``
+# in the SQL of the image entry of ``REFERENCE_LIST_SPECS``, is replaced when
+# the query is run by the name a picture is shown under
+# (``image_name_sql_for``), as in the Images tab: worked out from the finds
+# of the picture; it is the name of the copy (``images.filename``) only when
+# no find gives a name or the database has no ``image_discoveries``. Other
+# keys are not replaced.
 #
 # Some artifact types appear in the codebase under multiple legacy names
 # (e.g. "download" / "downloads" / "browser_download").  All known
@@ -48,6 +60,19 @@ _BROWSER_PROFILE_EXPR = (
     "CASE WHEN profile IS NOT NULL AND profile != '' "
     "THEN ' / ' || profile ELSE '' END)"
 )
+
+
+# Replaced by the name shown of the picture of the images row of a query
+# (#178), in the places named above
+_IMAGE_NAME = "{image_name}"
+
+
+def _with_image_name(conn: sqlite3.Connection, expr: str, alias: str) -> str:
+    """``expr`` with ``_IMAGE_NAME`` replaced by the SQL of the name shown
+    (``image_name_sql_for``) for the ``images`` row under ``alias``."""
+    if _IMAGE_NAME not in expr:
+        return expr
+    return expr.replace(_IMAGE_NAME, image_name_sql_for(conn, alias).name)
 
 
 def _json_value_expr(path: str) -> str:
@@ -184,7 +209,7 @@ ARTIFACT_EXPORT_SPECS: Dict[str, Dict[str, Any]] = {
     "image": {
         "table": "images",
         "columns": [
-            "filename",
+            _IMAGE_NAME,
             "COALESCE(rel_path, '')",
             "COALESCE(ts_utc, '')",
         ],
@@ -194,7 +219,10 @@ ARTIFACT_EXPORT_SPECS: Dict[str, Dict[str, Any]] = {
             ("discovered_by", "COALESCE(a.first_discovered_by, '')"),
         ],
         "ts_expr": "ts_utc",
-        "tie_expr": "filename",
+        # The name shown, then the SHA-256, as the image report modules
+        # order; the id depends on the order of the ingestions
+        "tie_expr": _IMAGE_NAME,
+        "tie_break_expr": "sha256",
     },
     "file_list": {
         "table": "file_list",
@@ -389,13 +417,13 @@ REFERENCE_LIST_SPECS: List[Dict[str, Any]] = [
                 SELECT dm.list_name AS list_name,
                        i.id AS pk,
                       i.id AS artifact_id,
-                       i.filename AS col1,
+                       {image_name} AS col1,
                        COALESCE(i.rel_path, '') AS col2,
                        COALESCE(i.md5, '') AS col3,
                       COALESCE(i.rel_path, '') AS rel_path,
                       COALESCE(i.first_discovered_by, '') AS discovered_by,
                        i.ts_utc AS ts,
-                       i.filename AS tie
+                       i.sha256 AS sha
                 FROM distinct_matches dm
                 JOIN images i ON i.id = dm.artifact_id
             ),
@@ -404,8 +432,10 @@ REFERENCE_LIST_SPECS: List[Dict[str, Any]] = [
                       col1, col2, col3,
                        ROW_NUMBER() OVER (
                            PARTITION BY list_name
-                           -- pk ASC is the deterministic tiebreaker.
-                           ORDER BY (ts IS NULL) ASC, ts DESC, tie ASC, pk ASC
+                           -- The name shown (col1), then the SHA-256, as the
+                           -- image report modules order (#178); pk ASC is the
+                           -- deterministic tiebreaker.
+                           ORDER BY (ts IS NULL) ASC, ts DESC, col1 ASC, sha ASC, pk ASC
                        ) AS rn,
                        COUNT(*) OVER (PARTITION BY list_name) AS total
                 FROM joined
@@ -509,7 +539,9 @@ def _fetch_artifact_rows(
     if not _table_exists(conn, table):
         return [], 0, []
 
-    select_exprs = ", ".join(spec["columns"])
+    select_exprs = ", ".join(
+        _with_image_name(conn, expr, "a") for expr in spec["columns"]
+    )
     metadata_columns = spec.get("metadata_columns", [])
     metadata_names = [name for name, _expr in metadata_columns]
     metadata_selects = [
@@ -519,7 +551,8 @@ def _fetch_artifact_rows(
     if metadata_selects:
         select_exprs = ", ".join([select_exprs, *metadata_selects])
     ts_expr = spec["ts_expr"]
-    tie_expr = spec["tie_expr"]
+    tie_expr = _with_image_name(conn, spec["tie_expr"], "a")
+    tie_break_expr = spec.get("tie_break_expr", "NULL")
     extra_where = spec.get("where")
     extra_where_sql = f" AND {extra_where}" if extra_where else ""
 
@@ -552,6 +585,7 @@ def _fetch_artifact_rows(
         SELECT {select_exprs},
                {ts_expr} AS _ts,
                {tie_expr} AS _tie,
+               {tie_break_expr} AS _tie_break,
                a.id AS _pk
         FROM {table} a
         WHERE a.id IN (
@@ -566,7 +600,7 @@ def _fetch_artifact_rows(
         -- Final ASC on a.id is the deterministic tiebreaker so two
         -- runs against identical evidence always pick the same sample
         -- rows when ts/tie collide (e.g. timeline rows).
-        ORDER BY (_ts IS NULL) ASC, _ts DESC, _tie ASC, _pk ASC
+        ORDER BY (_ts IS NULL) ASC, _ts DESC, _tie ASC, _tie_break ASC, _pk ASC
         LIMIT ?
     """
     cursor = conn.execute(
@@ -762,7 +796,7 @@ def get_reference_list_match_export(
         kind = spec["kind"]
         try:
             cursor = conn.execute(
-                spec["sql"],
+                _with_image_name(conn, spec["sql"], "i"),
                 {
                     "eid": evidence_id,
                     "top_n": int(top_n),

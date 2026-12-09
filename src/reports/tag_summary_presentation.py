@@ -52,7 +52,8 @@ ARTIFACT_PRESENTATION: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "bookmark": ("Bookmarks", ("Title", "URL", "Browser/profile")),
     "cookie": ("Cookies", ("Host", "Name", "Browser/profile")),
     "autofill": ("Form data", ("Field name", "Value", "Browser/profile")),
-    "image": ("Images", ("Filename", "Path", "Timestamp")),
+    # The name shown beside the path of the copy in the case folder (#178)
+    "image": ("Images", ("Filename", "Path of the copy", "Timestamp")),
     "file_list": ("Files", ("File name", "Path", "Modified")),
     "session_tab": ("Session tabs", ("Title", "URL", "Browser/profile")),
     "site_permission": (
@@ -84,7 +85,7 @@ ARTIFACT_PRESENTATION: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 # reference-list match kind → column headers (label is "{list_name} ({kind})")
 REFERENCE_PRESENTATION: Dict[str, Tuple[str, ...]] = {
     "url": ("URL", "Visit timestamp", "Source"),
-    "image": ("Filename", "Path", "MD5"),
+    "image": ("Filename", "Path of the copy", "MD5"),
     "file": ("File name", "Path", "Modified"),
 }
 
