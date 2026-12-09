@@ -190,6 +190,7 @@ from .helpers import (
     get_download_domains,
     get_url_download_status,
     find_url_by_filename_domain,
+    find_similar_downloads,
     # Download Audit
     insert_download_audit,
     get_download_audit,
@@ -706,6 +707,7 @@ __all__ = [
     "get_download_domains",
     "get_url_download_status",
     "find_url_by_filename_domain",
+    "find_similar_downloads",
     # Download Audit
     "insert_download_audit",
     "get_download_audit",

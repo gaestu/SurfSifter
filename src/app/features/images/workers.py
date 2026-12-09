@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Optional
 
 from PySide6.QtCore import QThread, Signal
 
-from app.features.images.clustering import cluster_images
+from app.features.images.clustering import cluster_counts, cluster_images
 from app.services.workers import BaseTask
 from core.logging import get_logger
 
@@ -31,9 +31,13 @@ class ClusterLoadWorker(QThread):
     """Background worker for loading image clusters.
 
     Uses clustering.cluster_images() instead of CaseDataAccess.cluster_images().
+
+    ``finished`` carries the clusters, the number of images compared, the
+    number of images of the evidence without a perceptual hash and the
+    number of compared images whose hash is not valid (#165).
     """
 
-    finished = Signal(list)
+    finished = Signal(list, int, int, int)
     error = Signal(str)
 
     def __init__(self, case_data: "CaseDataAccess", evidence_id: int, threshold: int = 10):
@@ -45,7 +49,9 @@ class ClusterLoadWorker(QThread):
     def run(self):
         try:
             clusters = cluster_images(self.case_data, int(self.evidence_id), threshold=self.threshold)
-            self.finished.emit(clusters)
+            compared, not_valid = cluster_counts(clusters)
+            without_phash = self.case_data.count_images_without_phash(int(self.evidence_id))
+            self.finished.emit(clusters, compared, without_phash, not_valid)
         except Exception as e:
             logger.warning(f"ClusterLoadWorker error: {e}")
             self.error.emit(str(e))

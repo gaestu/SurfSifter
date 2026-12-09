@@ -21,7 +21,7 @@ from core.database.helpers.images import count_images_without_phash
 from core.database.helpers.sql_utils import LIKE_ESCAPE_CHAR, escape_like
 from core.image_paths import resolve_case_image_path, safe_relative_artifact_path
 from core.logging import get_logger
-from core.phash import phash_matches, phash_to_int
+from core.phash import SimilarSearch, phash_matches_counted, phash_to_int
 
 from ._base import BaseDataAccess
 
@@ -701,34 +701,65 @@ class ImageQueryMixin(BaseDataAccess):
             )
             return []
 
-        results: List[Dict[str, Any]] = []
         with self._use_evidence_conn(evidence_id):
             with self._connect() as conn:
-                # Only id and hash of every image: tuples, not sqlite3.Row
-                cursor = conn.cursor()
-                cursor.row_factory = None
-                cursor.execute(
-                    "SELECT id, phash FROM images "
-                    "WHERE evidence_id = ? AND phash IS NOT NULL AND phash != ''",
-                    (evidence_id,),
-                )
-                matches, skipped = phash_matches(target, cursor, threshold)
+                results, _compared, skipped = self._similar_image_rows(conn, evidence_id, target, threshold)
+        self._log_hashes_not_valid(evidence_id, skipped)
+        return results
 
-                # Full rows of the matches only
-                ids = sorted(matches)
-                for start in range(0, len(ids), _SIMILAR_ROWS_CHUNK):
-                    chunk = ids[start:start + _SIMILAR_ROWS_CHUNK]
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows = conn.execute(
-                        f"SELECT i.*, {_NAMES.name} AS display_name FROM images i "
-                        f"WHERE i.evidence_id = ? AND i.id IN ({placeholders})",
-                        (evidence_id, *chunk),
+    def find_similar_to_image(
+        self,
+        evidence_id: int,
+        image_id: int,
+        threshold: int = 10,
+    ) -> Optional[SimilarSearch]:
+        """
+        Find the images similar to one image of the evidence (#165).
+
+        The same comparison as ``find_similar_images``: every other image of
+        the evidence whose perceptual hash is 16 hex digits is compared with
+        the hash of image ``image_id`` (one that is not is counted, not
+        compared). The image itself is not among the matches.
+
+        Returns:
+            None if the image is not in the evidence. Otherwise a
+            ``SimilarSearch``: ``reference`` holds ``id``, ``filename``,
+            ``phash``, ``display_name`` (the name shown), ``fs_path`` and
+            ``fs_path_count`` of the image; ``matches`` are records as
+            ``find_similar_images`` returns them; ``without_phash`` counts
+            the images of the evidence without a perceptual hash. When the
+            hash of the image is not 16 hex digits, nothing is compared.
+        """
+        if not self._evidence_db_exists(evidence_id):
+            return None
+        with self._use_evidence_conn(evidence_id):
+            with self._connect() as conn:
+                row = conn.execute(
+                    f"SELECT i.id, i.filename, i.phash, {_NAMES.name} AS display_name, "
+                    f"{_NAMES.first_path} AS fs_path, {_NAMES.path_count} AS fs_path_count "
+                    f"FROM images i WHERE i.evidence_id = ? AND i.id = ?",
+                    (evidence_id, image_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                reference = dict(row)
+                without_phash = count_images_without_phash(conn, evidence_id)
+                target = phash_to_int(reference.get("phash"))
+                if target is None:
+                    logger.warning(
+                        "Find Similar (evidence %s): the perceptual hash of the selected image "
+                        "is not 16 hex digits; no image compared",
+                        evidence_id,
                     )
-                    for row in rows:
-                        record = dict(row)
-                        record["hamming_distance"] = matches[record["id"]]
-                        results.append(record)
+                    return SimilarSearch(reference, [], 0, 0, without_phash)
+                results, compared, skipped = self._similar_image_rows(
+                    conn, evidence_id, target, threshold, exclude_id=image_id
+                )
+        self._log_hashes_not_valid(evidence_id, skipped)
+        return SimilarSearch(reference, results, compared, skipped, without_phash)
 
+    @staticmethod
+    def _log_hashes_not_valid(evidence_id: int, skipped: int) -> None:
         if skipped:
             logger.warning(
                 "Find Similar (evidence %s): %d stored perceptual hash(es) are not "
@@ -737,9 +768,52 @@ class ImageQueryMixin(BaseDataAccess):
                 skipped,
             )
 
+    @staticmethod
+    def _similar_image_rows(
+        conn: Any,
+        evidence_id: int,
+        target: int,
+        threshold: int,
+        exclude_id: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], int, int]:
+        """The records of the images within ``threshold`` of ``target``.
+
+        Returns:
+            The records (all ``images`` columns plus ``display_name`` and
+            ``hamming_distance``), sorted by distance, then by image id; the
+            number of hashes compared; the number of hashes not compared
+            because they are not 16 hex digits
+        """
+        # Only id and hash of every image: tuples, not sqlite3.Row
+        sql = "SELECT id, phash FROM images WHERE evidence_id = ? AND phash IS NOT NULL AND phash != ''"
+        params: List[Any] = [evidence_id]
+        if exclude_id is not None:
+            sql += " AND id != ?"
+            params.append(exclude_id)
+        cursor = conn.cursor()
+        cursor.row_factory = None
+        cursor.execute(sql, params)
+        matches, compared, skipped = phash_matches_counted(target, cursor, threshold)
+
+        # Full rows of the matches only
+        results: List[Dict[str, Any]] = []
+        ids = sorted(matches)
+        for start in range(0, len(ids), _SIMILAR_ROWS_CHUNK):
+            chunk = ids[start:start + _SIMILAR_ROWS_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT i.*, {_NAMES.name} AS display_name FROM images i "
+                f"WHERE i.evidence_id = ? AND i.id IN ({placeholders})",
+                (evidence_id, *chunk),
+            )
+            for row in rows:
+                record = dict(row)
+                record["hamming_distance"] = matches[record["id"]]
+                results.append(record)
+
         # Nearest first; equal distances in the order the images were stored
         results.sort(key=lambda record: (record["hamming_distance"], record["id"]))
-        return results
+        return results, compared, skipped
 
     def list_hash_matches(
         self,

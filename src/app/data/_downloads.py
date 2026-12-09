@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import sqlite3
 
 from core.database.helpers import downloads as downloads_helpers
+from core.phash import SimilarSearch, phash_to_int
 from core.file_classifier import (
     get_extension,
     classify_file_type,
@@ -609,6 +610,44 @@ class DownloadQueryMixin(BaseDataAccess):
                     file_type=file_type,
                     status=status_filter,
                 )
+
+    def find_similar_downloads(
+        self,
+        evidence_id: int,
+        download_id: int,
+        threshold: int = 10,
+    ) -> Optional[SimilarSearch]:
+        """
+        Find the downloaded images similar to one download (#165).
+
+        Every other completed image download of the evidence whose
+        perceptual hash is 16 hex digits is compared; see
+        ``core.database.helpers.downloads.find_similar_downloads``. A
+        selected download whose hash is not 16 hex digits, and the number of
+        stored hashes that are not, are logged as one line each.
+
+        Returns:
+            None if the evidence database or the download does not exist
+        """
+        if not self._evidence_db_exists(evidence_id):
+            return None
+        with self._use_evidence_conn(evidence_id):
+            with self._connect() as conn:
+                search = downloads_helpers.find_similar_downloads(conn, evidence_id, download_id, threshold)
+        if search is None:
+            return None
+        if phash_to_int(search.reference.get("phash")) is None:
+            # Nothing can be similar to it: say why the result is empty
+            logger.warning(
+                "Find Similar: the perceptual hash of the selected image is not 16 hex digits"
+            )
+        if search.not_valid:
+            # One line for all of them, without the hash texts
+            logger.warning(
+                "Find Similar: %d downloaded images have a perceptual hash that is not 16 hex digits",
+                search.not_valid,
+            )
+        return search
 
     def get_download(self, evidence_id: int, download_id: int) -> Optional[Dict[str, Any]]:
         """Get a single download by ID."""

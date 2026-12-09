@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Dict, Iterable, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Tuple
 
 from .image_codecs import DEFAULT_MAX_IMAGE_PIXELS, ensure_pillow_heif_registered
 
@@ -133,6 +134,56 @@ def phash_matches(
         if distance <= threshold:
             matches[key] = distance
     return matches, skipped
+
+
+def phash_matches_counted(
+    target: int,
+    candidates: Iterable[Tuple[int, object]],
+    threshold: int,
+) -> Tuple[Dict[int, int], int, int]:
+    """
+    ``phash_matches`` that also counts the candidates it compared.
+
+    Returns:
+        ``{key: distance}`` of the matches, the number of candidates whose
+        hash was compared (the valid ones), and the number skipped because
+        their hash is not valid
+    """
+    seen = 0
+
+    def counting() -> Iterable[Tuple[int, object]]:
+        nonlocal seen
+        for candidate in candidates:
+            seen += 1
+            yield candidate
+
+    matches, skipped = phash_matches(target, counting(), threshold)
+    return matches, seen - skipped, skipped
+
+
+@dataclass(frozen=True)
+class SimilarSearch:
+    """Result of Find Similar for one reference picture (#165).
+
+    Attributes:
+        reference: The row of the picture searched for
+        matches: The rows within the threshold, each with ``hamming_distance``,
+            nearest first; the reference itself is not among them
+        compared: Number of other pictures whose hash was compared with the
+            reference's; 0 when the hash of the reference is not valid
+        not_valid: Number of other pictures whose stored hash is not 16 hex
+            digits, so it was not compared; 0 when the hash of the reference
+            is not valid (then nothing is compared or counted)
+        without_phash: Number of pictures without a perceptual hash (NULL or
+            empty), which were not compared; counted also when the hash of
+            the reference is not valid
+    """
+
+    reference: Dict[str, Any]
+    matches: List[Dict[str, Any]]
+    compared: int
+    not_valid: int
+    without_phash: int
 
 
 def hamming_distance(hash1: str, hash2: str) -> int:

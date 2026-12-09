@@ -100,8 +100,8 @@ def test_the_export_of_selected_images_replaces_no_file(qtbot, tmp_path, target,
         resolve_image_path=lambda rel_path, evidence_id=None, discovered_by=None: case / rel_path
     )
     tab.evidence_id = 1
-    monkeypatch.setattr(tab.list_view, "selectedIndexes", lambda: [0, 1, 2])
-    monkeypatch.setattr(tab.model, "get_row", lambda index: rows[index])
+    # The rows selected in the view shown (#165)
+    monkeypatch.setattr(tab, "_selected_rows", lambda: rows)
 
     tab._export_selected()
 

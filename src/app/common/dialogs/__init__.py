@@ -90,6 +90,14 @@ from .deduplicate_urls import DeduplicateUrlsDialog
 # Tag & Match summary inspector
 from .tag_match_summary import TagMatchSummaryDialog
 
+# Result of Find Similar (Images tab and Download tab)
+from .similar_images import (
+    SimilarImagesDialog,
+    SimilarReference,
+    describe_similarity,
+    similar_count_line,
+)
+
 __all__ = [
     # Utilities
     "show_error_dialog",
@@ -142,4 +150,9 @@ __all__ = [
     "DeduplicateUrlsDialog",
     # Tag & Match summary
     "TagMatchSummaryDialog",
+    # Find Similar
+    "SimilarImagesDialog",
+    "SimilarReference",
+    "describe_similarity",
+    "similar_count_line",
 ]

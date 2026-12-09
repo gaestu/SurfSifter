@@ -33,13 +33,25 @@ from PySide6.QtGui import QPainter, QPixmap, QIcon
 from app.common.file_export import ExportItem, export_files, show_export_result
 from app.common.local_files import open_file_or_explain, open_folder
 from app.common.gui_text import PlainLabel, plain_text
+from app.common.dialogs.similar_images import (
+    SimilarImagesDialog,
+    SimilarReference,
+    describe_similarity,
+    similar_count_line,
+)
 
 from app.data.case_data import CaseDataAccess
 from app.features.downloads.workers import DownloadsListWorker
 from app.features.downloads.helpers import get_downloads_folder
 from core.logging import get_logger
+from core.phash import phash_to_int
 
 logger = get_logger(__name__)
+
+
+def _download_name(download: Dict[str, Any]) -> str:
+    """The name of a download in the Find Similar result: as Export names one without a file."""
+    return download.get("filename") or download.get("url") or "download"
 
 
 class DownloadThumbnailDelegate(QStyledItemDelegate):
@@ -614,8 +626,6 @@ class DownloadedImagesPanel(QWidget):
             QMessageBox.warning(self, "Error", "No case data available.")
             return
 
-        from core.phash import hamming_distance, phash_to_int
-
         target = selected[0]
         target_phash = target.get("phash")
 
@@ -628,62 +638,51 @@ class DownloadedImagesPanel(QWidget):
             )
             return
 
-        # Find similar among all downloads
+        # The other completed image downloads of the evidence with a valid
+        # hash are compared, exact copies too (#165)
         threshold = 10  # Default Hamming distance threshold
-        similar = []
-
-        # Get all downloaded images with pHash
-        all_downloads = self.case_data.list_downloads(
-            self.evidence_id,
-            file_type="image",
-            status_filter="completed",
-            limit=10000,
-        )
-
-        if phash_to_int(target_phash) is None:
-            # Nothing can be similar to it: say why the result is empty
-            logger.warning(
-                "Find Similar: the perceptual hash of the selected image is not 16 hex digits"
-            )
-        not_valid = 0
-        for download in all_downloads:
-            phash = download.get("phash")
-            if phash and phash != target_phash:
-                if phash_to_int(phash) is None:
-                    not_valid += 1
-                dist = hamming_distance(target_phash, phash)
-                if dist <= threshold:
-                    download["hamming_distance"] = dist
-                    similar.append(download)
-        if not_valid:
-            # One line for all of them: hamming_distance() writes none per pair
-            logger.warning(
-                "Find Similar: %d downloaded images have a perceptual hash that is not 16 hex digits",
-                not_valid,
-            )
-
-        # Sort by distance
-        similar.sort(key=lambda x: x["hamming_distance"])
-
-        if not similar:
+        search = self.case_data.find_similar_downloads(self.evidence_id, int(target["id"]), threshold=threshold)
+        if search is None:
+            QMessageBox.warning(self, "Find Similar", "The selected image is no longer in the evidence.")
+            return
+        if phash_to_int(search.reference.get("phash")) is None:
             QMessageBox.information(
                 self,
-                "No Similar Images",
-                plain_text(f"No similar images found (threshold: Hamming distance ≤ {threshold}).")
+                "Find Similar",
+                "The perceptual hash of the selected image is not valid (not 16 hex digits), "
+                "so it cannot be compared.",
             )
             return
 
-        # Show results in a dialog
-        msg = f"Found {len(similar)} similar images (Hamming distance ≤ {threshold}):\n\n"
-        for i, img in enumerate(similar[:10]):  # Show top 10
-            filename = img.get("filename", "unknown")
-            dist = img["hamming_distance"]
-            msg += f"  • {filename} (distance: {dist})\n"
+        count_line = similar_count_line(
+            search.compared,
+            search.without_phash,
+            search.not_valid,
+            singular="downloaded image",
+            plural="downloaded images",
+        )
+        if not search.matches:
+            QMessageBox.information(
+                self,
+                "No Similar Images",
+                plain_text(f"No similar images found (threshold: {threshold} bits).\n\n{count_line}"),
+            )
+            return
 
-        if len(similar) > 10:
-            msg += f"\n...and {len(similar) - 10} more."
-
-        QMessageBox.information(self, "Similar Images Found", plain_text(msg))
+        # The same dialog as Find Similar of the Images tab
+        rows = [
+            (_download_name(found), found["hamming_distance"], describe_similarity(found["hamming_distance"]))
+            for found in search.matches
+        ]
+        reference = SimilarReference(
+            name=_download_name(search.reference),
+            details=(("URL", search.reference.get("url") or ""), ("Path", search.reference.get("dest_path") or "")),
+            phash=str(search.reference.get("phash") or ""),
+        )
+        dialog = SimilarImagesDialog(rows, threshold, parent=self, reference=reference, count_line=count_line)
+        dialog.exec()
+        # It holds one table row per result: not kept until the panel is deleted
+        dialog.deleteLater()
 
     def _on_open_folder_clicked(self):
         """Open downloads folder."""

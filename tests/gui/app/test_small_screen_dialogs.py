@@ -294,10 +294,14 @@ def _image_preview():
 
 
 def _similar_images():
-    from app.features.images.similar_dialog import SimilarImagesDialog
+    from app.common.dialogs.similar_images import SimilarImagesDialog, SimilarReference, similar_count_line
 
     rows = [(f"{LONG_TEXT}{number}.jpg", number % 11, "very similar") for number in range(500)]
-    return SimilarImagesDialog(rows, 10)
+    # A long name, URL and path of the reference picture do not widen the dialog
+    reference = SimilarReference(f"{LONG_TEXT}.jpg", (("URL", LONG_URL), ("Path", LONG_URL)), "ffffffffffffffff")
+    return SimilarImagesDialog(
+        rows, 10, reference=reference, count_line=similar_count_line(123_456, 7_890, 12) + " " + LONG_TEXT
+    )
 
 
 def _screenshot(width: int, height: int):

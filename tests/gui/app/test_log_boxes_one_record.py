@@ -11,12 +11,10 @@ one line already when it arrives (``WorkerCallbacks.on_log``).
 """
 from __future__ import annotations
 
-import logging
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
-from PySide6.QtWidgets import QApplication, QMessageBox, QTextEdit
+from PySide6.QtWidgets import QApplication, QTextEdit
 
 from core.logging import CONTINUATION_INDENT, LOG_LINE_LIMIT
 
@@ -226,46 +224,3 @@ def test_the_box_keeps_showing_its_end_when_a_message_is_added(qtbot):
     QApplication.processEvents()
     assert bar.value() == 0
 
-
-def test_find_similar_of_the_download_tab_names_a_selected_image_without_a_valid_hash(monkeypatch, caplog):
-    from app.features.downloads.subtab_images import DownloadedImagesPanel
-
-    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: 0)
-    tab = MagicMock()
-    tab._get_selected_downloads.return_value = [{"filename": "t.jpg", "phash": "zz\nforged"}]
-    tab.evidence_id = 1
-    tab.case_data.list_downloads.return_value = [{"filename": "a.jpg", "phash": "ffffffffffffffff"}]
-
-    with caplog.at_level(logging.DEBUG):
-        DownloadedImagesPanel._on_find_similar_clicked(tab)
-
-    assert [record.getMessage() for record in caplog.records] == [
-        "Find Similar: the perceptual hash of the selected image is not 16 hex digits"
-    ]
-
-
-def test_find_similar_of_the_download_tab_reports_hashes_that_are_not_valid_once(monkeypatch, caplog):
-    """One line with a count; before, the application log got a line per pair with the hash text."""
-    from app.features.downloads.subtab_images import DownloadedImagesPanel
-
-    shown = []
-    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: shown.append(args) or 0)
-    target = "ffffffffffffffff"
-    downloads = [
-        {"filename": "a.jpg", "phash": "fffffffffffffffe"},
-        {"filename": "b.jpg", "phash": "zz\n2026-12-06T10:00:00Z INFO forged"},
-        {"filename": "c.jpg", "phash": "ffff"},
-        {"filename": "d.jpg", "phash": None},
-        {"filename": "e.jpg", "phash": target},
-    ]
-    tab = MagicMock()
-    tab._get_selected_downloads.return_value = [{"filename": "t.jpg", "phash": target}]
-    tab.evidence_id = 1
-    tab.case_data.list_downloads.return_value = downloads
-
-    with caplog.at_level(logging.DEBUG):
-        DownloadedImagesPanel._on_find_similar_clicked(tab)
-
-    messages = [record.getMessage() for record in caplog.records]
-    assert messages == ["Find Similar: 2 downloaded images have a perceptual hash that is not 16 hex digits"]
-    assert len(shown) == 1 and "a.jpg" in str(shown[0])

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import Qt, QSize, Signal, QPoint, QModelIndex, QRect, QThreadPool, QTimer
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QFileDialog,
     QGridLayout,
@@ -41,14 +42,23 @@ from app.common.gui_text import PlainLabel, markup, plain_text
 from app.common.local_files import open_folder
 from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
-from app.common.dialogs import TagArtifactsDialog, HashListSelectorDialog, ImagePreviewDialog
+from app.common.dialogs import (
+    HashListSelectorDialog,
+    ImagePreviewDialog,
+    SimilarImagesDialog,
+    SimilarReference,
+    TagArtifactsDialog,
+    describe_similarity,
+    similar_count_line,
+)
 from app.common.file_export import ExportItem, export_files, show_export_result
 from app.data import STATS_IMAGES, STATS_PROCESS_LOG
 from app.data.case_data import CaseDataAccess
 from app.features.images.models import ImagesListModel, ImageClustersModel, ImagesTableModel
-from app.features.images.models.image_rows import display_name, export_name
-from app.features.images.similar_dialog import SimilarImagesDialog
+from app.features.images.clustering import cluster_count_line
+from app.features.images.models.image_rows import display_name, export_name, first_path_text
 from core.matching import ReferenceListManager
+from core.phash import phash_to_int
 from core.logging import get_logger
 from core.enums import BROWSER_IMAGE_SOURCES
 
@@ -266,7 +276,6 @@ class ImagesTab(QWidget):
         self.case_folder = case_folder
         self.evidence_id: Optional[int] = None
         self.filters = ImageFilters()
-        self._current_phash: Optional[str] = None
         self._view_mode = "grid"  # "grid", "clusters", or "table"
 
         # Phase 2: Checkbox tagging - persistent checked state across pagination
@@ -284,6 +293,8 @@ class ImagesTab(QWidget):
 
         # Background cluster loading worker
         self._cluster_worker: Optional[ClusterLoadWorker] = None
+        # Count line of the Clusters view (#165): set by the cluster load
+        self._cluster_count_text = ""
 
         # Total image count for pagination display
         self._total_image_count: int = 0
@@ -450,7 +461,6 @@ class ImagesTab(QWidget):
         self.list_view.setWordWrap(False)
         self.list_view.setItemDelegate(ImageThumbnailDelegate(self.list_view))
         self.list_view.setModel(self.model)
-        self.list_view.selectionModel().currentChanged.connect(self._on_selection_changed)
         self.list_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_view.customContextMenuRequested.connect(self._show_context_menu)
         self.list_view.doubleClicked.connect(self._on_image_double_clicked)
@@ -577,7 +587,9 @@ class ImagesTab(QWidget):
         self.page_label = PlainLabel()
 
         self.export_button = QPushButton("Export Selected")
+        self.export_button.setToolTip("Copy the images selected in the view shown into a folder")
         self.export_button.clicked.connect(self._export_selected)
+        self.export_button.setEnabled(False)
         self.export_clusters_button = QPushButton("Export Clusters CSV")
         self.export_clusters_button.clicked.connect(self._export_clusters)
         self.export_clusters_button.hide()  # Only show in cluster mode
@@ -598,6 +610,9 @@ class ImagesTab(QWidget):
         )
 
         self.similar_button = QPushButton("Find Similar")
+        self.similar_button.setToolTip(
+            "Find the images similar to the current image of the view shown (it needs a perceptual hash)"
+        )
         self.similar_button.clicked.connect(self._find_similar)
         self.similar_button.setEnabled(False)
 
@@ -637,6 +652,14 @@ class ImagesTab(QWidget):
         self.setLayout(layout)
         self._update_page_label()
 
+        # Find Similar and Export Selected take the selection of the view
+        # shown (#165): Grid, Table or the members of a cluster
+        for view, model in self._selection_views().values():
+            view.selectionModel().selectionChanged.connect(self._update_selection_actions)
+            view.selectionModel().currentChanged.connect(self._update_selection_actions)
+            # A reload of the model empties the selection of its view
+            model.modelReset.connect(self._update_selection_actions)
+
     # Public API ---------------------------------------------------------
 
     def set_case_data(self, case_data: Optional[CaseDataAccess], case_folder: Optional[Path] = None, defer_load: bool = False) -> None:
@@ -672,6 +695,8 @@ class ImagesTab(QWidget):
         """
         self.evidence_id = evidence_id
         self._data_loaded = False
+        # The count line of the Clusters view belongs to the evidence before
+        self._cluster_count_text = ""
         # Clear checked state on evidence change
         self._checked_image_ids.clear()
         self._update_checked_count_label()
@@ -748,12 +773,8 @@ class ImagesTab(QWidget):
         }
 
     def selected_image_ids(self) -> List[int]:
-        ids: List[int] = []
-        for index in self.list_view.selectedIndexes():
-            row = self.model.get_row(index)
-            if row and row.get("id") is not None:
-                ids.append(int(row["id"]))
-        return ids
+        """The ids of the images selected in the view shown."""
+        return [int(row["id"]) for row in self._selected_rows() if row.get("id") is not None]
 
     def set_thumbnail_size(self, size: int) -> None:
         self.list_view.setIconSize(QSize(size, size))
@@ -1152,11 +1173,12 @@ class ImagesTab(QWidget):
             self.prev_button.setEnabled(True)
             self.next_button.setEnabled(True)
 
-        # Update export buttons visibility
-        if hasattr(self, 'export_button'):
-            self.export_button.setVisible(self._view_mode != "clusters")
+        # Export Clusters CSV only in the Clusters view; Export Selected in
+        # every view, for the images selected there (#165)
         if hasattr(self, 'export_clusters_button'):
             self.export_clusters_button.setVisible(self._view_mode == "clusters")
+        if hasattr(self, 'similar_button'):
+            self._update_selection_actions()
 
         self._update_page_label()
 
@@ -1172,6 +1194,7 @@ class ImagesTab(QWidget):
 
         # Show loading state
         self.cluster_members_label.setText("Loading clusters...")
+        self._cluster_count_text = "Loading clusters..."
 
         # Start background worker
         self._cluster_worker = ClusterLoadWorker(
@@ -1183,8 +1206,9 @@ class ImagesTab(QWidget):
         self._cluster_worker.error.connect(self._on_clusters_error)
         self._cluster_worker.start()
 
-    def _on_clusters_loaded(self, clusters: list) -> None:
+    def _on_clusters_loaded(self, clusters: list, compared: int = 0, without_phash: int = 0, not_valid: int = 0) -> None:
         """Handle cluster loading completion."""
+        self._cluster_count_text = cluster_count_line(compared, without_phash, not_valid)
         self.cluster_model.beginResetModel()
         self.cluster_model._clusters = clusters
         self.cluster_model._thumb_cache.clear()
@@ -1198,6 +1222,8 @@ class ImagesTab(QWidget):
     def _on_clusters_error(self, error: str) -> None:
         """Handle cluster loading error."""
         self.cluster_members_label.setText(f"Error loading clusters: {error}")
+        self._cluster_count_text = ""
+        self._update_page_label()
 
     def _on_cluster_clicked(self, index: QModelIndex) -> None:
         """Handle cluster click to show members in detail view."""
@@ -1364,8 +1390,8 @@ class ImagesTab(QWidget):
         elif self._view_mode == "table":
             current = self.table_model.page + 1
         else:
-            # Clusters mode - no pagination
-            self.page_label.setText(f"{self._total_image_count} images in clusters")
+            # Clusters mode - no pagination; what was compared (#165)
+            self.page_label.setText(self._cluster_count_text)
             return
 
         total_pages = self._get_total_pages()
@@ -1376,20 +1402,50 @@ class ImagesTab(QWidget):
         else:
             self.page_label.setText(f"Page {current}")
 
-    def _on_selection_changed(self, current, previous) -> None:  # noqa: ANN001
-        row = self.model.get_row(current)
-        if not row:
-            self._current_phash = None
-            self.similar_button.setEnabled(False)
-            return
+    # Selection of the view shown (#165) ---------------------------------
 
-        phash = row.get("phash")
-        self._current_phash = phash if phash else None
-        self.similar_button.setEnabled(phash is not None)
+    def _selection_views(self) -> Dict[str, Tuple[QAbstractItemView, Any]]:
+        """The view whose selection counts in each view mode, with its model."""
+        return {
+            "grid": (self.list_view, self.model),
+            "table": (self.table_view, self.table_model),
+            "clusters": (self.cluster_members_view, self.cluster_members_model),
+        }
+
+    def _selected_rows(self) -> List[Dict[str, Any]]:
+        """The image rows selected in the view shown, in the order of the view."""
+        view, model = self._selection_views()[self._view_mode]
+        selection = view.selectionModel()
+        if selection is None:
+            return []
+        rows: List[Dict[str, Any]] = []
+        # One index per row: the Table selects whole rows
+        for index in sorted(selection.selectedRows(), key=lambda index: index.row()):
+            row = model.get_row(index)
+            if row:
+                rows.append(row)
+        return rows
+
+    def _current_row(self) -> Optional[Dict[str, Any]]:
+        """The current image of the view shown, if it is selected; None otherwise."""
+        view, model = self._selection_views()[self._view_mode]
+        selection = view.selectionModel()
+        if selection is None:
+            return None
+        index = selection.currentIndex()
+        if not index.isValid() or not selection.isRowSelected(index.row(), index.parent()):
+            return None
+        return model.get_row(index)
+
+    def _update_selection_actions(self, *_args: Any) -> None:
+        """Find Similar and Export Selected are on only with a selection in the view shown."""
+        current = self._current_row()
+        self.similar_button.setEnabled(bool(current and current.get("phash")))
+        self.export_button.setEnabled(bool(self._selected_rows()))
 
     def _export_selected(self) -> None:
-        indexes = self.list_view.selectedIndexes()
-        if not indexes:
+        selected_rows = self._selected_rows()
+        if not selected_rows:
             QMessageBox.information(
                 self,
                 "No selection",
@@ -1411,10 +1467,7 @@ class ImagesTab(QWidget):
         if not dest_dir:
             return
         items: List[ExportItem] = []
-        for index in indexes:
-            row = self.model.get_row(index)
-            if not row:
-                continue
+        for row in selected_rows:
             rel_path = row.get("rel_path")
             if not rel_path:
                 name = display_name(row) or f"image {row.get('id')}"
@@ -1747,8 +1800,12 @@ class ImagesTab(QWidget):
         self.compute_phash_button.setEnabled(True)
 
     def _find_similar(self) -> None:
-        """Find images similar to the currently selected image using perceptual hash."""
-        if not self._current_phash:
+        """Find the images similar to the current image of the view shown, by perceptual hash."""
+        current = self._current_row()
+        if not current or current.get("id") is None:
+            QMessageBox.information(self, "Find Similar", "Select an image in the view shown.")
+            return
+        if not current.get("phash"):
             QMessageBox.information(
                 self,
                 "Find Similar",
@@ -1766,17 +1823,25 @@ class ImagesTab(QWidget):
 
         # Default threshold: 10 bits (similar images)
         threshold = 10
-        similar_images = self.case_data.find_similar_images(
-            self.evidence_id,
-            self._current_phash,
-            threshold=threshold
-        )
-
-        if not similar_images:
+        search = self.case_data.find_similar_to_image(self.evidence_id, int(current["id"]), threshold=threshold)
+        if search is None:
+            QMessageBox.warning(self, "Find Similar", "The selected image is no longer in the evidence.")
+            return
+        if phash_to_int(search.reference.get("phash")) is None:
             QMessageBox.information(
                 self,
                 "Find Similar",
-                plain_text(f"No similar images found (threshold: {threshold} bits)."),
+                "The perceptual hash of the selected image is not valid (not 16 hex digits), "
+                "so it cannot be compared.",
+            )
+            return
+
+        count_line = similar_count_line(search.compared, search.without_phash, search.not_valid)
+        if not search.matches:
+            QMessageBox.information(
+                self,
+                "Find Similar",
+                plain_text(f"No similar images found (threshold: {threshold} bits).\n\n{count_line}"),
             )
             return
 
@@ -1784,26 +1849,20 @@ class ImagesTab(QWidget):
         # dialog with a table, not a message box: a message box does not
         # scroll, and with many results it was higher than the screen.
         rows = []
-        for img in similar_images:
+        for img in search.matches:
             distance = img.get("hamming_distance", "?")
             filename = display_name(img) or "Unknown"
-            rows.append((filename, distance, self._describe_similarity(distance)))
+            rows.append((filename, distance, describe_similarity(distance)))
 
-        dialog = SimilarImagesDialog(rows, threshold, parent=self)
+        reference = SimilarReference(
+            name=display_name(search.reference) or "Unknown",
+            details=(("Original Path", first_path_text(search.reference)),),
+            phash=str(search.reference.get("phash") or ""),
+        )
+        dialog = SimilarImagesDialog(rows, threshold, parent=self, reference=reference, count_line=count_line)
         dialog.exec()
         # It holds one table row per result: not kept until the tab is deleted
         dialog.deleteLater()
-
-    def _describe_similarity(self, distance: int) -> str:
-        """Describe the similarity level based on Hamming distance."""
-        if distance == 0:
-            return "identical"
-        elif distance <= 5:
-            return "very similar"
-        elif distance <= 10:
-            return "similar"
-        else:
-            return "different"
 
     def _tag_images(self, image_ids: List[int]) -> None:
         """Open dialog to tag specific images by ID."""

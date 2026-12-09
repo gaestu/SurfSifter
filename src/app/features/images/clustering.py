@@ -8,7 +8,7 @@ Extracted from case_data.py for separation of algorithmic logic from data access
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, TYPE_CHECKING
+from typing import Any, Dict, List, Tuple, TYPE_CHECKING
 
 from core.database.helpers.image_names import image_name_sql
 from core.logging import get_logger
@@ -47,14 +47,17 @@ def cluster_images(
         - members: List of all images with hamming_distance field
         - has_browser_source: True if any member came from browser cache
 
-    Use v_image_sources view for first_discovered_by.
+    ``discovered_by`` is ``images.first_discovered_by``, the extractor that
+    stored the image first and whose copy ``rel_path`` names, as in the Grid
+    and the Table (#165); the
+    v_image_sources view gives ``has_browser_source`` and ``browser_sources``.
     Extracted to separate module from case_data.py.
     """
     # 1. Fetch all images with phash; display_name is the name shown (#158)
     sql = f"""
         SELECT i.id, i.rel_path, i.filename, i.md5, i.sha256, i.phash,
                {image_name_sql("i").name} AS display_name,
-               v.first_discovered_by as discovered_by, i.ts_utc, i.notes,
+               i.first_discovered_by AS discovered_by, i.ts_utc, i.notes,
                COALESCE(v.has_browser_source, 0) AS has_browser_source,
                v.browser_sources
         FROM images i
@@ -126,3 +129,28 @@ def cluster_images(
     clusters.sort(key=lambda c: c['count'], reverse=True)
 
     return clusters
+
+
+def cluster_counts(clusters: List[Dict[str, Any]]) -> Tuple[int, int]:
+    """The number of images in the clusters, and how many of them have a hash that is not valid.
+
+    Each image with a perceptual hash is a member of one cluster, so the
+    first number is the number of images that were compared (#165). A hash
+    that is not 16 hex digits is counted as not valid.
+    """
+    members = [member for cluster in clusters for member in cluster.get("members", [])]
+    not_valid = sum(1 for member in members if phash_to_int(member.get("phash")) is None)
+    return len(members), not_valid
+
+
+def cluster_count_line(compared: int, without_phash: int, not_valid: int) -> str:
+    """The count line of the Clusters view (#165).
+
+    ``1,234 images compared, 12 without a perceptual hash (not in a
+    cluster)``; the number of hashes that are not valid is added only when
+    there are some.
+    """
+    text = f"{compared:,} image{'' if compared == 1 else 's'} compared"
+    if not_valid:
+        text += f" ({not_valid:,} of them with a perceptual hash that is not valid)"
+    return text + f", {without_phash:,} without a perceptual hash (not in a cluster)"

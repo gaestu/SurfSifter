@@ -5,7 +5,7 @@ import random
 
 import pytest
 
-from core.phash import phash_matches, phash_to_int
+from core.phash import phash_matches, phash_matches_counted, phash_to_int
 
 TARGET = "8f3a5c71d2e4b609"
 
@@ -72,3 +72,11 @@ def test_phash_matches_against_brute_force() -> None:
             if bin(int(phash, 16) ^ target).count("1") <= threshold
         }
         assert phash_matches(target, enumerate(hashes), threshold) == (expected, 0)
+
+
+def test_phash_matches_counted_counts_the_hashes_compared() -> None:
+    """Find Similar says how many hashes it compared (#165): the valid ones."""
+    target = phash_to_int("ffffffffffffffff")
+    candidates = iter([(1, "ffffffffffffffff"), (2, "0000000000000000"), (3, "zz"), (4, None), (5, "fffffffffffffffe")])
+    assert phash_matches_counted(target, candidates, 1) == ({1: 0, 5: 1}, 3, 2)
+    assert phash_matches_counted(target, [], 10) == ({}, 0, 0)
