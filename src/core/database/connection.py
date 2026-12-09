@@ -16,7 +16,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Set
+from typing import Any, Literal, Optional, Set
 
 from core.logging import get_logger
 
@@ -269,7 +269,7 @@ class _CommitHoldMixin:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+    def __exit__(self, exc_type, exc_value, traceback) -> Literal[False]:
         if exc_type is not None:
             self.rollback()
             return False
@@ -301,7 +301,7 @@ class HoldingConnection(_CommitHoldMixin, sqlite3.Connection):
     """
 
     _commits_held = False
-    _units = None
+    _units: Optional[list[str]] = None
 
     def _unit_names(self) -> list:
         if self._units is None:

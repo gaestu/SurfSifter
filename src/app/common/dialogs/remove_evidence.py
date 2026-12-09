@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QRadioButton,
     QScrollArea,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -27,6 +28,27 @@ from core.database import slugify_label
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
+
+
+class _EvidenceList(QScrollArea):
+    """Scroll area of the evidences whose preferred width has room for its
+    widest line and for a vertical scroll bar.
+
+    ``QScrollArea.sizeHint`` is at most 36 times the height of the font, and
+    a source path can be wider than that. The dialog's opening width comes
+    from its own size hint, which takes this one in, so a longer path would
+    be cut off. Room for the vertical scroll bar is added: it shows when
+    there are more evidences than fit.
+    """
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        content = self.widget()
+        if content is None:
+            return hint
+        bar = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, self)
+        width = content.sizeHint().width() + 2 * self.frameWidth() + bar
+        return QSize(max(hint.width(), width), hint.height())
 
 
 class RemoveEvidenceDialog(QDialog):
@@ -89,7 +111,7 @@ class RemoveEvidenceDialog(QDialog):
             selection_layout.addWidget(no_evidence_label)
         else:
             # Create scroll area for many evidences
-            scroll_area = QScrollArea()
+            scroll_area = _EvidenceList()
             scroll_area.setWidgetResizable(True)
             scroll_area.setMaximumHeight(200)
 

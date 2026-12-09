@@ -15,7 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QDate, QEvent, QMargins, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QPixmap, QShowEvent, QWheelEvent
+from PySide6.QtGui import QFont, QFontMetrics, QPixmap, QShowEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -756,16 +756,48 @@ def test_dialogs_without_a_fixed_size_open_at_their_size_hint(qtbot, large_scree
         assert dialog.height() == dialog.sizeHint().height(), name
 
 
-def test_remove_evidence_shows_long_source_paths(qtbot, large_screen):
+@pytest.fixture
+def application_font():
+    """Set the font of the application for one test, then put the old one back."""
+    original = QFont(QApplication.font())
+    yield QApplication.setFont
+    QApplication.setFont(original)
+
+
+@pytest.mark.parametrize("count", [1, 8], ids=["one evidence", "list scrolls"])
+@pytest.mark.parametrize("font_change", ["none", "larger", "wider"])
+def test_remove_evidence_shows_long_source_paths(qtbot, large_screen, application_font, font_change, count):
+    """Also with a larger font, and with a font whose text is wider for its height.
+
+    The width of a text compared with the height of the font differs between
+    font families, so the letter spacing makes the text wider here whatever
+    fonts the machine has.
+    """
     from app.common.dialogs.remove_evidence import RemoveEvidenceDialog
 
+    default_font = QApplication.font()
+    font = QFont(default_font)
+    if font_change == "larger":
+        font.setPointSizeF(font.pointSizeF() * 2)
+    elif font_change == "wider":
+        font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 150)
+    application_font(font)
+
     path = "/mnt/very/long/path/to/evidence/images/case-2025/4Dell_Latitude_CPi.E01"
-    dialog = RemoveEvidenceDialog([{"id": 1, "label": "ev", "source_path": path}], lambda evidence_id: {})
+    evidences = [{"id": i, "label": f"ev{i}", "source_path": path} for i in range(1, count + 1)]
+    dialog = RemoveEvidenceDialog(evidences, lambda evidence_id: {})
     qtbot.addWidget(dialog)
     dialog.show()
     _settle()
     radio = dialog.radio_buttons[1]
-    assert radio.visibleRegion().boundingRect().width() >= radio.fontMetrics().horizontalAdvance(f"    Source: {path}")
+    line = f"    Source: {path}"
+    if font_change != "none":
+        assert radio.fontMetrics().horizontalAdvance(line) > QFontMetrics(default_font).horizontalAdvance(line) * 1.4
+    area = next(area for area in dialog.findChildren(QScrollArea) if area.widget() is radio.parentWidget())
+    assert area.verticalScrollBar().isVisible() == (count > 1)
+    assert radio.visibleRegion().boundingRect().width() >= radio.fontMetrics().horizontalAdvance(line)
+    # The button also needs room for its indicator beside the text
+    assert radio.visibleRegion().boundingRect().width() >= radio.sizeHint().width()
 
 
 def test_deduplicate_keeps_result_and_warning_visible(qtbot):
