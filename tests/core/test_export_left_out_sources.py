@@ -23,6 +23,7 @@ from core.export import (
     ExportOptions,
     estimate_export_size,
     plan_source_evidence,
+    source_entry_folder,
 )
 
 WRITERS = ["create_export_package", "create_export_package_cancellable"]
@@ -90,16 +91,17 @@ def test_the_package_lists_each_source_with_the_reason(case, tmp_path: Path, wri
     assert result.success is True, result.error_message
     with zipfile.ZipFile(dest) as zipf:
         names = zipf.namelist()
-        assert zipf.read("evidence_sources/IMAGE_disk.E01") == (images / "disk.E01").read_bytes()
-        assert zipf.read("evidence_sources/IMAGE_disk.E02") == (images / "disk.E02").read_bytes()
+        assert zipf.read("evidence_sources/1_IMAGE/disk.E01") == (images / "disk.E01").read_bytes()
+        assert zipf.read("evidence_sources/1_IMAGE/disk.E02") == (images / "disk.E02").read_bytes()
     assert [name for name in names if name.startswith("evidence_sources/")] == [
-        "evidence_sources/IMAGE_disk.E01",
-        "evidence_sources/IMAGE_disk.E02",
+        "evidence_sources/1_IMAGE/disk.E01",
+        "evidence_sources/1_IMAGE/disk.E02",
     ]
     sources = _sources_by_label(dest)
+    assert sources["IMAGE"]["evidence_id"] == 1
     assert sources["IMAGE"]["included"] is True
     assert sources["IMAGE"]["reason"] is None
-    assert sources["IMAGE"]["files"] == ["evidence_sources/IMAGE_disk.E01", "evidence_sources/IMAGE_disk.E02"]
+    assert sources["IMAGE"]["files"] == ["evidence_sources/1_IMAGE/disk.E01", "evidence_sources/1_IMAGE/disk.E02"]
     assert sources["MISSING"] == {
         "evidence_id": sources["MISSING"]["evidence_id"],
         "label": "MISSING",
@@ -218,7 +220,8 @@ def test_an_image_with_a_missing_segment_is_left_out_as_incomplete(case, tmp_pat
 
     assert result.success is True, result.error_message
     with zipfile.ZipFile(dest) as zipf:
-        assert not any(name.startswith("evidence_sources/GAP_") for name in zipf.namelist())
+        gap_folder = source_entry_folder(plan["GAP"].evidence_id, "GAP") + "/"
+        assert not any(name.startswith(gap_folder) for name in zipf.namelist())
     entry = _sources_by_label(dest)["GAP"]
     assert (entry["included"], entry["reason"], entry["files"]) == (False, SOURCE_INCOMPLETE, [])
 

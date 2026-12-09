@@ -25,6 +25,7 @@ from typing import Callable, List, Optional
 
 from .database import DatabaseManager
 from .logging import get_logger
+from .output_paths import safe_name
 
 LOGGER = get_logger("core.export")
 
@@ -122,8 +123,47 @@ _MULTI_SEGMENT_SUFFIXES = ('.e01', '.ex01', '.s01')
 _NUMBERED_SEGMENT = re.compile(r"^(\.(?:e|ex|s))(\d\d)$", re.IGNORECASE)
 
 
+# The entry the export writes itself; no file of the case gets this name
+MANIFEST_NAME = "export_manifest.json"
+
+
 class SourceEvidenceError(Exception):
     """A file of a source evidence could not be copied into the package."""
+
+
+class DuplicateEntryNameError(Exception):
+    """Two files of the export would get the same entry name in the package."""
+
+
+def source_entry_folder(evidence_id: int, label: str) -> str:
+    """The folder of the source files of one evidence in the package.
+
+    ``evidence_sources/<evidence id>_<label>``. The id makes the folder of
+    each evidence a folder of its own. The label is made one usable folder
+    name (``core.output_paths.safe_name``): it has no path separator and
+    cannot be ``.`` or ``..``, so it adds no folder level. A label that
+    ``safe_name`` leaves unchanged (an ordinary label) stays as it is; a
+    changed one gets ``~`` and eight hex characters at its end.
+    """
+    return f"evidence_sources/{evidence_id}_{safe_name(label)}"
+
+
+def _check_entry_names_unique(files_to_export: List[tuple]) -> None:
+    """Raise DuplicateEntryNameError if two files would get one entry name.
+
+    Compares the entry names of all files of the export with each other and
+    with the name of the manifest; the writers call it before the ZIP file
+    is opened.
+    """
+    seen = {MANIFEST_NAME: "the manifest of the package"}
+    for path, arcname, _category in files_to_export:
+        first = seen.get(arcname)
+        if first is not None:
+            raise DuplicateEntryNameError(
+                f"two files would get the name {arcname} in the package ({first} and {path}). "
+                "No package was written."
+            )
+        seen[arcname] = str(path)
 
 
 @dataclass
@@ -139,7 +179,8 @@ class SourceEvidence:
         label: Evidence label (``evidence_<id>`` if the label is empty)
         source_path: Source path as stored in the case database
         reason: None if the source is included, else one of the SOURCE_* codes
-        files: (path, arcname, "evidence") tuples of the files to copy
+        files: (path, arcname, "evidence") tuples of the files to copy; the
+            arcname is ``<source_entry_folder()>/<file name>``
     """
     evidence_id: int
     label: str
@@ -434,13 +475,14 @@ def _add_sqlite_with_companions(
 
 def _collect_multi_segment_evidence(
     source_path: Path,
-    label: str,
+    entry_folder: str,
 ) -> List[tuple]:
     """Collect all segments of multi-segment evidence files (E01, etc.).
 
     Args:
         source_path: Path to the first segment (e.g., image.E01)
-        label: Evidence label for arcname prefix
+        entry_folder: Folder of the entries in the package
+            (source_entry_folder()); an arcname is ``<entry_folder>/<file name>``
 
     Returns:
         List of (source_path, arcname, category) tuples
@@ -472,11 +514,11 @@ def _collect_multi_segment_evidence(
         all_segments.sort(key=lambda p: p.suffix.lower())
 
         for segment in all_segments:
-            arcname = f"evidence_sources/{label}_{segment.name}"
+            arcname = f"{entry_folder}/{segment.name}"
             files_to_export.append((segment, arcname, "evidence"))
     else:
         # Single file evidence (DD, raw, etc.)
-        arcname = f"evidence_sources/{label}_{source_path.name}"
+        arcname = f"{entry_folder}/{source_path.name}"
         files_to_export.append((source_path, arcname, "evidence"))
 
     return files_to_export
@@ -504,7 +546,7 @@ def _has_segment_gap(source_path: Path, files: List[tuple]) -> bool:
     return any(number not in numbers for number in range(first, max(numbers, default=first) + 1))
 
 
-def _check_source(source_path: Path, label: str) -> tuple[Optional[str], List[tuple]]:
+def _check_source(source_path: Path, entry_folder: str) -> tuple[Optional[str], List[tuple]]:
     """Return (reason, files) for one source path; reason None means included.
 
     The path is looked at with stat. For an E01, Ex01 or S01 image its folder
@@ -526,7 +568,7 @@ def _check_source(source_path: Path, label: str) -> tuple[Optional[str], List[tu
         return SOURCE_NOT_A_FILE, []
 
     try:
-        files = _collect_multi_segment_evidence(source_path, label)
+        files = _collect_multi_segment_evidence(source_path, entry_folder)
         if _has_segment_gap(source_path, files):
             return SOURCE_INCOMPLETE, []
         for path, _arcname, _category in files:
@@ -581,7 +623,7 @@ def plan_source_evidence(case_folder: Path, options: ExportOptions) -> List[Sour
             # Path("") is ".", the working directory of the process
             reason, files = SOURCE_NOT_FOUND, []
         else:
-            reason, files = _check_source(Path(source_path), label)
+            reason, files = _check_source(Path(source_path), source_entry_folder(evidence_id, label))
         plan.append(SourceEvidence(
             evidence_id=evidence_id,
             label=label,
@@ -731,7 +773,9 @@ def create_export_package(
     and includes it in the package root.
 
     A file of a source evidence that cannot be copied ends the export with
-    an error, and the partial ZIP file is removed.
+    an error, and the partial ZIP file is removed. Two files that would get
+    the same entry name end the export with an error before the ZIP file is
+    opened, so nothing is written to dest_path.
 
     Args:
         case_folder: Path to case workspace
@@ -768,8 +812,10 @@ def create_export_package(
         │   ├── evidence_2_test-img.sqlite
         │   └── ...
         ├── evidence_sources/            # If include_source_evidence
-        │   ├── EVID-E01.E01
-        │   ├── EVID-E01.E02             # All segments included
+        │   ├── 1_EVID-E01/              # <evidence id>_<label>
+        │   │   ├── EVID-E01.E01
+        │   │   ├── EVID-E01.E02         # All segments included
+        │   │   └── ...
         │   └── ...
         ├── reports/                     # If include_reports (default)
         │   └── *.pdf
@@ -830,11 +876,14 @@ def create_export_package(
 
             # Evidence-level: Include ALL files in evidence subdirectories
             # (except .sqlite and companion files which are already handled)
+            # Leaves out every name the database loop above matches with
+            # rglob("*.sqlite") (f.match uses the same rule, also for case):
+            # also the name ".sqlite", whose suffix is empty
             if evidences_dir.exists():
                 for evidence_subdir in evidences_dir.iterdir():
                     if evidence_subdir.is_dir():
                         for f in evidence_subdir.rglob("*"):
-                            if f.is_file() and f.suffix != ".sqlite" and not _is_sqlite_companion_file(f):
+                            if f.is_file() and not f.match("*.sqlite") and not _is_sqlite_companion_file(f):
                                 rel_path = f.relative_to(case_folder)
                                 arcname = str(rel_path)
                                 files_to_export.append((f, arcname, "artifact"))
@@ -865,6 +914,9 @@ def create_export_package(
                 for log_file in logs_dir.glob("evidence_*.log*"):
                     arcname = f"logs/{log_file.name}"
                     files_to_export.append((log_file, arcname, "log"))
+
+        # No entry name twice in the package; checked before the ZIP file is opened
+        _check_entry_names_unique(files_to_export)
 
         # Calculate total size for progress tracking
         total_bytes = sum(f[0].stat().st_size for f in files_to_export if f[0].is_file())
@@ -911,7 +963,7 @@ def create_export_package(
             # Generate and add manifest
             manifest = generate_export_manifest(case_folder, file_entries, options, source_plan)
             manifest_json = json.dumps(manifest.to_dict(), indent=2, sort_keys=True)
-            zipf.writestr("export_manifest.json", manifest_json)
+            zipf.writestr(MANIFEST_NAME, manifest_json)
 
         duration = time.time() - start_time
 
@@ -928,6 +980,12 @@ def create_export_package(
             duration_seconds=duration,
             source_evidence=source_plan,
         )
+
+    except DuplicateEntryNameError as exc:
+        # Raised before the ZIP file is opened: a file at dest_path is not ours
+        error_msg = f"Export failed: {exc}"
+        LOGGER.error(error_msg)
+        return ExportResult(success=False, error_message=error_msg, duration_seconds=time.time() - start_time)
 
     except SourceEvidenceError as exc:
         error_msg = f"Export failed: {exc}"
@@ -982,7 +1040,8 @@ def create_export_package_cancellable(
     """Create ZIP export package with cancellation support.
 
     Same as create_export_package but checks cancel_check before each file.
-    Cleans up partial ZIP on cancellation.
+    Cleans up partial ZIP on cancellation. Two files that would get the same
+    entry name end the export with an error before the ZIP file is opened.
 
     Args:
         case_folder: Path to case workspace
@@ -1041,11 +1100,14 @@ def create_export_package_cancellable(
                             files_to_export.append((artifact_file, str(rel_path), "artifact"))
             # Evidence-level: Include ALL files in evidence subdirectories
             # (except .sqlite and companion files which are already handled)
+            # Leaves out every name the database loop above matches with
+            # rglob("*.sqlite") (f.match uses the same rule, also for case):
+            # also the name ".sqlite", whose suffix is empty
             if evidences_dir.exists():
                 for evidence_subdir in evidences_dir.iterdir():
                     if evidence_subdir.is_dir():
                         for f in evidence_subdir.rglob("*"):
-                            if f.is_file() and f.suffix != ".sqlite" and not _is_sqlite_companion_file(f):
+                            if f.is_file() and not f.match("*.sqlite") and not _is_sqlite_companion_file(f):
                                 rel_path = f.relative_to(case_folder)
                                 files_to_export.append((f, str(rel_path), "artifact"))
 
@@ -1067,6 +1129,9 @@ def create_export_package_cancellable(
             if logs_dir.exists():
                 for log_file in logs_dir.glob("evidence_*.log*"):
                     files_to_export.append((log_file, f"logs/{log_file.name}", "log"))
+
+        # No entry name twice in the package; checked before the ZIP file is opened
+        _check_entry_names_unique(files_to_export)
 
         total_bytes = sum(f[0].stat().st_size for f in files_to_export if f[0].is_file())
         current_bytes = 0
@@ -1121,7 +1186,7 @@ def create_export_package_cancellable(
 
             manifest = generate_export_manifest(case_folder, file_entries, options, source_plan)
             manifest_json = json.dumps(manifest.to_dict(), indent=2, sort_keys=True)
-            zipf.writestr("export_manifest.json", manifest_json)
+            zipf.writestr(MANIFEST_NAME, manifest_json)
 
         duration = time.time() - start_time
         LOGGER.info("Export complete: %d files, %d bytes, %.2f seconds", len(file_entries), total_bytes, duration)
@@ -1134,6 +1199,12 @@ def create_export_package_cancellable(
             duration_seconds=duration,
             source_evidence=source_plan,
         )
+
+    except DuplicateEntryNameError as exc:
+        # Raised before the ZIP file is opened: a file at dest_path is not ours
+        error_msg = f"Export failed: {exc}"
+        LOGGER.error(error_msg)
+        return ExportResult(success=False, error_message=error_msg, duration_seconds=time.time() - start_time)
 
     except Exception as exc:
         error_msg = f"Export failed: {exc}"
