@@ -9,6 +9,8 @@ Exports:
 - Transactions: write_transaction, unit (several committing helpers as one unit),
   ingestion_transaction (one ingestion, one transaction)
 - Rows of one extractor: ExtractorRows (replace, tag carry-over, pictures without a find)
+- Disk space of an ingestion: check_space (free space against an estimate), cut_back_wal
+  (truncating checkpoint of the -wal file), SpaceCheck, WalCutBack and their outcomes
 - Statistics: upsert_extractor_statistics, get_extractor_statistics_*
 - Browser History: insert_browser_history*, get_browser_history*, delete_browser_history_by_run
 - Cookies: insert_cookie*, get_cookies, get_cookie_*, delete_cookies_by_run
@@ -63,6 +65,27 @@ from .ingestion_rows import (
     SINGLE_WRITER_TABLES,
     ExtractorRows,
     LostTag,
+)
+from .ingestion_space import (
+    AFTER_INGESTION,
+    BEFORE_REFUSAL,
+    BUSY,
+    CUT_BACK,
+    ENOUGH,
+    FAILED,
+    NO_FILE,
+    NO_WAL,
+    NOT_CHECKED,
+    REPLACED_ROWS_FACTOR,
+    RESERVE_BYTES,
+    TOO_LITTLE,
+    SpaceCheck,
+    WalCutBack,
+    check_space,
+    cut_back_wal,
+    database_file,
+    error_text,
+    format_size,
 )
 from .statistics import (
     delete_extractor_statistics_by_evidence,
@@ -757,6 +780,26 @@ __all__ = [
     "SINGLE_WRITER_TABLES",
     "ExtractorRows",
     "LostTag",
+    # Disk space of an ingestion
+    "AFTER_INGESTION",
+    "BEFORE_REFUSAL",
+    "BUSY",
+    "CUT_BACK",
+    "ENOUGH",
+    "FAILED",
+    "NO_FILE",
+    "NO_WAL",
+    "NOT_CHECKED",
+    "REPLACED_ROWS_FACTOR",
+    "RESERVE_BYTES",
+    "TOO_LITTLE",
+    "SpaceCheck",
+    "WalCutBack",
+    "check_space",
+    "cut_back_wal",
+    "database_file",
+    "error_text",
+    "format_size",
     # Statistics
     "delete_extractor_statistics_by_evidence",
     "delete_extractor_statistics_by_run",

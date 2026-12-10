@@ -35,16 +35,42 @@ removed.
 - ``success``: otherwise.
 
 The counts of the result are counted by the frame in the database.
+
+**Disk space** (issue #181, ``core.database.helpers.ingestion_space``).
+Before the transaction begins, the free space on the disk of the evidence
+database is compared with an estimate of what the ingestion needs; when it
+is less, cutting the ``-wal`` file back is tried once and, when it was cut
+back, the free space is compared again; when it is still less, the
+ingestion does not start and ends ``error``. After the transaction has ended (commit or rollback), a
+truncating checkpoint gives the space of the ``-wal`` file back. Its
+outcome is a line of the application log (and of the log of the run,
+which the worker writes into the evidence log too, when the file was not
+cut back) and never changes the result.
 """
 from __future__ import annotations
 
 import functools
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.database.connection import HeldConnectionProxy
 from core.database.helpers.ingestion_rows import ExtractorRows, LostTag, RemovedMatches
+from core.database.helpers.ingestion_space import (
+    AFTER_INGESTION,
+    BEFORE_REFUSAL,
+    CUT_BACK,
+    FAILED,
+    NO_FILE,
+    NO_WAL,
+    NOT_CHECKED,
+    TOO_LITTLE,
+    SpaceCheck,
+    WalCutBack,
+    check_space,
+    cut_back_wal,
+    error_text,
+)
 from core.database.helpers.transactions import IngestionTransaction, commits_held
 from core.logging import get_logger
 
@@ -363,6 +389,16 @@ def run_framed_ingestion(
     conn = transaction.conn
     has_database = isinstance(conn, (sqlite3.Connection, HeldConnectionProxy))
 
+    if has_database:
+        refused = _check_space(conn, name, evidence_id, tables, names, not_compared, callbacks)
+        if refused is not None:
+            try:
+                recorder.on_error("Ingestion did not start", refused.error)
+            except Exception as exc:  # as in _report: a callback must not change the outcome
+                LOGGER.debug("Could not report that the ingestion did not start: %s", exc)
+            _set_statistics(name, evidence_id, ERROR, rolled_back=True)
+            return refused
+
     try:
         transaction.begin()
     except sqlite3.Error as exc:
@@ -475,9 +511,134 @@ def run_framed_ingestion(
                 LOGGER.error("Rollback of the ingestion of %s failed: %s", name, rollback_error)
         raise
 
+    # The transaction has ended (committed or rolled back): give the space
+    # of the -wal file back. Its outcome never changes the result
+    cut_back = _cut_back_wal(conn, name, evidence_id)[1] if has_database else []
     _report(name, evidence_id, result, recorder, callbacks)
+    for message, level in cut_back:
+        _log(callbacks, message, level)
     _set_statistics(name, evidence_id, result.status, rolled_back=not result.ok)
     return result
+
+
+def _check_space(conn, name: str, evidence_id: int, tables: Sequence[str], names: Sequence[str],
+                 not_compared, callbacks) -> Optional[IngestionResult]:
+    """
+    The check of the free space before an ingestion (issue #181).
+
+    It runs before the transaction begins: it only reads (but for the one
+    truncating checkpoint below), and reading the size of the rows the
+    ingestion replaces (``dbstat`` reads every page of their tables) takes
+    time that is not spent holding the write lock.
+
+    When the free space is too little, cutting the ``-wal`` file back is
+    tried once (one left large by an earlier ingestion holds space the new
+    one would use again) and, when it was cut back, the free space is
+    compared once more; a refusal gives the numbers of the last comparison.
+
+    Never raises for an ``Exception``: a check that cannot be made is the
+    value "not checked", with a line in the application log and in the log
+    of the run (``callbacks.on_log``; the worker writes it into the
+    evidence log too). A declaration the frame refuses (``ValueError``) is
+    left to the frame, which ends ``error`` after the begin.
+
+    Returns:
+        The result of an ingestion that does not start, or ``None`` when it
+        may start (also when the check could not be made; the log says so)
+    """
+    def not_checked(note: str) -> None:
+        message = f"Free space before the ingestion not checked: {note}"
+        LOGGER.warning("Ingestion of %s (evidence %s): %s", name, evidence_id, message)
+        _log(callbacks, message, "warning")
+
+    count_replaced = None
+    if tables:
+        try:
+            rows = ExtractorRows(
+                conn, evidence_id, name, tables, names,
+                not_compared=not_compared if isinstance(not_compared, dict) else None,
+            )
+        except ValueError as exc:
+            # A declaration the frame refuses: it meets the same error again
+            # after the begin and ends ``error``
+            LOGGER.debug("Free space before the ingestion of %s not checked: %s", name, exc)
+            return None
+        except Exception as exc:
+            not_checked(f"the tables of the rows it replaces could not be read ({error_text(exc)})")
+            return None
+        count_replaced = rows.count_earlier
+
+    def compare() -> Optional[SpaceCheck]:
+        try:
+            return check_space(conn, count_replaced)
+        except Exception as exc:
+            not_checked(f"the check failed ({type(exc).__name__}: {exc})")
+            return None
+
+    check = compare()
+    if check is None:
+        return None
+    if check.outcome == TOO_LITTLE:
+        outcome, lines = _cut_back_wal(conn, name, evidence_id, BEFORE_REFUSAL)
+        for message, level in lines:
+            _log(callbacks, message, level)
+        if outcome.outcome == CUT_BACK:
+            check = compare()
+            if check is None:
+                return None
+    if check.outcome == NO_FILE:
+        LOGGER.info("Free space before the ingestion of %s (evidence %s) not checked: %s",
+                    name, evidence_id, check.note)
+        return None
+    if check.outcome == NOT_CHECKED:
+        not_checked(check.note)
+        return None
+    if check.note:
+        message = f"Free space before the ingestion compared with the reserve alone: {check.note}"
+        LOGGER.warning("Ingestion of %s (evidence %s): %s", name, evidence_id, message)
+        _log(callbacks, message, "warning")
+    if check.outcome != TOO_LITTLE:
+        return None
+    result = IngestionResult(status=ERROR)
+    result.error = check.refusal()
+    LOGGER.error("Ingestion of %s (evidence %s) did not start: %s", name, evidence_id, result.error)
+    return result
+
+
+def _cut_back_wal(conn, name: str, evidence_id: int,
+                  moment: str = AFTER_INGESTION) -> Tuple[WalCutBack, List[Tuple[str, str]]]:
+    """
+    Cut the -wal file back.
+
+    Every outcome but ``no_wal`` (a debug line) goes to the application log.
+    The log of the run (``callbacks.on_log``; the worker writes it into the
+    evidence log too) gets a line only when the file was not cut back, or
+    when the busy timeout of the connection could not be put back: a line
+    that every ingestion of every extractor writes would say nothing there.
+
+    Returns:
+        The outcome, and the lines for the log of the run, each with its level
+    """
+    try:
+        outcome = cut_back_wal(conn)
+    except Exception as exc:  # the space given back must not change the outcome
+        outcome = WalCutBack(FAILED, f"the checkpoint failed ({type(exc).__name__}: {exc})")
+    lines: List[Tuple[str, str]] = []
+    message = outcome.message(moment)
+    if outcome.outcome == NO_WAL:
+        LOGGER.debug("Ingestion of %s (evidence %s): the database is not in WAL mode", name, evidence_id)
+    elif outcome.outcome == FAILED:
+        LOGGER.warning("Ingestion of %s (evidence %s): %s", name, evidence_id, message)
+        lines.append((message, "warning"))
+    else:
+        LOGGER.info("Ingestion of %s (evidence %s): %s", name, evidence_id, message)
+        if outcome.outcome != CUT_BACK:
+            lines.append((message, "info"))
+    restore = outcome.restore_message()
+    if restore:
+        LOGGER.warning("Ingestion of %s (evidence %s): %s", name, evidence_id, restore)
+        lines.append((restore, "warning"))
+    return outcome, lines
 
 
 def _report(name: str, evidence_id: int, result: IngestionResult, recorder, callbacks) -> None:

@@ -434,6 +434,24 @@ class ExtractorRows:
             row = self.conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {_quote(table)}").fetchone()
             self._marks[table] = int(row[0])
 
+    def _earlier_rows(self, table: str) -> Tuple[str, List[Any]]:
+        """``WHERE`` condition of the rows ``delete_earlier`` deletes in ``table``.
+
+        ``count_earlier`` counts with the same condition (issue #181).
+        """
+        condition, params = self._owner_condition(table)
+        return f"evidence_id = ?{condition}", [self.evidence_id, *params]
+
+    def count_earlier(self) -> Dict[str, int]:
+        """Rows ``delete_earlier`` would delete now, per table (tables without one left out)."""
+        counts: Dict[str, int] = {}
+        for table in self.tables:
+            where, params = self._earlier_rows(table)
+            row = self.conn.execute(f"SELECT COUNT(*) FROM {_quote(table)} WHERE {where}", params).fetchone()
+            if row[0]:
+                counts[table] = int(row[0])
+        return counts
+
     def delete_earlier(self) -> Dict[str, int]:
         """Delete the extractor's rows of the evidence, of every run.
 
@@ -441,12 +459,9 @@ class ExtractorRows:
             Rows deleted per table (tables without a deleted row left out)
         """
         for table in self.tables:
-            condition, params = self._owner_condition(table)
+            where, params = self._earlier_rows(table)
             # rowcount excludes rows changed by triggers (e.g. URL search index, #62)
-            cursor = self.conn.execute(
-                f"DELETE FROM {_quote(table)} WHERE evidence_id = ?{condition}",
-                [self.evidence_id, *params],
-            )
+            cursor = self.conn.execute(f"DELETE FROM {_quote(table)} WHERE {where}", params)
             if cursor.rowcount > 0:
                 self.deleted[table] = cursor.rowcount
         return dict(self.deleted)
