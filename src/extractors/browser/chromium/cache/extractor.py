@@ -201,6 +201,23 @@ PROGRESS_LOG_INTERVAL = 500  # Log progress every N files
 DEFAULT_WORKERS = min(4, os.cpu_count() or 4)
 MAX_WORKERS = 8
 
+# Channels that the default selection searches besides the stable channels
+# (#13): before they had keys of their own, a cache folder of theirs that lay
+# in a profile folder with other profile files was found as an embedded
+# Chromium root, which is searched whatever the selection; one in their cache
+# folders (AppData/Local, Library/Caches, .cache) was not found before.
+DEFAULT_EXTRA_BROWSERS = ("vivaldi_snapshot", "opera_beta", "opera_developer")
+
+
+def get_default_browsers() -> List[str]:
+    """Browsers of the default selection: the stable channels and DEFAULT_EXTRA_BROWSERS.
+
+    In the order of CHROMIUM_BROWSERS, the order in which the dialog returns
+    its checked browsers.
+    """
+    default = set(get_stable_browsers()) | set(DEFAULT_EXTRA_BROWSERS)
+    return [browser for browser in get_all_browsers() if browser in default]
+
 # Legacy constant for backward compatibility
 SIMPLE_CACHE_MAGIC = SIMPLE_INITIAL_MAGIC
 
@@ -298,7 +315,7 @@ class CacheSimpleExtractor(BaseExtractor):
         # Browser selection
         browser_group = QGroupBox("Browser Selection")
         browser_layout = QVBoxLayout(browser_group)
-        default_browsers = get_stable_browsers()
+        default_browsers = get_default_browsers()
         self._browser_widget = BrowserConfigWidget(
             None,
             default_browsers=default_browsers,
@@ -389,8 +406,9 @@ class CacheSimpleExtractor(BaseExtractor):
     def _get_config_from_widget(self) -> Dict[str, Any]:
         """Extract configuration values from widget controls."""
         config = {
-            # The default of the dialog: stable channels (#142)
-            "browsers": get_stable_browsers(),
+            # The default of the dialog: stable channels (#142) and the
+            # channels of DEFAULT_EXTRA_BROWSERS (#13)
+            "browsers": get_default_browsers(),
             "worker_count": DEFAULT_WORKERS,
             "hash_mode": "extraction",
             "resume_enabled": True,
@@ -531,8 +549,8 @@ class CacheSimpleExtractor(BaseExtractor):
         widget_config = self._get_config_from_widget()
         merged_config = {**widget_config, **config}
 
-        # Default to stable browsers if not specified
-        browsers = merged_config.get("browsers") or merged_config.get("selected_browsers", get_stable_browsers())
+        # Default selection (get_default_browsers) if not specified
+        browsers = merged_config.get("browsers") or merged_config.get("selected_browsers", get_default_browsers())
         evidence_id = merged_config.get("evidence_id", 0)
         evidence_label = merged_config.get("evidence_label", "")
         worker_count = merged_config.get("worker_count", DEFAULT_WORKERS)

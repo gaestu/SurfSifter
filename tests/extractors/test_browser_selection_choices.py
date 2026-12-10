@@ -106,10 +106,14 @@ def test_every_registered_browser_selection_offers_every_supported_browser(
 
 def test_chromium_cache_without_configuration_uses_the_dialog_default() -> None:
     """An unconfigured run searched Chrome, Edge, Opera and Brave only, the
-    dialog checks the stable channels."""
-    from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
+    dialog checks the stable channels (and since #13 Vivaldi Snapshot, Opera
+    Beta and Opera Developer)."""
+    from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor, get_default_browsers
 
-    assert CacheSimpleExtractor()._get_config_from_widget()["browsers"] == get_stable_browsers()
+    extra = ["vivaldi_snapshot", "opera_beta", "opera_developer"]
+    assert sorted(get_default_browsers()) == sorted(get_stable_browsers() + extra)
+    assert get_default_browsers() == [key for key in CHROMIUM_BROWSERS if key in get_default_browsers()]
+    assert CacheSimpleExtractor()._get_config_from_widget()["browsers"] == get_default_browsers()
 
 
 @pytest.mark.parametrize("name", sorted(EXTRACTOR_FILES))

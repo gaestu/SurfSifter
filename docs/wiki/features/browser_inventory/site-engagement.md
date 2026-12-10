@@ -14,7 +14,7 @@ Chromium browser site and media engagement scores.
 
 ## Data sources
 - Evidence database tables: `site_engagements` and `media_engagements`.
-- Populated by the ChromiumSiteEngagementExtractor from Preferences JSON files of Chrome, Edge, Brave, Opera, and Vivaldi.
+- Populated by the ChromiumSiteEngagementExtractor from Preferences JSON files of the Chromium browsers (Chrome, Chromium, Edge, Brave, Opera, Vivaldi, Yandex Browser, Naver Whale, Comodo Dragon, Comet; see the Chromium extractor page for channels and systems).
 
 ## Key controls
 - **Browser filter** — restrict results to a specific Chromium browser.

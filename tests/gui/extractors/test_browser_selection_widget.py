@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QDialog, QWidget
 from app.features.extraction import ExtractionTab
 from extractors import ExtractorRegistry
 from extractors.browser.chromium._patterns import get_all_browsers as chromium_browsers
-from extractors.browser.chromium._patterns import get_stable_browsers
+from extractors.browser.chromium.cache.extractor import get_default_browsers
 from extractors.browser.firefox._patterns import get_all_browsers as firefox_browsers
 from extractors.widgets import BrowserConfigWidget, BrowserSelectionWidget
 from tests.fixtures.firefox_extractor_runs import EXTRACTOR_FILES, found_profiles, run_extractor
@@ -75,7 +75,8 @@ def test_chromium_widget_has_a_checkbox_for_every_browser(qtbot) -> None:
 
 def test_ok_without_a_change_selects_every_supported_browser(qtbot) -> None:
     """For every registered extractor with a browser selection. Chromium Cache
-    checks the stable channels, which is also what it searches unconfigured."""
+    checks its default selection (the stable channels, Vivaldi Snapshot, Opera
+    Beta and Opera Developer), which is also what it searches unconfigured."""
     registry = ExtractorRegistry()  # own registry: widgets die with parent
     parent = QWidget()
     qtbot.addWidget(parent)
@@ -89,7 +90,7 @@ def test_ok_without_a_change_selects_every_supported_browser(qtbot) -> None:
         supported = selection._supported_browsers
         selectable = {key for keys in selection._selects.values() for key in keys}
         assert selectable == set(supported), name
-        expected = get_stable_browsers() if name == "cache_simple" else supported
+        expected = get_default_browsers() if name == "cache_simple" else supported
         assert selection.get_config()["browsers"] == expected, name
         checked.append(name)
 

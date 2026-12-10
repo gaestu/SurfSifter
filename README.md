@@ -98,7 +98,7 @@ surfsifter
 
 ### Browser Artifact Extraction
 
-**Chromium Family** (Chrome, Edge, Brave, Opera, Vivaldi — including beta/dev/canary/nightly):
+**Chromium Family** (Chrome, Chromium, Edge, Brave, Opera, Vivaldi, Yandex Browser, Naver Whale, Comodo Dragon, Comet — including beta/dev/canary/nightly/snapshot):
 
 - History & visits (transition types, from_visit, visit_duration)
 - Cookies (DPAPI encryption detection, SameSite attributes)

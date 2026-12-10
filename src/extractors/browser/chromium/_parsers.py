@@ -38,6 +38,37 @@ from ._patterns import EmbeddedRootPaths
 
 _PROFILE_MARKERS = {"default", "guest profile", "system profile"}
 
+# Profile and cache roots of Opera Beta and Developer (#13): the root folder
+# and the folders its parent may have, in lower case
+_OPERA_CHANNEL_ROOTS = {
+    "opera next": {"opera software"},
+    "opera developer": {"opera software"},
+    "opera-beta": {".config"},
+    "opera-developer": {".config"},
+    "com.operasoftware.operanext": {"application support", "caches"},
+    "com.operasoftware.operadeveloper": {"application support", "caches"},
+}
+
+
+def _opera_channel_profile(parts: List[str], lower_parts: List[str]) -> Optional[str]:
+    """Profile of a file below a root of Opera Beta or Developer, else None.
+
+    A file in Default, Profile *, Guest Profile or System Profile below the
+    root gets that folder; a file of the flat layout of the versions before
+    the move to Default/ gets the name of the root folder, so that it is told
+    apart from the profile in Default/ beside it.
+    """
+    for idx in range(1, len(parts) - 1):
+        parents = _OPERA_CHANNEL_ROOTS.get(lower_parts[idx])
+        if parents is None or lower_parts[idx - 1] not in parents:
+            continue
+        below = lower_parts[idx + 1]
+        if below in _PROFILE_MARKERS or below.startswith("profile "):
+            return parts[idx + 1]
+        return parts[idx]
+    return None
+
+
 
 def detect_browser_from_path(
     path,
@@ -54,13 +85,69 @@ def detect_browser_from_path(
 
     Returns:
         Browser key (chrome family variants, edge family variants, brave
-        family variants, chromium, opera/opera_gx) or None if not recognized.
+        family variants, chromium, opera/opera_gx/opera_beta/opera_developer,
+        vivaldi/vivaldi_snapshot, yandex, naver_whale, comodo_dragon, comet)
+        or None if not recognized.
         Returns "chromium_embedded" when embedded_roots are provided and path
         falls under one of those roots.
     """
     path_lower = str(path).lower().replace("\\", "/")
     while "//" in path_lower:
         path_lower = path_lower.replace("//", "/")
+
+    # The browsers of #13 first, each checked with substrings of the folders
+    # of its roots, which match anywhere in a path (as the older checks below
+    # do): a looser check below ("/chromium/", "google-chrome",
+    # "/.config/opera", ...) must not take a file of theirs because a folder
+    # above the root (a user folder, for example) has such a name.
+    if (
+        "/opera software/opera developer/" in path_lower
+        or "/com.operasoftware.operadeveloper/" in path_lower
+        or "/.config/opera-developer/" in path_lower
+    ):
+        return "opera_developer"
+    if (
+        "/opera software/opera next/" in path_lower
+        or "/com.operasoftware.operanext/" in path_lower
+        or "/.config/opera-beta/" in path_lower
+    ):
+        return "opera_beta"
+    if (
+        "/application support/vivaldi snapshot/" in path_lower
+        or "/library/caches/vivaldi snapshot/" in path_lower
+        or "/.config/vivaldi-snapshot/" in path_lower
+        or "/.cache/vivaldi-snapshot/" in path_lower
+    ):
+        return "vivaldi_snapshot"
+    # "/vivaldi/user data/" also takes a "User Data" folder in a folder named
+    # Vivaldi elsewhere; that one is not in the patterns, is found as an
+    # embedded root, and is named Vivaldi only by the extractors that
+    # recognise the browser by path
+    if (
+        "/vivaldi/user data/" in path_lower
+        or "/application support/vivaldi/" in path_lower
+        or "/library/caches/vivaldi/" in path_lower
+        or "/.config/vivaldi/" in path_lower
+        or "/.cache/vivaldi/" in path_lower
+    ):
+        return "vivaldi"
+    if (
+        "/yandex/yandexbrowser/" in path_lower
+        or "/.config/yandex-browser/" in path_lower
+        or "/.cache/yandex-browser/" in path_lower
+    ):
+        return "yandex"
+    if "/naver/naver whale/" in path_lower:
+        return "naver_whale"
+    if "/comodo/dragon/" in path_lower:
+        return "comodo_dragon"
+    if (
+        "/appdata/local/comet/" in path_lower
+        or "/perplexity/comet/" in path_lower
+        or "/application support/comet/" in path_lower
+        or "/library/caches/comet/" in path_lower
+    ):
+        return "comet"
 
     # Chrome channels
     if "/google/chrome sxs/" in path_lower or "/google/chrome canary/" in path_lower or "google-chrome-canary" in path_lower:
@@ -96,8 +183,6 @@ def detect_browser_from_path(
         return "opera"
     if "/chromium/" in path_lower or "appdata/local/chromium/user data" in path_lower or "/.config/chromium/" in path_lower:
         return "chromium"
-    if "/vivaldi/" in path_lower or "vivaldi" in path_lower:
-        return "vivaldi"
 
     if embedded_roots:
         if not isinstance(embedded_roots, EmbeddedRootPaths):
@@ -149,6 +234,12 @@ def extract_profile_from_path(path: str) -> Optional[str]:
         "favicons",
         "top sites",
     }
+
+    # Opera Beta and Developer first (#13): no folder above their root (a
+    # user folder named like a profile marker or a Linux root) may decide
+    opera_channel_profile = _opera_channel_profile(parts, lower_parts)
+    if opera_channel_profile is not None:
+        return opera_channel_profile
 
     # Look for browser-specific markers and extract profile
     try:

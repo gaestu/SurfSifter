@@ -7,10 +7,22 @@ Covers all Chromium-based browsers:
 - Microsoft Edge (Stable, Beta, Dev, Canary)
 - Brave (Stable, Beta, Nightly)
 - Opera (Stable, GX) — Note: Opera uses flat profile structure (no Default/ subdir)
+- Opera Beta and Opera Developer, with Default/Profile * subdirectories and,
+  as in the versions before the move to Default/, artifacts directly under the
+  profile root (#13)
+- Vivaldi, Vivaldi Snapshot, Yandex Browser, Naver Whale, Comodo Dragon and
+  Comet (#13)
 
 Each browser has different install paths. Most use the same internal structure
-with Default/Profile * subdirectories, except Opera which stores artifacts
-directly under the profile root.
+with Default/Profile * subdirectories, except Opera and Opera GX which store
+artifacts directly under the profile root.
+
+The profile roots of the browsers added in #13 are from documentation (vendor
+help pages, browser source code, package metadata), third-party articles
+(Naver Whale and the Opera channels on Windows) and forum posts; they were not
+checked against an image. Only the systems for which such a source names a folder
+have a root: Naver Whale and Comodo Dragon Windows only, Comet Windows and
+macOS, Vivaldi Snapshot macOS and Linux.
 
 The module also holds ``EmbeddedRootPaths``, the embedded root paths that
 ``_parsers.detect_browser_from_path`` matches a file against (#130). It is
@@ -66,6 +78,9 @@ def _with_absolute_variants(paths: List[str]) -> List[str]:
 #
 # flat_profile: If True, artifacts are stored directly under profile_root (Opera style)
 #               If False/missing, artifacts are under profile_root/Default/ or profile_root/Profile */
+# older_flat_layout: If True (with flat_profile False), the patterns cover both
+#               layouts: Default/Profile * and, as the browser wrote it in older
+#               versions, directly under profile_root (Opera Beta and Developer)
 CHROMIUM_BROWSERS: Dict[str, Dict[str, Any]] = {
     # =========================================================================
     # Google Chrome (all channels)
@@ -298,6 +313,129 @@ CHROMIUM_BROWSERS: Dict[str, Dict[str, Any]] = {
             "Users/*/AppData/Local/Opera Software/Opera GX Stable",
             "Users/*/Library/Caches/com.operasoftware.OperaGX",
             "home/*/.cache/opera-gx",
+        ],
+    },
+    # =========================================================================
+    # Opera Beta and Developer channels (#13)
+    # Both layouts: Opera (stable) moved the profile into Default/ below the
+    # root in version 104 (Mozilla bug 1971702), and posts on the Opera forum
+    # report the same move for Beta and Developer (Developer 102); before,
+    # the files were directly in the root (older_flat_layout), and posts on
+    # the Opera forum report left-over flat files beside Default/ after the
+    # move.
+    # Paths from documentation, third-party articles and forum posts (the
+    # Linux roots from forum posts only), not checked against an image.
+    # =========================================================================
+    "opera_beta": {
+        "display_name": "Opera Beta",
+        "older_flat_layout": True,
+        "profile_roots": [
+            # Windows (folder name "Opera Next")
+            "Users/*/AppData/Roaming/Opera Software/Opera Next",
+            # macOS
+            "Users/*/Library/Application Support/com.operasoftware.OperaNext",
+            # Linux
+            "home/*/.config/opera-beta",
+        ],
+        "cache_roots": [
+            "Users/*/AppData/Local/Opera Software/Opera Next",
+            "Users/*/Library/Caches/com.operasoftware.OperaNext",
+        ],
+    },
+    "opera_developer": {
+        "display_name": "Opera Developer",
+        "older_flat_layout": True,
+        "profile_roots": [
+            # Windows
+            "Users/*/AppData/Roaming/Opera Software/Opera Developer",
+            # macOS
+            "Users/*/Library/Application Support/com.operasoftware.OperaDeveloper",
+            # Linux
+            "home/*/.config/opera-developer",
+        ],
+        "cache_roots": [
+            "Users/*/AppData/Local/Opera Software/Opera Developer",
+            "Users/*/Library/Caches/com.operasoftware.OperaDeveloper",
+        ],
+    },
+    # =========================================================================
+    # Other Chromium-based browsers (#13)
+    # Paths from documentation, third-party articles and forum posts
+    # (.cache/vivaldi and .cache/vivaldi-snapshot from forum posts only), not
+    # checked against an image.
+    # =========================================================================
+    "vivaldi": {
+        "display_name": "Vivaldi",
+        "profile_roots": [
+            # Windows
+            "Users/*/AppData/Local/Vivaldi/User Data",
+            # macOS
+            "Users/*/Library/Application Support/Vivaldi",
+            # Linux
+            "home/*/.config/vivaldi",
+        ],
+        "cache_roots": [
+            "Users/*/Library/Caches/Vivaldi",
+            "home/*/.cache/vivaldi",
+        ],
+    },
+    "vivaldi_snapshot": {
+        "display_name": "Vivaldi Snapshot",
+        "profile_roots": [
+            # Windows: no root of its own is documented
+            # macOS
+            "Users/*/Library/Application Support/Vivaldi Snapshot",
+            # Linux
+            "home/*/.config/vivaldi-snapshot",
+        ],
+        "cache_roots": [
+            "Users/*/Library/Caches/Vivaldi Snapshot",
+            "home/*/.cache/vivaldi-snapshot",
+        ],
+    },
+    "yandex": {
+        "display_name": "Yandex Browser",
+        "profile_roots": [
+            # Windows
+            "Users/*/AppData/Local/Yandex/YandexBrowser/User Data",
+            # macOS
+            "Users/*/Library/Application Support/Yandex/YandexBrowser",
+            # Linux: the Russian version of the vendor's help page names
+            # ~/.config/yandex-browser/ for the profile, and in its section on
+            # restoring a deleted profile ~/.cache/yandex-browser/ as the
+            # folder of the profile folders (Default, Profile N); a profile
+            # root, so that profile files there are found (its cache is in
+            # the cache patterns of the profile roots)
+            "home/*/.config/yandex-browser",
+            "home/*/.cache/yandex-browser",
+        ],
+    },
+    "naver_whale": {
+        "display_name": "Naver Whale",
+        "profile_roots": [
+            # Windows (macOS and Linux paths not confirmed by a source)
+            "Users/*/AppData/Local/Naver/Naver Whale/User Data",
+        ],
+    },
+    "comodo_dragon": {
+        "display_name": "Comodo Dragon",
+        "profile_roots": [
+            # Windows only
+            "Users/*/AppData/Local/Comodo/Dragon/User Data",
+        ],
+    },
+    "comet": {
+        "display_name": "Comet",
+        "profile_roots": [
+            # Windows: the folder of Perplexity's help center, and the one
+            # reported from an installation
+            "Users/*/AppData/Local/Comet/User Data",
+            "Users/*/AppData/Local/Perplexity/Comet/User Data",
+            # macOS (no Linux version)
+            "Users/*/Library/Application Support/Comet",
+        ],
+        "cache_roots": [
+            "Users/*/Library/Caches/Comet",
         ],
     },
 }
@@ -575,8 +713,10 @@ def get_patterns(browser: str, artifact: str) -> List[str]:
         raise ValueError(f"Unknown artifact: {artifact}. Valid: {list(CHROMIUM_ARTIFACTS.keys())}")
 
     browser_info = CHROMIUM_BROWSERS[browser]
-    artifact_paths = CHROMIUM_ARTIFACTS[artifact]
     is_flat = browser_info.get("flat_profile", False)
+    # A browser with an older flat layout gets the patterns of both layouts
+    # (Opera Beta and Developer, #13)
+    layouts = (False, True) if browser_info.get("older_flat_layout") else (is_flat,)
 
     if artifact == "cache":
         roots = list(browser_info["profile_roots"])
@@ -587,17 +727,14 @@ def get_patterns(browser: str, artifact: str) -> List[str]:
 
     patterns = []
     for profile_root in profile_roots:
-        if artifact in ROOT_SCOPED_ARTIFACTS or is_flat:
-            # Opera-style: artifacts directly under profile root
-            for artifact_path in artifact_paths:
-                patterns.append(f"{profile_root}/{artifact_path}")
-        else:
-            # Chrome/Edge/Brave-style: artifacts under Default/Profile */etc.
-            for profile_pattern in PROFILE_PATTERNS:
-                for artifact_path in artifact_paths:
-                    patterns.append(f"{profile_root}/{profile_pattern}/{artifact_path}")
+        for flat in layouts:
+            # Flat (Opera-style): artifacts directly under the profile root;
+            # otherwise (Chrome/Edge/Brave-style) under Default/Profile */etc.
+            for relative in get_root_relative_patterns(artifact, flat_profile=flat):
+                patterns.append(f"{profile_root}/{relative}")
 
-    return patterns
+    # Root scoped artifacts (Local State) are the same in both layouts
+    return list(dict.fromkeys(patterns))
 
 
 def get_all_patterns(artifact: str) -> List[str]:
@@ -652,7 +789,8 @@ def get_stable_browsers() -> List[str]:
         List of browser keys for stable releases only
     """
     return [
-        "chrome", "chromium", "edge", "brave", "opera", "opera_gx"
+        "chrome", "chromium", "edge", "brave", "opera", "opera_gx",
+        "vivaldi", "yandex", "naver_whale", "comodo_dragon", "comet",
     ]
 
 
@@ -664,7 +802,9 @@ def is_flat_profile_browser(browser: str) -> bool:
         browser: Browser key
 
     Returns:
-        True if browser stores artifacts directly under profile root (Opera style)
+        True if browser stores artifacts directly under profile root (Opera style).
+        False for a browser with ``older_flat_layout`` (Opera Beta and
+        Developer): its patterns have Default/Profile * and the flat layout.
     """
     if browser not in CHROMIUM_BROWSERS:
         return False
