@@ -15,8 +15,11 @@ import pytest
 
 from extractors._shared.output_reuse import (
     NOT_REUSED_STATUSES,
+    ReuseDecision,
+    check_failed_message,
     has_reusable_output,
     last_run_manifest,
+    output_reuse_decision,
     last_run_notes,
     not_reused_message,
     last_run_status,
@@ -167,6 +170,135 @@ def test_has_reusable_output_passes_exceptions_on(tmp_path):
 
     with pytest.raises(OSError):
         has_reusable_output(Broken(), tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# The check of Run All and the case-wide run (#191)
+# ---------------------------------------------------------------------------
+
+def not_reused(detail: str) -> str:
+    return f"Output of the last run was not reused ({detail})"
+
+
+@pytest.mark.parametrize("status", ["ok", "partial", "skipped", None])
+@pytest.mark.parametrize("folder", ["", "20261201T090000_ab", "20261201_090000"])
+def test_decision_reuses_the_last_run_in_the_output_folder_or_a_run_folder(tmp_path, folder, status):
+    write_manifest(tmp_path / folder if folder else tmp_path, status)
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(True)
+
+
+@pytest.mark.parametrize("status", ["error", "cancelled"])
+def test_decision_names_an_error_or_cancelled_run(tmp_path, status):
+    write_manifest(tmp_path / "20261201T090000_ab", status, run_id="20261201T090000_ab", files=[])
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(
+        False, not_reused(f"status: {status}, run_id: 20261201T090000_ab, 0 files")
+    )
+
+
+def test_decision_status_comes_before_the_other_reasons(tmp_path):
+    """A cancelled run without a run manifest gets one in the output folder (#177)."""
+    write_manifest(tmp_path / "20261201T090000_ab", "ok")
+    write_manifest(tmp_path, "cancelled")
+
+    decision = output_reuse_decision(_Extractor(True), tmp_path)
+
+    assert decision.reuse is False
+    assert decision.reason == not_reused("status: cancelled")
+
+
+def test_decision_without_a_manifest(tmp_path):
+    (tmp_path / "20261201T090000_ab").mkdir()
+    (tmp_path / "20261201T090000_ab" / "manifest.partial.json").write_text("{}")
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(
+        False, not_reused("no manifest.json of a run was found")
+    )
+
+
+def test_decision_with_a_later_run_folder_without_manifest(tmp_path):
+    write_manifest(tmp_path / "20261201T090000_ab", "ok")
+    (tmp_path / "20261202T090000_cd").mkdir()
+    # A file named like a run folder is not a run
+    (tmp_path / "20261203T090000_ef").write_text("")
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(
+        False, not_reused("the folder named by a run id that sorts last, 20261202T090000_cd, has no manifest.json")
+    )
+
+
+def test_decision_ignores_an_earlier_run_folder_without_manifest(tmp_path):
+    (tmp_path / "20261130T090000_ab").mkdir()
+    write_manifest(tmp_path / "20261201T090000_cd", "ok")
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(True)
+
+
+def test_decision_with_a_manifest_in_the_output_folder_and_a_run_folder(tmp_path):
+    write_manifest(tmp_path, "ok")
+    write_manifest(tmp_path / "20261201T090000_ab", "ok")
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(
+        False,
+        not_reused("more than one manifest.json may be the last run's: "
+                   "manifest.json and 20261201T090000_ab/manifest.json"),
+    )
+
+
+def test_decision_with_a_manifest_in_the_output_folder_and_a_copied_folder(tmp_path):
+    """A copied folder that is not a run folder does not count (as for last_run_manifest)."""
+    write_manifest(tmp_path, "ok")
+    write_manifest(tmp_path / "copied_extension", "ok")
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(True)
+
+
+def test_decision_with_a_later_subfolder_manifest(tmp_path):
+    write_manifest(tmp_path / "20261201T090000_ab", "ok")
+    write_manifest(tmp_path / "other", "ok")
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(
+        False,
+        not_reused("more than one manifest.json may be the last run's: "
+                   "20261201T090000_ab/manifest.json and other/manifest.json"),
+    )
+
+
+def test_decision_when_the_extractor_reports_no_output(tmp_path):
+    write_manifest(tmp_path, "ok")
+
+    assert output_reuse_decision(_Extractor(False), tmp_path) == ReuseDecision(
+        False, not_reused("the extractor reports no output it can reuse"), level="info"
+    )
+
+
+@pytest.mark.parametrize("content", ["{not json", "[1, 2]"])
+def test_decision_with_an_unreadable_manifest_is_as_for_has_reusable_output(tmp_path, content):
+    """As has_reusable_output: a manifest that cannot be read is not taken for an error run."""
+    (tmp_path / "20261201T090000_ab").mkdir()
+    (tmp_path / "20261201T090000_ab" / "manifest.json").write_text(content)
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(True)
+
+
+def test_decision_passes_exceptions_on(tmp_path):
+    class Broken:
+        def has_existing_output(self, output_dir):  # noqa: ARG002
+            raise OSError("permission denied")
+
+    write_manifest(tmp_path, "ok")
+    with pytest.raises(OSError):
+        output_reuse_decision(Broken(), tmp_path)
+
+
+def test_check_failed_message():
+    assert check_failed_message(OSError("permission\n  denied")) == not_reused(
+        "the check of the output failed: OSError: permission denied"
+    )
+    assert check_failed_message(RuntimeError()) == not_reused(
+        "the check of the output failed: RuntimeError"
+    )
 
 
 def test_last_run_notes(tmp_path):

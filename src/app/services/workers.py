@@ -1512,7 +1512,12 @@ class ExtractAndIngestWorker(QThread):
         import shutil
         import time
         from core.logging import get_logger
-        from extractors._shared.output_reuse import has_reusable_output, not_reused_message
+        from extractors._shared.output_reuse import (
+            ReuseDecision,
+            check_failed_message,
+            last_run_manifest,
+            output_reuse_decision,
+        )
 
         logger = get_logger("app.services.workers")
         meta = extractor.metadata
@@ -1576,41 +1581,46 @@ class ExtractAndIngestWorker(QThread):
 
         start_time = time.time()
 
-        # Smart output reuse: only delete if we need to re-extract. Output of
-        # a run that ended with error or cancelled is never reused (#96).
+        # Smart output reuse: only delete if we need to re-extract. The check
+        # also takes the manifest of the run folder whose name sorts last (#191);
+        # output of a run that ended with error or cancelled is never reused
+        # (#96).
         should_extract = True
         # Set when output that is not reused could not be deleted: the run
         # then fails instead of extracting next to files of the earlier run
         cleanup_error = None
-        not_reused = None
         if output_dir.exists():
             try:
-                manifest_path = output_dir / "manifest.json"
-                if manifest_path.exists() and has_reusable_output(extractor, output_dir):
-                    # Reuse existing output (skip extraction, still log to process_log)
-                    should_extract = False
-                    logger.info(f"Reusing existing output for {meta.name}")
-                else:
-                    not_reused = not_reused_message(output_dir)
-                    shutil.rmtree(output_dir)
-                    if not_reused:
-                        self._log_output_not_reused(
-                            meta.name, f"{not_reused}; it was deleted and the extractor runs again"
-                        )
-                    logger.info(f"Removing incomplete output for {meta.name}")
+                decision = output_reuse_decision(extractor, output_dir)
             except Exception as e:
-                logger.warning(f"Failed to check/remove existing output for {meta.name}: {e}")
+                logger.warning(f"Failed to check existing output for {meta.name}: {e}")
+                decision = ReuseDecision(False, check_failed_message(e))
+            if decision.reuse:
+                # Reuse existing output (skip extraction, still log to process_log)
+                should_extract = False
+                logger.info(f"Reusing existing output for {meta.name}")
+            else:
+                # An empty folder held no output: its deletion is not logged
+                try:
+                    holds_output = any(output_dir.iterdir())
+                except OSError:
+                    holds_output = True
                 try:
                     shutil.rmtree(output_dir)
-                except Exception:
-                    pass
-                if output_dir.exists():
-                    cleanup_error = f"The output of the last run could not be deleted: {e}"
-                    self._log_output_not_reused(meta.name, cleanup_error, level="error")
-                elif not_reused:
-                    # Deleted by the second attempt
+                except Exception as e:
+                    logger.warning(f"Failed to remove existing output for {meta.name}: {e}")
+                    try:
+                        shutil.rmtree(output_dir)
+                    except Exception:
+                        pass
+                    if output_dir.exists():
+                        cleanup_error = f"The output of the last run could not be deleted: {e}"
+                        self._log_output_not_reused(meta.name, cleanup_error, level="error")
+                if cleanup_error is None and holds_output:
                     self._log_output_not_reused(
-                        meta.name, f"{not_reused}; it was deleted and the extractor runs again"
+                        meta.name,
+                        f"{decision.reason}; the output folder was deleted with everything in it, to extract again",
+                        level=decision.level,
                     )
 
         callbacks = self._make_callbacks(meta.name)
@@ -1664,10 +1674,11 @@ class ExtractAndIngestWorker(QThread):
                     # wrote it, so a later ingestion cannot show success for a
                     # partial extraction (issue #102).
                     reused_status = "ok"
-                    # Read manifest to get discovered counts
-                    manifest_path = output_dir / "manifest.json"
-                    if manifest_path.exists():
-                        try:
+                    # Read the manifest that last_run_manifest finds (also in
+                    # a run folder, #191) to get discovered counts
+                    try:
+                        manifest_path = last_run_manifest(output_dir)
+                        if manifest_path is not None:
                             with open(manifest_path) as f:
                                 manifest_data = json.load(f)
                             manifest_status = manifest_data.get("status")
@@ -1682,8 +1693,8 @@ class ExtractAndIngestWorker(QThread):
                             hives = manifest_data.get('extracted_hives', 0)
                             if hives:
                                 stats.report_discovered(self.evidence_id, meta.name, hives=hives)
-                        except Exception as e:
-                            logger.debug(f"Could not read manifest for stats: {e}")
+                    except Exception as e:
+                        logger.debug(f"Could not read manifest for stats: {e}")
                     stats.finish_run(self.evidence_id, meta.name, reused_status)
             elif callbacks.is_cancelled():
                 # Cancel came while the run was prepared: the extractor is
@@ -1706,12 +1717,13 @@ class ExtractAndIngestWorker(QThread):
                     elapsed_sec, started_at,
                 )
 
-            # Count records from manifest if available
+            # Count records from the manifest that last_run_manifest finds
+            # (also in a run folder, #191) if available
             records_extracted = 0
             if success:
                 try:
-                    manifest_path = output_dir / "manifest.json"
-                    if manifest_path.exists():
+                    manifest_path = last_run_manifest(output_dir)
+                    if manifest_path is not None:
                         with open(manifest_path) as f:
                             manifest_data = json.load(f)
                             records_extracted = manifest_data.get('record_count', 0)
@@ -2168,8 +2180,9 @@ class ExtractAndIngestWorker(QThread):
     def _log_output_not_reused(self, extractor_name: str, message: str, level: str = "warning") -> None:
         """
         Write to the run log and the evidence log what happened to the output
-        of the last run when it was not reused (#96): that it was deleted, or
-        that it could not be deleted.
+        of the last run when it was not reused (#96): that it was deleted,
+        with the reason of ``output_reuse_decision`` (#191), or that it could
+        not be deleted.
         """
         self.log_message.emit(f"[{extractor_name}] {message}")
         if self.evidence_logger:

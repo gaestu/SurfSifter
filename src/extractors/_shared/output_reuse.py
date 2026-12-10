@@ -5,12 +5,16 @@ A run that ended with ``error`` or ``cancelled`` did not extract what it was
 asked to extract. Its output is not reused by **Run All** or the case-wide
 run, **Run Extraction** replaces it without asking, and it is not ingested.
 Every other ending (``ok``, ``partial``, ``skipped``, no status) keeps the
-behaviour it had: the output is reused and can be ingested.
+behaviour it had: the output can be ingested, and **Run All** and the
+case-wide run reuse it unless ``output_reuse_decision`` gives another reason.
 
 The rule lives here, not in the extractors: callers combine the extractor's
 ``has_existing_output()`` with the status of the run's manifest.
-``mark_run_cancelled`` gives the manifest of a run that **Run All** or the
-case-wide run cancelled while it ran the status ``cancelled`` (#177).
+``output_reuse_decision`` is the check of **Run All** and the case-wide run:
+it finds the manifest of the last run also in a run folder (#191) and says
+why output is not reused. ``mark_run_cancelled`` gives the manifest of a run
+that **Run All** or the case-wide run cancelled while it ran the status
+``cancelled`` (#177).
 
 Usage:
     from extractors._shared.output_reuse import has_reusable_output, unusable_run_status
@@ -123,6 +127,135 @@ def has_reusable_output(extractor, output_dir: Path) -> bool:
     if not extractor.has_existing_output(output_dir):
         return False
     return unusable_run_status(output_dir) is None
+
+
+@dataclass(frozen=True)
+class ReuseDecision:
+    """
+    Whether **Run All** or the case-wide run reuses the output of an earlier
+    run (``output_reuse_decision``).
+
+    ``reason``: the start of the log line that says why the output is not
+    reused (None when it is reused). ``level``: the level of that line in the
+    evidence log.
+    """
+
+    reuse: bool
+    reason: Optional[str] = None
+    level: str = "warning"
+
+
+def _not_reused(detail: str) -> str:
+    return f"Output of the last run was not reused ({detail})"
+
+
+def _one_line(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def _run_folder_manifests(output_dir: Path) -> List[Path]:
+    """The ``manifest.json`` files of the run folders, sorted by folder name."""
+    return sorted(
+        path for path in output_dir.glob(f"*/{MANIFEST_NAME}")
+        if _RUN_FOLDER_NAME.match(path.parent.name) and path.is_file()
+    )
+
+
+def _other_last_run(output_dir: Path, manifest_path: Path) -> Optional[str]:
+    """
+    Why ``manifest_path`` may not be the manifest of the last run, or None.
+
+    - A manifest directly in the output folder, and a run folder that holds
+      a manifest too: either may be the last run's.
+    - A run folder whose name sorts after that of ``manifest_path`` (a
+      later run) that holds no ``manifest.json``: it may be a run that ended
+      before it wrote one.
+    - A ``manifest.json`` in another subfolder whose name sorts after the
+      run folder: the extractors with run folders take the manifest of the
+      subfolder whose name sorts last.
+    """
+    if manifest_path.parent == output_dir:
+        run_manifests = _run_folder_manifests(output_dir)
+        if run_manifests:
+            other = run_manifests[-1]
+            return _not_reused(
+                "more than one manifest.json may be the last run's: "
+                f"{MANIFEST_NAME} and {_one_line(other.parent.name)}/{MANIFEST_NAME}"
+            )
+        return None
+
+    run_folder = manifest_path.parent.name
+    later_runs = sorted(
+        entry.name for entry in output_dir.iterdir()
+        if _RUN_FOLDER_NAME.match(entry.name) and entry.name > run_folder and entry.is_dir()
+    )
+    if later_runs:
+        return _not_reused(
+            f"the folder named by a run id that sorts last, {_one_line(later_runs[-1])}, "
+            f"has no {MANIFEST_NAME}"
+        )
+    all_manifests = sorted(
+        path for path in output_dir.glob(f"*/{MANIFEST_NAME}") if path.is_file()
+    )
+    if all_manifests and all_manifests[-1] != manifest_path:
+        return _not_reused(
+            "more than one manifest.json may be the last run's: "
+            f"{_one_line(run_folder)}/{MANIFEST_NAME} and "
+            f"{_one_line(all_manifests[-1].parent.name)}/{MANIFEST_NAME}"
+        )
+    return None
+
+
+def output_reuse_decision(extractor, output_dir: Path) -> ReuseDecision:
+    """
+    Whether **Run All** or the case-wide run reuses the output in
+    ``output_dir`` (issue #191).
+
+    The output is reused when all of these hold:
+
+    - a manifest of a run is found (``last_run_manifest``: in the output
+      folder, or else in the folder named by a run id that sorts last among
+      those that have one);
+    - that run did not end with ``error`` or ``cancelled`` (#96);
+    - it can be taken as the last run (``_other_last_run``): no folder named
+      by a run id that sorts after it and has no ``manifest.json``, and no
+      other ``manifest.json`` that may be the last run's;
+    - the extractor reports existing output (``has_existing_output()``).
+
+    Otherwise ``reason`` says which of these did not hold. Exceptions of
+    ``has_existing_output()`` are passed on, and so is an ``OSError`` of
+    ``Path.iterdir()`` and ``Path.is_file()`` in ``_other_last_run`` (for
+    example of a subfolder that can be listed but not entered) and of
+    ``Path.is_file()`` for the manifest in the output folder (an output
+    folder that cannot be entered). ``last_run_manifest`` counts an
+    ``OSError`` while it looks in the run folders as no manifest.
+    ``Path.glob()`` passes no ``PermissionError`` on (Python 3.12): a folder
+    that can be entered but not listed counts as one without a manifest, and
+    when the output folder has a manifest of its own, its run folders are not
+    looked at.
+    """
+    output_dir = Path(output_dir)
+    manifest_path = last_run_manifest(output_dir)
+    if manifest_path is None:
+        return ReuseDecision(False, _not_reused(f"no {MANIFEST_NAME} of a run was found"))
+    unusable = not_reused_message(output_dir)
+    if unusable:
+        return ReuseDecision(False, unusable)
+    other = _other_last_run(output_dir, manifest_path)
+    if other:
+        return ReuseDecision(False, other)
+    if not extractor.has_existing_output(output_dir):
+        return ReuseDecision(
+            False, _not_reused("the extractor reports no output it can reuse"), level="info"
+        )
+    return ReuseDecision(True)
+
+
+def check_failed_message(error: BaseException) -> str:
+    """Start of the log line when the check of ``output_reuse_decision`` failed."""
+    text = _one_line(str(error))
+    error_text = f"{type(error).__name__}: {text}" if text else type(error).__name__
+    return _not_reused(f"the check of the output failed: {error_text}")
 
 
 @dataclass(frozen=True)

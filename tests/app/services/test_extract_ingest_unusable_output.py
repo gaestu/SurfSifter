@@ -96,7 +96,8 @@ def test_error_or_cancelled_run_is_extracted_again(case_context, tmp_path, statu
     assert sorted(p.name for p in output_dir.iterdir()) == ["manifest.json"]
     assert json.loads((output_dir / "manifest.json").read_text())["status"] == "ok"
     assert any(
-        f"not reused (status: {status}, run_id: earlier, 1 file); it was deleted" in line
+        f"not reused (status: {status}, run_id: earlier, 1 file); "
+        "the output folder was deleted with everything in it, to extract again" in line
         for line in log
     ), log
 
@@ -124,7 +125,11 @@ def test_deletion_on_the_second_attempt_is_logged(case_context, tmp_path, monkey
 
     assert result == (True, "")
     assert extractor.files_seen_at_start == []
-    assert any("not reused (status: error, run_id: earlier, 1 file); it was deleted" in line for line in log), log
+    assert any(
+        "not reused (status: error, run_id: earlier, 1 file); "
+        "the output folder was deleted with everything in it, to extract again" in line
+        for line in log
+    ), log
 
 
 def test_output_that_cannot_be_deleted_is_not_extracted_over(case_context, tmp_path, monkeypatch):
