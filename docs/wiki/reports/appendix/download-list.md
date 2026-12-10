@@ -19,6 +19,7 @@ Grid view of downloaded images with thumbnails, URLs, and hashes.
 
 ## Output
 - Grid of downloaded image thumbnails (200x200px) with URL and hash metadata.
+- A download whose run did not verify TLS certificates has the mark `not verified` (German: `nicht geprüft`) in red on a line of its own under its URL. With **Include URL** off the line stands in the place of the URL: the mark is printed whatever the option is. If an image of the appendix has the mark, one sentence follows the image count: "Downloads marked 'not verified' were made without checking the TLS certificate of the server." (German: "Downloads mit dem Vermerk "nicht geprüft" wurden ohne Prüfung des TLS-Zertifikats des Servers gemacht."), the sentence of the [[reports/appendix/download-audit|Download Audit Log]] appendix. A filter that leaves out every marked image leaves out the sentence too. A download recorded as verified, or one without a recorded value, has no mark.
 
 ## Notes
 - Thumbnails require Pillow; optional `pillow-heif` support is used when installed.

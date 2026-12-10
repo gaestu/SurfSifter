@@ -40,7 +40,8 @@ def test_db() -> Generator[sqlite3.Connection, None, None]:
             width INTEGER,
             height INTEGER,
             file_type TEXT,
-            status TEXT
+            status TEXT,
+            tls_verified INTEGER
         );
 
         CREATE TABLE tags (

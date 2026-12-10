@@ -279,6 +279,8 @@ class DownloadedImagesModule(BaseReportModule):
             images.append(image_data)
 
         shown_count = len(images)
+        # The sentence on the mark is printed when a printed image has it
+        any_tls_not_verified = any(image["tls_not_verified"] for image in images)
 
         # Build filter description
         filter_description = self._build_filter_description(
@@ -299,6 +301,7 @@ class DownloadedImagesModule(BaseReportModule):
                 filter_description=filter_description,
                 show_filter_info=show_filter_info,
                 show_image_count=show_image_count,
+                any_tls_not_verified=any_tls_not_verified,
                 t=translations,
                 locale=locale,
             )
@@ -339,7 +342,8 @@ class DownloadedImagesModule(BaseReportModule):
                 d.size_bytes,
                 d.completed_at_utc,
                 d.width,
-                d.height
+                d.height,
+                d.tls_verified
             FROM downloads d
         """
 
@@ -445,6 +449,9 @@ class DownloadedImagesModule(BaseReportModule):
             "width": row.get("width"),
             "height": row.get("height"),
             "thumbnail_b64": thumbnail_b64,
+            # The run of the download did not verify TLS certificates (#198);
+            # a verified download and one without a value are not marked
+            "tls_not_verified": row.get("tls_verified") == 0,
         }
 
     def _format_size(self, size_bytes: int) -> str:

@@ -274,6 +274,8 @@ class AppendixDownloadListModule(BaseAppendixModule):
             total_count=len(processed),
             include_url=include_url,
             include_hash=include_hash,
+            # The sentence on the mark is printed when a printed image has it
+            any_tls_not_verified=any(image["tls_not_verified"] for image in processed),
             t=translations,
             locale=locale,
         )
@@ -301,7 +303,8 @@ class AppendixDownloadListModule(BaseAppendixModule):
                 d.size_bytes,
                 d.completed_at_utc,
                 d.width,
-                d.height
+                d.height,
+                d.tls_verified
             FROM downloads d
         """
 
@@ -385,6 +388,9 @@ class AppendixDownloadListModule(BaseAppendixModule):
             "width": row.get("width"),
             "height": row.get("height"),
             "thumbnail_src": thumbnail_ref,
+            # The run of the download did not verify TLS certificates (#198);
+            # a verified download and one without a value are not marked
+            "tls_not_verified": row.get("tls_verified") == 0,
         }
 
     @staticmethod

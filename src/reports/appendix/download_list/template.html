@@ -162,7 +162,8 @@
                     <span class="appendix-info-label">{{ t.url | default('URL') }}:</span>
                     <span class="appendix-url-value">{{ image.url }}</span>
                 </div>
-                {% endif %}
+                {% endif %}{% if image.tls_not_verified %}
+                <div class="appendix-download-tls" style="color: #b71c1c; font-weight: 600; margin-bottom: 2px;">{{ t.audit_tls_not_verified | default('not verified') }}</div>{% endif %}
                 
                 {% if image.domain %}
                 <div class="appendix-download-domain">
@@ -195,7 +196,8 @@
         </div>
         {% endfor %}
     </div>
-    <p class="download-count">{{ total_count }} {{ t.images | default('images') }}</p>
+    <p class="download-count">{{ total_count }} {{ t.images | default('images') }}</p>{% if any_tls_not_verified %}
+    <p class="appendix-download-tls-note" style="font-size: 7pt; color: #b71c1c; margin-top: 2px;">{{ t.audit_tls_note | default("Downloads marked 'not verified' were made without checking the TLS certificate of the server.") }}</p>{% endif %}
 {% else %}
     <p class="empty-message">{{ t.appendix_download_list_empty | default('No downloaded images found.') }}</p>
 {% endif %}

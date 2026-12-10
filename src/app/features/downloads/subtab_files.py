@@ -37,7 +37,12 @@ from app.common.local_files import open_file_or_explain, open_folder
 from app.data.case_data import CaseDataAccess
 from core.file_classifier import FILE_TYPE_LABELS
 from app.features.downloads.workers import DownloadsListWorker
-from app.features.downloads.helpers import get_downloads_folder, tls_state_text
+from app.features.downloads.helpers import (
+    TLS_NOT_VERIFIED_COLOR,
+    TLS_NOT_VERIFIED_TOOLTIP,
+    get_downloads_folder,
+    tls_state_text,
+)
 from app.services.query_loader import wait_or_retire
 from core.logging import get_logger
 
@@ -313,11 +318,8 @@ class DownloadedFilesPanel(QWidget):
             # Whether the run verified TLS certificates (#183)
             tls_item = QTableWidgetItem(tls_state_text(download.get("tls_verified")))
             if download.get("tls_verified") == 0:
-                tls_item.setForeground(QColor("#c62828"))
-                tls_item.setToolTip(
-                    "Downloaded without verifying the TLS certificate: the file may not "
-                    "come from the host in the URL."
-                )
+                tls_item.setForeground(QColor(TLS_NOT_VERIFIED_COLOR))
+                tls_item.setToolTip(plain_text(TLS_NOT_VERIFIED_TOOLTIP))
             self.table.setItem(row, 6, tls_item)
 
     @staticmethod

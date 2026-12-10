@@ -29,6 +29,16 @@ def tls_state_text(tls_verified: Any) -> str:
     return "verified" if int(tls_verified) else "not verified"
 
 
+# The colour of the mark of a download whose run did not verify TLS
+# certificates (tls_verified = 0), and the sentence of its tooltip, in Other
+# Files and in Downloaded Images (#198)
+TLS_NOT_VERIFIED_COLOR = "#c62828"
+TLS_NOT_VERIFIED_TOOLTIP = (
+    "Downloaded without verifying the TLS certificate: the file may not "
+    "come from the host in the URL."
+)
+
+
 def get_downloads_folder(
     case_folder: Path,
     evidence_id: int,

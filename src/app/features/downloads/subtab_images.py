@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QFileDialog,
 )
-from PySide6.QtGui import QPainter, QPixmap, QIcon
+from PySide6.QtGui import QColor, QPainter, QPixmap, QIcon
 from app.common.file_export import ExportItem, export_files, show_export_result
 from app.common.local_files import open_file_or_explain, open_folder
 from app.common.gui_text import PlainLabel, plain_text
@@ -42,7 +42,12 @@ from app.common.dialogs.similar_images import (
 
 from app.data.case_data import CaseDataAccess
 from app.features.downloads.workers import DownloadsListWorker
-from app.features.downloads.helpers import get_downloads_folder
+from app.features.downloads.helpers import (
+    TLS_NOT_VERIFIED_COLOR,
+    TLS_NOT_VERIFIED_TOOLTIP,
+    get_downloads_folder,
+    tls_state_text,
+)
 from app.services.query_loader import wait_or_retire
 from core.logging import get_logger
 from core.phash import phash_to_int
@@ -388,12 +393,26 @@ class DownloadedImagesPanel(QWidget):
 
             item = QStandardItem()
             item.setData(download, Qt.UserRole)
+            # No editor opens on the item (F2, double click), so its text
+            # cannot be changed through the grid
+            item.setEditable(False)
             item.setCheckable(True)
             item.setCheckState(Qt.Unchecked)
             item.setIcon(QIcon(pixmap))
 
+            # A download whose run did not verify TLS certificates is marked
+            # with a text under its thumbnail, as in Other Files (#198); a
+            # verified one, or one without a value, has no text
+            tls_not_verified = download.get("tls_verified") == 0
+            if tls_not_verified:
+                item.setText(tls_state_text(download.get("tls_verified")))
+                item.setForeground(QColor(TLS_NOT_VERIFIED_COLOR))
+
             # Set tooltip
             tooltip = f"URL: {download.get('url', '')}\n"
+            if tls_not_verified:
+                tooltip += f"TLS: {tls_state_text(download.get('tls_verified'))}\n"
+                tooltip += f"{TLS_NOT_VERIFIED_TOOLTIP}\n"
             tooltip += f"Size: {self._format_size(download.get('size_bytes', 0))}\n"
             if download.get("sha256"):
                 tooltip += f"SHA256: {download['sha256'][:16]}..."

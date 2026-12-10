@@ -25,7 +25,12 @@
                 {% if image.url %}
                 <div class="download-url" title="{{ image.url }}">
                     <span class="info-label">{{ t.url | default('URL') }}:</span>
-                    <span class="url-value">{{ image.url | truncate(60, True) }}</span>
+                    <span class="url-value">{{ image.url | truncate(60, True) }}</span>{% if image.tls_not_verified %}
+                    <span class="tls-not-verified" style="color: #b71c1c; font-weight: 600; white-space: nowrap;">{{ t.audit_tls_not_verified | default('not verified') }}</span>{% endif %}
+                </div>
+                {% elif image.tls_not_verified %}
+                <div class="download-url">
+                    <span class="tls-not-verified" style="color: #b71c1c; font-weight: 600; white-space: nowrap;">{{ t.audit_tls_not_verified | default('not verified') }}</span>
                 </div>
                 {% endif %}
                 
@@ -59,7 +64,8 @@
             </div>
         </div>
         {% endfor %}
-    </div>
+    </div>{% if any_tls_not_verified %}
+    <p class="tls-note" style="color: #b71c1c; font-size: 0.9em; margin: 0.8em 0 0 0;">{{ t.audit_tls_note | default("Downloads marked 'not verified' were made without checking the TLS certificate of the server.") }}</p>{% endif %}
     {% else %}
     <p class="empty-message">{{ t.no_downloaded_images | default('No downloaded images found matching the filter criteria.') }}</p>
     {% endif %}
