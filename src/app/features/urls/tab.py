@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QApplication,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_text
 
 from app.data import (
     STATS_PROCESS_LOG,
@@ -799,17 +799,17 @@ class UrlsTab(QWidget):
         combo.blockSignals(True)
         combo.clear()
         if truncated:
-            combo.addItem(f"All domains ({total_domains} total)", userData="*")
+            combo.addItem(f"All domains ({total_domains:d} total)", userData="*")
         else:
             combo.addItem("All domains", userData="*")
         for item in domain_items:
             domain = item["domain"]
             count = item["count"]
-            combo.addItem(f"{domain or '<none>'} ({count:,})", userData=domain)
+            combo.addItem(shown_text(f"{domain or '<none>'} ({count:,})"), userData=domain)
         if truncated:
             # Add note about more domains available
             remaining = total_domains - len(domain_items)
-            combo.addItem(f"... and {remaining} more (use Domain contains)", userData="__more__")
+            combo.addItem(f"... and {remaining:d} more (use Domain contains)", userData="__more__")
         domain = filters.domain if filters.domain not in ("", "*") else "*"
         # The domain filter ignores ASCII case and the listed spelling
         # (MIN(domain)) may change after ingestion: select the listed entry.
@@ -822,7 +822,7 @@ class UrlsTab(QWidget):
         combo.clear()
         combo.addItem("All sources", userData="")
         for source in data.get("sources", []):
-            combo.addItem(source, userData=source)
+            combo.addItem(shown_text(source), userData=source)
         self._select_combo_value(combo, filters.source or "", filters.source)
         combo.blockSignals(False)
 
@@ -834,7 +834,7 @@ class UrlsTab(QWidget):
         combo.addItem("Matched", userData="matched")
         combo.addItem("Not Matched", userData="unmatched")
         for list_name in data.get("match_lists", []):
-            combo.addItem(list_name, userData=list_name)
+            combo.addItem(shown_text(list_name), userData=list_name)
         self._select_combo_value(combo, filters.match or "all", filters.match, insert_at=3)
         combo.blockSignals(False)
 
@@ -844,7 +844,7 @@ class UrlsTab(QWidget):
         combo.clear()
         self._add_fixed_tag_items(combo)
         for tag in data.get("tags", []):
-            combo.addItem(tag["name"], userData=tag["name"])
+            combo.addItem(shown_text(tag["name"]), userData=tag["name"])
         if filters.untagged:
             combo.setCurrentIndex(combo.findData(_UNTAGGED_TAG))
         else:
@@ -889,7 +889,7 @@ class UrlsTab(QWidget):
                     break
         if index < 0:
             index = min(insert_at, combo.count())
-            combo.insertItem(index, label, userData=value)
+            combo.insertItem(index, shown_text(label), userData=value)
         combo.setCurrentIndex(index)
 
     def _combo_filters_differ(self) -> bool:

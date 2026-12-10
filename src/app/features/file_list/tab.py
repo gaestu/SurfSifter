@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from PySide6.QtCore import QThreadPool
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_text
 from app.common.local_files import open_folder
 
 from core.database import DatabaseManager
@@ -618,13 +618,13 @@ class FileListTab(QWidget):
 
             extensions = data.get("extensions", [])
             for ext in extensions:
-                self.extension_combo.addItem(ext, ext)
+                self.extension_combo.addItem(shown_text(ext), ext)
 
             # Show truncation indicator if needed
             if data.get("truncated", False):
                 total = data.get("extension_count", len(extensions))
                 self.extension_combo.addItem(
-                    f"... ({total - len(extensions)} more)",
+                    f"... ({total - len(extensions):d} more)",
                     _TRUNCATED_DATA
                 )
             # Keep the applied selections (issue #73)
@@ -636,7 +636,7 @@ class FileListTab(QWidget):
             self.matches_combo.addItem("All", "")
             self.matches_combo.addItem("Any Match", FILE_LIST_ANY_MATCH)
             for match in data.get("matches", []):
-                self.matches_combo.addItem(match, match)
+                self.matches_combo.addItem(shown_text(match), match)
             self._select_combo_data(self.matches_combo, filters.match_list or "", filters.match_list, insert_at=2)
 
             # Populate tags combo
@@ -645,9 +645,9 @@ class FileListTab(QWidget):
             self._add_fixed_tag_items(self.tags_combo)
             for tag in data.get("tags", []):
                 if isinstance(tag, dict):
-                    self.tags_combo.addItem(tag.get("name", ""), tag.get("name", ""))
+                    self.tags_combo.addItem(shown_text(tag.get("name", "")), tag.get("name", ""))
                 else:
-                    self.tags_combo.addItem(str(tag), str(tag))
+                    self.tags_combo.addItem(shown_text(str(tag)), str(tag))
             self._select_applied_tag()
 
             logger.debug(
@@ -710,7 +710,7 @@ class FileListTab(QWidget):
         index = combo.findData(value)
         if index < 0:
             index = min(insert_at, combo.count())
-            combo.insertItem(index, label or str(value), value)
+            combo.insertItem(index, shown_text(label or str(value)), value)
         combo.setCurrentIndex(index)
 
     def _select_applied_tag(self) -> None:
@@ -1368,7 +1368,7 @@ class FileListTab(QWidget):
         for tag in tags:
             name = tag["name"]
             count = tag["usage_count"]
-            self.tags_combo.addItem(f"{name} ({count})", userData=name)
+            self.tags_combo.addItem(shown_text(f"{name} ({count})"), userData=name)
 
         # Keep the applied selection (issue #73)
         self._select_applied_tag()

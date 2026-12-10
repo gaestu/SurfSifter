@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.common.dialogs.add_folder_evidence import MAX_LABEL_LENGTH, label_problem
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
 from core.database import evidence_label_slug
@@ -117,7 +117,7 @@ class EvidenceNameDialog(QDialog):
 
         form = QFormLayout()
         # A field, not a label: a long path scrolls instead of widening the dialog
-        self.image_edit = QLineEdit(str(image_path))
+        self.image_edit = QLineEdit(shown_text(str(image_path)))
         self.image_edit.setReadOnly(True)
         self.image_edit.setCursorPosition(0)
         form.addRow("Image:", self.image_edit)

@@ -9,12 +9,12 @@ listed partition by partition and a "Partition" column says which one.
 
 from __future__ import annotations
 
-import html
 import json
 import sqlite3
 from typing import Any, Dict, List
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ...dates import format_date
 from ...partitions import (
@@ -230,7 +230,7 @@ class InstalledApplicationsModule(BaseReportModule):
         except Exception as exc:
             return (
                 '<div class="module-error">'
-                f"Error loading installed applications: {html.escape(str(exc))}"
+                f"Error loading installed applications: {escaped_text(exc)}"
                 "</div>"
             )
 
@@ -246,7 +246,7 @@ class InstalledApplicationsModule(BaseReportModule):
         filter_desc = self._build_filter_description(tag_filter, translations)
 
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

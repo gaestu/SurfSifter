@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QSplitter,
 )
 from PySide6.QtGui import QFont
-from app.common.gui_text import RichLabel, markup, plain_text
+from app.common.gui_text import RichLabel, markup, plain_text, shown_item
 
 from app.common.screen_fit import limit_to_screen
 from core.logging import get_logger
@@ -160,7 +160,7 @@ class PurgeDataDialog(QDialog):
             total = 0
             row = 0
             for table, count in sorted(non_zero_counts.items()):
-                self.counts_table.setItem(row, 0, QTableWidgetItem(table))
+                self.counts_table.setItem(row, 0, shown_item(QTableWidgetItem(), table))
                 self.counts_table.setItem(row, 1, QTableWidgetItem(f"{count:,}"))
                 total += count
                 row += 1
@@ -307,7 +307,7 @@ class ExtractAndIngestDialog(QDialog):
 
             # Add section header (non-checkable)
             header_text = f"{section_def['icon']} {section_name}"
-            header_item = QListWidgetItem(header_text)
+            header_item = shown_item(QListWidgetItem(), header_text)
             header_item.setFlags(Qt.NoItemFlags)  # Not selectable
             header_font = QFont()
             header_font.setBold(True)
@@ -329,7 +329,7 @@ class ExtractAndIngestDialog(QDialog):
 
                 # Mark non-ingestible extractors
                 suffix = "" if meta.can_ingest else " (extract only)"
-                item = QListWidgetItem(f"    {meta.display_name}{suffix}")
+                item = shown_item(QListWidgetItem(), f"    {meta.display_name}{suffix}")
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(Qt.Unchecked)
                 item.setData(Qt.UserRole, extractor)
@@ -464,7 +464,7 @@ class ExtractAndIngestDialog(QDialog):
             meta = extractor.metadata
 
             # Column 0: Extractor name
-            name_item = QTableWidgetItem(meta.display_name)
+            name_item = shown_item(QTableWidgetItem(), meta.display_name)
             self.preview_table.setItem(i, 0, name_item)
 
             # Column 1: Extract phase

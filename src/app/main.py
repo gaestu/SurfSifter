@@ -50,7 +50,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap, QColor
-from app.common.gui_text import PlainLabel, PlainMessageBox, plain_text
+from app.common.gui_text import PlainLabel, PlainMessageBox, install_stored_text_copy, plain_text, shown_text
 from app.common.log_box import append_log_record
 from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
@@ -1645,7 +1645,7 @@ class MainWindow(QMainWindow):
 
             # Create evidence tab with sub-tabs (immediate loading)
             evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label, defer_load=False)
-            tab_index = self.main_tabs.addTab(evidence_tab_widget, evidence_label)
+            tab_index = self.main_tabs.addTab(evidence_tab_widget, shown_text(evidence_label))
             self._evidence_tabs[evidence_id] = tab_index
 
             # Initialize extraction tab context (modular extractors)
@@ -1706,7 +1706,7 @@ class MainWindow(QMainWindow):
 
             # Create evidence tab with sub-tabs (deferred loading)
             evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label, defer_load=True)
-            tab_index = self.main_tabs.addTab(evidence_tab_widget, evidence_label)
+            tab_index = self.main_tabs.addTab(evidence_tab_widget, shown_text(evidence_label))
             self._evidence_tabs[evidence_id] = tab_index
 
             # Initialize extraction tab context (modular extractors)
@@ -2417,7 +2417,7 @@ class MainWindow(QMainWindow):
             step = "building the evidence tab"
             evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
             step = "showing the evidence tab"
-            tab_index = self.main_tabs.addTab(evidence_tab_widget, tab_title or source_path.name)
+            tab_index = self.main_tabs.addTab(evidence_tab_widget, shown_text(tab_title or source_path.name))
             self._evidence_tabs[evidence_id] = tab_index
 
             # Initialize extraction tab context (modular extractors)
@@ -4254,6 +4254,8 @@ def main() -> int:
     base_dir = app_root()
 
     app = QApplication(sys.argv)
+    # A cell shows marks for characters that draw nothing; Ctrl+C copies the stored text
+    install_stored_text_copy(app)
     window = MainWindow(base_dir)
     window.show()
     return _end_process(app.exec())

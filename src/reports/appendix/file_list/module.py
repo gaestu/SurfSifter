@@ -6,12 +6,12 @@ Uses a compact two-row layout to fit more content per page.
 
 from __future__ import annotations
 
-import html
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
 from ...dates import format_datetime
@@ -152,13 +152,13 @@ class AppendixFileListModule(BaseAppendixModule):
                     }
                 )
         except Exception as exc:
-            return f'<div class="module-error">Error loading files: {html.escape(str(exc))}</div>'
+            return f'<div class="module-error">Error loading files: {escaped_text(exc)}</div>'
 
         # Sort by file path
         files.sort(key=lambda x: x["file_path"].lower())
 
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         env.filters["format_size"] = self._format_size
         template = env.get_template("template.html")
 

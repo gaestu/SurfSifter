@@ -6,7 +6,15 @@ from PySide6 import QtGui
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextDocument
 
-from extractors._shared.gui_text import Markup, markup, plain_text, plain_tooltips
+from extractors._shared.gui_text import (
+    MARKED_CHARACTERS,
+    STORED_TEXT_ROLE,
+    Markup,
+    markup,
+    plain_text,
+    plain_tooltips,
+    shown_text,
+)
 
 from tests.fixtures.markup_text import MARKUP_TEXT, MARKUP_TEXTS
 
@@ -120,6 +128,19 @@ class TestMarkup:
         assert markup("<b>{}</b>", "{0} {name}") == "<b>{0} {name}</b>"
 
 
+class TestShownTextWithoutMarks:
+    @pytest.mark.parametrize("text", ["", "report.pdf", "مرحبا\u200f", "first line\nsecond line"])
+    def test_a_text_without_a_character_of_the_list_is_returned_as_it_is(self, text):
+        several = shown_text(text, several_lines=True)
+        assert several is text
+        if "\n" not in text:
+            assert shown_text(text) is text
+
+    def test_a_line_feed_alone_is_a_mark_only_on_one_line(self):
+        assert shown_text("a\nb") == "a⟦U+000A⟧b"
+        assert shown_text("a\nb", several_lines=True) == "a\nb"
+
+
 class Model:
     def __init__(self, value):
         self.value = value
@@ -150,8 +171,49 @@ class TestPlainTooltips:
     def test_the_text_of_another_role_is_not_changed(self, role):
         assert Model(MARKUP_TEXT).data(object(), role) == MARKUP_TEXT
 
+    @pytest.mark.parametrize("role", [Qt.EditRole, Qt.UserRole])
+    def test_a_hidden_character_of_another_role_is_not_marked(self, role):
+        assert Model("a\u202eb").data(object(), role) == "a\u202eb"
+
+    def test_the_shown_text_has_the_marks_on_one_line(self):
+        assert Model("a\u202eb\nc").data(object(), Qt.DisplayRole) == "a⟦U+202E⟧b⟦U+000A⟧c"
+        assert Model("a\u202eb").data(object(), int(Qt.DisplayRole.value)) == "a⟦U+202E⟧b"
+        assert Model("a\u202eb").data(object(), role=Qt.DisplayRole) == "a⟦U+202E⟧b"
+
+    def test_the_stored_text_role_gives_the_text_without_the_marks(self):
+        assert Model("a\u202eb\nc").data(object(), STORED_TEXT_ROLE) == "a\u202eb\nc"
+        assert Model("a\u202eb").data(object(), role=STORED_TEXT_ROLE) == "a\u202eb"
+        assert Model(42).data(object(), STORED_TEXT_ROLE) == 42
+
+    def test_the_tooltip_has_the_marks_and_keeps_its_lines(self):
+        assert Model("a\u202eb\nc\x00").data(object(), Qt.ToolTipRole) == "a⟦U+202E⟧b\nc⟦U+0000⟧"
+
     def test_without_a_role_the_text_is_not_changed(self):
         assert Model(MARKUP_TEXT).data(object()) == MARKUP_TEXT
+        assert Model("a\u202eb").data(object()) == "a\u202eb"
+
+    def test_a_header_asked_without_a_role_is_not_changed(self):
+        # The last argument is the orientation, a Flag that is no number
+        assert Model("a\u202eb").headerData(0, Qt.Horizontal) == "a\u202eb"
+        assert Model("a\u202eb").headerData(0, Qt.Vertical) == "a\u202eb"
+
+    def test_the_shown_text_of_a_header_has_the_marks(self):
+        assert Model("a\u202eb").headerData(0, Qt.Horizontal, Qt.DisplayRole) == "a⟦U+202E⟧b"
+
+    def test_the_stored_text_role_asks_the_model_for_the_display_role_as_qt_names_it(self):
+        roles = []
+
+        class Asked:
+            @plain_tooltips
+            def data(self, index, role=Qt.DisplayRole):
+                roles.append(role)
+                return "a"
+
+        Asked().data(object(), STORED_TEXT_ROLE)
+        Asked().data(object(), role=STORED_TEXT_ROLE)
+
+        assert roles == [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.DisplayRole]
+        assert all(type(role) is Qt.ItemDataRole for role in roles)
 
     def test_the_tooltip_of_a_header_is_shown_as_it_is(self):
         result = Model(MARKUP_TEXT).headerData(0, Qt.Horizontal, Qt.ToolTipRole)
@@ -177,3 +239,101 @@ class TestPlainTooltips:
 
     def test_the_method_keeps_its_name(self):
         assert Model.data.__name__ == "data"
+
+
+def _mark(code: int) -> str:
+    return f"\u27e6U+{code:04X}\u27e7"
+
+
+# Every group of the list, with each end of each range
+GROUPS = {
+    "C0 control characters": [*range(0x00, 0x20)],
+    "delete": [0x7F],
+    "C1 control characters": [*range(0x80, 0xA0)],
+    "direction embeddings and overrides": [0x202A, 0x202B, 0x202C, 0x202D, 0x202E],
+    "direction isolates": [0x2066, 0x2067, 0x2068, 0x2069],
+    "fillers": [0x115F, 0x3164, 0x2800, 0x034F],
+    "line and paragraph separator": [0x2028, 0x2029],
+}
+
+
+class TestShownText:
+    @pytest.mark.parametrize("group", sorted(GROUPS))
+    def test_every_character_of_a_group_is_a_mark(self, group):
+        for code in GROUPS[group]:
+            assert shown_text(f"a{chr(code)}b") == f"a{_mark(code)}b", hex(code)
+
+    @pytest.mark.parametrize("code", [0x0000, 0x001F, 0x007F, 0x0080, 0x009F, 0x202A, 0x202E, 0x2066, 0x2069])
+    def test_each_end_of_a_range_is_a_mark(self, code):
+        assert shown_text(chr(code)) == _mark(code)
+
+    @pytest.mark.parametrize("code", [0x0020, 0x007E, 0x00A0, 0x2027, 0x202F, 0x2065, 0x206A, 0x115E, 0x3165, 0x2801, 0x034E])
+    def test_the_neighbour_of_a_range_stays(self, code):
+        assert shown_text(chr(code)) == chr(code)
+
+    def test_the_list_is_the_one_of_the_rule(self):
+        assert set(MARKED_CHARACTERS) == {code for codes in GROUPS.values() for code in codes}
+
+    def test_the_mark_has_upper_case_hex_with_four_digits(self):
+        assert shown_text("\x1b") == "⟦U+001B⟧"
+        assert shown_text("\u202e") == "⟦U+202E⟧"
+        assert shown_text("\u3164") == "⟦U+3164⟧"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "\u200e", "\u200f", "\u200c", "\u200d", "\ufe0f",
+            "مرحبا بالعالم.txt",
+            "שלום עולם.pdf",
+            "\u05e9\u05dc\u05d5\u05dd\u200f.doc",
+            "\U0001F468\u200d\U0001F469\u200d\U0001F467",
+            "\u2764\ufe0f",
+            "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+            "Cafe\u0301.jpg",
+            "\U0001F600 smile.png",
+            "\U000E0041",
+        ],
+    )
+    def test_characters_that_names_need_stay(self, text):
+        assert shown_text(text) == text
+        assert shown_text(text, several_lines=True) == text
+
+    def test_a_field_with_several_lines_keeps_line_breaks_and_tabs(self):
+        text = "line one\r\nline two\tend"
+        assert shown_text(text, several_lines=True) == text
+        assert shown_text(text) == "line one⟦U+000D⟧⟦U+000A⟧line two⟦U+0009⟧end"
+
+    def test_a_field_with_several_lines_marks_the_other_characters(self):
+        assert shown_text("a\x0b\x0c\x85\u202eb\n", several_lines=True) == "a⟦U+000B⟧⟦U+000C⟧⟦U+0085⟧⟦U+202E⟧b\n"
+
+    @pytest.mark.parametrize("several_lines", [False, True])
+    def test_the_line_and_paragraph_separator_are_marks_in_each_mode(self, several_lines):
+        assert shown_text("a\u2028b\u2029c", several_lines=several_lines) == "a⟦U+2028⟧b⟦U+2029⟧c"
+
+    def test_a_character_outside_the_bmp_stays_next_to_a_mark(self):
+        assert shown_text("\U0001F600\u202e\U0001F600") == "\U0001F600⟦U+202E⟧\U0001F600"
+
+    def test_an_empty_text_stays_empty(self):
+        assert shown_text("") == ""
+        assert shown_text("", several_lines=True) == ""
+
+    @pytest.mark.parametrize("value", [None, 5, 2.5, b"a\x00", ("a", "\u202e")])
+    def test_a_value_that_is_no_text_is_returned_as_it_is(self, value):
+        assert shown_text(value) is value
+
+    def test_markup_is_returned_as_it_is(self):
+        value = markup("<b>{}</b>", "x")
+        assert shown_text(value) is value
+
+    def test_the_text_of_a_mark_is_shown_as_it_is(self):
+        assert shown_text("name⟦U+202E⟧.txt") == "name⟦U+202E⟧.txt"
+
+    def test_the_same_text_gives_the_same_result(self):
+        text = "a\u202eb\x00c\u3164"
+        assert shown_text(text) == shown_text(text) == shown_text(shown_text(text))
+
+    def test_plain_text_and_markup_show_the_marks(self):
+        assert plain_text("a\u202eb\nc") == "a⟦U+202E⟧b\nc"
+        assert rendered(plain_text("<b>\u202e</b>")) == "<b>⟦U+202E⟧</b>"
+        assert markup("<b>{}</b>", "a\u202eb") == "<b>a⟦U+202E⟧b</b>"
+        assert markup("<br>").join(["a\x00", markup("<i>{}</i>", "\u2066")]) == "a⟦U+0000⟧<br><i>⟦U+2066⟧</i>"

@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, PlainMessageBox, plain_text
+from app.common.gui_text import STORED_TEXT_ROLE, PlainLabel, PlainMessageBox, plain_text, shown_item, shown_text
 
 from app.config.text_blocks import TextBlock, TextBlockImportResult, TextBlockStore
 
@@ -166,7 +166,7 @@ class TextBlocksTab(QWidget):
         self._tag_combo.clear()
         self._tag_combo.addItem("All Tags", "all")
         for tag in TextBlockStore.all_tags(self._all_blocks):
-            self._tag_combo.addItem(tag, tag)
+            self._tag_combo.addItem(shown_text(tag), tag)
 
         index = self._tag_combo.findData(current_tag)
         self._tag_combo.setCurrentIndex(index if index >= 0 else 0)
@@ -186,7 +186,13 @@ class TextBlocksTab(QWidget):
         self._list_widget.clear()
         for block in filtered:
             subtitle = f"[{', '.join(block.tags)}]" if block.tags else ""
-            item = QListWidgetItem(f"{block.title}\n{subtitle}".strip())
+            if subtitle:
+                # Two lines written here: the title and the tags, each with its
+                # marks; Ctrl+C copies the two lines as stored
+                item = QListWidgetItem(f"{shown_text(block.title.lstrip())}\n{shown_text(subtitle)}")
+                item.setData(STORED_TEXT_ROLE, f"{block.title.lstrip()}\n{subtitle}")
+            else:
+                item = shown_item(QListWidgetItem(), block.title.strip())
             item.setData(Qt.UserRole, block.id)
             self._list_widget.addItem(item)
         self._list_widget.blockSignals(False)

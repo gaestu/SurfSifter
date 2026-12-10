@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
 )
 from PySide6.QtGui import QFont, QTextDocumentFragment
-from app.common.gui_text import PlainLabel, PlainMessageBox, RichLabel, markup, plain_text
+from app.common.gui_text import PlainLabel, PlainMessageBox, RichLabel, markup, plain_text, shown_text
 from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
 from app.data import StatsWriteScope
@@ -1027,7 +1027,7 @@ class ExtractionTab(QWidget):
             return
 
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"{extractor.metadata.display_name} - Configuration")
+        dialog.setWindowTitle(shown_text(f"{extractor.metadata.display_name} - Configuration"))
 
         layout = QVBoxLayout()
 
@@ -1443,7 +1443,7 @@ class ExtractionTab(QWidget):
         display_name = extractor.metadata.display_name
 
         progress = QProgressDialog(plain_text(progress_text), "Cancel", 0, 0, self.window())
-        progress.setWindowTitle(progress_title)
+        progress.setWindowTitle(shown_text(progress_title))
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
         progress.show()

@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
 )
 from PySide6.QtCore import Qt, QDate, Signal, QThreadPool
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import STORED_TEXT_ROLE, PlainLabel, plain_text, shown_text
 from app.common.local_files import open_viewable_file
 
 from .collapsible_group import CollapsibleGroupBox
@@ -210,7 +210,7 @@ class ReportTabWidget(QWidget):
         self._locale_combo = QComboBox()
         for locale_code in SUPPORTED_LOCALES:
             display_name = LOCALE_NAMES.get(locale_code, locale_code)
-            self._locale_combo.addItem(display_name, locale_code)
+            self._locale_combo.addItem(shown_text(display_name), locale_code)
         default_index = self._locale_combo.findData(DEFAULT_LOCALE)
         if default_index >= 0:
             self._locale_combo.setCurrentIndex(default_index)
@@ -1116,7 +1116,10 @@ class ReportTabWidget(QWidget):
                 summary = "(unknown module)"
                 name = f"❓ {module_id}"
 
-            item = QListWidgetItem(f"{display_title}\n    {name}: {summary}")
+            # Two lines written here, each value with its marks; Ctrl+C
+            # copies the two lines as stored
+            item = QListWidgetItem(f"{shown_text(display_title)}\n    {shown_text(name)}: {shown_text(summary)}")
+            item.setData(STORED_TEXT_ROLE, f"{display_title}\n    {name}: {summary}")
             item.setData(Qt.UserRole, mod.get("id"))
             self._appendix_list.addItem(item)
 

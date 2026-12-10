@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -69,7 +69,7 @@ class IndexedDBSubtab(BaseArtifactSubtab):
     def _populate_filter_options(self):
         self.store_filter.blockSignals(True)
         for store in self._model.get_object_stores():
-            self.store_filter.addItem(store, store)
+            self.store_filter.addItem(shown_text(store), store)
         self.store_filter.blockSignals(False)
 
     def _apply_filters(self):
@@ -91,7 +91,7 @@ class IndexedDBSubtab(BaseArtifactSubtab):
         self.store_filter.clear()
         self.store_filter.addItem("All", "")
         for store in self._model.get_object_stores():
-            self.store_filter.addItem(store, store)
+            self.store_filter.addItem(shown_text(store), store)
         # Restore selection
         idx = self.store_filter.findData(current_store)
         if idx >= 0:

@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QStackedWidget,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_text, stored_text
 
 from app.data.case_data import CaseDataAccess
 from app.features.timeline.models import TimelineTableModel
@@ -305,7 +305,7 @@ class TimelineTab(QWidget):
         kinds = self.case_data.get_timeline_kinds(int(self.evidence_id))
         for kind in kinds:
             display_name = self._format_kind_name(kind)
-            self.kind_combo.addItem(display_name, userData=kind)
+            self.kind_combo.addItem(shown_text(display_name), userData=kind)
 
         self.kind_combo.blockSignals(False)
 
@@ -316,7 +316,7 @@ class TimelineTab(QWidget):
 
         confidences = self.case_data.get_timeline_confidences(int(self.evidence_id))
         for conf in confidences:
-            self.confidence_combo.addItem(conf.title(), userData=conf)
+            self.confidence_combo.addItem(shown_text(conf.title()), userData=conf)
 
         self.confidence_combo.blockSignals(False)
 
@@ -327,7 +327,7 @@ class TimelineTab(QWidget):
 
         tags = self.case_data.list_tags(int(self.evidence_id))
         for tag in tags:
-            self.tag_combo.addItem(tag["name"], userData=tag["name"])
+            self.tag_combo.addItem(shown_text(tag["name"]), userData=tag["name"])
 
         self.tag_combo.blockSignals(False)
 
@@ -472,7 +472,8 @@ class TimelineTab(QWidget):
         # Get current tags from first selected item to pre-fill
         first_idx = selection[0]
         # Column 6 is Tags (0-based index)
-        current_tags = self.model.data(self.model.index(first_idx.row(), 6), Qt.DisplayRole)
+        # The stored tags, not the shown text with its marks: the dialog writes them back
+        current_tags = stored_text(self.model.index(first_idx.row(), 6))
 
         tags, ok = QInputDialog.getText(
             self,

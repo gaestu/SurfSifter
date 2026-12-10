@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_item
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -287,7 +287,7 @@ class DeduplicateUrlsDialog(QDialog):
             sources = self.case_data.list_url_sources(self.evidence_id)
 
             for source in sources:
-                item = QListWidgetItem(source)
+                item = shown_item(QListWidgetItem(), source)
                 item.setData(Qt.UserRole, source)
                 self.sources_list.addItem(item)
 

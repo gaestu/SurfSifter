@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -97,7 +97,7 @@ class BrowserDownloadDetailsDialog(QDialog):
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(60)
-        url_text.setPlainText(self.row_data.get("url", ""))
+        url_text.setPlainText(shown_text(self.row_data.get("url", ""), several_lines=True))
         layout.addWidget(url_text)
 
         # Referrer section
@@ -107,7 +107,7 @@ class BrowserDownloadDetailsDialog(QDialog):
             ref_text = QTextEdit()
             ref_text.setReadOnly(True)
             ref_text.setMaximumHeight(40)
-            ref_text.setPlainText(referrer)
+            ref_text.setPlainText(shown_text(referrer, several_lines=True))
             layout.addWidget(ref_text)
 
         # Buttons

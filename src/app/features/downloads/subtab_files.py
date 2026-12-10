@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
 from app.common.file_export import ExportItem, export_files, show_export_result
 from app.common.local_files import open_file_or_explain, open_folder
 
@@ -91,7 +91,7 @@ class DownloadedFilesPanel(QWidget):
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         for ftype in ["video", "audio", "document", "archive", "other"]:
-            self.type_filter.addItem(FILE_TYPE_LABELS.get(ftype, ftype), ftype)
+            self.type_filter.addItem(shown_text(FILE_TYPE_LABELS.get(ftype, ftype)), ftype)
         self.type_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.type_filter)
 
@@ -260,7 +260,7 @@ class DownloadedFilesPanel(QWidget):
                 self.domain_filter.clear()
                 self.domain_filter.addItem("All", "")
                 for domain in domains:
-                    self.domain_filter.addItem(domain, domain)
+                    self.domain_filter.addItem(shown_text(domain), domain)
 
                 # Restore selection
                 selection_kept = not current
@@ -284,19 +284,19 @@ class DownloadedFilesPanel(QWidget):
 
         for row, download in enumerate(self._downloads):
             # Filename
-            filename_item = QTableWidgetItem(download.get("filename") or "")
+            filename_item = shown_item(QTableWidgetItem(), download.get("filename") or "")
             filename_item.setData(Qt.UserRole, download)
             self.table.setItem(row, 0, filename_item)
 
             # Type
-            self.table.setItem(row, 1, QTableWidgetItem(download.get("file_type") or ""))
+            self.table.setItem(row, 1, shown_item(QTableWidgetItem(), download.get("file_type") or ""))
 
             # Size
             size = download.get("size_bytes") or 0
-            self.table.setItem(row, 2, QTableWidgetItem(self._format_size(size)))
+            self.table.setItem(row, 2, shown_item(QTableWidgetItem(), self._format_size(size)))
 
             # Domain
-            self.table.setItem(row, 3, QTableWidgetItem(download.get("domain") or ""))
+            self.table.setItem(row, 3, shown_item(QTableWidgetItem(), download.get("domain") or ""))
 
             # Downloaded timestamp
             completed = download.get("completed_at_utc") or ""
@@ -307,16 +307,16 @@ class DownloadedFilesPanel(QWidget):
                     completed = dt.strftime("%Y-%m-%d %H:%M")
                 except Exception:
                     pass
-            self.table.setItem(row, 4, QTableWidgetItem(completed))
+            self.table.setItem(row, 4, shown_item(QTableWidgetItem(), completed))
 
             # SHA256 (truncated)
             sha256 = download.get("sha256") or ""
             if sha256:
                 sha256 = sha256[:16] + "..."
-            self.table.setItem(row, 5, QTableWidgetItem(sha256))
+            self.table.setItem(row, 5, shown_item(QTableWidgetItem(), sha256))
 
             # Whether the run verified TLS certificates (#183)
-            tls_item = QTableWidgetItem(tls_state_text(download.get("tls_verified")))
+            tls_item = shown_item(QTableWidgetItem(), tls_state_text(download.get("tls_verified")))
             if download.get("tls_verified") == 0:
                 tls_item.setForeground(QColor(TLS_NOT_VERIFIED_COLOR))
                 tls_item.setToolTip(plain_text(TLS_NOT_VERIFIED_TOOLTIP))

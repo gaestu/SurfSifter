@@ -52,8 +52,7 @@ class CreditCardsSubtab(BaseArtifactSubtab):
         t.setColumnWidth(9, 140)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:

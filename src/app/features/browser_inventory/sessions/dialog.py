@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_item, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -118,14 +118,14 @@ class SessionDetailsDialog(QDialog):
         title_text = QTextEdit()
         title_text.setReadOnly(True)
         title_text.setMaximumHeight(40)
-        title_text.setPlainText(self.row_data.get("title", ""))
+        title_text.setPlainText(shown_text(self.row_data.get("title", ""), several_lines=True))
         details_layout.addWidget(title_text)
 
         details_layout.addWidget(PlainLabel("URL:"))
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(60)
-        url_text.setPlainText(self.row_data.get("url", ""))
+        url_text.setPlainText(shown_text(self.row_data.get("url", ""), several_lines=True))
         details_layout.addWidget(url_text)
 
         # Source info
@@ -135,7 +135,7 @@ class SessionDetailsDialog(QDialog):
             source_text = QTextEdit()
             source_text.setReadOnly(True)
             source_text.setMaximumHeight(40)
-            source_text.setPlainText(source_path)
+            source_text.setPlainText(shown_text(source_path, several_lines=True))
             details_layout.addWidget(source_text)
 
         tabs.addTab(details_widget, "Details")
@@ -199,25 +199,25 @@ class SessionDetailsDialog(QDialog):
         for row_idx, entry in enumerate(self._history_entries):
             # Index
             nav_index = entry.get("nav_index", row_idx)
-            item = QTableWidgetItem(str(nav_index))
+            item = shown_item(QTableWidgetItem(), str(nav_index))
             item.setTextAlignment(Qt.AlignCenter)
             table.setItem(row_idx, 0, item)
 
             # URL (full, no truncation)
             url = entry.get("url", "")
-            url_item = QTableWidgetItem(url)
+            url_item = shown_item(QTableWidgetItem(), url)
             url_item.setToolTip(plain_text(url))
             table.setItem(row_idx, 1, url_item)
 
             # Title (full, no truncation)
             title = entry.get("title", "")
-            title_item = QTableWidgetItem(title)
+            title_item = shown_item(QTableWidgetItem(), title)
             title_item.setToolTip(plain_text(title))
             table.setItem(row_idx, 2, title_item)
 
             # Transition type
             transition = entry.get("transition_type", "")
-            trans_item = QTableWidgetItem(transition)
+            trans_item = shown_item(QTableWidgetItem(), transition)
             # Color-code transition types
             if transition == "typed":
                 trans_item.setForeground(Qt.darkGreen)
@@ -233,11 +233,11 @@ class SessionDetailsDialog(QDialog):
             timestamp = entry.get("timestamp_utc", "")
             if timestamp:
                 timestamp = timestamp[:19]  # Trim to YYYY-MM-DDTHH:MM:SS
-            table.setItem(row_idx, 4, QTableWidgetItem(timestamp))
+            table.setItem(row_idx, 4, shown_item(QTableWidgetItem(), timestamp))
 
             # Referrer URL (full, no truncation)
             referrer = entry.get("referrer_url", "")
-            ref_item = QTableWidgetItem(referrer)
+            ref_item = shown_item(QTableWidgetItem(), referrer)
             ref_item.setToolTip(plain_text(referrer))
             table.setItem(row_idx, 5, ref_item)
 
@@ -351,7 +351,7 @@ class SessionDetailsDialog(QDialog):
             source_text = QTextEdit()
             source_text.setReadOnly(True)
             source_text.setMaximumHeight(50)
-            source_text.setPlainText(source_path)
+            source_text.setPlainText(shown_text(source_path, several_lines=True))
             layout.addWidget(source_text)
 
         layout.addStretch()

@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -79,7 +79,7 @@ class CookieDetailsDialog(QDialog):
         if self.row_data.get("encrypted") and not value:
             value_text.setPlainText("[Encrypted - no plaintext value]")
         else:
-            value_text.setPlainText(value)
+            value_text.setPlainText(shown_text(value, several_lines=True))
         layout.addWidget(value_text)
 
         # Encrypted value section (if encrypted)
@@ -89,7 +89,7 @@ class CookieDetailsDialog(QDialog):
             enc_text = QTextEdit()
             enc_text.setReadOnly(True)
             enc_text.setMaximumHeight(80)
-            enc_text.setPlainText(encrypted_value.hex())
+            enc_text.setPlainText(shown_text(encrypted_value.hex(), several_lines=True))
             layout.addWidget(enc_text)
 
         # Buttons

@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -127,7 +127,7 @@ class ScreenshotCaptureDialog(QDialog):
             url_layout = QHBoxLayout()
             url_label = PlainLabel("URL:")
             url_label.setStyleSheet("font-weight: bold;")
-            self.url_display = QLineEdit(self.captured_url)
+            self.url_display = QLineEdit(shown_text(self.captured_url))
             self.url_display.setReadOnly(True)
             self.url_display.setStyleSheet("background-color: #f5f5f5;")
             url_layout.addWidget(url_label)

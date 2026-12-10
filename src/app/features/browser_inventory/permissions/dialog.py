@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -51,7 +51,7 @@ class PermissionDetailsDialog(QDialog):
         origin_text = QTextEdit()
         origin_text.setReadOnly(True)
         origin_text.setMaximumHeight(40)
-        origin_text.setPlainText(self.row_data.get("origin", ""))
+        origin_text.setPlainText(shown_text(self.row_data.get("origin", ""), several_lines=True))
         layout.addWidget(origin_text)
 
         secondary = self.row_data.get("secondary_origin")
@@ -60,7 +60,7 @@ class PermissionDetailsDialog(QDialog):
             sec_text = QTextEdit()
             sec_text.setReadOnly(True)
             sec_text.setMaximumHeight(40)
-            sec_text.setPlainText(secondary)
+            sec_text.setPlainText(shown_text(secondary, several_lines=True))
             layout.addWidget(sec_text)
 
         button_layout = QHBoxLayout()

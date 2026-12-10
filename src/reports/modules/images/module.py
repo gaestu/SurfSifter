@@ -21,7 +21,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import report_environment
 
 from ...dates import format_datetime
 from ...image_sources import card_source_lines, image_source_lines
@@ -386,7 +387,7 @@ class ImagesModule(BaseReportModule):
         # Load and render template
         template_path = self.get_template_path()
         if template_path and template_path.exists():
-            env = Environment(loader=FileSystemLoader(template_path.parent), autoescape=True)
+            env = report_environment(FileSystemLoader(template_path.parent))
             template = env.get_template(template_path.name)
             # Build auto-generated description
             auto_description = ""

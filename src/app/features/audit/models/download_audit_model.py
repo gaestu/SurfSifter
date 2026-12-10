@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
 
+from app.common.gui_text import plain_tooltips
+
 from core.database import (
     DatabaseManager,
     get_download_audit,
@@ -176,6 +178,7 @@ class DownloadAuditTableModel(QAbstractTableModel):
             return str(section + 1)
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
         if not index.isValid() or index.row() >= len(self._rows):
             return None

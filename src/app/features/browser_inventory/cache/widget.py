@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import SubtabContext
@@ -62,7 +62,7 @@ class CacheSubtab(QWidget):
 
                 browsers = self._model.get_available_browsers()
                 for browser in browsers:
-                    self.browser_filter.addItem(browser.capitalize(), browser)
+                    self.browser_filter.addItem(shown_text(browser.capitalize()), browser)
 
             self._model.load()
             self._update_status()
@@ -140,7 +140,7 @@ class CacheSubtab(QWidget):
         self.page_size_combo = QComboBox()
         self.page_size_combo.setFixedWidth(80)
         for size in [100, 200, 500, 1000, 2000]:
-            self.page_size_combo.addItem(str(size), userData=size)
+            self.page_size_combo.addItem(f"{size:d}", userData=size)
         self.page_size_combo.setCurrentIndex(2)  # Default 500
         self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
         pagination_layout.addWidget(self.page_size_combo)

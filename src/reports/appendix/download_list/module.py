@@ -13,14 +13,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import html
 import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
 from ...dates import format_datetime
@@ -226,7 +226,7 @@ class AppendixDownloadListModule(BaseAppendixModule):
         except Exception as exc:
             return (
                 f'<div class="module-error">'
-                f"Error loading downloaded images: {html.escape(str(exc))}</div>"
+                f"Error loading downloaded images: {escaped_text(exc)}</div>"
             )
 
         if progress_cb:
@@ -266,7 +266,7 @@ class AppendixDownloadListModule(BaseAppendixModule):
 
         # ── Step 4: Render template ────────────────────────────────────
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

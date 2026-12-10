@@ -6,13 +6,13 @@ Supports multi-select filtering by tags and reference list matches.
 
 from __future__ import annotations
 
-import html
 import sqlite3
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
 from ...paths import get_module_template_dir
@@ -142,7 +142,7 @@ class AppendixUrlListModule(BaseAppendixModule):
                     }
                 )
         except Exception as exc:
-            return f'<div class="module-error">Error loading URLs: {html.escape(str(exc))}</div>'
+            return f'<div class="module-error">Error loading URLs: {escaped_text(exc)}</div>'
 
         # Sort alphabetically by URL
         urls.sort(key=lambda x: x["url"].lower())
@@ -152,7 +152,7 @@ class AppendixUrlListModule(BaseAppendixModule):
             grouped = self._group_by_domain(urls)
 
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

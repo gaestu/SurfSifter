@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 from app.common.log_box import append_log_record, show_log_lines
 from core.logging import get_logger
 
@@ -149,7 +149,7 @@ class ExtractionSubtab(QWidget):
         self._status_combo = QComboBox()
         self._status_combo.setMinimumWidth(120)
         for value, label in self.STATUS_OPTIONS:
-            self._status_combo.addItem(label, value)
+            self._status_combo.addItem(shown_text(label), value)
         self._status_combo.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self._status_combo)
 
@@ -257,7 +257,7 @@ class ExtractionSubtab(QWidget):
             self._extractor_combo.addItem("All Extractors", "")
             for ext in extractors:
                 display_name = ext.replace("_", " ").title()
-                self._extractor_combo.addItem(display_name, ext)
+                self._extractor_combo.addItem(shown_text(display_name), ext)
             # Restore selection if still valid
             idx = self._extractor_combo.findData(current)
             if idx >= 0:
@@ -442,7 +442,7 @@ class ExtractionWarningsSubtab(QWidget):
         self._severity_combo = QComboBox()
         self._severity_combo.setMinimumWidth(120)
         for value, label in self.SEVERITY_OPTIONS:
-            self._severity_combo.addItem(label, value)
+            self._severity_combo.addItem(shown_text(label), value)
         self._severity_combo.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self._severity_combo)
 
@@ -497,13 +497,13 @@ class ExtractionWarningsSubtab(QWidget):
             extractors = self._model.get_distinct_extractors()
             for ext in extractors:
                 display = ext.replace("_", " ").title()
-                self._extractor_combo.addItem(display, ext)
+                self._extractor_combo.addItem(shown_text(display), ext)
 
         if self._category_combo.count() == 1:
             categories = self._model.get_distinct_categories()
             for cat in categories:
                 display = cat.replace("_", " ").title()
-                self._category_combo.addItem(display, cat)
+                self._category_combo.addItem(shown_text(display), cat)
 
         # Update summary stats
         summary = self._model.get_summary()
@@ -597,7 +597,7 @@ class DownloadAuditSubtab(QWidget):
         self._outcome_combo = QComboBox()
         self._outcome_combo.setMinimumWidth(150)
         for value, label in self.OUTCOME_OPTIONS:
-            self._outcome_combo.addItem(label, value)
+            self._outcome_combo.addItem(shown_text(label), value)
         self._outcome_combo.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self._outcome_combo)
 

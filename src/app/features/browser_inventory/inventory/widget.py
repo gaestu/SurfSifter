@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_text
 
 from app.features.browser_inventory._base import SubtabContext
 from .model import BrowserInventoryModel
@@ -150,12 +150,12 @@ class InventorySubtab(QWidget):
     def _populate_filters(self):
         browsers = self.model.get_available_browsers()
         for browser in browsers:
-            self.browser_filter.addItem(browser.capitalize(), browser)
+            self.browser_filter.addItem(shown_text(browser.capitalize()), browser)
 
         types = self.model.get_available_types()
         for artifact_type in types:
             display_name = artifact_type.replace("_", " ").title()
-            self.type_filter.addItem(display_name, artifact_type)
+            self.type_filter.addItem(shown_text(display_name), artifact_type)
 
     def _apply_filters(self):
         browser = self.browser_filter.currentData() or ""

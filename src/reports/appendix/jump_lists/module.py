@@ -7,12 +7,12 @@ optional grouping by application.
 
 from __future__ import annotations
 
-import html
 import sqlite3
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 try:
     from core.appid_loader import get_app_name as _registry_get_app_name
@@ -175,7 +175,7 @@ class AppendixJumpListsModule(BaseAppendixModule):
                     }
                 )
         except Exception as exc:
-            return f'<div class="module-error">Error loading jump list entries: {html.escape(str(exc))}</div>'
+            return f'<div class="module-error">Error loading jump list entries: {escaped_text(exc)}</div>'
         finally:
             db_conn.row_factory = orig_row_factory
 
@@ -200,7 +200,7 @@ class AppendixJumpListsModule(BaseAppendixModule):
             grouped = self._group_by_application(entries)
 
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

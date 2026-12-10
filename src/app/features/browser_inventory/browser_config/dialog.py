@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -78,7 +78,7 @@ class BrowserConfigDetailsDialog(QDialog):
         text = QTextEdit()
         text.setReadOnly(True)
         text.setMaximumHeight(max_height)
-        text.setPlainText(self._display_value(value, empty=""))
+        text.setPlainText(shown_text(self._display_value(value, empty=""), several_lines=True))
         layout.addWidget(text)
 
     def _copy_record(self) -> None:

@@ -6,11 +6,11 @@ optional browser filter, and configurable column visibility.
 
 from __future__ import annotations
 
-import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ...dates import format_datetime
 from ...paths import get_module_template_dir
@@ -330,7 +330,7 @@ class CookiesModule(BaseReportModule):
                 }
                 cookies.append(cookie)
         except Exception as exc:
-            return f'<div class="module-error">Error loading cookies: {html.escape(str(exc))}</div>'
+            return f'<div class="module-error">Error loading cookies: {escaped_text(exc)}</div>'
 
         # ── Truncation ──────────────────────────────────────────────
         shown_count = len(cookies)
@@ -343,7 +343,7 @@ class CookiesModule(BaseReportModule):
 
         # ── Render template ─────────────────────────────────────────
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

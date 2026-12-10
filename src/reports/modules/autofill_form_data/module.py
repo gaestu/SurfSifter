@@ -13,7 +13,8 @@ import sqlite3
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import report_environment
 
 from ...dates import format_datetime
 from ...paths import get_module_template_dir
@@ -213,7 +214,7 @@ class AutofillFormDataModule(BaseReportModule):
 
         # Load template
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

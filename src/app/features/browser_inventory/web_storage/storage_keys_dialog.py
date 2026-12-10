@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup
+from app.common.gui_text import PlainLabel, RichLabel, markup, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -102,7 +102,7 @@ class StorageKeyDetailsDialog(QDialog):
 
         value_text = QTextEdit()
         value_text.setReadOnly(True)
-        value_text.setPlainText(value)
+        value_text.setPlainText(shown_text(value, several_lines=True))
         value_text.setMinimumHeight(150)
 
         # Try to format as JSON if possible
@@ -111,7 +111,7 @@ class StorageKeyDetailsDialog(QDialog):
                 import json
                 parsed = json.loads(value)
                 formatted = json.dumps(parsed, indent=2)
-                value_text.setPlainText(formatted)
+                value_text.setPlainText(shown_text(formatted, several_lines=True))
             except (json.JSONDecodeError, TypeError):
                 pass  # Keep original value
 

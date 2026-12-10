@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -105,7 +105,7 @@ class BrowserInventoryDetailsDialog(QDialog):
             if ingestion_notes:
                 notes_content += f"Ingestion:\n{ingestion_notes}"
 
-            notes_text.setPlainText(notes_content.strip())
+            notes_text.setPlainText(shown_text(notes_content.strip(), several_lines=True))
             layout.addWidget(notes_text)
 
         # Buttons

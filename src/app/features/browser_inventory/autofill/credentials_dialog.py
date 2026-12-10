@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup
+from app.common.gui_text import PlainLabel, RichLabel, markup, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -76,7 +76,7 @@ class CredentialsDetailsDialog(QDialog):
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(60)
-        url_text.setPlainText(self.row_data.get("origin_url", ""))
+        url_text.setPlainText(shown_text(self.row_data.get("origin_url", ""), several_lines=True))
         layout.addWidget(url_text)
 
         # Password notes if present
@@ -86,7 +86,7 @@ class CredentialsDetailsDialog(QDialog):
             notes_text = QTextEdit()
             notes_text.setReadOnly(True)
             notes_text.setMaximumHeight(60)
-            notes_text.setPlainText(password_notes)
+            notes_text.setPlainText(shown_text(password_notes, several_lines=True))
             layout.addWidget(notes_text)
 
         # Decrypted password
@@ -99,7 +99,7 @@ class CredentialsDetailsDialog(QDialog):
             pw_text = QTextEdit()
             pw_text.setReadOnly(True)
             pw_text.setMaximumHeight(60)
-            pw_text.setPlainText(decrypted_pw)
+            pw_text.setPlainText(shown_text(decrypted_pw, several_lines=True))
             pw_text.setStyleSheet("QTextEdit { font-family: monospace; font-size: 10pt; }")
             layout.addWidget(pw_text)
 
@@ -109,7 +109,7 @@ class CredentialsDetailsDialog(QDialog):
             hex_text = QTextEdit()
             hex_text.setReadOnly(True)
             hex_text.setMaximumHeight(80)
-            hex_text.setPlainText(encrypted_blob.hex())
+            hex_text.setPlainText(shown_text(encrypted_blob.hex(), several_lines=True))
             hex_text.setStyleSheet("QTextEdit { font-family: monospace; font-size: 10pt; }")
             layout.addWidget(hex_text)
 

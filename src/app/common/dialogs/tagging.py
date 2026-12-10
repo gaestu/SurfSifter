@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_item, stored_text
 
 from app.common.constants import ARTIFACT_DISPLAY_NAMES
 
@@ -140,7 +140,7 @@ class TagArtifactsDialog(QDialog):
         # Populate all tags list
         self.all_tags_list.clear()
         for tag in all_tags:
-            item = QListWidgetItem(tag['name'])
+            item = shown_item(QListWidgetItem(), tag['name'])
             # Add color indicator if available
             if tag.get('color'):
                 item.setForeground(QColor(tag['color']))
@@ -198,7 +198,7 @@ class TagArtifactsDialog(QDialog):
 
         # Check if tag already selected
         for i in range(self.selected_tags_list.count()):
-            if self.selected_tags_list.item(i).text() == tag_name:
+            if stored_text(self.selected_tags_list.item(i)) == tag_name:
                 self.tag_input.clear()
                 return
 
@@ -226,11 +226,11 @@ class TagArtifactsDialog(QDialog):
 
     def _add_tag_from_list(self, item: QListWidgetItem):
         """Add tag from the all tags list."""
-        tag_name = item.text()
+        tag_name = stored_text(item)
 
         # Check if already selected
         for i in range(self.selected_tags_list.count()):
-            if self.selected_tags_list.item(i).text() == tag_name:
+            if stored_text(self.selected_tags_list.item(i)) == tag_name:
                 return
 
         # Add to selected
@@ -239,7 +239,7 @@ class TagArtifactsDialog(QDialog):
 
     def _add_tag_to_selected(self, tag_name: str, color: Optional[str] = None):
         """Add a tag to the selected tags list."""
-        item = QListWidgetItem(tag_name)
+        item = shown_item(QListWidgetItem(), tag_name)
         if color:
             item.setForeground(QColor(color))
         self.selected_tags_list.addItem(item)
@@ -260,7 +260,7 @@ class TagArtifactsDialog(QDialog):
         """Get list of selected tag names."""
         tags = []
         for i in range(self.selected_tags_list.count()):
-            tags.append(self.selected_tags_list.item(i).text())
+            tags.append(stored_text(self.selected_tags_list.item(i)))
         return tags
 
     def accept(self):

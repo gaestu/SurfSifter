@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QMessageBox,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_text
 
 from app.common.dialogs.tagging import TagArtifactsDialog
 from app.data.case_data import CaseDataAccess
@@ -318,7 +318,7 @@ class OSArtifactsTab(QWidget):
         creating cross-feature imports inside this module.
         """
         self._dpapi_tab = widget
-        self.tabs.addTab(widget, label)
+        self.tabs.addTab(widget, shown_text(label))
 
     def refresh(self) -> None:
         """Reload rows, filter choices and summaries of every subtab (issue #68).
@@ -467,7 +467,7 @@ class OSArtifactsTab(QWidget):
         self.type_combo.clear()
         self.type_combo.addItem("All", userData="")
         for indicator_type in types:
-            self.type_combo.addItem(indicator_type.title(), userData=indicator_type)
+            self.type_combo.addItem(shown_text(indicator_type.title()), userData=indicator_type)
         # Keep a selection that still exists; otherwise "All" (issue #68)
         if current is not None:
             index = self.type_combo.findData(current)
@@ -526,7 +526,7 @@ class OSArtifactsTab(QWidget):
         self.jl_browser_combo.clear()
         self.jl_browser_combo.addItem("All", userData="")
         for browser in browsers:
-            self.jl_browser_combo.addItem(browser, userData=browser)
+            self.jl_browser_combo.addItem(shown_text(browser), userData=browser)
         # Keep a selection that still exists; otherwise "All" (issue #68)
         if current:
             index = self.jl_browser_combo.findData(current)

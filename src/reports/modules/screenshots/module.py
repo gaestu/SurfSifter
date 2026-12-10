@@ -12,7 +12,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import report_environment
 
 from ..base import (
     BaseReportModule,
@@ -254,10 +255,10 @@ class ScreenshotsModule(BaseReportModule):
         # Load template
         template_path = self.get_template_path()
         if template_path and template_path.exists():
-            env = Environment(loader=FileSystemLoader(template_path.parent), autoescape=True)
+            env = report_environment(FileSystemLoader(template_path.parent))
             template = env.get_template(template_path.name)
         else:
-            env = Environment(autoescape=True)
+            env = report_environment()
             template = env.from_string(self._get_default_template())
 
         return template.render(

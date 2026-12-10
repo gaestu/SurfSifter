@@ -74,10 +74,18 @@ Text in the GUI is plain text. Qt guesses the format of a text in a label, a mes
 - `PlainLabel` for every label. Markup on purpose: `RichLabel(markup("<b>{}</b>", value))`; the template is a string literal, `markup()` escapes the values.
 - `PlainMessageBox` for a message box object.
 - `plain_text(text)` for a text that is not a literal in the static `QMessageBox` functions, `setToolTip`, `QProgressDialog`, `QInputDialog`, `QTextEdit.append`.
-- `@plain_tooltips` on the `data` method of a model that answers `Qt.ToolTipRole`.
+- `@plain_tooltips` on the `data` method of every model.
 - `setHtml` only with text made by `markup()`.
 
-`tests/app/test_gui_text_is_plain.py` scans the source and fails on a place that does not follow the rule.
+A character that draws nothing or changes the reading order of a name (a direction override, a control character, a line or paragraph separator, a filler; the list is `MARKED_CHARACTERS`) is shown as a mark such as `⟦U+202E⟧` (`shown_text`). The helpers above apply it (`plain_text`, the values of `markup`, `PlainLabel`, `PlainMessageBox`; `@plain_tooltips` also for `Qt.DisplayRole`, and it keeps the stored text under `STORED_TEXT_ROLE`). Besides:
+
+- An item of a table, list or tree widget gets its text with `shown_item(QTableWidgetItem(), value)`; code that needs the value back reads `stored_text(item)`, not `item.text()`.
+- A window title, a tab title, a combo box entry (the value as `userData`; the Browser filter of a Browser Inventory sub-tab with `self._add_browser_options(self.browser_filter, browsers)`) and a read-only `QLineEdit` take `shown_text(value)`; a read-only text box takes `shown_text(value, several_lines=True)`. An editable field keeps what the user types.
+- A number in such a text is written with its type (`f"Available ({count:d})"`, `{size:,}`, `{ratio:.1f}`), so that the scan knows it is no text; a width or a precision alone takes a text too.
+- A copy action, Ctrl+C and an export take the stored value (the row of the model, `stored_text()`); only a list copied as a dialog shows it (Copy List of Similar Images) takes the shown text. `install_stored_text_copy` in `main()` makes Ctrl+C in the view that has the focus copy the stored text of its cell (a `str` under `STORED_TEXT_ROLE`). A list entry put together from `shown_text()` parts gets its stored text with `item.setData(STORED_TEXT_ROLE, ...)`.
+- A report template is loaded with `reports.jinja_environment.report_environment()`, which prints every text value that is not markup with the marks (a line feed, a carriage return and a tab stay). A value made markup in the template (`|safe`, `|e`, `|escape`, `|forceescape`, `|urlize`, `|xmlattr`, one of these applied through `|map`, or joined with markup by `~`, `|join` or `|replace`) is printed as it is, so do not use these on a value. A value that is not a str is printed as Jinja prints it, without marks. HTML put together in Python (the error text of a report module) takes a value with `escaped_text()`.
+
+`tests/app/test_gui_text_is_plain.py` and `tests/app/test_gui_text_shows_marks.py` scan the source and fail on a place that does not follow the rule.
 
 ### Log Text
 One record of a log is one line. A log line can hold a file name, a path, a value or an error text from an evidence, and such text must not start a line that looks like a record of its own or reach a terminal as a control character. The writers of the logs keep the rule, so a call site passes its text as it is: `core.logging.OneLineFormatter` for `processing.log`, the console, the case audit log and the evidence logs (every character that is not printable is written as an escape, a line over 10,000 characters is cut), `WorkerCallbacks.on_log` for a message of an extractor, and `app.common.log_box` for the log boxes of the GUI (a message keeps its lines; every line after the first is indented, and so is a line the box wraps).

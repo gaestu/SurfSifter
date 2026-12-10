@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_item, shown_text
 from app.common.log_box import append_log_record
 
 from app.common.screen_fit import limit_to_screen
@@ -44,7 +44,7 @@ class EnhancedProgressDialog(QDialog):
 
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(title)
+        self.setWindowTitle(shown_text(title))
         self.setModal(True)
         self.setMinimumWidth(600)
         self.setMinimumHeight(400)
@@ -319,9 +319,9 @@ class EnhancedProgressDialog(QDialog):
         # Update or create item
         if step_key in self._step_items:
             item = self._step_items[step_key]
-            item.setText(display_text)
+            shown_item(item, display_text)
         else:
-            item = QListWidgetItem(display_text)
+            item = shown_item(QListWidgetItem(), display_text)
             self._step_items[step_key] = item
             self.step_list.addItem(item)
 
@@ -480,7 +480,7 @@ class ValidationDialog(QDialog):
             }
             symbol, color = status_symbols.get(result.status, ("?", Qt.gray))
 
-            status_item = QTableWidgetItem(symbol)
+            status_item = shown_item(QTableWidgetItem(), symbol)
             status_item.setTextAlignment(Qt.AlignCenter)
             status_item.setForeground(color)
             font = status_item.font()
@@ -490,11 +490,11 @@ class ValidationDialog(QDialog):
             table.setItem(row, 0, status_item)
 
             # Check name
-            check_item = QTableWidgetItem(result.check_name)
+            check_item = shown_item(QTableWidgetItem(), result.check_name)
             table.setItem(row, 1, check_item)
 
             # Message
-            message_item = QTableWidgetItem(result.message)
+            message_item = shown_item(QTableWidgetItem(), result.message)
             table.setItem(row, 2, message_item)
 
             # Store full result object for details dialog
@@ -577,7 +577,7 @@ class ValidationDialog(QDialog):
 
             details_text = QTextEdit()
             details_text.setReadOnly(True)
-            details_text.setPlainText(json.dumps(result.details, indent=2))
+            details_text.setPlainText(shown_text(json.dumps(result.details, indent=2), several_lines=True))
             details_text.setMaximumHeight(150)
             layout.addWidget(details_text)
 

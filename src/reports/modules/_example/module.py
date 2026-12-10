@@ -19,7 +19,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import report_environment
 
 from ...paths import get_module_template_dir
 from ..base import BaseReportModule, FilterField, FilterType, ModuleMetadata
@@ -220,7 +221,7 @@ class ExampleModule(BaseReportModule):
 
         # ── Render template ─────────────────────────────────────────
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

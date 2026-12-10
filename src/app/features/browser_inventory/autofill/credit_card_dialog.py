@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -57,7 +57,7 @@ class CreditCardDetailsDialog(QDialog):
             hex_text = QTextEdit()
             hex_text.setReadOnly(True)
             hex_text.setMaximumHeight(100)
-            hex_text.setPlainText(encrypted_blob.hex())
+            hex_text.setPlainText(shown_text(encrypted_blob.hex(), several_lines=True))
             hex_text.setStyleSheet("QTextEdit { font-family: monospace; font-size: 10pt; }")
             layout.addWidget(hex_text)
 

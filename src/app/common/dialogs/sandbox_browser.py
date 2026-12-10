@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_text
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -541,7 +541,7 @@ class SandboxBrowserDialog(QDialog):
 
         self.url_bar = QLineEdit()
         self.url_bar.setReadOnly(True)
-        self.url_bar.setText(self.url)
+        self.url_bar.setText(shown_text(self.url))
         toolbar.addWidget(self.url_bar)
 
         toolbar.addSeparator()
@@ -650,7 +650,7 @@ class SandboxBrowserDialog(QDialog):
         self.webview.stop()
 
     def _on_url_changed(self, url: QUrl) -> None:
-        self.url_bar.setText(url.toString())
+        self.url_bar.setText(shown_text(url.toString()))
 
     def _on_load_started(self) -> None:
         self.status_label.setText("Loading...")
@@ -668,7 +668,7 @@ class SandboxBrowserDialog(QDialog):
 
     def _on_title_changed(self, title: str) -> None:
         if title:
-            self.setWindowTitle(f"🔒 Sandbox: {title[:50]}")
+            self.setWindowTitle(shown_text(f"🔒 Sandbox: {title[:50]}"))
 
     def _take_screenshot(self) -> None:
         """Save screenshot of current page."""

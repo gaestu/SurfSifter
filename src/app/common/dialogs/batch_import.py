@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_item, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -53,7 +53,7 @@ class BatchHashListImportDialog(QDialog):
         show_url_metadata: bool = False,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(window_title)
+        self.setWindowTitle(shown_text(window_title))
         self.setMinimumSize(600, 400)
 
         self.files = files
@@ -199,7 +199,7 @@ class BatchHashListImportDialog(QDialog):
             else:
                 display_text = f"    {file_path.name}  →  {name}    ({size_text})"
 
-            item = QListWidgetItem(display_text)
+            item = shown_item(QListWidgetItem(), display_text)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked)
             item.setData(Qt.UserRole, file_path)
@@ -354,7 +354,7 @@ class BatchImportProgressDialog(QDialog):
         title: str = "Importing Hash Lists",
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(title)
+        self.setWindowTitle(shown_text(title))
         self.setMinimumWidth(400)
         self.setModal(True)
         # Prevent closing via X button during import

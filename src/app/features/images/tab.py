@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
     QMenu,
 )
 from PySide6.QtGui import QPainter, QPalette, QPen
-from app.common.gui_text import PlainLabel, markup, plain_text
+from app.common.gui_text import PlainLabel, markup, plain_text, shown_text
 from app.common.local_files import open_folder
 from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
@@ -354,7 +354,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.size_label, 0, 6)
         self.size_combo = QComboBox()
         for label, _min, _max in SIZE_FILTER_PRESETS:
-            self.size_combo.addItem(label, userData=(_min, _max))
+            self.size_combo.addItem(shown_text(label), userData=(_min, _max))
         self.size_combo.currentIndexChanged.connect(self._on_filters_changed)
         self.size_combo.setToolTip("Filter by file size (requires size data)")
         filter_layout.addWidget(self.size_combo, 0, 7)
@@ -641,7 +641,7 @@ class ImagesTab(QWidget):
         self.page_size_combo = QComboBox()
         self.page_size_combo.setFixedWidth(70)
         for size in [100, 200, 500, 1000]:
-            self.page_size_combo.addItem(str(size), userData=size)
+            self.page_size_combo.addItem(f"{size:d}", userData=size)
         self.page_size_combo.setCurrentIndex(1)  # Default 200
         self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
         controls.addWidget(self.page_size_combo)
@@ -895,11 +895,11 @@ class ImagesTab(QWidget):
             if source in BROWSER_IMAGE_SOURCES
         )
         if browser_source_count > 0:
-            self.source_combo.addItem(f"🌐 Browser Sources ({browser_source_count})", userData="__browser__")
+            self.source_combo.addItem(f"🌐 Browser Sources ({browser_source_count:d})", userData="__browser__")
 
         for source, count in sources_with_counts:
             label = self._format_source_label(source, count)
-            self.source_combo.addItem(label, userData=source)
+            self.source_combo.addItem(shown_text(label), userData=source)
         self.source_combo.setEnabled(True)
         self.source_combo.blockSignals(False)
         if current_source and current_source != "__loading__":
@@ -916,7 +916,7 @@ class ImagesTab(QWidget):
         self.extension_combo.clear()
         if truncated:
             self.extension_combo.addItem(
-                f"All extensions (showing {len(extensions_with_counts)} of {extension_count})",
+                f"All extensions (showing {len(extensions_with_counts)} of {extension_count:d})",
                 userData=""
             )
         else:
@@ -924,7 +924,7 @@ class ImagesTab(QWidget):
         for ext, count in extensions_with_counts:
             if ext:  # Skip empty extensions
                 label = f"{ext} ({count})" if count else ext
-                self.extension_combo.addItem(label, userData=ext)
+                self.extension_combo.addItem(shown_text(label), userData=ext)
         self.extension_combo.setEnabled(True)
         self.extension_combo.blockSignals(False)
         if current_ext and current_ext != "__loading__":
@@ -940,14 +940,14 @@ class ImagesTab(QWidget):
         # Add "Any match" option with total count
         total_matched = sum(count for _, count in hash_match_counts)
         if total_matched > 0:
-            self.hash_match_combo.addItem(f"Any match ({total_matched})", userData="__any__")
+            self.hash_match_combo.addItem(f"Any match ({total_matched:d})", userData="__any__")
         else:
             self.hash_match_combo.addItem("Any match", userData="__any__")
         # Add individual hash lists
         for list_name, count in hash_match_counts:
             if list_name:
                 label = f"🔒 {list_name} ({count})"
-                self.hash_match_combo.addItem(label, userData=list_name)
+                self.hash_match_combo.addItem(shown_text(label), userData=list_name)
         self.hash_match_combo.setEnabled(True)
         self.hash_match_combo.blockSignals(False)
         if current_hash_match and current_hash_match != "__loading__":
@@ -1003,7 +1003,7 @@ class ImagesTab(QWidget):
         for tag in tags:
             name = tag["name"]
             count = tag["usage_count"]
-            self.tag_combo.addItem(f"{name} ({count})", userData=name)
+            self.tag_combo.addItem(shown_text(f"{name} ({count})"), userData=name)
         if current_tag:
             index = self.tag_combo.findData(current_tag)
             if index != -1:

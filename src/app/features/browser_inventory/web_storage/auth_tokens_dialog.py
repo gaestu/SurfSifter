@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -95,7 +95,7 @@ class StorageTokenDetailsDialog(QDialog):
         token_text.setReadOnly(True)
         token_text.setMaximumHeight(100)
         token_value = self.row_data.get("token_value", "")
-        token_text.setPlainText(token_value)
+        token_text.setPlainText(shown_text(token_value, several_lines=True))
         layout.addWidget(token_text)
 
         # Hash

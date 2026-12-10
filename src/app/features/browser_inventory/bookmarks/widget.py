@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QMenu
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -42,11 +42,10 @@ class BookmarksSubtab(BaseArtifactSubtab):
         t.setColumnWidth(6, 140)  # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
         for folder in self._model.get_available_folders():
             display = folder if len(folder) <= 40 else "..." + folder[-37:]
-            self.folder_filter.addItem(display, folder)
+            self.folder_filter.addItem(shown_text(display), folder)
 
     def _apply_filters(self):
         if self._model is None:

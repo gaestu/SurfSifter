@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, plain_tooltips
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -380,6 +380,7 @@ class DPAPITab(QWidget):
                     return self._HEADERS[section]
                 return None
 
+            @plain_tooltips
             def data(self, index, role=Qt.ItemDataRole.DisplayRole):
                 if not index.isValid() or role != Qt.ItemDataRole.DisplayRole:
                     return None

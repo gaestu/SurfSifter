@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QPushButton,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup
+from app.common.gui_text import PlainLabel, RichLabel, markup, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import open_web_url, web_url
@@ -123,7 +123,7 @@ class JumpListDetailsDialog(QDialog):
         jl_path_text = QTextEdit()
         jl_path_text.setReadOnly(True)
         jl_path_text.setMaximumHeight(60)
-        jl_path_text.setPlainText(self.row_data.get("jumplist_path") or "N/A")
+        jl_path_text.setPlainText(shown_text(self.row_data.get("jumplist_path") or "N/A", several_lines=True))
         layout.addWidget(jl_path_text)
 
         # Source path if different
@@ -133,7 +133,7 @@ class JumpListDetailsDialog(QDialog):
             source_text = QTextEdit()
             source_text.setReadOnly(True)
             source_text.setMaximumHeight(60)
-            source_text.setPlainText(source_path)
+            source_text.setPlainText(shown_text(source_path, several_lines=True))
             layout.addWidget(source_text)
 
         # Buttons
@@ -257,7 +257,11 @@ class SoftwareDetailsDialog(QDialog):
             # as plain text
             if web_url(url) is not None:
                 url_label = RichLabel(markup('<a href="{}">{}</a>', url, url))
-                url_label.linkActivated.connect(open_web_url)
+                # The link holds the address with marks (markup() applies
+                # shown_text to its values); it opens the stored address
+                url_label.linkActivated.connect(
+                    lambda link, url=url: open_web_url(url) if link == shown_text(url, several_lines=True) else False
+                )
             else:
                 url_label = PlainLabel(url)
                 url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -295,7 +299,7 @@ class SoftwareDetailsDialog(QDialog):
 
         registry_info.append(f"Partition: {_partition_text(self.row_data)}")
 
-        registry_text.setPlainText("\n".join(registry_info))
+        registry_text.setPlainText(shown_text("\n".join(registry_info), several_lines=True))
         layout.addWidget(registry_text)
 
         # Uninstall command
@@ -305,7 +309,7 @@ class SoftwareDetailsDialog(QDialog):
             uninstall_text = QTextEdit()
             uninstall_text.setReadOnly(True)
             uninstall_text.setMaximumHeight(60)
-            uninstall_text.setPlainText(uninstall)
+            uninstall_text.setPlainText(shown_text(uninstall, several_lines=True))
             layout.addWidget(uninstall_text)
 
         # Buttons
@@ -418,7 +422,7 @@ class AppExecutionDetailsDialog(QDialog):
         if rot13_name:
             registry_info.append(f"Original ROT13 Name: {rot13_name}")
 
-        registry_text.setPlainText("\n".join(registry_info))
+        registry_text.setPlainText(shown_text("\n".join(registry_info), several_lines=True))
         layout.addWidget(registry_text)
 
         # Buttons
@@ -544,7 +548,7 @@ class UserActivityDetailsDialog(QDialog):
             extra_text.setMaximumHeight(150)
 
             import json
-            extra_text.setPlainText(json.dumps(extra, indent=2, default=str))
+            extra_text.setPlainText(shown_text(json.dumps(extra, indent=2, default=str), several_lines=True))
             layout.addWidget(extra_text)
 
         # Buttons

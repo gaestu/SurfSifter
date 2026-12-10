@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_item
 
 from app.common.constants import ARTIFACT_DISPLAY_NAMES
 from core.database.helpers.tags import get_tag_artifact_summary, get_match_summary
@@ -199,7 +199,7 @@ class TagMatchSummaryDialog(QDialog):
 
         for tag_name, children in tags.items():
             total = tag_totals[tag_name]
-            parent_item = QTreeWidgetItem([tag_name, str(total)])
+            parent_item = shown_item(QTreeWidgetItem(), tag_name, str(total))
             parent_item.setToolTip(0, plain_text(f"Tag: {tag_name} ({total} total associations)"))
             for child in children:
                 display = ARTIFACT_DISPLAY_NAMES.get(
@@ -207,7 +207,7 @@ class TagMatchSummaryDialog(QDialog):
                 )
                 # Pluralise simple names when count > 1
                 label = f"{display}s" if child["count"] != 1 else display
-                child_item = QTreeWidgetItem([label, str(child["count"])])
+                child_item = shown_item(QTreeWidgetItem(), label, str(child["count"]))
                 parent_item.addChild(child_item)
             self._tag_tree.addTopLevelItem(parent_item)
 
@@ -244,10 +244,11 @@ class TagMatchSummaryDialog(QDialog):
         self._match_empty.setVisible(False)
 
         for row in rows:
-            item = QTreeWidgetItem([
+            item = shown_item(
+                QTreeWidgetItem(),
                 row["list_name"],
                 str(row["url_count"]),
                 str(row["image_count"]),
                 str(row["file_count"]),
-            ])
+            )
             self._match_tree.addTopLevelItem(item)

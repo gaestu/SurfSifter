@@ -191,9 +191,9 @@ class DownloadTab(QWidget):
             logger.debug("Ignoring stale TabCountsWorker result (gen %d vs current %d)", generation, self._counts_worker_generation)
             return
 
-        self.subtabs.setTabText(0, f"Available ({available})")
-        self.subtabs.setTabText(1, f"Images ({images})")
-        self.subtabs.setTabText(2, f"Other Files ({other})")
+        self.subtabs.setTabText(0, f"Available ({available:d})")
+        self.subtabs.setTabText(1, f"Images ({images:d})")
+        self.subtabs.setTabText(2, f"Other Files ({other:d})")
 
     def _on_tab_counts_error(self, error: str, generation: int = 0):
         """Handle tab counts load error."""

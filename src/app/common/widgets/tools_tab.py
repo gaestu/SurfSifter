@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_item, stored_text
 
 from core.tool_discovery import clear_tool_version_cache
 from core.tool_registry import ToolRegistry, ToolInfo
@@ -221,30 +221,30 @@ class ToolsTab(QWidget):
 
             if not tool_info:
                 # Tool not discovered yet, show placeholder
-                table.setItem(row, 0, QTableWidgetItem(tool_name))
+                table.setItem(row, 0, shown_item(QTableWidgetItem(), tool_name))
                 table.setItem(row, 1, QTableWidgetItem("⏳ Discovering..."))
                 table.setItem(row, 2, QTableWidgetItem("-"))
                 table.setItem(row, 3, QTableWidgetItem("Not checked yet"))
                 continue
 
             # Tool name
-            table.setItem(row, 0, QTableWidgetItem(tool_name))
+            table.setItem(row, 0, shown_item(QTableWidgetItem(), tool_name))
 
             # Status with icon
             status_text = "✅ Found" if tool_info.status == "found" else (
                 "⚠️ Missing" if tool_info.status == "missing" else "❌ Error"
             )
-            table.setItem(row, 1, QTableWidgetItem(status_text))
+            table.setItem(row, 1, shown_item(QTableWidgetItem(), status_text))
 
             # Version
             version_text = tool_info.version or "-"
-            table.setItem(row, 2, QTableWidgetItem(version_text))
+            table.setItem(row, 2, shown_item(QTableWidgetItem(), version_text))
 
             # Path or error message
             path_text = str(tool_info.path) if tool_info.path else (
                 tool_info.error_message or "Not found on PATH"
             )
-            table.setItem(row, 3, QTableWidgetItem(path_text))
+            table.setItem(row, 3, shown_item(QTableWidgetItem(), path_text))
 
         table.resizeColumnsToContents()
 
@@ -255,11 +255,11 @@ class ToolsTab(QWidget):
         python_selected = self.python_table.selectedItems()
 
         if forensic_selected:
-            tool_name = forensic_selected[0].text()
+            tool_name = stored_text(forensic_selected[0])
             # Clear python table selection
             self.python_table.clearSelection()
         elif python_selected:
-            tool_name = python_selected[0].text()
+            tool_name = stored_text(python_selected[0])
             # Clear forensic table selection
             self.forensic_table.clearSelection()
         else:

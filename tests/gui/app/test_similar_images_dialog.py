@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import List, Tuple
 
 import pytest
+import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, Qt
 from PySide6 import QtGui
 from PySide6.QtGui import QTextDocument
@@ -20,7 +21,8 @@ from PySide6.QtWidgets import QAbstractItemView, QApplication, QDialogButtonBox,
 
 from app.data import CaseDataAccess, discard_case_stats_cache
 from app.common.dialogs import similar_images as similar_dialog
-from app.common.dialogs.similar_images import SimilarImagesDialog, SimilarReference, visible_name
+from app.common.dialogs.similar_images import SimilarImagesDialog, SimilarReference
+from app.common.gui_text import install_stored_text_copy, stored_text
 from app.features.images.tab import ImagesTab
 from core.database import DatabaseManager, init_db
 
@@ -201,24 +203,72 @@ def test_long_file_name_keeps_its_start_and_its_end(qtbot) -> None:
     assert label.sizeHint().height() > 3 * label.fontMetrics().height()
 
 
-def test_control_characters_of_a_file_name_are_shown_as_symbols(qtbot) -> None:
-    """A tab or a line break in a name must not hide a part of it or add a row."""
-    name = "holiday.jpg\nreally\t.exe\r\x1c\x7f\u2028end"
-    shown = "holiday.jpg\u240areally\u2409.exe\u240d\u241c\u2421\u2424end"
-    assert visible_name(name) == shown
-    assert visible_name("plain name.jpg") == "plain name.jpg"
+def test_control_characters_of_a_file_name_are_shown_as_marks(qtbot) -> None:
+    """A tab or a line break in a name must not hide a part of it or add a row (#167: marks, not symbols)."""
+    name = "holiday.jpg\nreally\t.exe\r\x1c\x7f\u2028\u2029end"
+    shown = "holiday.jpg⟦U+000A⟧really⟦U+0009⟧.exe⟦U+000D⟧⟦U+001C⟧⟦U+007F⟧⟦U+2028⟧⟦U+2029⟧end"
 
     dialog = _dialog([(name, 2, "very similar"), ("a\tb.jpg", 3, "very similar"),
-                      ("a b.jpg", 3, "very similar")])
+                      ("a b.jpg", 3, "very similar"), ("name\u202e.txt", 4, "very similar")])
     qtbot.addWidget(dialog)
     assert dialog.table.item(0, 0).text() == shown
-    assert _shown_tooltip(dialog.table.item(0, 0).toolTip()) == shown
+    # The cell keeps the stored name for a copy
+    assert stored_text(dialog.table.item(0, 0)) == name
     # Two names that differ only in a control character stay different
     assert dialog.table.item(1, 0).text() != dialog.table.item(2, 0).text()
+    # A direction override is a mark, also in the tooltip, and acts nowhere
+    assert dialog.table.item(3, 0).text() == "name⟦U+202E⟧.txt"
+    assert _shown_tooltip(dialog.table.item(3, 0).toolTip()) == "name⟦U+202E⟧.txt"
     lines = dialog.list_text().splitlines()
     assert lines[len(REFERENCE_LINES) + 2:] == [
-        f"{shown}\t2\tvery similar", "a\u2409b.jpg\t3\tvery similar", "a b.jpg\t3\tvery similar",
+        f"{shown}\t2\tvery similar",
+        "a⟦U+0009⟧b.jpg\t3\tvery similar",
+        "a b.jpg\t3\tvery similar",
+        "name⟦U+202E⟧.txt\t4\tvery similar",
     ]
+    assert not any(character in dialog.list_text() for character in "\x1c\x7f\u202e\r\u2028\u2029")
+    # The tooltip shows the separators as marks too: it would break its line there
+    tooltip = _shown_tooltip(dialog.table.item(0, 0).toolTip())
+    assert "⟦U+2028⟧⟦U+2029⟧end" in tooltip and "\u2028" not in tooltip
+
+
+def test_ctrl_c_on_a_cell_copies_the_stored_name(qtbot) -> None:
+    name = "name\u202e.txt"
+    dialog = _dialog([(name, 4, "very similar")])
+    qtbot.addWidget(dialog)
+    copy_filter = install_stored_text_copy(QApplication.instance())
+    try:
+        dialog.show()
+        dialog.activateWindow()
+        qtbot.waitUntil(lambda: QApplication.activeWindow() is dialog)
+        dialog.table.setFocus()
+        qtbot.waitUntil(dialog.table.hasFocus)
+        dialog.table.setCurrentCell(0, 0)
+        QApplication.clipboard().setText("before")
+
+        qtbot.keyClick(dialog.table, Qt.Key_C, Qt.ControlModifier)
+
+        assert QApplication.clipboard().text() == name
+    finally:
+        shiboken6.delete(copy_filter)
+
+
+def test_a_cut_reference_value_shows_whole_marks(qtbot) -> None:
+    """The stored value is cut before the marks are added: no mark is cut in two, no override acts."""
+    url = _url(999) + "\u202e" + "x" * 100
+    dialog = _reference_dialog(qtbot, url=url)
+
+    field = dialog.reference_fields[1]
+    assert field.text() == _url(999) + "⟦U+202E⟧ … (cut here: 1,100 characters in all; Copy List copies the whole text)"
+    assert "\u202e" not in field.text()
+    tooltip = field.toolTip()
+    assert "\u202e" not in tooltip
+    # The places to break a long tooltip are never inside a mark
+    url = "\u202e" * 120
+    dialog = _reference_dialog(qtbot, url=url)
+    tooltip = dialog.reference_fields[1].toolTip()
+    assert tooltip.count("⟦U+202E⟧") == 120
+    assert _shown_tooltip(tooltip) == "⟦U+202E⟧" * 120
 
 
 def _reference_dialog(qtbot, name: str = "selected.jpg", url: str = "https://example.com/x.jpg") -> SimilarImagesDialog:
@@ -312,7 +362,7 @@ def test_copy_list_puts_every_row_on_the_clipboard(qtbot) -> None:
         "Found 3 similar image(s) (threshold: 10 bits):\n"
         "File name\tDistance (bits)\tSimilarity\n"
         "near.jpg\t0\tidentical\n"
-        "tab\u2409and\u240abreak.jpg\t4\tvery similar\n"
+        "tab⟦U+0009⟧and⟦U+000A⟧break.jpg\t4\tvery similar\n"
         "<b>far</b>.jpg\t9\tsimilar\n"
     )
     # Copying does not close the dialog

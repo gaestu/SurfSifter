@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -25,7 +25,7 @@ class SiteEngagementDetailsDialog(QDialog):
 
         engagement_type = row_data.get("engagement_type", "site_engagement")
         title = "Site Engagement Details" if engagement_type == "site_engagement" else "Media Engagement Details"
-        self.setWindowTitle(title)
+        self.setWindowTitle(shown_text(title))
         self.setModal(True)
 
         self._setup_ui()
@@ -92,7 +92,7 @@ class SiteEngagementDetailsDialog(QDialog):
         origin_text = QTextEdit()
         origin_text.setReadOnly(True)
         origin_text.setMaximumHeight(60)
-        origin_text.setPlainText(self.row_data.get("origin", ""))
+        origin_text.setPlainText(shown_text(self.row_data.get("origin", ""), several_lines=True))
         layout.addWidget(origin_text)
 
         # Forensic info
@@ -100,7 +100,7 @@ class SiteEngagementDetailsDialog(QDialog):
         source_text = QTextEdit()
         source_text.setReadOnly(True)
         source_text.setMaximumHeight(60)
-        source_text.setPlainText(self.row_data.get("source_path") or self.row_data.get("logical_path") or "N/A")
+        source_text.setPlainText(shown_text(self.row_data.get("source_path") or self.row_data.get("logical_path") or "N/A", several_lines=True))
         layout.addWidget(source_text)
 
         # Buttons

@@ -9,12 +9,12 @@ or browser.
 
 from __future__ import annotations
 
-import html
 import sqlite3
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
 from ...dates import format_datetime
@@ -319,7 +319,7 @@ class AppendixSitePermissionsModule(BaseAppendixModule):
         except Exception as exc:
             return (
                 f'<div class="module-error">'
-                f"Error loading site permissions: {html.escape(str(exc))}</div>"
+                f"Error loading site permissions: {escaped_text(exc)}</div>"
             )
         finally:
             db_conn.row_factory = orig_row_factory
@@ -329,9 +329,7 @@ class AppendixSitePermissionsModule(BaseAppendixModule):
             grouped = self._group_entries(entries, group_by)
 
         template_dir = get_module_template_dir(__file__)
-        env = Environment(
-            loader=FileSystemLoader(template_dir), autoescape=True
-        )
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

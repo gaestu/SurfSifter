@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_item, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import wrap_in_scroll_area
@@ -266,7 +266,7 @@ class CaseWideExtractIngestDialog(QDialog):
         self.evidence_list = QListWidget()
         self.evidence_list.setEnabled(False)  # Read-only
         for ev in self.evidences:
-            self.evidence_list.addItem(ev.get('label', f"Evidence {ev['id']}"))
+            self.evidence_list.addItem(shown_item(QListWidgetItem(), ev.get('label', f"Evidence {ev['id']}")))
         ev_layout.addWidget(self.evidence_list)
         splitter.addWidget(evidence_group)
 
@@ -372,7 +372,7 @@ class CaseWideExtractIngestDialog(QDialog):
 
             # Add section header
             header_text = f"{section_def['icon']} {section_name}"
-            header = QListWidgetItem(header_text)
+            header = shown_item(QListWidgetItem(), header_text)
             header.setFlags(Qt.NoItemFlags)
             font = header.font()
             font.setBold(True)
@@ -382,7 +382,7 @@ class CaseWideExtractIngestDialog(QDialog):
             # Add extractors in section
             for extractor in sorted_extractors:
                 meta = extractor.metadata
-                item = QListWidgetItem(f"    {meta.display_name}")
+                item = shown_item(QListWidgetItem(), f"    {meta.display_name}")
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
                 item.setCheckState(Qt.Unchecked)
                 item.setData(Qt.UserRole, meta.name)  # Store name, not instance
@@ -433,7 +433,7 @@ class CaseWideExtractIngestDialog(QDialog):
             return
 
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"{extractor.metadata.display_name} - Configuration")
+        dialog.setWindowTitle(shown_text(f"{extractor.metadata.display_name} - Configuration"))
         dlg_layout = QVBoxLayout()
         dlg_layout.addWidget(wrap_in_scroll_area(config_widget), 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

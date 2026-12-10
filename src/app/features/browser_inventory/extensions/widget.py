@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QMenu
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
@@ -60,11 +60,10 @@ class ExtensionsSubtab(BaseArtifactSubtab):
         t.setColumnWidth(10, 70)   # Web Store
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
         for category in self._model.get_available_categories():
             display = category.replace("_", " ").title()
-            self.category_filter.addItem(display, category)
+            self.category_filter.addItem(shown_text(display), category)
 
     def _apply_filters(self):
         if self._model is None:

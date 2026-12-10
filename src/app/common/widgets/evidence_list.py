@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import shown_item
 
 
 class EvidenceListWidget(QWidget):
@@ -98,7 +99,7 @@ class EvidenceListWidget(QWidget):
             if partition_count > 0:
                 display += f" - {partition_count} partition(s)"
 
-            item.setText(display)
+            shown_item(item, display)
             self.evidence_list.addItem(item)
 
         # Unblock signals after loading

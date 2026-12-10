@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QColor, QPainter, QPixmap, QIcon
 from app.common.file_export import ExportItem, export_files, show_export_result
 from app.common.local_files import open_file_or_explain, open_folder
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
 from app.common.dialogs.similar_images import (
     SimilarImagesDialog,
     SimilarReference,
@@ -340,7 +340,7 @@ class DownloadedImagesPanel(QWidget):
                 self.domain_filter.clear()
                 self.domain_filter.addItem("All", "")
                 for domain in domains:
-                    self.domain_filter.addItem(domain, domain)
+                    self.domain_filter.addItem(shown_text(domain), domain)
 
                 # Restore selection
                 selection_kept = not current
@@ -405,7 +405,7 @@ class DownloadedImagesPanel(QWidget):
             # verified one, or one without a value, has no text
             tls_not_verified = download.get("tls_verified") == 0
             if tls_not_verified:
-                item.setText(tls_state_text(download.get("tls_verified")))
+                shown_item(item, tls_state_text(download.get("tls_verified")))
                 item.setForeground(QColor(TLS_NOT_VERIFIED_COLOR))
 
             # Set tooltip

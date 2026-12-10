@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QMessageBox,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
 
 from app.data.case_data import CaseDataAccess
 from core.file_classifier import classify_file_type, FILE_TYPE_LABELS
@@ -260,14 +260,7 @@ class AvailableDownloadsPanel(QWidget):
         self._pending_workers = [w for w in self._pending_workers if w.isRunning()]
 
         # Fix domain filter bug: properly detect typed vs selected values
-        domain = self.domain_filter.currentData()
-        if domain == "" or domain is None:
-            # User may have typed something in the editable combo
-            typed = self.domain_filter.currentText().strip()
-            if typed and typed != "All":
-                domain = typed
-            else:
-                domain = None
+        domain = self._domain_of_filter()
 
         # Get tag filter
         tag_filter = self.tag_filter.currentData()
@@ -350,30 +343,30 @@ class AvailableDownloadsPanel(QWidget):
             self.table.setCellWidget(row, 0, checkbox)
 
             # URL
-            url_item = QTableWidgetItem(item.get("url", ""))
+            url_item = shown_item(QTableWidgetItem(), item.get("url", ""))
             url_item.setToolTip(plain_text(item.get("url", "")))
             url_item.setData(Qt.UserRole, item)  # Store full item data
             self.table.setItem(row, 1, url_item)
 
             # Domain
-            self.table.setItem(row, 2, QTableWidgetItem(item.get("domain") or ""))
+            self.table.setItem(row, 2, shown_item(QTableWidgetItem(), item.get("domain") or ""))
 
             # Type
             url = item.get("url", "")
             file_type = classify_file_type(url)
-            self.table.setItem(row, 3, QTableWidgetItem(file_type))
+            self.table.setItem(row, 3, shown_item(QTableWidgetItem(), file_type))
 
             # Source - show primary source with count if multiple
             # discovered_by is now comma-separated from GROUP_CONCAT
             sources_str = item.get("discovered_by") or ""
             source_count = item.get("source_count", 1)
-            source_item = QTableWidgetItem(self._format_sources(sources_str, source_count))
+            source_item = shown_item(QTableWidgetItem(), self._format_sources(sources_str, source_count))
             source_item.setToolTip(plain_text(sources_str.replace(",", ", ") if sources_str else ""))
             self.table.setItem(row, 4, source_item)
 
             # Status
             status = item.get("download_status") or "—"
-            self.table.setItem(row, 5, QTableWidgetItem(status))
+            self.table.setItem(row, 5, shown_item(QTableWidgetItem(), status))
 
     def _format_sources(self, sources_str: str, count: int) -> str:
         """Format sources for display.
@@ -502,6 +495,30 @@ class AvailableDownloadsPanel(QWidget):
 
     # --- Filter population ---
 
+    def _domain_of_filter(self) -> Optional[str]:
+        """
+        The domain the Domain filter filters by, or ``None`` for all.
+
+        A picked entry gives its stored domain (its data). The entries show
+        their domains with marks (issue #167), and the field completes a
+        typed start to an entry: a text of the field that is the text of an
+        entry, first as it is and then without regard to case (as the
+        completer completes it), gives that entry's stored domain. "All" is
+        no domain; any other text filters as it stands in the field.
+        """
+        combo = self.domain_filter
+        domain = combo.currentData()
+        if domain:
+            return domain
+        text = combo.currentText().strip()
+        if not text or text == "All":
+            return None
+        index = combo.findText(text, Qt.MatchFixedString | Qt.MatchCaseSensitive)
+        if index < 0:
+            index = combo.findText(text, Qt.MatchFixedString)
+        stored = combo.itemData(index) if index >= 0 else None
+        return stored if stored else text
+
     def _populate_filters(self):
         """Populate domain, tag, and match filter dropdowns.
 
@@ -523,7 +540,7 @@ class AvailableDownloadsPanel(QWidget):
                 self.domain_filter.addItem("All", "")
                 for domain in sorted(domains):
                     if domain:  # Skip empty domains
-                        self.domain_filter.addItem(domain, domain)
+                        self.domain_filter.addItem(shown_text(domain), domain)
                 # Restore selection if possible
                 if current_domain:
                     idx = self.domain_filter.findData(current_domain)
@@ -544,7 +561,7 @@ class AvailableDownloadsPanel(QWidget):
                 self.tag_filter.clear()
                 self.tag_filter.addItem("All Tags", "")
                 for tag in tags:
-                    self.tag_filter.addItem(tag["name"], tag["name"])
+                    self.tag_filter.addItem(shown_text(tag["name"]), tag["name"])
                 # Restore selection if possible
                 if current_tag:
                     idx = self.tag_filter.findData(current_tag)
@@ -564,7 +581,7 @@ class AvailableDownloadsPanel(QWidget):
                 self.match_filter.addItem("Matched Only", "matched")
                 self.match_filter.addItem("Unmatched Only", "unmatched")
                 for list_name in match_lists:
-                    self.match_filter.addItem(f"List: {list_name}", list_name)
+                    self.match_filter.addItem(shown_text(f"List: {list_name}"), list_name)
                 # Restore selection if possible
                 if current_match:
                     idx = self.match_filter.findData(current_match)

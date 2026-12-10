@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QMenu
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import PermissionDetailsDialog
@@ -48,11 +48,10 @@ class PermissionsSubtab(BaseArtifactSubtab):
         t.setColumnWidth(7, 140)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
         for perm_type in self._model.get_available_permission_types():
             display = perm_type.replace("_", " ").title()
-            self.type_filter.addItem(display, perm_type)
+            self.type_filter.addItem(shown_text(display), perm_type)
 
     def _apply_filters(self):
         if self._model is None:

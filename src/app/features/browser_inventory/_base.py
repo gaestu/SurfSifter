@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Iterable, List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.dialogs import TagArtifactsDialog
 from core.logging import get_logger
@@ -173,6 +173,12 @@ class BaseArtifactSubtab(QWidget):
         return combo
 
     @staticmethod
+    def _add_browser_options(combo: QComboBox, browsers: Iterable[str]) -> None:
+        """Add an entry for each browser to the Browser filter ``combo``: the name shown with its marks, the stored name as data."""
+        for browser in browsers:
+            combo.addItem(shown_text(browser.capitalize()), browser)
+
+    @staticmethod
     def _set_combo_options(combo: QComboBox, options: List[tuple]) -> None:
         """Replace a filter combo's items with "All" plus ``(text, value)`` options.
 
@@ -185,7 +191,7 @@ class BaseArtifactSubtab(QWidget):
             combo.clear()
             combo.addItem("All", "")
             for text, value in options:
-                combo.addItem(text, value)
+                combo.addItem(shown_text(text), value)
             index = combo.findData(selected)
             combo.setCurrentIndex(index if index >= 0 else 0)
         finally:

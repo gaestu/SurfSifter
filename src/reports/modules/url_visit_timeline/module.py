@@ -13,7 +13,6 @@ history).
 
 from __future__ import annotations
 
-import html
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -21,7 +20,8 @@ from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ...dates import format_datetime
 from ...paths import get_module_template_dir
@@ -608,12 +608,9 @@ class UrlVisitTimelineModule(BaseReportModule):
         except Exception as exc:
             return (
                 '<div class="module-error">Error loading URL visit timeline: '
-                f"{html.escape(str(exc))}</div>"
+                f"{escaped_text(exc)}</div>"
             )
-        env = Environment(
-            loader=FileSystemLoader(get_module_template_dir(__file__)),
-            autoescape=True,
-        )
+        env = report_environment(FileSystemLoader(get_module_template_dir(__file__)))
         return env.get_template("template.html").render(**context)
 
     def build_context(

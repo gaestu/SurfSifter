@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -103,7 +103,7 @@ class SearchTermsDetailsDialog(QDialog):
             url_text = QTextEdit()
             url_text.setReadOnly(True)
             url_text.setMaximumHeight(60)
-            url_text.setPlainText(url)
+            url_text.setPlainText(shown_text(url, several_lines=True))
             layout.addWidget(url_text)
 
         # Buttons

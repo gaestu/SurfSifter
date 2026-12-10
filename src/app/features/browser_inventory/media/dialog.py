@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -55,7 +55,7 @@ class MediaDetailsDialog(QDialog):
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(80)
-        url_text.setPlainText(self.row_data.get("url", ""))
+        url_text.setPlainText(shown_text(self.row_data.get("url", ""), several_lines=True))
         layout.addWidget(url_text)
 
         button_layout = QHBoxLayout()

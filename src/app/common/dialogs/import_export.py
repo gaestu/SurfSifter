@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_text
 from app.common.screen_fit import limit_to_screen
 
 from .utils import show_error_dialog
@@ -128,7 +128,7 @@ def _show_scrolling_text(
         True if Yes or OK was chosen
     """
     dialog = QDialog(parent)
-    dialog.setWindowTitle(title)
+    dialog.setWindowTitle(shown_text(title))
     layout = QVBoxLayout(dialog)
     if before:
         intro = PlainLabel(before)
@@ -136,7 +136,7 @@ def _show_scrolling_text(
         layout.addWidget(intro)
     field = QPlainTextEdit()
     field.setReadOnly(True)
-    field.setPlainText(text)
+    field.setPlainText(shown_text(text, several_lines=True))
     layout.addWidget(field, 1)
     if after:
         outro = PlainLabel(after)
@@ -897,7 +897,7 @@ class ImportDialog(QDialog):
                 for warning in result.warnings:
                     details.append(f"  • {warning}")
 
-            self.validation_details.setPlainText("\n".join(details))
+            self.validation_details.setPlainText(shown_text("\n".join(details), several_lines=True))
             self.validation_details.show()
 
             # Re-validate destination (may show case folder conflict now)
@@ -918,7 +918,7 @@ class ImportDialog(QDialog):
             details.append(f"  {'✓' if result.checksums_valid else '✗'} Checksums valid")
             details.append(f"  {'✓' if result.schema_compatible else '✗'} Schema compatible")
 
-            self.validation_details.setPlainText("\n".join(details))
+            self.validation_details.setPlainText(shown_text("\n".join(details), several_lines=True))
             self.validation_details.show()
             self._update_import_button_state()
 

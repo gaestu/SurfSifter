@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -258,7 +258,7 @@ class ScreenshotsTab(QWidget):
         try:
             sequences = get_sequences(conn, self.evidence_id)
             for seq in sequences:
-                self.sequence_combo.addItem(seq, seq)
+                self.sequence_combo.addItem(shown_text(seq), seq)
 
             # Restore selection if still valid
             if current_seq:

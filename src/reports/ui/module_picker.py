@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QSplitter,
 )
 from PySide6.QtCore import Qt, QDate
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
 
 from .small_screens import ScreenLimitedDialog, WheelGuard
 from ..modules import ModuleRegistry, BaseReportModule, FilterType, FilterField
@@ -136,14 +136,14 @@ class ModulePickerDialog(ScreenLimitedDialog):
         else:
             for category, modules in modules_by_category.items():
                 # Category header
-                header = QListWidgetItem(f"── {category} ──")
+                header = shown_item(QListWidgetItem(), f"── {category} ──")
                 header.setFlags(Qt.NoItemFlags)
                 header.setForeground(Qt.gray)
                 self._module_list.addItem(header)
 
                 # Modules in category
                 for meta in modules:
-                    item = QListWidgetItem(f"  {meta.icon} {meta.name}")
+                    item = shown_item(QListWidgetItem(), f"  {meta.icon} {meta.name}")
                     item.setData(Qt.UserRole, meta.module_id)
                     item.setToolTip(plain_text(meta.description))
                     self._module_list.addItem(item)
@@ -326,7 +326,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
             widget = QComboBox()
             if resolved_options:
                 for value, label in resolved_options:
-                    widget.addItem(label, value)
+                    widget.addItem(shown_text(label), value)
             return widget
 
         elif field.filter_type in (FilterType.MULTI_SELECT, FilterType.TAG_SELECT):
@@ -335,7 +335,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
             widget.setMaximumHeight(120)
             if resolved_options:
                 for value, label in resolved_options:
-                    item = QListWidgetItem(label)
+                    item = shown_item(QListWidgetItem(), label)
                     item.setData(Qt.UserRole, value)
                     item.setCheckState(Qt.Unchecked)
                     widget.addItem(item)
@@ -346,7 +346,7 @@ class ModulePickerDialog(ScreenLimitedDialog):
             widget.addItem("(Any tag)", None)
             if resolved_options:
                 for value, label in resolved_options:
-                    widget.addItem(label, value)
+                    widget.addItem(shown_text(label), value)
             return widget
 
         elif field.filter_type == FilterType.DATE_RANGE:

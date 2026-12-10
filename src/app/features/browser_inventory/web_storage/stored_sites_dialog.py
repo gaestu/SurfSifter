@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QVBoxLayout,
 )
-from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_item
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -287,10 +287,10 @@ class StoredSiteDetailsDialog(QDialog):
             )
 
             # Create items
-            key_item = QTableWidgetItem(key)
-            value_item = QTableWidgetItem(display_value)
-            type_item = QTableWidgetItem(value_type)
-            size_item = QTableWidgetItem(str(value_size))
+            key_item = shown_item(QTableWidgetItem(), key)
+            value_item = shown_item(QTableWidgetItem(), display_value)
+            type_item = shown_item(QTableWidgetItem(), value_type)
+            size_item = shown_item(QTableWidgetItem(), str(value_size))
 
             # Highlight interesting keys
             if is_interesting:

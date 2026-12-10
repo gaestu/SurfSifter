@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
 )
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
@@ -96,7 +96,7 @@ class ExtensionDetailsDialog(QDialog):
             rf_text = QTextEdit()
             rf_text.setReadOnly(True)
             rf_text.setMaximumHeight(60)
-            rf_text.setPlainText(risk_factors)
+            rf_text.setPlainText(shown_text(risk_factors, several_lines=True))
             layout.addWidget(rf_text)
 
         # Description
@@ -106,7 +106,7 @@ class ExtensionDetailsDialog(QDialog):
             desc_text = QTextEdit()
             desc_text.setReadOnly(True)
             desc_text.setMaximumHeight(60)
-            desc_text.setPlainText(description)
+            desc_text.setPlainText(shown_text(description, several_lines=True))
             layout.addWidget(desc_text)
 
         # Permissions
@@ -116,7 +116,7 @@ class ExtensionDetailsDialog(QDialog):
             perm_text = QTextEdit()
             perm_text.setReadOnly(True)
             perm_text.setMaximumHeight(80)
-            perm_text.setPlainText(permissions)
+            perm_text.setPlainText(shown_text(permissions, several_lines=True))
             layout.addWidget(perm_text)
 
         # Host permissions
@@ -126,7 +126,7 @@ class ExtensionDetailsDialog(QDialog):
             host_text = QTextEdit()
             host_text.setReadOnly(True)
             host_text.setMaximumHeight(60)
-            host_text.setPlainText(host_perms)
+            host_text.setPlainText(shown_text(host_perms, several_lines=True))
             layout.addWidget(host_text)
 
         # Buttons

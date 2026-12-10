@@ -77,8 +77,7 @@ class StorageKeysSubtab(BaseArtifactSubtab):
 
     def _populate_filter_options(self):
         self.browser_filter.blockSignals(True)
-        for browser in self._model.get_browsers():
-            self.browser_filter.addItem(browser.capitalize(), browser)
+        self._add_browser_options(self.browser_filter, self._model.get_browsers())
         self.browser_filter.blockSignals(False)
 
     def _apply_filters(self):

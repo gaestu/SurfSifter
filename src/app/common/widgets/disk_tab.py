@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QGroupBox, QHeaderView, QMessageBox
 )
 from PySide6.QtCore import Qt, Signal
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_item
 
 from .disk_layout import DiskLayoutWidget, encryption_text
 
@@ -171,27 +171,27 @@ class DiskTabWidget(QWidget):
                 self.partition_table.setCellWidget(row, 0, QWidget())
 
             # Partition ID
-            self.partition_table.setItem(row, 1, QTableWidgetItem(str(part['index'])))
+            self.partition_table.setItem(row, 1, shown_item(QTableWidgetItem(), str(part['index'])))
 
             # Size
             size_str = self._format_size(part.get('length', 0))
-            self.partition_table.setItem(row, 2, QTableWidgetItem(size_str))
+            self.partition_table.setItem(row, 2, shown_item(QTableWidgetItem(), size_str))
 
             # Type (description)
             desc = part.get('description', 'Unknown')
-            self.partition_table.setItem(row, 3, QTableWidgetItem(desc))
+            self.partition_table.setItem(row, 3, shown_item(QTableWidgetItem(), desc))
 
             # Filesystem readable
             fs_status = "Yes" if part.get('filesystem_readable') else "No"
-            self.partition_table.setItem(row, 4, QTableWidgetItem(fs_status))
+            self.partition_table.setItem(row, 4, shown_item(QTableWidgetItem(), fs_status))
 
             # Encryption signature (BitLocker, LUKS, Not detected, Could not be read, Not checked)
-            self.partition_table.setItem(row, 5, QTableWidgetItem(encryption_text(part)))
+            self.partition_table.setItem(row, 5, shown_item(QTableWidgetItem(), encryption_text(part)))
 
             # File count
             file_count = part.get('root_file_count')
             file_str = str(file_count) if file_count is not None else "-"
-            self.partition_table.setItem(row, 6, QTableWidgetItem(file_str))
+            self.partition_table.setItem(row, 6, shown_item(QTableWidgetItem(), file_str))
 
         # Set slack space checkbox
         self.slack_checkbox.blockSignals(True)

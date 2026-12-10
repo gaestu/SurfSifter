@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import Markup, PlainLabel, markup, plain_text
+from app.common.gui_text import Markup, PlainLabel, markup, plain_text, shown_item, shown_text
 
 from app.common.screen_fit import limit_to_screen
 
@@ -41,23 +41,6 @@ SimilarImageRow = Tuple[str, object, str]
 # a place to break after every so many characters.
 _TOOLTIP_BREAK_EVERY = 40
 _ZERO_WIDTH_SPACE = markup("&#8203;")
-
-# Control characters of a file name, shown as the symbols Unicode has for them
-# (tab as U+2409, line feed as U+240A, ...). Other line breaks as U+2424.
-_CONTROL_SYMBOLS = {code: chr(0x2400 + code) for code in range(0x20)}
-_CONTROL_SYMBOLS[0x7F] = "␡"
-_CONTROL_SYMBOLS.update({0x85: "␤", 0x2028: "␤", 0x2029: "␤"})
-
-
-def visible_name(name: str) -> str:
-    """A file name with its control characters shown as symbols.
-
-    A name from a Linux or macOS file system can hold tabs and line breaks. A
-    table cell shows only the first line of such a name, and in the copied
-    list they would look like the next column or the next row.
-    """
-    return name.translate(_CONTROL_SYMBOLS)
-
 
 def describe_similarity(distance: object) -> str:
     """The similarity of a distance in bits, as the result table names it."""
@@ -125,7 +108,11 @@ REFERENCE_TOOLTIP_LIMIT = 300
 
 
 def _cut_with_note(value: str, limit: int) -> str:
-    """``value`` up to ``limit`` characters; of a longer one the start and a note with its length."""
+    """``value`` up to ``limit`` characters; of a longer one the start and a note with its length.
+
+    The stored value is cut, before its characters are shown as marks
+    (``shown_text``): a mark is never cut in two.
+    """
     if len(value) <= limit:
         return value
     return f"{value[:limit]} … (cut here: {len(value):,} characters in all; Copy List copies the whole text)"
@@ -136,7 +123,8 @@ def reference_field_text(value: str) -> str:
 
     The value itself up to ``REFERENCE_FIELD_LIMIT`` characters; of a longer
     one the first ``REFERENCE_FIELD_LIMIT`` characters and a note with its
-    length. **Copy List** copies the whole value.
+    length. The field shows it with marks (``shown_text``, one line), added
+    after the cut. **Copy List** copies the whole value.
     """
     return _cut_with_note(value, REFERENCE_FIELD_LIMIT)
 
@@ -144,7 +132,8 @@ def reference_field_text(value: str) -> str:
 def reference_tooltip_text(value: str) -> str:
     """The text the tooltip of a field of the reference picture shows.
 
-    As ``reference_field_text``, with ``REFERENCE_TOOLTIP_LIMIT`` characters.
+    As ``reference_field_text``, with ``REFERENCE_TOOLTIP_LIMIT`` characters;
+    the tooltip adds the marks (``_plain_tooltip``).
     """
     return _cut_with_note(value, REFERENCE_TOOLTIP_LIMIT)
 
@@ -155,12 +144,20 @@ def _plain_tooltip(text: str) -> Markup:
     Qt shows a tooltip that looks like markup as rich text. A file name comes
     from the evidence, so it is escaped; the wrapper makes Qt always read the
     tooltip as rich text. Rich text is wrapped, so a long name stays on the
-    screen.
+    screen: a long name without spaces gets a place to break after about
+    every ``_TOOLTIP_BREAK_EVERY`` characters shown, never inside the mark
+    of a character (``shown_text``).
     """
-    pieces = [
-        text[start:start + _TOOLTIP_BREAK_EVERY]
-        for start in range(0, len(text), _TOOLTIP_BREAK_EVERY)
-    ]
+    pieces: List[str] = []
+    piece = ""
+    for character in text:
+        shown = shown_text(character, several_lines=True)
+        if piece and len(piece) + len(shown) > _TOOLTIP_BREAK_EVERY:
+            pieces.append(piece)
+            piece = ""
+        piece += shown
+    if piece:
+        pieces.append(piece)
     return markup("<qt><p style='white-space: pre-wrap;'>{}</p></qt>", _ZERO_WIDTH_SPACE.join(pieces))
 
 
@@ -180,15 +177,16 @@ class SimilarImagesDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Similar Images")
-        # The file name as it is shown: in the table, its tooltip and the copied list
+        # The file name as stored; the table, its tooltip and the copied list
+        # show it with marks (shown_text)
         self._rows: List[Tuple[str, str, str]] = [
-            (visible_name(str(filename)), str(distance), str(similarity)) for filename, distance, similarity in rows
+            (str(filename), str(distance), str(similarity)) for filename, distance, similarity in rows
         ]
-        # The lines that name the reference picture: (label, value as shown)
+        # The lines that name the reference picture: (label, stored value)
         self._reference_lines: List[Tuple[str, str]] = [
-            ("Reference image", visible_name(str(reference.name))),
-            *((str(label), visible_name(str(value or "—"))) for label, value in reference.details),
-            ("Perceptual hash", visible_name(str(reference.phash))),
+            ("Reference image", str(reference.name)),
+            *((str(label), str(value or "—")) for label, value in reference.details),
+            ("Perceptual hash", str(reference.phash)),
         ]
 
         layout = QVBoxLayout(self)
@@ -202,7 +200,7 @@ class SimilarImagesDialog(QDialog):
         for line, (label, value) in enumerate(self._reference_lines):
             reference_grid.addWidget(PlainLabel(f"{label}:"), line, 0)
             value_field = QLineEdit()
-            value_field.setText(reference_field_text(value))
+            value_field.setText(shown_text(reference_field_text(value)))
             value_field.setReadOnly(True)
             value_field.setCursorPosition(0)
             value_field.setToolTip(plain_text(_plain_tooltip(reference_tooltip_text(value))))
@@ -231,14 +229,14 @@ class SimilarImagesDialog(QDialog):
         # The rows keep the order of the search: nearest first
         self.table.setSortingEnabled(False)
         for row, (filename, distance, similarity) in enumerate(self._rows):
-            # Item text is shown as plain text (the file name is evidence text)
-            name_item = QTableWidgetItem(filename)
+            # The file name with its marks; Ctrl+C copies the stored name
+            name_item = shown_item(QTableWidgetItem(), filename)
             name_item.setToolTip(plain_text(_plain_tooltip(filename)))
             self.table.setItem(row, 0, name_item)
-            distance_item = QTableWidgetItem(distance)
+            distance_item = shown_item(QTableWidgetItem(), distance)
             distance_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.table.setItem(row, 1, distance_item)
-            self.table.setItem(row, 2, QTableWidgetItem(similarity))
+            self.table.setItem(row, 2, shown_item(QTableWidgetItem(), similarity))
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -261,14 +259,15 @@ class SimilarImagesDialog(QDialog):
     def list_text(self) -> str:
         """The reference lines, the count line, the header line, the column names and every row.
 
-        Tab-separated. The file names are as in the table (see visible_name),
-        so a name cannot add a column or a row.
+        Tab-separated. The values are as in the table, with the marks of
+        ``shown_text`` (one line), so a name cannot add a column or a row; the
+        value of a field is not cut here.
         """
-        lines = [f"{label}:\t{value}" for label, value in self._reference_lines]
+        lines = [f"{label}:\t{shown_text(value)}" for label, value in self._reference_lines]
         if self.count_label.text():
             lines.append(self.count_label.text())
         lines.extend([self.header_label.text(), "\t".join(self.COLUMNS)])
-        lines.extend("\t".join(row) for row in self._rows)
+        lines.extend("\t".join(shown_text(cell) for cell in row) for row in self._rows)
         return "\n".join(lines) + "\n"
 
     def _copy_list(self) -> None:

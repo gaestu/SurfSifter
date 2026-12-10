@@ -26,7 +26,6 @@ Usage:
 from __future__ import annotations
 
 import enum
-import html
 import os
 import re
 import shlex
@@ -40,7 +39,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from core import executable_lookup
 
@@ -217,10 +217,7 @@ class ReportBuilder:
         self._data = ReportData(locale=locale)
 
         # Jinja2 environment
-        self._env = Environment(
-            loader=FileSystemLoader(TEMPLATES_DIR),
-            autoescape=True,
-        )
+        self._env = report_environment(FileSystemLoader(TEMPLATES_DIR))
 
     def take_db_connection_ownership(self) -> "ReportBuilder":
         """Mark the builder's database connection for worker-owned cleanup."""
@@ -513,14 +510,14 @@ class ReportBuilder:
                         section_data.modules.append({
                             "module_id": module_id,
                             "config": config,
-                            "rendered_html": f'<p class="text-muted">Error rendering module: {html.escape(str(e))}</p>',
+                            "rendered_html": f'<p class="text-muted">Error rendering module: {escaped_text(e)}</p>',
                         })
                 else:
                     logger.warning(f"Module not found: {module_id}")
                     section_data.modules.append({
                         "module_id": module_id,
                         "config": config,
-                        "rendered_html": f'<p class="text-muted">Module not found: {module_id}</p>',
+                        "rendered_html": f'<p class="text-muted">Module not found: {escaped_text(module_id)}</p>',
                     })
 
             self._data.sections.append(section_data)
@@ -596,7 +593,7 @@ class ReportBuilder:
                             "module_id": module_id,
                             "config": config,
                             "title": title or module_id,
-                            "rendered_html": f'<p class="text-muted">Error rendering appendix module: {html.escape(str(e))}</p>',
+                            "rendered_html": f'<p class="text-muted">Error rendering appendix module: {escaped_text(e)}</p>',
                         }
                     )
             else:
@@ -606,7 +603,7 @@ class ReportBuilder:
                         "module_id": module_id,
                         "config": config,
                         "title": title or module_id,
-                        "rendered_html": f'<p class="text-muted">Appendix module not found: {module_id}</p>',
+                        "rendered_html": f'<p class="text-muted">Appendix module not found: {escaped_text(module_id)}</p>',
                     }
                 )
 

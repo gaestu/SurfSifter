@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtWidgets import QApplication
 from app.common.local_files import open_folder
-from app.common.gui_text import PlainLabel
+from app.common.gui_text import PlainLabel, shown_item
 from app.features.downloads.helpers import tls_state_text
 
 
@@ -223,13 +223,13 @@ class DownloadManagerDialog(QDialog):
         self._update_action_states()
 
     def _set_row(self, row: int, item: DownloadQueueItem) -> None:
-        self.table.setItem(row, 0, QTableWidgetItem(item.url))
-        self.table.setItem(row, 1, QTableWidgetItem(item.domain))
-        self.table.setItem(row, 2, QTableWidgetItem(item.status))
-        self.table.setItem(row, 3, QTableWidgetItem(f"{item.progress}%"))
-        self.table.setItem(row, 4, QTableWidgetItem(self._format_bytes(item.bytes_written)))
-        self.table.setItem(row, 5, QTableWidgetItem(item.sha256 or "—"))
-        self.table.setItem(row, 6, QTableWidgetItem(item.error or ""))
+        self.table.setItem(row, 0, shown_item(QTableWidgetItem(), item.url))
+        self.table.setItem(row, 1, shown_item(QTableWidgetItem(), item.domain))
+        self.table.setItem(row, 2, shown_item(QTableWidgetItem(), item.status))
+        self.table.setItem(row, 3, shown_item(QTableWidgetItem(), f"{item.progress}%"))
+        self.table.setItem(row, 4, shown_item(QTableWidgetItem(), self._format_bytes(item.bytes_written)))
+        self.table.setItem(row, 5, shown_item(QTableWidgetItem(), item.sha256 or "—"))
+        self.table.setItem(row, 6, shown_item(QTableWidgetItem(), item.error or ""))
 
     def _on_selection_changed(self) -> None:
         self._update_action_states()

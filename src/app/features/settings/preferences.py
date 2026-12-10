@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text, stored_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import wrap_in_scroll_area
@@ -91,7 +91,7 @@ class PreferencesDialog(QDialog):
 
     def _add_page(self, widget: QWidget, title: str) -> None:
         """Add a page that scrolls if the dialog is lower than its content."""
-        self.tabs.addTab(wrap_in_scroll_area(widget), title)
+        self.tabs.addTab(wrap_in_scroll_area(widget), shown_text(title))
 
     def _select_initial_tab(self) -> None:
         """Select the configured initial tab if it exists."""
@@ -605,7 +605,7 @@ class PreferencesDialog(QDialog):
 
         # Populate file lists
         for filelist in available["filelists"]:
-            item = QListWidgetItem(filelist)
+            item = shown_item(QListWidgetItem(), filelist)
             self.filelist_widget.addItem(item)
 
     def _refresh_hash_lists(self) -> None:
@@ -616,7 +616,7 @@ class PreferencesDialog(QDialog):
 
         # Populate hash lists
         for hashlist in available["hashlists"]:
-            item = QListWidgetItem(hashlist)
+            item = shown_item(QListWidgetItem(), hashlist)
             self.hashlist_widget.addItem(item)
 
     def _refresh_reference_lists(self) -> None:
@@ -1024,17 +1024,17 @@ class PreferencesDialog(QDialog):
         if not current_item:
             return
 
-        name = current_item.text()
+        name = stored_text(current_item)
         try:
             content = self.ref_manager.read_list_text("hashlist", name)
 
             # Show in dialog
             dialog = QDialog(self)
-            dialog.setWindowTitle("Hash List: {name}".format(name=name))
+            dialog.setWindowTitle(shown_text("Hash List: {name}".format(name=name)))
             layout = QVBoxLayout()
 
             text_edit = QTextEdit()
-            text_edit.setPlainText(content)
+            text_edit.setPlainText(shown_text(content, several_lines=True))
             text_edit.setReadOnly(True)
             layout.addWidget(text_edit)
 
@@ -1058,17 +1058,17 @@ class PreferencesDialog(QDialog):
         if not current_item:
             return
 
-        name = current_item.text()
+        name = stored_text(current_item)
         try:
             content = self.ref_manager.read_list_text("filelist", name)
 
             # Show in dialog
             dialog = QDialog(self)
-            dialog.setWindowTitle("File List: {name}".format(name=name))
+            dialog.setWindowTitle(shown_text("File List: {name}".format(name=name)))
             layout = QVBoxLayout()
 
             text_edit = QTextEdit()
-            text_edit.setPlainText(content)
+            text_edit.setPlainText(shown_text(content, several_lines=True))
             text_edit.setReadOnly(True)
             layout.addWidget(text_edit)
 
@@ -1092,7 +1092,7 @@ class PreferencesDialog(QDialog):
         if not current_item:
             return
 
-        name = current_item.text()
+        name = stored_text(current_item)
         reply = QMessageBox.question(
             self,
             "Confirm Delete",
@@ -1124,7 +1124,7 @@ class PreferencesDialog(QDialog):
         if not current_item:
             return
 
-        name = current_item.text()
+        name = stored_text(current_item)
         reply = QMessageBox.question(
             self,
             "Confirm Delete",
@@ -1158,7 +1158,7 @@ class PreferencesDialog(QDialog):
 
         # Populate URL lists
         for urllist in available.get("urllists", []):
-            item = QListWidgetItem(urllist)
+            item = shown_item(QListWidgetItem(), urllist)
             self.urllist_widget.addItem(item)
 
     def _on_urllist_selection_changed(self, current, previous) -> None:
@@ -1266,17 +1266,17 @@ class PreferencesDialog(QDialog):
         if not current_item:
             return
 
-        name = current_item.text()
+        name = stored_text(current_item)
         try:
             content = self.ref_manager.read_list_text("urllist", name)
 
             # Show in dialog
             dialog = QDialog(self)
-            dialog.setWindowTitle("URL List: {name}".format(name=name))
+            dialog.setWindowTitle(shown_text("URL List: {name}".format(name=name)))
             layout = QVBoxLayout()
 
             text_edit = QTextEdit()
-            text_edit.setPlainText(content)
+            text_edit.setPlainText(shown_text(content, several_lines=True))
             text_edit.setReadOnly(True)
             layout.addWidget(text_edit)
 
@@ -1300,7 +1300,7 @@ class PreferencesDialog(QDialog):
         if not current_item:
             return
 
-        name = current_item.text()
+        name = stored_text(current_item)
         reply = QMessageBox.question(
             self,
             "Confirm Delete",

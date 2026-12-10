@@ -7,11 +7,11 @@ and whether the run verified TLS certificates.
 
 from __future__ import annotations
 
-import html
 import sqlite3
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
 from ...dates import format_datetime
@@ -151,12 +151,12 @@ class AppendixDownloadAuditModule(BaseAppendixModule):
         except Exception as exc:
             return (
                 f'<div class="module-error">'
-                f"Error loading download audit log: {html.escape(str(exc))}</div>"
+                f"Error loading download audit log: {escaped_text(exc)}</div>"
             )
 
         # Render template
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QLabel, QHBoxLayout
 )
 from app.data.case_data import CaseDataAccess
+from app.common.gui_text import shown_item, stored_text
 
 class TagSelectorWidget(QWidget):
     selectionChanged = Signal()
@@ -48,7 +49,7 @@ class TagSelectorWidget(QWidget):
         selected_set = set(selected_ids)
 
         for tag in self._all_tags:
-            item = QListWidgetItem(tag["name"])
+            item = shown_item(QListWidgetItem(), tag["name"])
             item.setData(Qt.UserRole, tag["id"])
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
 
@@ -70,7 +71,7 @@ class TagSelectorWidget(QWidget):
     def _filter_tags(self, text: str):
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
-            item.setHidden(text.lower() not in item.text().lower())
+            item.setHidden(text.lower() not in stored_text(item).lower())
 
     def _on_item_changed(self, item):
         self.selectionChanged.emit()

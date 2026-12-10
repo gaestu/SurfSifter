@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
 
 
 class PartitionSelectionDialog(QDialog):
@@ -68,7 +68,7 @@ class PartitionSelectionDialog(QDialog):
         self.table.setRowCount(len(partitions))
         for row, part in enumerate(partitions):
             # Partition index
-            part_item = QTableWidgetItem(str(part['index']))
+            part_item = shown_item(QTableWidgetItem(), str(part['index']))
             part_item.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(row, 0, part_item)
 
@@ -79,12 +79,12 @@ class PartitionSelectionDialog(QDialog):
             self.table.setItem(row, 1, size_item)
 
             # Type/Description
-            type_item = QTableWidgetItem(part['description'])
+            type_item = shown_item(QTableWidgetItem(), part['description'])
             self.table.setItem(row, 2, type_item)
 
             # Filesystem status
             fs_status = "Readable" if part['filesystem_readable'] else "Unreadable"
-            fs_item = QTableWidgetItem(fs_status)
+            fs_item = shown_item(QTableWidgetItem(), fs_status)
             fs_item.setTextAlignment(Qt.AlignCenter)
             if not part['filesystem_readable']:
                 fs_item.setForeground(Qt.red)
@@ -93,7 +93,7 @@ class PartitionSelectionDialog(QDialog):
             # Root file count
             file_count = part.get('root_file_count')
             files_text = str(file_count) if file_count is not None else "—"
-            files_item = QTableWidgetItem(files_text)
+            files_item = shown_item(QTableWidgetItem(), files_text)
             files_item.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(row, 4, files_item)
 
@@ -287,7 +287,7 @@ class CreateCaseDialog(QDialog):
         )
         if folder:
             self.destination_folder = Path(folder)
-            self.destination_edit.setText(str(self.destination_folder))
+            self.destination_edit.setText(shown_text(str(self.destination_folder)))
             self._update_info_label()
             self._update_ok_button()
 

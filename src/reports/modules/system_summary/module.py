@@ -26,7 +26,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import report_environment
 
 from ...dates import format_date, format_datetime
 from ...partitions import (
@@ -201,7 +202,8 @@ class SystemSummaryModule(BaseReportModule):
         Returns:
             Rendered HTML string
         """
-        from jinja2 import Environment, FileSystemLoader
+        from jinja2 import FileSystemLoader
+        from reports.jinja_environment import report_environment
         from ...locales import get_translations, get_field_label, DEFAULT_LOCALE
 
         # Extract config values
@@ -255,7 +257,7 @@ class SystemSummaryModule(BaseReportModule):
 
         # Render template
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(

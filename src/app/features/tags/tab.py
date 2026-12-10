@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QMenu,
 )
 from PySide6.QtGui import QAction
-from app.common.gui_text import PlainLabel, plain_text
+from app.common.gui_text import PlainLabel, plain_text, shown_text
 
 from app.common.dialogs.tag_match_summary import TagMatchSummaryDialog
 from app.common.widgets import ignore_wheel
@@ -342,7 +342,7 @@ class MergeTagsDialog(QDialog):
 
         self.combo = QComboBox()
         for tag in tags:
-            self.combo.addItem(f"{tag['name']} ({tag['usage_count']} uses)", userData=tag['id'])
+            self.combo.addItem(shown_text(f"{tag['name']} ({tag['usage_count']} uses)"), userData=tag['id'])
 
         layout.addWidget(self.combo)
         # OK merges at once: a wheel turn over the dropdown must not change the target (#86).
