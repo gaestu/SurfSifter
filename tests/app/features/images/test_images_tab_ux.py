@@ -412,11 +412,35 @@ class TestHashFilterRefresh:
         tab._hash_check_progress = MagicMock()
         tab._populate_filters = MagicMock()
         tab.hashLookupFinished = MagicMock()
+        # The handler asks which run sent the result (#202); a direct call
+        # has no sender, and QObject.sender() needs the __init__ this
+        # stand-in tab did not have
+        tab.sender = lambda: None
 
         tab._on_hash_check_finished({"test_list": 5})
 
         tab._populate_filters.assert_called_once()
         tab.hashLookupFinished.emit.assert_called_once()
+
+    @pytest.mark.parametrize("sender, updated", [("worker", True), (None, True), ("other", False)])
+    def test_progress_updates_the_dialog_only_for_the_worker_of_the_tab(self, sender, updated):
+        """A report of a worker that was stopped must not move the dialog of a newer run (#202)."""
+        from app.features.images.tab import ImagesTab
+
+        worker, other = object(), object()
+        tab = ImagesTab.__new__(ImagesTab)
+        tab._hash_check_worker = worker
+        tab._hash_check_progress = MagicMock()
+        # None: a direct call, without a signal
+        tab.sender = lambda: {"worker": worker, "other": other, None: None}[sender]
+
+        tab._on_hash_check_progress(1, 4)
+
+        if updated:
+            tab._hash_check_progress.setValue.assert_called_once_with(25)
+        else:
+            tab._hash_check_progress.setValue.assert_not_called()
+            tab._hash_check_progress.setLabelText.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

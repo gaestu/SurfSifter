@@ -230,7 +230,15 @@ class FileListMatchWorker(QThread):
         self.selected_lists = selected_lists
 
     def run(self):
-        """Run matching in background thread."""
+        """Run matching in background thread.
+
+        Stops when interruption is requested (issue #202): before each list,
+        and in the matching of a list each time the matcher reports progress
+        (every 100 file list entries, and once more before its commit). The
+        matcher commits a list when it is done, so the matches of the lists
+        done before the stop stay; those of the list in work are rolled back.
+        A stopped run emits neither ``finished`` nor ``error``.
+        """
         try:
             from core.matching import ReferenceListMatcher
 
@@ -248,7 +256,10 @@ class FileListMatchWorker(QThread):
 
                 total_lists = len(self.selected_lists)
                 for i, (list_type, list_name) in enumerate(self.selected_lists):
+                    self._raise_if_interrupted()
+
                     def progress_callback(current: int, total: int):
+                        self._raise_if_interrupted()
                         # Report progress across all lists
                         if total > 0:
                             overall_current = (i * 1000) + int(current * 1000 / total)
@@ -266,12 +277,23 @@ class FileListMatchWorker(QThread):
 
                 self.finished.emit(results)
 
+            except _FileListMatchCancelled:
+                # The matches of the list in work are not committed yet
+                evidence_conn.rollback()
+                logger.info(
+                    "FileListMatchWorker cancelled; lists matched before the cancel: %d",
+                    len(results),
+                )
             finally:
                 evidence_conn.close()
 
         except Exception as e:
             logger.exception("FileListMatchWorker error")
             self.error.emit(str(e))
+
+    def _raise_if_interrupted(self) -> None:
+        if self.isInterruptionRequested():
+            raise _FileListMatchCancelled()
 
     def _get_evidence_label(self) -> str:
         """Get evidence label from case database."""
@@ -282,6 +304,10 @@ class FileListMatchWorker(QThread):
                 (self.evidence_id,),
             ).fetchone()
             return row["label"] if row and row["label"] else f"EV-{self.evidence_id:03d}"
+
+
+class _FileListMatchCancelled(Exception):
+    """Raised when file list matching is cancelled cooperatively."""
 
 
 class UrlMatchWorker(QThread):

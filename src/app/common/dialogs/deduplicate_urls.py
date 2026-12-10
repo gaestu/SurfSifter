@@ -32,6 +32,8 @@ from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
+from app.data import UrlDeduplicationCancelled
+from app.services.query_loader import wait_or_retire
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -99,7 +101,13 @@ class DeduplicationExecuteWorker(QThread):
         self.config = config
 
     def run(self):
-        """Execute deduplication in background thread."""
+        """Execute deduplication in background thread.
+
+        Stops when interruption is requested, before the next group of
+        duplicates (issue #202); the run is then rolled back and recorded as
+        cancelled by ``CaseDataAccess.deduplicate_urls``, and neither
+        ``finished`` nor ``error`` is emitted.
+        """
         try:
             result = self.case_data.deduplicate_urls(
                 self.evidence_id,
@@ -110,12 +118,16 @@ class DeduplicationExecuteWorker(QThread):
                 progress_callback=self._report_progress,
             )
             self.finished.emit(result)
+        except UrlDeduplicationCancelled:
+            logger.info("Deduplication cancelled; no URL was changed")
         except Exception as e:
             logger.error("Deduplication execution error: %s", e, exc_info=True)
             self.error.emit(str(e))
 
     def _report_progress(self, current: int, total: int) -> None:
-        """Report progress to main thread."""
+        """Report progress to main thread; stop the run when interruption is requested."""
+        if self.isInterruptionRequested():
+            raise UrlDeduplicationCancelled()
         self.progress.emit(current, total)
 
 
@@ -144,6 +156,10 @@ class DeduplicateUrlsDialog(QDialog):
         # Workers
         self._analyze_worker: Optional[DeduplicationAnalyzeWorker] = None
         self._execute_worker: Optional[DeduplicationExecuteWorker] = None
+        # A deduplication stopped by closing the dialog (issue #202)
+        self._stopped_execute_worker: Optional[DeduplicationExecuteWorker] = None
+        # Set by ignore_results()
+        self._results_ignored = False
 
         # Analysis result
         self._analysis_result: Optional[Dict[str, Any]] = None
@@ -449,6 +465,8 @@ class DeduplicateUrlsDialog(QDialog):
 
     def _on_execute_complete(self, result: Dict[str, Any]) -> None:
         """Handle execution completion."""
+        if self._results_ignored:
+            return
         self._execute_worker = None
         self.progress_bar.setVisible(False)
 
@@ -467,6 +485,8 @@ class DeduplicateUrlsDialog(QDialog):
 
     def _on_execute_error(self, error: str) -> None:
         """Handle execution error."""
+        if self._results_ignored:
+            return
         self._execute_worker = None
         self.progress_bar.setVisible(False)
 
@@ -485,6 +505,13 @@ class DeduplicateUrlsDialog(QDialog):
         )
         logger.error("Deduplication execution failed: %s", error)
 
+    def ignore_results(self) -> None:
+        """
+        From now on a result of the deduplication is ignored: no box and no
+        ``deduplication_complete`` (issue #202).
+        """
+        self._results_ignored = True
+
     def closeEvent(self, event) -> None:
         """Handle dialog close - stop workers."""
         self._stop_workers()
@@ -496,15 +523,40 @@ class DeduplicateUrlsDialog(QDialog):
         super().reject()
 
     def _stop_workers(self) -> None:
-        """Stop any running workers."""
+        """
+        Stop the running workers when the dialog is closed (issue #202).
+
+        The analysis only reads: its ``finished`` and ``error`` are
+        disconnected and it runs on until its query ends. Of the
+        deduplication only ``progress`` is disconnected: it stops before its
+        next group of duplicates, rolls back what it changed and emits
+        nothing; once it has started on its last group, it is not stopped: it
+        ends normally and commits, and its ``finished`` (or, when it fails,
+        its ``error``) is handled as after a normal end
+        (``_on_execute_complete`` / ``_on_execute_error``, on the closed
+        dialog), unless ``ignore_results()`` was called. A worker
+        that has not ended after 1 second (the analysis) or 2 seconds (the
+        deduplication) is kept until it ends (``wait_or_retire``), not ended
+        by force: it works through a database connection, and a change of
+        case and Remove Evidence wait for it up to 10 seconds and are refused
+        when it has not ended by then.
+        """
         if self._analyze_worker is not None:
-            self._analyze_worker.quit()
-            if not self._analyze_worker.wait(1000):
-                self._analyze_worker.terminate()
-            self._analyze_worker = None
+            worker, self._analyze_worker = self._analyze_worker, None
+            self._stop_worker(worker, (worker.finished, worker.error), 1000, "DeduplicationAnalyzeWorker")
 
         if self._execute_worker is not None:
-            self._execute_worker.quit()
-            if not self._execute_worker.wait(2000):
-                self._execute_worker.terminate()
-            self._execute_worker = None
+            worker, self._execute_worker = self._execute_worker, None
+            # Referenced as long as the dialog exists
+            self._stopped_execute_worker = worker
+            self._stop_worker(worker, (worker.progress,), 2000, "DeduplicationExecuteWorker")
+
+    @staticmethod
+    def _stop_worker(worker: QThread, signals, timeout_ms: int, name: str) -> None:
+        for signal in signals:
+            try:
+                signal.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        worker.requestInterruption()
+        wait_or_retire(worker, timeout_ms, name)

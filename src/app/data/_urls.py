@@ -46,6 +46,15 @@ URL_ORDER_BY = "u.first_seen_utc DESC, u.id ASC"
 _ASCII_FOLD_TABLE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
+class UrlDeduplicationCancelled(Exception):
+    """Raised by the progress callback of ``deduplicate_urls`` to stop it (issue #202).
+
+    ``deduplicate_urls`` rolls back what the run changed and records the run
+    as cancelled in the process log (or logs a warning when that row cannot
+    be finished) before it raises the exception again.
+    """
+
+
 def ascii_fold(value: str) -> str:
     """Lower-case ASCII letters only, like SQLite's ``COLLATE NOCASE``.
 
@@ -1364,10 +1373,19 @@ class UrlQueryMixin(BaseDataAccess):
             unique_by_first_seen: Include first_seen_utc in uniqueness
             unique_by_last_seen: Include last_seen_utc in uniqueness
             unique_by_source: Include discovered_by in uniqueness
-            progress_callback: Optional callback(current, total) for progress
+            progress_callback: Optional callback(current, total) for progress;
+                it is called before each group of duplicates is merged and
+                may raise ``UrlDeduplicationCancelled`` to stop the run
 
         Returns:
             Dict with total_before, total_after, duplicates_removed, unique_urls_affected
+
+        Raises:
+            UrlDeduplicationCancelled: The progress callback stopped the run.
+                The helper commits only after the last group, so the rollback
+                takes back every URL change of the run; the process log row
+                says that it was cancelled (when that row cannot be
+                finished, a warning is logged instead).
 
         Initial implementation for URL debloating.
         """
@@ -1415,6 +1433,25 @@ class UrlQueryMixin(BaseDataAccess):
                         })
                         finalize_process_log(conn, log_id, exit_code=0, stdout=stdout, stderr=None)
 
+                    except UrlDeduplicationCancelled:
+                        # First the rollback: finalize_process_log commits
+                        conn.rollback()
+                        try:
+                            finalize_process_log(
+                                conn,
+                                log_id,
+                                exit_code=1,
+                                stdout=None,
+                                stderr="Cancelled; no URL was changed",
+                            )
+                        except sqlite3.Error as exc:
+                            get_logger(__name__).warning(
+                                "URL deduplication of evidence %s cancelled; no URL was changed; "
+                                "its process log row could not be finished: %s",
+                                evidence_id,
+                                exc,
+                            )
+                        raise
                     except Exception as e:
                         # Finalize log with error
                         finalize_process_log(conn, log_id, exit_code=1, stdout=None, stderr=str(e))

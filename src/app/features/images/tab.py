@@ -5,11 +5,12 @@ Workers extracted to separate module.
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import Qt, QSize, Signal, QPoint, QModelIndex, QRect, QThreadPool, QTimer
+from PySide6.QtCore import SIGNAL, Qt, QObject, QSize, Signal, QPoint, QModelIndex, QRect, QThreadPool, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -72,6 +73,14 @@ from app.services.matching_workers import HashCheckWorker
 from app.services.query_loader import wait_or_retire
 
 LOGGER = get_logger("app.features.images")
+
+
+def _invalidate_hash_check_stats_of(case_data_ref: "weakref.ref", evidence_id: int) -> None:
+    """Invalidate the statistics a hash check writes, if the case data still exists (issue #202)."""
+    case_data = case_data_ref()
+    if case_data is not None:
+        case_data.invalidate_stats(evidence_id, (STATS_IMAGES, STATS_PROCESS_LOG))
+
 
 # Item data of the Tags dropdown's fixed "Untagged" entry (issue #74). Not a
 # string, so it never equals a tag name: a tag may itself be named "Untagged".
@@ -292,6 +301,11 @@ class ImagesTab(QWidget):
         self._filter_worker: Optional[ImageFilterLoadWorker] = None
         # Filter workers replaced by a newer load, kept until their thread has ended
         self._ended_filter_workers: List[ImageFilterLoadWorker] = []
+        # Hash checks stopped by Cancel; one is taken out when its result is
+        # handled (issue #202)
+        self._stopped_hash_check_workers: List[HashCheckWorker] = []
+        # Hash checks the tab had at shutdown(); their results are ignored
+        self._unheard_hash_check_workers: List[HashCheckWorker] = []
 
         # Background cluster loading worker
         self._cluster_worker: Optional[ClusterLoadWorker] = None
@@ -1615,18 +1629,103 @@ class ImagesTab(QWidget):
         self._hash_check_progress.show()
 
     def _cancel_hash_check_worker(self) -> None:
-        """Gracefully cancel hash check worker when user clicks Cancel."""
-        if hasattr(self, '_hash_check_worker') and self._hash_check_worker is not None:
-            if self._hash_check_worker.isRunning():
-                self._hash_check_worker.requestInterruption()
-                self._hash_check_worker.quit()
-                if not self._hash_check_worker.wait(1000):
-                    get_logger(__name__).warning("HashCheckWorker did not stop on cancel, terminating")
-                    self._hash_check_worker.terminate()
-                    self._hash_check_worker.wait(500)
-            self._hash_check_worker = None
-            # Lists matched before the cancel are committed (issue #63)
-            self._invalidate_hash_check_stats()
+        """
+        Stop the hash check when the user clicks Cancel (issue #202).
+
+        Only ``progress`` is disconnected. A worker that stops as cancelled
+        emits nothing; one that had passed its last stop point when it was
+        asked to stop runs to its end, and its ``finished`` or ``error`` is
+        handled as after a normal end (``_take_hash_check_result_source``
+        tells it apart). The worker stops before its next list or image; one
+        that has not ended after 1 second is kept until it ends
+        (``wait_or_retire``), not ended by force: it writes through a
+        database connection, and a change of case and Remove Evidence wait
+        for it up to 10 seconds and are refused when it has not ended by
+        then.
+        """
+        worker = getattr(self, "_hash_check_worker", None)
+        if worker is None:
+            return
+        self._hash_check_worker = None
+        try:
+            worker.progress.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        # Listed until its result is handled, or until shutdown() if it sends none
+        self._stopped_hash_check_workers.append(worker)
+        worker.requestInterruption()
+        if not wait_or_retire(worker, 1000, "HashCheckWorker"):
+            # A kept worker that stops as cancelled emits nothing and writes
+            # its process_log row at its end: the statistics are invalidated
+            # again when its thread ends. The native finished() is connected
+            # by its signature, as ``finished`` is the result signal; the case
+            # data is held by weak reference, as the connection lasts as long
+            # as the worker object.
+            case_data = getattr(self, "case_data", None)
+            evidence_id = getattr(self, "evidence_id", None)
+            if case_data is not None and evidence_id is not None:
+                case_data_ref = weakref.ref(case_data)
+                evidence = int(evidence_id)
+                QObject.connect(
+                    worker,
+                    SIGNAL("finished()"),
+                    lambda: _invalidate_hash_check_stats_of(case_data_ref, evidence),
+                )
+        # Lists matched before the cancel are committed (issue #63)
+        self._invalidate_hash_check_stats()
+
+    def _take_hash_check_result_source(self) -> str:
+        """
+        Which run a result signal belongs to (issue #202).
+
+        ``"ignore"``: its sender is in ``_unheard_hash_check_workers``
+        (``shutdown()`` ran: nothing is shown). ``"current"``: its sender is
+        the worker of the tab, or there is no sender (a direct call).
+        ``"stopped"``: any other sender; one in
+        ``_stopped_hash_check_workers`` is taken out of that list.
+
+        ``finished`` and ``error`` stay connected: ``sender()`` names a
+        worker only while a connection from it to the tab remains, and the
+        result and progress handlers tell the runs apart by it.
+        """
+        sender = self.sender()
+        if sender is not None and sender in self._unheard_hash_check_workers:
+            return "ignore"
+        if sender is None or sender is getattr(self, "_hash_check_worker", None):
+            return "current"
+        if sender in self._stopped_hash_check_workers:
+            self._stopped_hash_check_workers.remove(sender)
+        return "stopped"
+
+    def _close_hash_check_progress(self) -> None:
+        """
+        Close the progress dialog of the hash check after its result.
+
+        ``close()`` of a progress dialog emits ``canceled``: that connection is
+        removed first, so a normal end is not handled as a cancel (issue #202).
+        """
+        dialog = getattr(self, "_hash_check_progress", None)
+        if dialog is None:
+            return
+        self._hash_check_progress = None
+        try:
+            dialog.canceled.disconnect(self._cancel_hash_check_worker)
+        except (RuntimeError, TypeError):
+            pass
+        dialog.close()
+
+    def _release_finished_hash_check_worker(self) -> None:
+        """
+        Let go of the worker after its result: its thread can still run a
+        moment; it is kept until it has ended if it still runs after 1 second,
+        as a thread object is not destroyed with its thread running.
+        """
+        worker = getattr(self, "_hash_check_worker", None)
+        if worker is None:
+            return
+        self._hash_check_worker = None
+        if wait_or_retire(worker, 1000, "HashCheckWorker"):
+            worker.deleteLater()
 
     def _invalidate_hash_check_stats(self) -> None:
         """The hash check wrote hash matches and a process_log entry (issue #63).
@@ -1645,6 +1744,11 @@ class ImagesTab(QWidget):
 
     def _on_hash_check_progress(self, current: int, total: int) -> None:
         """Update hash check progress dialog."""
+        # A report a worker sent before Cancel or shutdown() can still arrive:
+        # only the worker of the tab updates the dialog (issue #202)
+        sender = self.sender()
+        if sender is not None and sender is not getattr(self, "_hash_check_worker", None):
+            return
         # shutdown() sets the attribute to None
         dialog = getattr(self, "_hash_check_progress", None)
         if total > 0 and dialog is not None:
@@ -1656,8 +1760,16 @@ class ImagesTab(QWidget):
             dialog.setValue(progress)
 
     def _on_hash_check_finished(self, results: dict) -> None:
-        """Handle hash check completion."""
-        self._hash_check_progress.close()
+        """
+        Show the result of the hash check of the tab or of one stopped by
+        Cancel; nothing for one the tab had at ``shutdown()`` (issue #202).
+        """
+        source = self._take_hash_check_result_source()
+        if source == "ignore":
+            return
+        if source == "current":
+            self._close_hash_check_progress()
+            self._release_finished_hash_check_worker()
         self._invalidate_hash_check_stats()
 
         total_matches = sum(
@@ -1683,8 +1795,16 @@ class ImagesTab(QWidget):
         self.hashLookupFinished.emit()
 
     def _on_hash_check_error(self, error_msg: str) -> None:
-        """Handle hash check error."""
-        self._hash_check_progress.close()
+        """
+        Show the error of the hash check of the tab or of one stopped by
+        Cancel; nothing for one the tab had at ``shutdown()`` (issue #202).
+        """
+        source = self._take_hash_check_result_source()
+        if source == "ignore":
+            return
+        if source == "current":
+            self._close_hash_check_progress()
+            self._release_finished_hash_check_worker()
         self._invalidate_hash_check_stats()
         QMessageBox.critical(
             self,
@@ -2207,21 +2327,28 @@ class ImagesTab(QWidget):
             wait_or_retire(self._cluster_worker, 2000, "ClusterLoadWorker")
             self._cluster_worker = None
 
-        # Stop hash check worker
-        if hasattr(self, '_hash_check_worker') and self._hash_check_worker is not None:
+        # Stop the hash check: ``progress`` is disconnected; the worker goes
+        # to ``_unheard_hash_check_workers``, so a result it sends is ignored.
+        # ``finished`` and ``error`` stay connected: ``sender()`` names a
+        # worker only while a connection from it to the tab remains, and the
+        # result and progress handlers tell the runs apart by it
+        worker = getattr(self, "_hash_check_worker", None)
+        if worker is not None:
+            self._hash_check_worker = None
             try:
-                self._hash_check_worker.progress.disconnect()
-                self._hash_check_worker.finished.disconnect()
-                self._hash_check_worker.error.disconnect()
+                worker.progress.disconnect()
             except (RuntimeError, TypeError):
                 pass
+            self._unheard_hash_check_workers.append(worker)
             # Kept until it has ended if it does not stop in time, not
             # terminated: it writes through a database connection (issue #185)
-            if self._hash_check_worker.isRunning():
-                self._hash_check_worker.requestInterruption()
-                self._hash_check_worker.quit()
-                wait_or_retire(self._hash_check_worker, 2000, "HashCheckWorker")
-            self._hash_check_worker = None
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.quit()
+                wait_or_retire(worker, 2000, "HashCheckWorker")
+        # Hash checks stopped by Cancel: their results are ignored too (issue #202)
+        self._unheard_hash_check_workers.extend(self._stopped_hash_check_workers)
+        self._stopped_hash_check_workers.clear()
 
         # Compute Missing Hashes: cancelled; the task ends before its next
         # image, and Remove Evidence waits for the thread pool (issue #175)
@@ -2235,10 +2362,11 @@ class ImagesTab(QWidget):
             task.cancel()
         self._close_missing_phash_progress()
 
-        # Close hash check progress dialog if open
+        # Close hash check progress dialog if open (``canceled`` disconnected
+        # first, as after a result)
         if hasattr(self, '_hash_check_progress') and self._hash_check_progress is not None:
             try:
-                self._hash_check_progress.close()
+                self._close_hash_check_progress()
             except RuntimeError:
                 pass
             self._hash_check_progress = None

@@ -242,6 +242,11 @@ class FileListTab(QWidget):
         self._filter_worker: Optional[FileListFilterLoadWorker] = None
         # Filter workers the tab no longer listens to, kept until their thread has ended
         self._ended_filter_workers: List[FileListFilterLoadWorker] = []
+        # Matchings stopped by Cancel; one is taken out when its result is
+        # handled (issue #202)
+        self._stopped_match_workers: List[MatchWorker] = []
+        # Matchings the tab had at shutdown(); their results are ignored
+        self._unheard_match_workers: List[MatchWorker] = []
         self._case_data: Optional[CaseDataAccess] = None
 
         # Stale data flag for lazy refresh after ingestion
@@ -909,19 +914,65 @@ class FileListTab(QWidget):
             QMessageBox.critical(self, "Match Error", plain_text(f"Failed to start matching: {e}"))
 
     def _cancel_match_worker(self) -> None:
-        """Gracefully cancel match worker when user clicks Cancel."""
-        if hasattr(self, 'match_worker') and self.match_worker is not None:
-            if self.match_worker.isRunning():
-                self.match_worker.requestInterruption()
-                self.match_worker.quit()
-                if not self.match_worker.wait(1000):
-                    logger.warning("MatchWorker did not stop on cancel, terminating")
-                    self.match_worker.terminate()
-                    self.match_worker.wait(500)
-            self.match_worker = None
+        """
+        Stop the matching when the user clicks Cancel (issue #202).
+
+        Only ``progress`` is disconnected. A worker that stops as cancelled
+        emits nothing; one that had passed its last stop point when it was
+        asked to stop runs to its end, and its ``finished`` or ``error`` is
+        handled as after a normal end (``_take_match_result_source`` tells it
+        apart). The worker stops before a list, after every 100 entries of
+        the file list it has compared, and after the last entry of a list,
+        before that list is committed; it rolls back the matches of the list
+        in work. One that has not ended after 1 second is kept until it ends
+        (``wait_or_retire``), not ended by force: it writes through a
+        database connection, and a change of case and Remove Evidence wait
+        for it up to 10 seconds and are refused when it has not ended by
+        then.
+        """
+        worker = getattr(self, "match_worker", None)
+        if worker is None:
+            return
+        self.match_worker = None
+        try:
+            worker.progress.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        # Listed until its result is handled, or until shutdown() if it sends none
+        self._stopped_match_workers.append(worker)
+        worker.requestInterruption()
+        wait_or_retire(worker, 1000, "MatchWorker")
+
+    def _take_match_result_source(self) -> str:
+        """
+        Which run a result signal belongs to (issue #202).
+
+        ``"ignore"``: its sender is in ``_unheard_match_workers``
+        (``shutdown()`` ran: nothing is shown). ``"current"``: its sender is
+        the worker of the tab, or there is no sender (a direct call).
+        ``"stopped"``: any other sender; one in ``_stopped_match_workers`` is
+        taken out of that list.
+
+        ``finished`` and ``error`` stay connected: ``sender()`` names a
+        worker only while a connection from it to the tab remains, and the
+        result and progress handlers tell the runs apart by it.
+        """
+        sender = self.sender()
+        if sender is not None and sender in self._unheard_match_workers:
+            return "ignore"
+        if sender is None or sender is getattr(self, "match_worker", None):
+            return "current"
+        if sender in self._stopped_match_workers:
+            self._stopped_match_workers.remove(sender)
+        return "stopped"
 
     def _update_match_progress(self, current, total):
         """Update match progress dialog."""
+        # A report a worker sent before Cancel or shutdown() can still arrive:
+        # only the worker of the tab updates the dialog (issue #202)
+        sender = self.sender()
+        if sender is not None and sender is not getattr(self, "match_worker", None):
+            return
         # shutdown() sets the attribute to None
         dialog = getattr(self, "progress_dialog", None)
         if total > 0 and dialog is not None:
@@ -935,28 +986,39 @@ class FileListTab(QWidget):
         """
         Close the progress dialog of the match after its result.
 
-        ``close()`` of a progress dialog emits ``canceled``, which would stop
-        the worker that has just reported by force (``_cancel_match_worker``):
-        that connection is removed first (issue #185).
+        ``close()`` of a progress dialog emits ``canceled``, which would handle
+        the worker that has just reported as cancelled
+        (``_cancel_match_worker``): that connection is removed first
+        (issue #185).
         """
+        dialog = getattr(self, "progress_dialog", None)
+        if dialog is None:  # shutdown() set it to None
+            return
         try:
-            self.progress_dialog.canceled.disconnect(self._cancel_match_worker)
+            dialog.canceled.disconnect(self._cancel_match_worker)
         except (RuntimeError, TypeError):
             pass
-        self.progress_dialog.close()
+        dialog.close()
 
     def _match_finished(self, results):
-        """Handle match completion."""
-        self._close_match_progress()
+        """
+        Show the result of the matching of the tab or of one stopped by
+        Cancel; nothing for one the tab had at ``shutdown()`` (issue #202).
+        """
+        source = self._take_match_result_source()
+        if source == "ignore":
+            return
+        if source == "current":
+            self._close_match_progress()
 
-        # Clean up worker thread: its thread can still run a moment after the
-        # result; it is kept until it has ended if it still runs after
-        # 1 second, as a thread object is not destroyed with its thread
-        # running (issue #185)
-        if hasattr(self, 'match_worker') and self.match_worker is not None:
-            if wait_or_retire(self.match_worker, 1000, "MatchWorker"):
-                self.match_worker.deleteLater()
-            self.match_worker = None
+            # Clean up worker thread: its thread can still run a moment after
+            # the result; it is kept until it has ended if it still runs after
+            # 1 second, as a thread object is not destroyed with its thread
+            # running (issue #185)
+            if hasattr(self, 'match_worker') and self.match_worker is not None:
+                if wait_or_retire(self.match_worker, 1000, "MatchWorker"):
+                    self.match_worker.deleteLater()
+                self.match_worker = None
 
         total_matches = sum(results.values())
         message = f"Matching completed!\n\nTotal matches found: {total_matches:,}\n\n"
@@ -1031,14 +1093,21 @@ class FileListTab(QWidget):
         QMessageBox.warning(self, "Refresh Error", plain_text(f"Failed to refresh file list: {error_msg}"))
 
     def _match_error(self, error_msg):
-        """Handle match error."""
-        self._close_match_progress()
+        """
+        Show the error of the matching of the tab or of one stopped by
+        Cancel; nothing for one the tab had at ``shutdown()`` (issue #202).
+        """
+        source = self._take_match_result_source()
+        if source == "ignore":
+            return
+        if source == "current":
+            self._close_match_progress()
 
-        # Clean up worker thread (kept until it has ended, as in _match_finished)
-        if hasattr(self, 'match_worker') and self.match_worker is not None:
-            if wait_or_retire(self.match_worker, 1000, "MatchWorker"):
-                self.match_worker.deleteLater()
-            self.match_worker = None
+            # Clean up worker thread (kept until it has ended, as in _match_finished)
+            if hasattr(self, 'match_worker') and self.match_worker is not None:
+                if wait_or_retire(self.match_worker, 1000, "MatchWorker"):
+                    self.match_worker.deleteLater()
+                self.match_worker = None
 
         QMessageBox.critical(self, "Match Error", plain_text(f"Matching failed: {error_msg}"))
 
@@ -1340,19 +1409,26 @@ class FileListTab(QWidget):
                 wait_or_retire(self.import_worker, 2000, "ImportWorker")
             self.import_worker = None
 
-        # Stop match worker
-        if hasattr(self, 'match_worker') and self.match_worker is not None:
+        # Stop the matching: ``progress`` is disconnected; the worker goes to
+        # ``_unheard_match_workers``, so a result it sends is ignored.
+        # ``finished`` and ``error`` stay connected: ``sender()`` names a
+        # worker only while a connection from it to the tab remains, and the
+        # result and progress handlers tell the runs apart by it
+        worker = getattr(self, "match_worker", None)
+        if worker is not None:
+            self.match_worker = None
             try:
-                self.match_worker.progress.disconnect()
-                self.match_worker.finished.disconnect()
-                self.match_worker.error.disconnect()
+                worker.progress.disconnect()
             except (RuntimeError, TypeError):
                 pass
-            if self.match_worker.isRunning():
-                self.match_worker.requestInterruption()
-                self.match_worker.quit()
-                wait_or_retire(self.match_worker, 2000, "MatchWorker")
-            self.match_worker = None
+            self._unheard_match_workers.append(worker)
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.quit()
+                wait_or_retire(worker, 2000, "MatchWorker")
+        # Matchings stopped by Cancel: their results are ignored too (issue #202)
+        self._unheard_match_workers.extend(self._stopped_match_workers)
+        self._stopped_match_workers.clear()
 
         # Close progress dialog if open
         if hasattr(self, 'progress_dialog') and self.progress_dialog is not None:

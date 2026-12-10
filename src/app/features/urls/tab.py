@@ -2283,6 +2283,13 @@ class UrlsTab(QWidget):
                 pass
             self.progress_dialog = None
 
+        # A deduplication that runs on after its dialog was closed: its
+        # result is not shown (issue #202)
+        from app.common.dialogs import DeduplicateUrlsDialog
+
+        for dialog in self.findChildren(DeduplicateUrlsDialog):
+            dialog.ignore_results()
+
         logger.debug("UrlsTab shutdown complete")
 
 

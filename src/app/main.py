@@ -1397,7 +1397,7 @@ class MainWindow(QMainWindow):
             if not wait_for_url_search_index_builds(0):
                 lines.append("• The build of the URL search index of an evidence")
             if not wait_for_retiring_threads(0):
-                lines.append("• A load or check of an evidence tab, which was told to stop")
+                lines.append("• Work of an evidence tab that was told to stop and has not ended yet")
         if self.thread_pool.activeThreadCount() > known_tasks or not lines:
             lines.append(
                 "• Another background task (for example a timeline build or an export from the File List)"
