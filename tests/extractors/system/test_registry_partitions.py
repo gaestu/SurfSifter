@@ -630,7 +630,7 @@ def fake_rules(monkeypatch):
     """Two targets; a parser that reports which copy it was given."""
     parsed: list[Path] = []
 
-    def fake_process_hive_file(hive_path: Path, target: dict):
+    def fake_process_hive_file(hive_path: Path, target: dict, problems=None):
         parsed.append(hive_path)
         return finding_of(hive_path, target)
 
@@ -734,7 +734,7 @@ class TestIngestion:
     def test_every_finding_of_a_hive_has_its_partition(
         self, monkeypatch, evidence_db, evidence_id, output_dir,
     ):
-        def three_findings(hive_path, target):
+        def three_findings(hive_path, target, problems=None):
             return [
                 RegistryFinding(
                     detector_id="t", name=f"browser:typed_url_{number}", value=f"https://{number}.example",
@@ -894,7 +894,7 @@ class TestIngestion:
         """The file list writes ``/Windows/...``; the search before #93 gave ``Windows/...``."""
         parsed = []
 
-        def fake_process_hive_file(hive_path, target):
+        def fake_process_hive_file(hive_path, target, problems=None):
             parsed.append((hive_path.name, target["name"]))
             return []
 

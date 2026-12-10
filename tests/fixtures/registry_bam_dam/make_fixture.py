@@ -1,0 +1,104 @@
+"""Make ``bam_dam_SYSTEM.hive``, the SYSTEM hive of the BAM/DAM tests (#19).
+
+The tests read the committed hive with regipy and need nothing of this. Only
+making the hive again needs Perl with ``Win::Hivex`` (the Perl binding of
+hivex; Debian/Ubuntu: ``libwin-hivex-perl``) and runs:
+
+    python tests/fixtures/registry_bam_dam/make_fixture.py
+
+1. This script writes an empty hive: a regf base block and one hbin with the
+   root key and its security record. The time of the root key is fixed, and
+   hivex gives every key it adds that time, so the keys' times are known.
+2. ``fill_hive.pl`` adds the keys and values with hivex. What the hive holds,
+   and why, is listed there.
+
+Everything in the hive is made up: SIDs, names and times.
+"""
+from __future__ import annotations
+
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HIVE = HERE / "bam_dam_SYSTEM.hive"
+FILL = HERE / "fill_hive.pl"
+
+HBIN_SIZE = 4096
+ROOT_OFFSET = 0x20  # relative to the first hbin
+# 2022-06-18 04:26:40 UTC; hivex gives the keys it adds the time of the root
+ROOT_FILETIME = 133000000000000000
+
+
+def cell(payload: bytes) -> bytes:
+    """A used cell: negative size, payload, padded to 8 bytes."""
+    size = (4 + len(payload) + 7) & ~7
+    return struct.pack("<i", -size) + payload + bytes(size - 4 - len(payload))
+
+
+def root_nk(sk_offset: int) -> bytes:
+    name = b"ROOT"
+    return (
+        b"nk"
+        + struct.pack("<H", 0x2C)  # KEY_HIVE_ENTRY | KEY_NO_DELETE | KEY_COMP_NAME
+        + struct.pack("<Q", ROOT_FILETIME)
+        + struct.pack("<I", 0)  # access bits
+        + struct.pack("<I", 0)  # parent
+        + struct.pack("<II", 0, 0)  # subkeys, volatile subkeys
+        + struct.pack("<II", 0xFFFFFFFF, 0xFFFFFFFF)  # subkey lists
+        + struct.pack("<I", 0)  # values
+        + struct.pack("<I", 0xFFFFFFFF)  # value list
+        + struct.pack("<I", sk_offset)
+        + struct.pack("<I", 0xFFFFFFFF)  # class name
+        + struct.pack("<IIIII", 0, 0, 0, 0, 0)  # max lengths, work var
+        + struct.pack("<HH", len(name), 0)
+        + name
+    )
+
+
+def empty_hive() -> bytes:
+    sk_offset = ROOT_OFFSET + len(cell(root_nk(0)))
+    # Self-relative security descriptor with an empty DACL
+    dacl = struct.pack("<BBHHH", 2, 0, 8, 0, 0)
+    descriptor = struct.pack("<BBHIIII", 1, 0, 0x8004, 0, 0, 0, 20) + dacl
+    sk = (
+        b"sk" + struct.pack("<H", 0)
+        + struct.pack("<II", sk_offset, sk_offset)  # flink, blink: itself
+        + struct.pack("<II", 1, len(descriptor))  # reference count, size
+        + descriptor
+    )
+    cells = cell(root_nk(sk_offset)) + cell(sk)
+    free = HBIN_SIZE - 0x20 - len(cells)
+    hbin = (
+        b"hbin" + struct.pack("<II", 0, HBIN_SIZE) + bytes(8)
+        + struct.pack("<Q", 0) + struct.pack("<I", 0)
+        + cells + struct.pack("<i", free) + bytes(free - 4)
+    )
+    assert len(hbin) == HBIN_SIZE
+
+    base = bytearray(4096)
+    base[0:4] = b"regf"
+    struct.pack_into("<II", base, 4, 1, 1)  # sequence numbers
+    struct.pack_into("<Q", base, 12, ROOT_FILETIME)
+    struct.pack_into("<IIII", base, 20, 1, 3, 0, 1)  # version 1.3, primary, direct memory load
+    struct.pack_into("<II", base, 36, ROOT_OFFSET, HBIN_SIZE)
+    struct.pack_into("<I", base, 44, 1)  # clustering factor
+    name = "SYSTEM".encode("utf-16-le")
+    base[48:48 + len(name)] = name
+    checksum = 0
+    for offset in range(0, 0x1FC, 4):
+        checksum ^= struct.unpack_from("<I", base, offset)[0]
+    struct.pack_into("<I", base, 0x1FC, checksum)
+    return bytes(base) + hbin
+
+
+def main() -> int:
+    HIVE.write_bytes(empty_hive())
+    subprocess.run(["perl", str(FILL), str(HIVE)], check=True)
+    print(f"{HIVE}: {HIVE.stat().st_size} bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

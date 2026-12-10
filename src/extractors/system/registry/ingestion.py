@@ -158,13 +158,26 @@ def run_registry_ingestion(
             if matches_target:
                 callbacks.on_log(f"Hive {hive_info.get('filename')} matches target '{target.get('name')}'", "info")
                 try:
-                    findings = process_hive_file(hive_full_path, target)
+                    # What a handler could not read in the hive (#19)
+                    problems: list = []
+                    findings = process_hive_file(hive_full_path, target, problems=problems)
+                    source_hive_path = (
+                        hive_info.get("original_path")
+                        or hive_info.get("source_path")
+                        or stored_path(hive_full_path, output_dir)
+                    )
+                    for problem in problems:
+                        # Reported as an error: the findings that could be
+                        # read are stored, others may be missing and the
+                        # ingestion ends partial
+                        where = source_hive_path
+                        if hive_partition is not None:
+                            where = f"{where} (partition {hive_partition})"
+                        message = f"{problem.subject} of {where}: {problem.detail}"
+                        callbacks.on_error(message)
+                        summary["errors"].append(message)
+                        hive_errors += 1
                     if findings:
-                        source_hive_path = (
-                            hive_info.get("original_path")
-                            or hive_info.get("source_path")
-                            or stored_path(hive_full_path, output_dir)
-                        )
                         for finding in findings:
                             # The parser must open the exported case-workspace
                             # copy, but persisted provenance must identify the

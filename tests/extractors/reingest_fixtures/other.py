@@ -152,7 +152,7 @@ def registry(out: Path, mp):
     from extractors.system.registry import ingestion
     from extractors.system.registry.parser import RegistryFinding
 
-    def fake_process_hive_file(hive_path, target):
+    def fake_process_hive_file(hive_path, target, problems=None):
         return [RegistryFinding(
             detector_id=target["name"], name="system:os_version", value="Windows 10 Pro", confidence="high",
             provenance="registry", hive=str(hive_path), path="Microsoft\\Windows NT\\CurrentVersion\\ProductName",

@@ -316,6 +316,62 @@ SYSTEM_INFO_SYSTEM = RegistryTarget(
 
 
 # =============================================================================
+# Background / Desktop Activity Moderator - SYSTEM Hive
+# =============================================================================
+
+# The first part "*" reaches every key below the root of the hive; the handler
+# reads only those named like a control set (ControlSet001, ControlSet002, ...),
+# each on its own. Format and sources: parser._process_bam_dam.
+ACTIVITY_MODERATOR = RegistryTarget(
+    name="activity_moderator",
+    os="windows",
+    description="BAM and DAM entries (System hive)",
+    paths=[
+        "**/Windows/System32/config/SYSTEM",
+        "**/WINDOWS/system32/config/SYSTEM",
+    ],
+    actions=[
+        RegistryAction(
+            type="registry_reader",
+            hive="SYSTEM",
+            provenance="registry_activity_moderator",
+            index_as="os_indicators",
+            keys=[
+                RegistryKey(
+                    path="*\\Services\\bam\\State\\UserSettings\\*",
+                    custom_handler="bam_dam",
+                    indicator="execution:bam",
+                    confidence=0.90,
+                    note="BAM entries per SID, in every control set",
+                ),
+                RegistryKey(
+                    path="*\\Services\\bam\\UserSettings\\*",
+                    custom_handler="bam_dam",
+                    indicator="execution:bam",
+                    confidence=0.90,
+                    note="BAM entries per SID, layout without State",
+                ),
+                RegistryKey(
+                    path="*\\Services\\dam\\State\\UserSettings\\*",
+                    custom_handler="bam_dam",
+                    indicator="execution:dam",
+                    confidence=0.90,
+                    note="DAM entries per SID, in every control set",
+                ),
+                RegistryKey(
+                    path="*\\Services\\dam\\UserSettings\\*",
+                    custom_handler="bam_dam",
+                    indicator="execution:dam",
+                    confidence=0.90,
+                    note="DAM entries per SID, layout without State",
+                ),
+            ],
+        ),
+    ],
+)
+
+
+# =============================================================================
 # System Information - NTUSER.DAT (User Configuration)
 # =============================================================================
 
@@ -655,6 +711,7 @@ SAM_USER_ACCOUNTS = RegistryTarget(
 REGISTRY_TARGETS: List[RegistryTarget] = [
     SYSTEM_INFO_SOFTWARE,
     SYSTEM_INFO_SYSTEM,
+    ACTIVITY_MODERATOR,
     SYSTEM_INFO_NTUSER,
     USER_ACTIVITY,
     NETWORK_CONFIG,

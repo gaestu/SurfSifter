@@ -11,7 +11,7 @@ import json
 import re
 import struct
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Any, Optional, Union
 
@@ -350,9 +350,26 @@ def _expand_wildcard_parts(
             )
 
 
+@dataclass(slots=True)
+class HiveProblem:
+    """
+    Something a handler could not read in a hive, so that findings are
+    missing: ``subject`` names what (for example ``BAM/DAM key <path>``),
+    ``detail`` what happened. The caller adds the hive it read.
+    """
+    subject: str
+    detail: str
+
+
+# Handlers that report what they could not read (keyword ``problems``); the
+# other handlers are called as before
+_HANDLERS_REPORTING_PROBLEMS = frozenset({"bam_dam"})
+
+
 def process_hive_file(
     hive_path: Path,
     target: Dict[str, Any],
+    problems: Optional[List[HiveProblem]] = None,
 ) -> List[RegistryFinding]:
     """
     Process a local hive file against a target definition.
@@ -360,6 +377,9 @@ def process_hive_file(
     Args:
         hive_path: Path to the local hive file
         target: Target definition from rules
+        problems: Optional list; a handler that reports what it could not
+            read (``_HANDLERS_REPORTING_PROBLEMS``) appends a ``HiveProblem``
+            to it
 
     Returns:
         List of RegistryFinding objects
@@ -397,7 +417,8 @@ def process_hive_file(
                             action,
                             str(hive_path),
                             findings,
-                            resolved_path
+                            resolved_path,
+                            problems=problems,
                         )
                     except Exception as e:
                         LOGGER.debug("Failed to process key %s in hive %s: %s", resolved_path, hive_path, e)
@@ -415,7 +436,8 @@ def _process_registry_key(
     action: Dict[str, Any],
     hive_path: str,
     findings: List[RegistryFinding],
-    key_path_str: str
+    key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
 ):
     """Process a single registry key and extract values."""
 
@@ -424,7 +446,13 @@ def _process_registry_key(
     if handler_name:
         handler = CUSTOM_HANDLERS.get(handler_name)
         if handler:
-            handler(key, key_def, target, action, hive_path, findings, key_path_str)
+            if handler_name in _HANDLERS_REPORTING_PROBLEMS:
+                handler(
+                    key, key_def, target, action, hive_path, findings, key_path_str,
+                    problems=problems,
+                )
+            else:
+                handler(key, key_def, target, action, hive_path, findings, key_path_str)
             return
         LOGGER.warning("Unknown custom handler: %s", handler_name)
 
@@ -1098,6 +1126,324 @@ def _process_user_assist(
 
 
 # =============================================================================
+# BAM / DAM (Background and Desktop Activity Moderator)
+# =============================================================================
+
+# A key below the root of a SYSTEM hive that is a control set. The hive file
+# has no key CurrentControlSet (RegRipper's bam plugin, for one, finds the
+# control set in use through Select\Current; here every control set is read).
+_CONTROL_SET_NAME = re.compile(r"ControlSet[0-9]{3}", re.IGNORECASE)
+
+# Values of a UserSettings\<SID> key that are not entries (compared without
+# regard to case, as Windows compares value names). regipy gives the unnamed
+# default value the name "(default)"; a value named so is left out with it.
+_BAM_DAM_NOT_ENTRIES = frozenset({"version", "sequencenumber", "(default)"})
+
+# The data of a value comes from the evidence and can be large: extra_json
+# keeps at most this much of it (the 24 bytes the sources describe stay whole)
+_BAM_DAM_RAW_BYTES_LIMIT = 64
+_BAM_DAM_RAW_TEXT_LIMIT = 128
+
+# regipy hands data of at most 4 bytes, which the hive keeps in the value
+# record itself, over as a number made of that 4-byte field; for these types
+# the number is not the data
+_BAM_DAM_BYTES_TYPES = frozenset({"REG_BINARY", "REG_NONE"})
+
+_FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
+
+
+def _filetime_exact(filetime: int) -> Optional[datetime]:
+    """
+    FILETIME (100 ns since 1601-01-01 UTC) as a datetime in UTC, computed
+    with integers and cut to the microsecond, never rounded; None when it is
+    after 9999-12-31. ``filetime_to_datetime`` divides as a float and can
+    round into the next second; it is shared and stays as it is.
+    """
+    try:
+        return _FILETIME_EPOCH + timedelta(microseconds=filetime // 10)
+    except OverflowError:
+        return None
+
+
+def _bam_dam_raw_value(data: Any, value_type: Optional[str]) -> tuple:
+    """
+    ``(raw_value, raw_value_truncated, data_length, data_inline)`` of a
+    BAM/DAM value.
+
+    - Bytes: at most the first 64 as hex; ``data_length`` the full length.
+    - A text: at most its first 128 characters.
+    - A number of a ``REG_BINARY`` or ``REG_NONE`` value: data of at most 4
+      bytes that regipy hands over as a number; no raw value, no length,
+      ``data_inline`` true.
+    - Another number (``REG_DWORD``, ``REG_QWORD``): the number.
+    - Anything else (a list, a date): no raw value.
+
+    ``data_length`` is None when the data is not bytes.
+    """
+    if isinstance(data, (bytes, bytearray)):
+        return (
+            bytes(data[:_BAM_DAM_RAW_BYTES_LIMIT]).hex(),
+            len(data) > _BAM_DAM_RAW_BYTES_LIMIT,
+            len(data),
+            False,
+        )
+    if isinstance(data, str):
+        return (
+            data[:_BAM_DAM_RAW_TEXT_LIMIT],
+            len(data) > _BAM_DAM_RAW_TEXT_LIMIT,
+            None,
+            False,
+        )
+    if isinstance(data, (int, float)) and not isinstance(data, bool):
+        if value_type in _BAM_DAM_BYTES_TYPES:
+            return None, False, None, True
+        return data, False, None, False
+    return None, False, None, False
+
+
+def _process_bam_dam(
+    key,
+    key_def: Dict[str, Any],
+    target: Dict[str, Any],
+    action: Dict[str, Any],
+    hive_path: str,
+    findings: List[RegistryFinding],
+    key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
+) -> None:
+    """
+    Process one ``Services\\bam|dam\\[State\\]UserSettings\\<SID>`` key of a
+    SYSTEM hive: one finding per value that is an entry.
+
+    Format, as the sources below give it:
+
+    - The keys are ``<control set>\\Services\\bam\\State\\UserSettings\\<SID>``
+      and ``<control set>\\Services\\bam\\UserSettings\\<SID>``, and the same
+      below ``dam`` (Eric Zimmerman's BamDam plugin names three of the four,
+      the Kroll batch file of RECmd names ``dam\\State\\UserSettings``;
+      regipy's and plaso's bam plugins name both bam paths).
+    - The name of the subkey is a SID. The stored name of an entry is the
+      name of the entry as regipy hands it over (for example a
+      ``\\Device\\HarddiskVolume…`` path; see below for characters above
+      U+007F).
+    - The data of an entry is binary and starts with a FILETIME (8 bytes,
+      offset 0). winreg-kb gives 24 bytes: the FILETIME, 8 bytes unknown,
+      4 bytes of a flag and 4 bytes unknown.
+    - The values ``Version`` and ``SequenceNumber`` of the key are not
+      entries (Zimmerman, regipy, plaso skip them).
+
+    Sources:
+    - https://github.com/EricZimmerman/RegistryPlugins/blob/master/RegistryPlugin.Bam/BamDam.cs
+    - https://github.com/EricZimmerman/RECmd/blob/master/BatchExamples/Kroll_Batch.reb
+    - https://github.com/mkorman90/regipy/blob/master/regipy/plugins/system/bam.py
+    - https://plaso.readthedocs.io/en/latest/_modules/plaso/parsers/winreg_plugins/bam.html
+    - https://winreg-kb.readthedocs.io/en/latest/sources/system-keys/Background-activity-moderator.html
+
+    The rule reaches the keys with ``*`` as its first part; only a key below
+    a key named like a control set (``ControlSet001``, ``ControlSet002``, ...)
+    is read, every control set on its own. The SID is stored as it is; it is
+    not resolved to a user name.
+
+    The values ``Version`` and ``SequenceNumber`` and the unnamed default
+    value are left out (a value named ``(default)`` too, since regipy gives
+    the unnamed value that name). Every other value that regipy can read is
+    an entry (Zimmerman and plaso do not filter by type). When regipy hands
+    over fewer values than the key has (it stops at a value record it cannot
+    read and skips some values without a word), or reading a value fails,
+    the entries that could be read are kept and a ``HiveProblem`` goes to
+    ``problems``: it says how many of the key's values could be read when
+    regipy stops early or hands over fewer values than the key has, and names
+    the value when a value cannot be processed; the ingestion reports it as
+    an error. The walk to the SID keys (``_expand_wildcard_parts``) does not
+    report a subkey list it cannot read.
+
+    An entry whose time cannot be read is stored without a time, with
+    ``time_readable`` false and the reason in ``time_unreadable_reason``: the
+    value is not ``REG_BINARY`` (``value_not_binary``; its data is not read as
+    a time), the data is shorter than 8 bytes (``data_too_short``), the
+    FILETIME is 0 (``filetime_zero``) or after 9999-12-31
+    (``filetime_out_of_range``), or the data cannot be read as bytes
+    (``data_not_readable``). When 8 bytes could be read, ``filetime`` holds
+    the stored number, and ``last_run_utc`` the time computed exactly and cut
+    to the microsecond (the display value cuts it to the second).
+
+    ``value_type`` holds the registry type of every entry.
+    ``name_has_replacement_character`` is true when the value name or the key
+    path holds U+FFFD: regipy puts it for every byte above 0x7F of a name
+    stored in the 1-byte form, and for UTF-16 that cannot be decoded; a
+    stored name can also hold it.
+    ``raw_value`` holds at most the first 64 bytes of binary data as hex, at
+    most the first 128 characters of a text, the number of a ``REG_DWORD`` or
+    ``REG_QWORD``, and nothing for a list, a date or binary data that regipy
+    hands over as a number (data of at most 4 bytes: ``data_inline`` true);
+    ``raw_value_truncated`` is true when there was more. ``data_length`` is
+    the full length of data handed over as bytes. ``key_last_modified_filetime``
+    is the key's time as regipy gives it, ``key_last_modified_utc`` the same
+    computed exactly.
+    """
+    parts = [p for p in key_path_str.split("\\") if p]
+    if len(parts) < 2 or not _CONTROL_SET_NAME.fullmatch(parts[0]):
+        return
+    control_set = parts[0]
+    sid = parts[-1]
+    indicator = key_def.get("indicator", "execution:bam")
+    subject = f"BAM/DAM key {key_path_str}"
+
+    def report(detail: str) -> None:
+        LOGGER.warning("%s: %s", subject, detail)
+        if problems is not None:
+            problems.append(HiveProblem(subject=subject, detail=detail))
+
+    key_filetime = getattr(getattr(key, "header", None), "last_modified", None)
+    if not isinstance(key_filetime, int) or isinstance(key_filetime, bool):
+        key_filetime = None
+    key_modified_dt = _filetime_exact(key_filetime) if key_filetime is not None else None
+    key_name_replaced = "\ufffd" in key_path_str
+
+    values_count = getattr(key, "values_count", None)
+    if not isinstance(values_count, int) or isinstance(values_count, bool):
+        values_count = None
+
+    handed_over = 0
+    try:
+        # trim_values=False: regipy hands binary data over as bytes, not as a
+        # hex string cut at a length
+        for val in key.iter_values(trim_values=False):
+            handed_over += 1
+            val_name = getattr(val, "name", None)
+            try:
+                _bam_dam_entry(
+                    val, key_def, target, action, hive_path, findings, key_path_str,
+                    indicator=indicator,
+                    sid=sid,
+                    control_set=control_set,
+                    key_filetime=key_filetime,
+                    key_modified_dt=key_modified_dt,
+                    key_name_replaced=key_name_replaced,
+                )
+            except Exception as e:
+                report(
+                    f"value {val_name!r} could not be processed "
+                    f"({type(e).__name__}: {e}); no row was made for it"
+                )
+    except Exception as e:
+        of_count = f" of {values_count}" if values_count is not None else ""
+        report(
+            f"reading its values stopped after {handed_over}{of_count} "
+            f"({type(e).__name__}: {e}); the others were not read, and entries "
+            f"among them may be missing"
+        )
+        return
+
+    if values_count is not None and handed_over < values_count:
+        report(
+            f"{handed_over} of its {values_count} values could be read; the other "
+            f"{values_count - handed_over} were not read, and entries among them "
+            f"may be missing"
+        )
+
+
+def _bam_dam_entry(
+    val,
+    key_def: Dict[str, Any],
+    target: Dict[str, Any],
+    action: Dict[str, Any],
+    hive_path: str,
+    findings: List[RegistryFinding],
+    key_path_str: str,
+    *,
+    indicator: str,
+    sid: str,
+    control_set: str,
+    key_filetime: Optional[int],
+    key_modified_dt: Optional[datetime],
+    key_name_replaced: bool,
+) -> None:
+    """One value of a BAM/DAM key: a finding, or nothing when it is no entry."""
+    val_name = val.name
+    if not val_name or val_name.lower() in _BAM_DAM_NOT_ENTRIES:
+        return
+
+    value_type = getattr(val, "value_type", None)
+    value_type = None if value_type is None else str(value_type)
+    data = val.value
+    filetime: Optional[int] = None
+    last_run_dt: Optional[datetime] = None
+    unreadable_reason: Optional[str] = None
+
+    if value_type != "REG_BINARY":
+        # An entry by its name, with data of another type: stored without a
+        # time; the data is not read as a time (a text is not taken for hex)
+        unreadable_reason = "value_not_binary"
+    elif isinstance(data, str):
+        # with trim_values=True regipy would hand over a hex string; kept for
+        # a key object that does so
+        try:
+            data = bytes.fromhex(data)
+        except ValueError:
+            unreadable_reason = "data_not_readable"
+    raw_value, raw_value_truncated, data_length, data_inline = _bam_dam_raw_value(
+        data, value_type
+    )
+
+    if unreadable_reason is None:
+        if isinstance(data, (bytes, bytearray)):
+            if len(data) < 8:
+                unreadable_reason = "data_too_short"
+            else:
+                filetime = struct.unpack_from("<Q", data, 0)[0]
+                if filetime == 0:
+                    unreadable_reason = "filetime_zero"
+                else:
+                    last_run_dt = _filetime_exact(filetime)
+                    if last_run_dt is None:
+                        unreadable_reason = "filetime_out_of_range"
+        elif data_inline:
+            unreadable_reason = "data_too_short"
+        else:
+            unreadable_reason = "data_not_readable"
+
+    extra_data: Dict[str, Any] = {
+        "type": indicator,
+        "executable_path": val_name,
+        "sid": sid,
+        "control_set": control_set,
+        "name_has_replacement_character": key_name_replaced or "\ufffd" in val_name,
+        "value_type": value_type,
+        "data_length": data_length,
+        "data_inline": data_inline,
+        "raw_value": raw_value,
+        "raw_value_truncated": raw_value_truncated,
+        "key_last_modified_filetime": key_filetime,
+        "key_last_modified_utc": (
+            key_modified_dt.isoformat() if key_modified_dt is not None else None
+        ),
+        "filetime": filetime,
+        "time_readable": last_run_dt is not None,
+    }
+    if last_run_dt is not None:
+        extra_data["last_run_utc"] = last_run_dt.isoformat()
+    else:
+        extra_data["time_unreadable_reason"] = unreadable_reason
+
+    display_value = val_name
+    if last_run_dt is not None:
+        # format_datetime cuts to the second (strftime), it does not round
+        display_value = f"{val_name} (last: {format_datetime(last_run_dt)})"
+
+    findings.append(RegistryFinding(
+        detector_id=target.get("name"),
+        name=indicator,
+        value=display_value,
+        confidence=str(key_def.get("confidence", 0.90)),
+        provenance=action.get("provenance", "registry"),
+        hive=hive_path,
+        path=f"{key_path_str}\\{val_name}",
+        extra_json=json.dumps(extra_data, default=str),
+    ))
+
+
+# =============================================================================
 # Custom Handler Registry
 # =============================================================================
 
@@ -1106,5 +1452,6 @@ CUSTOM_HANDLERS: Dict[str, Callable] = {
     "recent_docs_extension": _process_recent_docs_extension,
     "word_wheel_query": _process_word_wheel_query,
     "user_assist": _process_user_assist,
+    "bam_dam": _process_bam_dam,
 }
 
