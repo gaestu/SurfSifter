@@ -13,6 +13,7 @@ from __future__ import annotations
 import shutil
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Tuple
@@ -492,23 +493,45 @@ def test_a_write_found_after_the_tabs_were_stopped_refuses_the_change(case_windo
     assert window.case_data.count_urls(evidence_id) == 5
 
 
-def test_the_wait_ends_at_its_time_when_handlers_keep_starting_tasks(case_window):
-    """The pool is idle at each wait and busy at each check after the handlers."""
+def test_the_wait_ends_at_its_time_when_handlers_keep_starting_tasks(case_window, monkeypatch):
+    """The pool is idle at each wait and busy at each check after the handlers.
+
+    The wait reads a stand-in clock that only the stand-in pool's
+    ``waitForDone`` moves on, by 1 ms at each of its calls: its 100 ms are
+    over after 100 calls on a fast machine and on a slow one. The wait ends at
+    the 100th call, the first at which its 100 ms are over, and hands the pool
+    the time that is left (100, 98, …, 2). A wait that makes more than 1000
+    calls fails the test as a wait that does not end.
+    """
     window = case_window
     calls = []
+
+    class _Time:
+        """Stands in for the ``time`` module in ``app.main``: ``monotonic`` is
+        the stand-in clock, every other name is that of ``time``."""
+
+        def monotonic(self):
+            return len(calls) / 1000
+
+        def __getattr__(self, name):
+            return getattr(time, name)
 
     class _Pool:
         def waitForDone(self, timeout_ms):
             calls.append(timeout_ms)
-            if len(calls) > 100000:
+            if len(calls) > 1000:
                 raise AssertionError("the wait does not end")
             return len(calls) % 2 == 1
 
     pool, window.thread_pool = window.thread_pool, _Pool()
     try:
-        assert window._settle_thread_pool(100) is False
+        with monkeypatch.context() as patch:
+            patch.setattr(main_module, "time", _Time())
+            assert window._settle_thread_pool(100) is False
     finally:
         window.thread_pool = pool
+    assert len(calls) == 100
+    assert calls[::2] == list(range(100, 0, -2))
 
 
 @pytest.mark.parametrize("action", ["_open_case_file_dialog", "_create_case_dialog", "_import_case", "_remove_evidence_dialog"])
