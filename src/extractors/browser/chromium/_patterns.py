@@ -6,15 +6,14 @@ Covers all Chromium-based browsers:
 - Chromium (open-source)
 - Microsoft Edge (Stable, Beta, Dev, Canary)
 - Brave (Stable, Beta, Nightly)
-- Opera (Stable, GX) — Note: Opera uses flat profile structure (no Default/ subdir)
-- Opera Beta and Opera Developer, with Default/Profile * subdirectories and,
-  as in the versions before the move to Default/, artifacts directly under the
-  profile root (#13)
+- Opera (Stable, GX), Opera Beta and Opera Developer, searched in both
+  layouts: Default/Profile * subdirectories, and artifacts directly under the
+  profile root, the older layout of Opera (#13, #210)
 - Vivaldi, Vivaldi Snapshot, Yandex Browser, Naver Whale, Comodo Dragon and
   Comet (#13)
 
-Each browser has different install paths. Most use the same internal structure
-with Default/Profile * subdirectories, except Opera and Opera GX which store
+Each browser has different install paths. The patterns of every browser take
+the Default/Profile * subdirectories; those of the four Opera keys also take
 artifacts directly under the profile root.
 
 The profile roots of the browsers added in #13 are from documentation (vendor
@@ -76,11 +75,13 @@ def _with_absolute_variants(paths: List[str]) -> List[str]:
 # Browser-specific profile root paths
 # Keys are browser identifiers, values are display name, profile roots, and structure type
 #
-# flat_profile: If True, artifacts are stored directly under profile_root (Opera style)
+# flat_profile: If True, artifacts are stored directly under profile_root only
+#               (no browser of the table has it since #210)
 #               If False/missing, artifacts are under profile_root/Default/ or profile_root/Profile */
 # older_flat_layout: If True (with flat_profile False), the patterns cover both
-#               layouts: Default/Profile * and, as the browser wrote it in older
-#               versions, directly under profile_root (Opera Beta and Developer)
+#               layouts: Default/Profile * and directly under profile_root (the
+#               older layout of Opera); Opera, Opera GX, Opera Beta and Opera
+#               Developer
 CHROMIUM_BROWSERS: Dict[str, Dict[str, Any]] = {
     # =========================================================================
     # Google Chrome (all channels)
@@ -277,13 +278,27 @@ CHROMIUM_BROWSERS: Dict[str, Dict[str, Any]] = {
         ],
     },
     # =========================================================================
-    # Opera Browser
-    # IMPORTANT: Opera uses FLAT profile structure - artifacts are stored
-    # directly under the profile root, NOT in Default/ or Profile */ subdirs
+    # Opera and Opera GX (#210)
+    # Both layouts (older_flat_layout): Default/Profile * below the root, and
+    # the files directly in the root, where Opera kept them before.
+    # - Opera: Mozilla bug 1971702 reports the profile in
+    #   "Opera Stable\Default" from version 104.0.4944.23 on and in
+    #   "Opera Stable" in version 103 (Windows paths only). A post on the
+    #   Opera forum (topic 66572) reports that the move copies the profile
+    #   files into Default/ and leaves the old files in the root, and a post in
+    #   topic 74529 the profile in Default/ in Opera 114 where Opera 99 had it
+    #   in the root.
+    # - Opera GX: a post on the Opera forum (topic 74529) says that Opera GX
+    #   still uses the old layout, and Firefox's migrator reads Opera GX in the
+    #   flat layout only; no source shows Default/ for Opera GX.
+    # - macOS and Linux: no source names the profile folder with or without
+    #   Default/; the layout of Windows is assumed there.
+    # Where a version writes one layout only, the patterns of the other match
+    # nothing. Not checked against an image or an installation.
     # =========================================================================
     "opera": {
         "display_name": "Opera",
-        "flat_profile": True,  # No Default/Profile * subdirectories
+        "older_flat_layout": True,
         "profile_roots": [
             # Windows - Opera Stable
             "Users/*/AppData/Roaming/Opera Software/Opera Stable",
@@ -300,7 +315,7 @@ CHROMIUM_BROWSERS: Dict[str, Dict[str, Any]] = {
     },
     "opera_gx": {
         "display_name": "Opera GX",
-        "flat_profile": True,  # No Default/Profile * subdirectories
+        "older_flat_layout": True,
         "profile_roots": [
             # Windows - Opera GX Stable
             "Users/*/AppData/Roaming/Opera Software/Opera GX Stable",
@@ -461,8 +476,8 @@ ROOT_SCOPED_ARTIFACTS = {"local_state"}
 
 
 # Artifact paths relative to profile directory
-# For flat_profile browsers, these are relative to profile_root directly
-# For other browsers, these are prefixed with each PROFILE_PATTERN
+# For the flat layout, these are relative to profile_root directly
+# For the Default/Profile * layout, these are prefixed with each PROFILE_PATTERN
 CHROMIUM_ARTIFACTS: Dict[str, List[str]] = {
     "history": [
         "History",
@@ -676,9 +691,12 @@ def get_patterns(browser: str, artifact: str) -> List[str]:
     """
     Generate full glob patterns for a browser/artifact combination.
 
-    Handles both standard Chromium browsers (Chrome, Edge, Brave) which use
-    Default/Profile * subdirectories, and Opera which stores artifacts
-    directly under the profile root (flat_profile=True).
+    Standard Chromium browsers (Chrome, Edge, Brave, ...) get the patterns
+    below the Default/Profile * subdirectories. A browser with
+    ``older_flat_layout`` (Opera, Opera GX, Opera Beta and Opera Developer)
+    also gets the patterns directly under the profile root, the older layout
+    of Opera. A browser with ``flat_profile`` would get the patterns directly
+    under the profile root only.
 
     Args:
         browser: Browser key (chrome, edge, brave, opera, chromium, etc.)
@@ -699,10 +717,13 @@ def get_patterns(browser: str, artifact: str) -> List[str]:
         >>> # ]
 
         >>> patterns = get_patterns("opera", "history")
-        >>> # Returns (flat profile - no Default/ prefix):
+        >>> # Returns (both layouts, per root):
         >>> # [
+        >>> #   "Users/*/AppData/Roaming/Opera Software/Opera Stable/Default/History",
+        >>> #   "Users/*/AppData/Roaming/Opera Software/Opera Stable/Profile */History",
+        >>> #   "Users/*/AppData/Roaming/Opera Software/Opera Stable/Guest Profile/History",
+        >>> #   "Users/*/AppData/Roaming/Opera Software/Opera Stable/System Profile/History",
         >>> #   "Users/*/AppData/Roaming/Opera Software/Opera Stable/History",
-        >>> #   "Users/*/Library/Application Support/com.operasoftware.Opera/History",
         >>> #   ...
         >>> # ]
     """
@@ -715,7 +736,7 @@ def get_patterns(browser: str, artifact: str) -> List[str]:
     browser_info = CHROMIUM_BROWSERS[browser]
     is_flat = browser_info.get("flat_profile", False)
     # A browser with an older flat layout gets the patterns of both layouts
-    # (Opera Beta and Developer, #13)
+    # (the four Opera keys, #13, #210)
     layouts = (False, True) if browser_info.get("older_flat_layout") else (is_flat,)
 
     if artifact == "cache":
@@ -802,9 +823,11 @@ def is_flat_profile_browser(browser: str) -> bool:
         browser: Browser key
 
     Returns:
-        True if browser stores artifacts directly under profile root (Opera style).
-        False for a browser with ``older_flat_layout`` (Opera Beta and
-        Developer): its patterns have Default/Profile * and the flat layout.
+        True if the browser has ``flat_profile`` (artifacts directly under
+        the profile root only; no browser of the table since #210).
+        False for a browser with ``older_flat_layout`` (Opera, Opera GX,
+        Opera Beta and Opera Developer): its patterns have Default/Profile *
+        and the flat layout.
     """
     if browser not in CHROMIUM_BROWSERS:
         return False

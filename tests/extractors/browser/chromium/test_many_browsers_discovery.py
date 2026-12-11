@@ -1,7 +1,7 @@
 """File list discovery with all Chromium browsers selected.
 
 With many browsers the path patterns of one artifact exceed what SQLite accepts
-in one query (sessions: 2,832 patterns, cache: 3,024). The file list query must
+in one query (sessions: 3,120 patterns, cache: 3,408). The file list query must
 still find files on other partitions, and a failed query must end the run with
 an error instead of a search of the open partition.
 """
@@ -145,8 +145,8 @@ class TestSameResultInOneOrSeveralQueries:
 class TestNumberOfQueries:
     """Selections of up to 850 patterns run one query, larger ones are split.
 
-    Since #13 the stable channels have 1,224 sessions and 1,216 cache
-    patterns, all browsers 2,832 and 3,024.
+    Since #210 (both layouts of Opera and Opera GX) the stable channels have
+    1,512 sessions and 1,600 cache patterns, all browsers 3,120 and 3,408.
     """
 
     @pytest.mark.parametrize(
@@ -155,7 +155,7 @@ class TestNumberOfQueries:
             ("sessions", get_stable_browsers(), ["Current Session", "Session_*"], 2),
             ("cache", get_stable_browsers(), ["index", "f_*"], 2),
             ("sessions", get_all_browsers(), ["Current Session", "Session_*"], 4),
-            ("cache", get_all_browsers(), ["index", "f_*"], 4),
+            ("cache", get_all_browsers(), ["index", "f_*"], 5),
         ],
     )
     def test_queries_per_selection(self, artifact, browsers, names, queries, evidence_db, case_context):

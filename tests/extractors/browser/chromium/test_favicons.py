@@ -130,13 +130,11 @@ class TestChromiumFaviconsPatterns:
         expected = {"chrome", "edge", "opera", "brave"}
         assert expected.issubset(set(CHROMIUM_BROWSERS.keys()))
 
-    def test_opera_flat_profile_no_default(self):
-        """Test Opera patterns don't include Default/ prefix (flat profile)."""
+    def test_opera_both_layouts(self):
+        """Opera patterns have Default/ and the flat layout (#210)."""
         patterns = get_patterns("opera", "favicons")
-        # Opera uses flat profile - no Default/ in paths
-        assert not any("Default/" in p for p in patterns)
-        # But should still find Favicons files
-        assert any("Favicons" in p for p in patterns)
+        assert "Users/*/AppData/Roaming/Opera Software/Opera Stable/Default/Favicons" in patterns
+        assert "Users/*/AppData/Roaming/Opera Software/Opera Stable/Favicons" in patterns
 
 
 # =============================================================================

@@ -38,9 +38,16 @@ from ._patterns import EmbeddedRootPaths
 
 _PROFILE_MARKERS = {"default", "guest profile", "system profile"}
 
-# Profile and cache roots of Opera Beta and Developer (#13): the root folder
-# and the folders its parent may have, in lower case
+# Profile and cache roots of Opera Beta and Developer (#13) and of Opera and
+# Opera GX (#210): the root folder and the folders its parent may have, in
+# lower case
 _OPERA_CHANNEL_ROOTS = {
+    "opera stable": {"opera software"},
+    "opera gx stable": {"opera software"},
+    "opera": {".config", ".cache"},
+    "opera-gx": {".config", ".cache"},
+    "com.operasoftware.opera": {"application support", "caches"},
+    "com.operasoftware.operagx": {"application support", "caches"},
     "opera next": {"opera software"},
     "opera developer": {"opera software"},
     "opera-beta": {".config"},
@@ -51,12 +58,13 @@ _OPERA_CHANNEL_ROOTS = {
 
 
 def _opera_channel_profile(parts: List[str], lower_parts: List[str]) -> Optional[str]:
-    """Profile of a file below a root of Opera Beta or Developer, else None.
+    """Profile of a file below a root of Opera, Opera GX, Opera Beta or
+    Opera Developer, else None.
 
     A file in Default, Profile *, Guest Profile or System Profile below the
-    root gets that folder; a file of the flat layout of the versions before
-    the move to Default/ gets the name of the root folder, so that it is told
-    apart from the profile in Default/ beside it.
+    root gets that folder; a file of the flat layout (directly below the
+    root, the older layout of Opera) gets the name of the root folder, so
+    that it is told apart from the profile in Default/ beside it.
     """
     for idx in range(1, len(parts) - 1):
         parents = _OPERA_CHANNEL_ROOTS.get(lower_parts[idx])
@@ -177,6 +185,23 @@ def detect_browser_from_path(
     if "/bravesoftware/brave-browser/" in path_lower or "/brave-browser" in path_lower:
         return "brave"
 
+    # The roots of Opera GX and Opera first (#210), with the whole folder
+    # name: "/.config/opera" is the start of "/.config/opera-gx", and the
+    # looser checks below take "opera gx" in a user folder name. Each of
+    # these texts also matches a looser check below, so a path that is not
+    # Opera or Opera GX there is not taken here either.
+    if (
+        "/opera software/opera gx stable/" in path_lower
+        or "/com.operasoftware.operagx/" in path_lower
+        or "/.config/opera-gx/" in path_lower
+    ):
+        return "opera_gx"
+    if (
+        "/opera software/opera stable/" in path_lower
+        or "/com.operasoftware.opera/" in path_lower
+        or "/.config/opera/" in path_lower
+    ):
+        return "opera"
     if "opera gx" in path_lower or "operagx" in path_lower or "com.operasoftware.operagx" in path_lower:
         return "opera_gx"
     if "/opera software/" in path_lower or "/.config/opera" in path_lower or "com.operasoftware.opera" in path_lower:
@@ -235,8 +260,8 @@ def extract_profile_from_path(path: str) -> Optional[str]:
         "top sites",
     }
 
-    # Opera Beta and Developer first (#13): no folder above their root (a
-    # user folder named like a profile marker or a Linux root) may decide
+    # The Opera keys first (#13, #210): no folder above their root (a user
+    # folder named like a profile marker or a Linux root) may decide
     opera_channel_profile = _opera_channel_profile(parts, lower_parts)
     if opera_channel_profile is not None:
         return opera_channel_profile

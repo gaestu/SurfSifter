@@ -114,8 +114,9 @@ NEW_CHANNELS = ["vivaldi_snapshot", "opera_beta", "opera_developer"]
 
 # What detect_browser_from_path gave for "<root>/Default/History" of each root
 # of the browsers that were there before #13. Not every root gives its own key
-# (Edge on macOS, the Linux roots of Opera GX and the Opera cache): that is
-# the detection before #13, kept here so that a change shows.
+# (Edge on macOS, the Linux cache roots of Opera and Opera GX): that is the
+# detection before #13, kept here so that a change shows. Since #210 the
+# Linux profile root of Opera GX gives its own key (before, Opera).
 OLD_DETECTION = {
     "chrome": {None: "chrome"},
     "chrome_beta": {None: "chrome_beta"},
@@ -146,11 +147,7 @@ OLD_DETECTION = {
     "brave_beta": {None: "brave_beta"},
     "brave_nightly": {None: "brave_nightly"},
     "opera": {None: "opera", "home/*/.cache/opera": None},
-    "opera_gx": {
-        None: "opera_gx",
-        "home/*/.config/opera-gx": "opera",
-        "home/*/.cache/opera-gx": None,
-    },
+    "opera_gx": {None: "opera_gx", "home/*/.cache/opera-gx": None},
 }
 
 
@@ -321,14 +318,16 @@ class TestDetection:
     @pytest.mark.parametrize(
         "path, profile",
         [
-            # Profile names of Opera and Opera GX are unchanged
+            # Profile names of a flat file of Opera and Opera GX: unchanged
+            # by #13; since #210 the name of the root folder on every system
+            # (before #210 "Default" on macOS and Linux)
             ("Users/a/AppData/Roaming/Opera Software/Opera Stable/History", "Opera Stable"),
             ("Users/a/AppData/Roaming/Opera Software/Opera GX Stable/History", "Opera GX Stable"),
-            ("Users/a/Library/Application Support/com.operasoftware.Opera/History", "Default"),
-            ("home/a/.config/opera/History", "Default"),
+            ("Users/a/Library/Application Support/com.operasoftware.Opera/History", "com.operasoftware.Opera"),
+            ("home/a/.config/opera/History", "opera"),
         ],
     )
-    def test_profile_names_of_opera_unchanged(self, path, profile):
+    def test_profile_names_of_opera(self, path, profile):
         assert extract_profile_from_path(path) == profile
 
 
@@ -449,9 +448,10 @@ PROFILE_AT_HEAD = {
     "/home/chromium/.config/opera-beta": ".config",
     "/Users/a/AppData/Roaming/Opera Software/Opera Next": None,
     "/Users/a/AppData/Roaming/Opera Software/Opera Stable/History": "Opera Stable",
-    "/Users/a/Library/Application Support/com.operasoftware.Opera/History": "Default",
-    "/home/a/.config/opera/History": "Default",
-    "/home/opera/.config/opera-gx/History": ".config",
+    # Below a root of Opera or Opera GX, whose flat files are named by their
+    # root folder since #210 (test_opera_default_layout.py):
+    # "/Users/a/Library/Application Support/com.operasoftware.Opera/History",
+    # "/home/a/.config/opera/History" and "/home/opera/.config/opera-gx/History"
 }
 
 
