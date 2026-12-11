@@ -10,7 +10,10 @@
     
     {% if images %}
     <div class="downloaded-images-grid">
-        {% for image in images %}
+        {# One row of the printed grid: as many cards as it has columns in print #}
+        {% for row in images | batch(2) %}
+        <div class="downloaded-images-row">
+        {% for image in row %}
         <div class="download-card">
             <div class="download-thumbnail">
                 {% if image.thumbnail_b64 %}
@@ -62,6 +65,8 @@
                 </div>
                 {% endif %}
             </div>
+        </div>
+        {% endfor %}
         </div>
         {% endfor %}
     </div>{% if any_tls_not_verified %}
@@ -131,9 +136,43 @@
     }
 }
 
+/* On the screen a row takes no box: its cards are items of the grid above */
+.downloaded-images-row {
+    display: contents;
+}
+
+/* In print every row is a grid of its own (issue #212). WeasyPrint 63 can
+   leave out the last row of a grid that goes on from an earlier page when that
+   row no longer fits on the page (it did with the cards of this template); a
+   grid of one row never goes on from an earlier page, so its row is not left
+   out that way. The padding above a row is the gap between the rows; it stays
+   at the top of a new page, where the rows of the one grid also began one gap
+   low. */
 @media print {
     .downloaded-images-grid {
-        grid-template-columns: repeat(2, 1fr);
+        display: block;
+    }
+
+    /* minmax(0, ...): a long text does not widen its column (WeasyPrint does
+       not give a card with overflow: hidden the minimum size 0) */
+    .downloaded-images-row {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        column-gap: 16px;
+    }
+
+    .downloaded-images-row + .downloaded-images-row {
+        padding-top: 16px;
+    }
+
+    /* A word longer than the column wraps in these texts, where it would be
+       cut off at the edge of the card without a mark; a text with
+       white-space: nowrap keeps its ellipsis, a text with word-break:
+       break-all breaks as before */
+    .download-domain,
+    .download-timestamp,
+    .download-size {
+        overflow-wrap: anywhere;
     }
 }
 
