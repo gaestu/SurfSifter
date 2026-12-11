@@ -1,7 +1,12 @@
-"""Make ``bam_dam_SYSTEM.hive``, the SYSTEM hive of the BAM/DAM tests (#19).
+"""Make the hives of the registry tests:
 
-The tests read the committed hive with regipy and need nothing of this. Only
-making the hive again needs Perl with ``Win::Hivex`` (the Perl binding of
+- ``bam_dam_SYSTEM.hive``, the SYSTEM hive of the BAM/DAM tests (#19),
+  filled by ``fill_hive.pl``;
+- ``registry_names.hive``, the hive of the tests of names with letters above
+  U+007F (#213), filled by ``fill_names_hive.pl``.
+
+The tests read the committed hives with regipy and need nothing of this. Only
+making the hives again needs Perl with ``Win::Hivex`` (the Perl binding of
 hivex; Debian/Ubuntu: ``libwin-hivex-perl``) and runs:
 
     python tests/fixtures/registry_bam_dam/make_fixture.py
@@ -9,10 +14,14 @@ hivex; Debian/Ubuntu: ``libwin-hivex-perl``) and runs:
 1. This script writes an empty hive: a regf base block and one hbin with the
    root key and its security record. The time of the root key is fixed, and
    hivex gives every key it adds that time, so the keys' times are known.
-2. ``fill_hive.pl`` adds the keys and values with hivex. What the hive holds,
+2. The Perl script adds the keys and values with hivex. What a hive holds,
    and why, is listed there.
+3. For ``registry_names.hive`` this script then makes two names unreadable:
+   hivex cannot write a name that is not valid UTF-16, so the names written
+   with ``XЖQ`` get a lone high surrogate (``00 D8``) in place of ``Ж``. The
+   hash of the key name in its parent's list is left as hivex wrote it.
 
-Everything in the hive is made up: SIDs, names and times.
+Everything in the hives is made up: SIDs, names and times.
 """
 from __future__ import annotations
 
@@ -24,6 +33,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 HIVE = HERE / "bam_dam_SYSTEM.hive"
 FILL = HERE / "fill_hive.pl"
+NAMES_HIVE = HERE / "registry_names.hive"
+NAMES_FILL = HERE / "fill_names_hive.pl"
+
+# Written as UTF-16 by fill_names_hive.pl; the 2 bytes of the middle
+# character become a lone high surrogate
+BROKEN_NAME = "XЖQ".encode("utf-16-le")
+BROKEN_COUNT = 2  # a value name and a key name
+LONE_SURROGATE = b"\x00\xd8"
 
 HBIN_SIZE = 4096
 ROOT_OFFSET = 0x20  # relative to the first hbin
@@ -57,7 +74,7 @@ def root_nk(sk_offset: int) -> bytes:
     )
 
 
-def empty_hive() -> bytes:
+def empty_hive(file_name: str = "SYSTEM") -> bytes:
     sk_offset = ROOT_OFFSET + len(cell(root_nk(0)))
     # Self-relative security descriptor with an empty DACL
     dacl = struct.pack("<BBHHH", 2, 0, 8, 0, 0)
@@ -84,7 +101,7 @@ def empty_hive() -> bytes:
     struct.pack_into("<IIII", base, 20, 1, 3, 0, 1)  # version 1.3, primary, direct memory load
     struct.pack_into("<II", base, 36, ROOT_OFFSET, HBIN_SIZE)
     struct.pack_into("<I", base, 44, 1)  # clustering factor
-    name = "SYSTEM".encode("utf-16-le")
+    name = file_name.encode("utf-16-le")
     base[48:48 + len(name)] = name
     checksum = 0
     for offset in range(0, 0x1FC, 4):
@@ -93,10 +110,27 @@ def empty_hive() -> bytes:
     return bytes(base) + hbin
 
 
+def break_names(hive: Path) -> None:
+    """Put a lone high surrogate in place of the middle character of every
+    name written as ``XЖQ``."""
+    data = bytearray(hive.read_bytes())
+    assert data.count(BROKEN_NAME) == BROKEN_COUNT, data.count(BROKEN_NAME)
+    position = data.find(BROKEN_NAME)
+    while position != -1:
+        data[position + 2:position + 4] = LONE_SURROGATE
+        position = data.find(BROKEN_NAME, position + 1)
+    hive.write_bytes(bytes(data))
+
+
 def main() -> int:
     HIVE.write_bytes(empty_hive())
     subprocess.run(["perl", str(FILL), str(HIVE)], check=True)
     print(f"{HIVE}: {HIVE.stat().st_size} bytes")
+
+    NAMES_HIVE.write_bytes(empty_hive("NAMES"))
+    subprocess.run(["perl", str(NAMES_FILL), str(NAMES_HIVE)], check=True)
+    break_names(NAMES_HIVE)
+    print(f"{NAMES_HIVE}: {NAMES_HIVE.stat().st_size} bytes")
     return 0
 
 

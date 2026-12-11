@@ -33,7 +33,7 @@ FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "registry_bam_dam" 
 # The made-up contents of the fixture (fill_hive.pl)
 SID_A = "S-1-5-21-1000000001-1000000002-1000000003-1001"
 SID_B = "S-1-5-21-1000000001-1000000002-1000000003-1002"
-SID_LATIN1_AS_READ = "S-1-5-21-1000000001-1000000002-1000000003-1003-�"
+SID_LATIN1 = "S-1-5-21-1000000001-1000000002-1000000003-1003-é"
 CMD = "\\Device\\HarddiskVolume3\\Windows\\System32\\cmd.exe"
 BAM_A = f"ControlSet001\\Services\\bam\\State\\UserSettings\\{SID_A}"
 FT_A = 133666049661234567  # 2024-07-28 01:49:26.1234567
@@ -96,7 +96,7 @@ class TestFixtureKeys:
             # 25 values: Version, SequenceNumber and two "(default)" left out
             ("execution:bam", "ControlSet001", SID_A): 21,
             ("execution:bam", "ControlSet001", SID_B): 1,
-            ("execution:bam", "ControlSet001", SID_LATIN1_AS_READ): 1,
+            ("execution:bam", "ControlSet001", SID_LATIN1): 1,
             ("execution:dam", "ControlSet001", SID_A): 1,
             ("execution:dam", "ControlSet001", SID_B): 1,
             # bam with and without State
@@ -263,16 +263,16 @@ class TestFixtureEntries:
         assert extra["data_length"] == data_length
         assert extra["data_inline"] is data_inline
 
-    def test_latin1_names_arrive_with_the_replacement_character(self, fixture_findings):
-        path = f"{BAM_A}\\\\Device\\HarddiskVolume3\\Users\\J�rg\\tool.exe"
+    @pytest.mark.parametrize("user, filetime", [("Jörg", FT_A), ("Jürg", FT_B)])
+    def test_latin1_names_are_read_with_their_letters(self, fixture_findings, user, filetime):
+        # Names in the 1-byte form are read as Latin-1 (#213)
+        name = f"\\Device\\HarddiskVolume3\\Users\\{user}\\tool.exe"
+        finding = row(fixture_findings, f"{BAM_A}\\{name}")
 
-        rows = by_path(fixture_findings)[path]
-
-        # Jörg and Jürg: two values, the same row text
-        assert len(rows) == 2
-        assert rows[0].value.split(" (last")[0] == rows[1].value.split(" (last")[0]
-        assert sorted(extra_of(r)["filetime"] for r in rows) == sorted([FT_A, FT_B])
-        assert all(extra_of(r)["name_has_replacement_character"] is True for r in rows)
+        assert extra_of(finding)["executable_path"] == name
+        assert extra_of(finding)["filetime"] == filetime
+        assert extra_of(finding)["name_has_replacement_character"] is False
+        assert finding.value.startswith(f"{name} (last: ")
 
     def test_utf16_name_arrives_as_it_is(self, fixture_findings):
         name = "\\Device\\HarddiskVolume3\\Users\\Пётр\\文件.exe"
@@ -282,14 +282,17 @@ class TestFixtureEntries:
         assert extra_of(finding)["name_has_replacement_character"] is False
         assert finding.value == f"{name} (last: 2024-07-28 01:49:26)"
 
-    def test_latin1_key_name_sets_the_flag(self, fixture_findings):
+    def test_latin1_key_name_is_read_with_its_letter(self, fixture_findings):
         finding = row(
             fixture_findings,
-            f"ControlSet001\\Services\\bam\\State\\UserSettings\\{SID_LATIN1_AS_READ}\\latin1_key.exe",
+            f"ControlSet001\\Services\\bam\\State\\UserSettings\\{SID_LATIN1}\\latin1_key.exe",
         )
 
-        assert extra_of(finding)["sid"] == SID_LATIN1_AS_READ
-        assert extra_of(finding)["name_has_replacement_character"] is True
+        assert extra_of(finding)["sid"] == SID_LATIN1
+        assert extra_of(finding)["name_has_replacement_character"] is False
+
+    def test_no_row_of_the_fixture_has_the_flag(self, fixture_findings):
+        assert not [f for f in fixture_findings if extra_of(f)["name_has_replacement_character"]]
 
 
 # ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Any, Optional, Union
 
 from core.logging import get_logger
+from .names import iter_named_values, key_name
 
 LOGGER = get_logger("extractors.system.registry.parser")
 
@@ -246,14 +247,14 @@ def _get_key_robust(hive, path: str):
     for part in parts:
         found = False
         for subkey in current_key.iter_subkeys():
-            if subkey.name.lower() == part.lower():
+            if key_name(subkey).lower() == part.lower():
                 current_key = subkey
                 found = True
                 break
 
         if not found:
             # Detailed error for debugging
-            available = [k.name for k in current_key.iter_subkeys()]
+            available = [key_name(k) for k in current_key.iter_subkeys()]
             # Limit available list in error message
             avail_str = ", ".join(available[:10]) + ("..." if len(available) > 10 else "")
             raise ValueError(f"Key not found: {path} (failed at '{part}'). Available: {avail_str}")
@@ -324,7 +325,7 @@ def _expand_wildcard_parts(
             for subkey in current_key.iter_subkeys():
                 _expand_wildcard_parts(
                     subkey, parts, index + 1,
-                    path_acc + [subkey.name], results
+                    path_acc + [key_name(subkey)], results
                 )
         except Exception as e:
             LOGGER.debug("Failed to expand wildcard at %s: %s", "\\".join(path_acc), e)
@@ -333,7 +334,7 @@ def _expand_wildcard_parts(
         found = None
         try:
             for subkey in current_key.iter_subkeys():
-                if subkey.name.lower() == part.lower():
+                if key_name(subkey).lower() == part.lower():
                     found = subkey
                     break
         except Exception:
@@ -342,7 +343,7 @@ def _expand_wildcard_parts(
         if found is not None:
             _expand_wildcard_parts(
                 found, parts, index + 1,
-                path_acc + [found.name], results
+                path_acc + [key_name(found)], results
             )
         else:
             LOGGER.debug(
@@ -467,8 +468,7 @@ def _process_registry_key(
     # Check if we need to extract all values (e.g. Run keys)
     if key_def.get("extract_all_values"):
         try:
-            for val in key.iter_values():
-                val_name = val.name
+            for val, val_name in iter_named_values(key):
                 val_content = val.value
 
                 if isinstance(val_content, bytes):
@@ -504,7 +504,7 @@ def _process_registry_key(
         findings.append(RegistryFinding(
             detector_id=target.get("name"),
             name=key_def.get("indicator", target.get("name")),
-            value=key.name,
+            value=key_name(key),
             confidence=str(key_def.get("confidence", 1.0)),
             provenance=action.get("provenance", "registry"),
             hive=hive_path,
@@ -700,7 +700,7 @@ def _process_software_entry(
     """
     # Collect all software metadata from this key
     software_data: Dict[str, Any] = {
-        "registry_key": key.name,  # The Uninstall subkey name (e.g., "Google Chrome")
+        "registry_key": key_name(key),  # The Uninstall subkey name (e.g., "Google Chrome")
         "key_last_modified": str(key.header.last_modified),
     }
 
@@ -813,9 +813,9 @@ def _process_typed_urls(
     # Read URL values
     url_values: Dict[str, str] = {}
     try:
-        for val in key.iter_values():
-            if val.name and val.name.lower() != "(default)":
-                url_values[val.name] = str(val.value)
+        for val, val_name in iter_named_values(key):
+            if val_name and val_name.lower() != "(default)":
+                url_values[val_name] = str(val.value)
     except Exception as e:
         LOGGER.debug("Failed to read TypedURLs values: %s", e)
         return
@@ -830,9 +830,9 @@ def _process_typed_urls(
         # We need to get the hive object — reconstruct from hive_path
         hive = RegistryHive(hive_path)
         time_key = _get_key_robust(hive, time_key_path)
-        for val in time_key.iter_values():
-            if val.name and isinstance(val.value, bytes) and len(val.value) == 8:
-                timestamps[val.name] = filetime_to_datetime(val.value)
+        for val, val_name in iter_named_values(time_key):
+            if val_name and isinstance(val.value, bytes) and len(val.value) == 8:
+                timestamps[val_name] = filetime_to_datetime(val.value)
     except Exception as e:
         LOGGER.debug("TypedURLsTime not available: %s", e)
 
@@ -876,12 +876,13 @@ def _process_recent_docs_extension(
     UTF-16LE null-terminated filename followed by shell item data.
     """
     # Determine the extension from the key path
-    extension = key.name if key.name.startswith(".") else ""
+    name_of_key = key_name(key)
+    extension = name_of_key if name_of_key.startswith(".") else ""
 
     try:
-        for val in key.iter_values():
+        for val, val_name in iter_named_values(key):
             # Skip MRUListEx (the ordering value) and (Default)
-            if val.name and val.name.lower() in ("(default)", "mrulistex"):
+            if val_name and val_name.lower() in ("(default)", "mrulistex"):
                 continue
 
             if not isinstance(val.value, bytes) or len(val.value) < 4:
@@ -896,7 +897,7 @@ def _process_recent_docs_extension(
                 "type": key_def.get("indicator", "recent_documents:image"),
                 "filename": filename,
                 "extension": extension,
-                "MRU_position": val.name,
+                "MRU_position": val_name,
                 "key_last_modified": str(key.header.last_modified),
             }
 
@@ -907,7 +908,7 @@ def _process_recent_docs_extension(
                 confidence=str(key_def.get("confidence", 0.75)),
                 provenance=action.get("provenance", "registry"),
                 hive=hive_path,
-                path=f"{key_path_str}\\{val.name}",
+                path=f"{key_path_str}\\{val_name}",
                 extra_json=json.dumps(extra_data, default=str),
             ))
     except Exception as e:
@@ -957,9 +958,9 @@ def _process_word_wheel_query(
     with a null terminator.
     """
     try:
-        for val in key.iter_values():
+        for val, val_name in iter_named_values(key):
             # Skip MRUListEx and (Default)
-            if val.name and val.name.lower() in ("(default)", "mrulistex"):
+            if val_name and val_name.lower() in ("(default)", "mrulistex"):
                 continue
 
             search_term = None
@@ -984,7 +985,7 @@ def _process_word_wheel_query(
             extra_data = {
                 "type": key_def.get("indicator", "user_activity:explorer_search"),
                 "search_term": search_term,
-                "MRU_position": val.name,
+                "MRU_position": val_name,
                 "key_last_modified": str(key.header.last_modified),
             }
 
@@ -995,7 +996,7 @@ def _process_word_wheel_query(
                 confidence=str(key_def.get("confidence", 0.80)),
                 provenance=action.get("provenance", "registry"),
                 hive=hive_path,
-                path=f"{key_path_str}\\{val.name}",
+                path=f"{key_path_str}\\{val_name}",
                 extra_json=json.dumps(extra_data, default=str),
             ))
     except Exception as e:
@@ -1031,14 +1032,14 @@ def _process_user_assist(
     - Version 3 (XP, 16 bytes): session/run_count/last_run
     """
     try:
-        for val in key.iter_values():
+        for val, val_name in iter_named_values(key):
             # Skip default and version markers
             # Note: value names are ROT13-encoded; UEME_ encodes as HRZR_
-            if not val.name or val.name.lower() == "(default)" or val.name.startswith("HRZR_"):
+            if not val_name or val_name.lower() == "(default)" or val_name.startswith("HRZR_"):
                 continue
 
-            # Decode ROT13 path
-            decoded_path = codecs.decode(val.name, "rot_13")
+            # Decode ROT13 path (only A-Z and a-z are rotated)
+            decoded_path = codecs.decode(val_name, "rot_13")
 
             # Parse binary data — regipy may return bytes or hex-encoded string
             data = val.value
@@ -1046,7 +1047,7 @@ def _process_user_assist(
                 try:
                     data = bytes.fromhex(data)
                 except ValueError:
-                    LOGGER.debug("UserAssist value not valid hex: %s", val.name)
+                    LOGGER.debug("UserAssist value not valid hex: %s", val_name)
                     continue
             if not isinstance(data, bytes):
                 continue
@@ -1076,7 +1077,7 @@ def _process_user_assist(
                 last_run_filetime = struct.unpack_from('<Q', data, 8)[0]
                 last_run_dt = filetime_to_datetime(last_run_filetime)
             else:
-                LOGGER.debug("UserAssist value too short (%d bytes): %s", len(data), val.name)
+                LOGGER.debug("UserAssist value too short (%d bytes): %s", len(data), val_name)
                 continue
 
             # Detect forensic interest
@@ -1093,7 +1094,7 @@ def _process_user_assist(
             extra_data: Dict[str, Any] = {
                 "type": key_def.get("indicator", "execution:user_assist"),
                 "decoded_path": decoded_path,
-                "rot13_name": val.name,
+                "rot13_name": val_name,
                 "run_count": run_count,
                 "key_last_modified": str(key.header.last_modified),
             }
@@ -1118,7 +1119,7 @@ def _process_user_assist(
                 confidence=str(key_def.get("confidence", 0.90)),
                 provenance=action.get("provenance", "registry"),
                 hive=hive_path,
-                path=f"{key_path_str}\\{val.name}",
+                path=f"{key_path_str}\\{val_name}",
                 extra_json=json.dumps(extra_data, default=str),
             ))
     except Exception as e:
@@ -1223,9 +1224,8 @@ def _process_bam_dam(
       the Kroll batch file of RECmd names ``dam\\State\\UserSettings``;
       regipy's and plaso's bam plugins name both bam paths).
     - The name of the subkey is a SID. The stored name of an entry is the
-      name of the entry as regipy hands it over (for example a
-      ``\\Device\\HarddiskVolume…`` path; see below for characters above
-      U+007F).
+      name of its value (for example a ``\\Device\\HarddiskVolume…`` path),
+      read as ``names.iter_named_values`` reads it (see below for U+FFFD).
     - The data of an entry is binary and starts with a FILETIME (8 bytes,
       offset 0). winreg-kb gives 24 bytes: the FILETIME, 8 bytes unknown,
       4 bytes of a flag and 4 bytes unknown.
@@ -1269,9 +1269,13 @@ def _process_bam_dam(
 
     ``value_type`` holds the registry type of every entry.
     ``name_has_replacement_character`` is true when the value name or the key
-    path holds U+FFFD: regipy puts it for every byte above 0x7F of a name
-    stored in the 1-byte form, and for UTF-16 that cannot be decoded; a
-    stored name can also hold it.
+    path holds U+FFFD. A name in the 1-byte form is read as Latin-1
+    (``names``) and holds no U+FFFD of its own; U+FFFD comes from a name in the
+    UTF-16 form that cannot be decoded (regipy puts it in place of what it
+    cannot decode), from a value name that keeps regipy's name because its
+    record could not be paired with it (regipy puts U+FFFD for every byte
+    above 0x7F of a name in the 1-byte form), or from a name that holds
+    U+FFFD as stored.
     ``raw_value`` holds at most the first 64 bytes of binary data as hex, at
     most the first 128 characters of a text, the number of a ``REG_DWORD`` or
     ``REG_QWORD``, and nothing for a list, a date or binary data that regipy
@@ -1308,12 +1312,13 @@ def _process_bam_dam(
     try:
         # trim_values=False: regipy hands binary data over as bytes, not as a
         # hex string cut at a length
-        for val in key.iter_values(trim_values=False):
+        # Each value with its name as the hive stores it (#213)
+        for val, val_name in iter_named_values(key, trim_values=False):
             handed_over += 1
-            val_name = getattr(val, "name", None)
             try:
                 _bam_dam_entry(
                     val, key_def, target, action, hive_path, findings, key_path_str,
+                    val_name=val_name,
                     indicator=indicator,
                     sid=sid,
                     control_set=control_set,
@@ -1352,6 +1357,7 @@ def _bam_dam_entry(
     findings: List[RegistryFinding],
     key_path_str: str,
     *,
+    val_name: Optional[str],
     indicator: str,
     sid: str,
     control_set: str,
@@ -1359,8 +1365,10 @@ def _bam_dam_entry(
     key_modified_dt: Optional[datetime],
     key_name_replaced: bool,
 ) -> None:
-    """One value of a BAM/DAM key: a finding, or nothing when it is no entry."""
-    val_name = val.name
+    """
+    One value of a BAM/DAM key, ``val_name`` its name: a finding, or nothing
+    when it is no entry.
+    """
     if not val_name or val_name.lower() in _BAM_DAM_NOT_ENTRIES:
         return
 
