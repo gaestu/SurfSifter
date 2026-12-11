@@ -391,6 +391,12 @@ def deduplicate_urls(
             - duplicates_removed: Number of rows deleted
             - unique_urls_affected: Number of unique URL groups merged
 
+    The run commits once, at its end, after the merges, the rebuild of the
+    indexes and the count for ``total_after`` (issue #211). When it raises,
+    nothing of the run is committed: the exception comes before that commit
+    or from the commit itself, and a rollback by the caller takes back what
+    the run changed.
+
     Initial implementation.
     """
     import json
@@ -562,9 +568,9 @@ def deduplicate_urls(
 
         duplicates_removed += len(duplicate_ids)
 
-    conn.commit()
-
-    # Rebuild indexes for performance
+    # Rebuild indexes for performance. Still in the transaction of the run,
+    # as the count below: an error here leaves every URL as before the run
+    # once the caller rolls back (issue #211).
     conn.execute("REINDEX idx_urls_evidence")
     conn.execute("REINDEX idx_urls_domain")
     conn.execute("REINDEX idx_urls_url")
@@ -572,21 +578,33 @@ def deduplicate_urls(
     conn.execute("REINDEX idx_urls_evidence_source")
     conn.execute("REINDEX idx_urls_evidence_first_seen")
     conn.execute("REINDEX idx_urls_evidence_last_seen")
-    # Reindex occurrence count if it exists
+    # Reindex occurrence count if it exists. An error is passed over only
+    # when it did not end the transaction of the run: SQLite rolls a
+    # transaction back by itself on some errors (I/O error, out of memory),
+    # and the run must not go on and report merges that were taken back.
+    was_open = conn.in_transaction
     try:
         conn.execute("REINDEX idx_urls_evidence_occurrence")
     except Exception:
-        pass  # Index may not exist in older databases
+        if was_open and not conn.in_transaction:
+            raise
+        # Index may not exist in older databases
+    was_open = conn.in_transaction
     try:
         conn.execute("REINDEX idx_urls_evidence_domain_nocase_first_seen")
     except sqlite3.OperationalError:
-        pass  # Added by evidence migration 0004; absent in minimal schemas
+        if was_open and not conn.in_transaction:
+            raise
+        # Added by evidence migration 0004; absent in minimal schemas
 
     # Count total after
     total_after = conn.execute(
         f"SELECT COUNT(*) FROM urls WHERE evidence_id = ? AND discovered_by IN ({placeholders})",
         (evidence_id, *sources)
     ).fetchone()[0]
+
+    # The one commit of the run
+    conn.commit()
 
     return {
         "total_before": total_before,

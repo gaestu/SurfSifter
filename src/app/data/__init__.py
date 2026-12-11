@@ -53,6 +53,7 @@ from ._images import ImageQueryMixin
 from ._urls import (
     UrlCursor,
     UrlDeduplicationCancelled,
+    UrlDeduplicationFailed,
     UrlDomainChildPage,
     UrlDomainChildQuery,
     UrlDomainGroup,
@@ -96,6 +97,7 @@ __all__ = [
     "QueryCancelledError",
     "UrlCursor",
     "UrlDeduplicationCancelled",
+    "UrlDeduplicationFailed",
     "UrlDomainChildPage",
     "UrlDomainChildQuery",
     "UrlDomainGroup",

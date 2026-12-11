@@ -1335,6 +1335,7 @@ def _deduplication_closed_while_held(window, qtbot, monkeypatch, tmp_path, kept_
     [item for item in items if item.text() == "dup_test"][0].setSelected(True)
     # As the analysis leaves it
     dialog._analysis_result = {"duplicates": _DUPLICATE_GROUPS}
+    dialog._analysis_config = dialog._get_config()
     dialog._execute_deduplication()
     kept = _Kept(dialog._execute_worker, release, terminated, check_database)
     kept_workers.append(kept)
@@ -1762,9 +1763,12 @@ def _file_list_match_held_at_its_end(window, qtbot, monkeypatch, tmp_path, kept_
 def _deduplication_held_at_its_end(
     window, qtbot, monkeypatch, tmp_path, kept_workers, fail, call_through=False
 ) -> _HeldAtItsEnd:
-    """A deduplication held after the helper committed its merges and ran its REINDEX statements.
+    """A deduplication held after the helper committed its merges, its REINDEX statements and its count.
 
-    With ``call_through`` the URLs tab really refreshes (and the refresh is recorded).
+    With ``fail`` it is held where the helper starts instead, and the helper
+    raises then without changing anything: an error comes before the one
+    commit of the helper (issue #211). With ``call_through`` the URLs tab
+    really refreshes (and the refresh is recorded).
     """
     import app.common.dialogs.deduplicate_urls as dedupe_module
     import core.database.helpers as helpers_module
@@ -1786,11 +1790,13 @@ def _deduplication_held_at_its_end(
     dedupe = helpers_module.deduplicate_urls
 
     def held_dedupe(*args, **kwargs):
+        if fail:
+            reached.set()
+            release.wait(TIMEOUT_MS / 1000)
+            raise sqlite3.OperationalError(_FAILURE)
         result = dedupe(*args, **kwargs)
         reached.set()
         release.wait(TIMEOUT_MS / 1000)
-        if fail:
-            raise sqlite3.OperationalError(_FAILURE)
         return result
 
     monkeypatch.setattr(helpers_module, "deduplicate_urls", held_dedupe)
@@ -1808,9 +1814,10 @@ def _deduplication_held_at_its_end(
     completed: List[bool] = []
 
     def check_database() -> None:
-        # The merges were committed by the helper, also before the error
-        assert _read(db_file, "SELECT COUNT(*) FROM urls WHERE discovered_by = 'dup_test'") == [(_DUPLICATE_GROUPS,)]
-        expected = (1, _FAILURE) if fail else (0, None)
+        # The merges were committed by the helper; an error is rolled back (issue #211)
+        expected_rows = 2 * _DUPLICATE_GROUPS if fail else _DUPLICATE_GROUPS
+        assert _read(db_file, "SELECT COUNT(*) FROM urls WHERE discovered_by = 'dup_test'") == [(expected_rows,)]
+        expected = (1, f"{_FAILURE}; no URL was changed") if fail else (0, None)
         assert _read(db_file, "SELECT exit_code, stderr FROM process_log WHERE task = 'url_deduplication'") == [
             expected
         ]
@@ -1823,6 +1830,7 @@ def _deduplication_held_at_its_end(
     items = [dialog.sources_list.item(row) for row in range(dialog.sources_list.count())]
     [item for item in items if item.text() == "dup_test"][0].setSelected(True)
     dialog._analysis_result = {"duplicates": _DUPLICATE_GROUPS}
+    dialog._analysis_config = dialog._get_config()
     dialog._execute_deduplication()
     held = _HeldAtItsEnd(
         dialog._execute_worker,
