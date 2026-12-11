@@ -80,6 +80,12 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
 
+      # Before the build: the executable bundles dist/sbom.json and
+      # dist/THIRD_PARTY_LICENSES.md (packaging/*.spec), and the Tooling &
+      # Dependencies Manifest appendix names them with their SHA-256
+      - name: Generate SBOM and license report
+        run: bash scripts/gen-sbom.sh
+
       - name: Build wheel
         run: poetry build --format wheel
 
@@ -93,9 +99,6 @@ jobs:
           poetry run pyinstaller packaging/windows.spec --clean --noconfirm
         env:
           QT_QPA_PLATFORM: offscreen
-
-      - name: Generate SBOM and license report
-        run: bash scripts/gen-sbom.sh
 
       - name: Prepare and validate Linux artifacts
         run: |
@@ -170,6 +173,11 @@ jobs:
           Copy-Item "$binDir\\icat.exe" $dest -Force -ErrorAction SilentlyContinue
           Copy-Item "$binDir\\*.dll" $dest -Force -ErrorAction SilentlyContinue
 
+      # Before the build, as on Linux: the executable bundles them
+      - name: Generate SBOM and license report
+        shell: bash
+        run: bash scripts/gen-sbom.sh
+
       - name: Build Windows executable
         run: poetry run pyinstaller packaging/windows.spec --clean --noconfirm
 
@@ -187,6 +195,16 @@ jobs:
           if (-not (Test-Path artifacts/surfsifter-windows.exe)) {
             throw "Expected artifacts/surfsifter-windows.exe to exist"
           }
+
+          # The SBOM and license list bundled in the Windows executable,
+          # published under names of their own beside the Linux ones
+          foreach ($file in @("dist/sbom.json", "dist/THIRD_PARTY_LICENSES.md")) {
+            if (-not (Test-Path $file) -or (Get-Item $file).Length -eq 0) {
+              throw "Expected $file to exist and not be empty"
+            }
+          }
+          Copy-Item dist/sbom.json artifacts/sbom-windows.json -Force
+          Copy-Item dist/THIRD_PARTY_LICENSES.md artifacts/THIRD_PARTY_LICENSES-windows.md -Force
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -232,6 +250,8 @@ jobs:
             linux-build/sbom.json
             linux-build/THIRD_PARTY_LICENSES.md
             windows-build/surfsifter-windows.exe
+            windows-build/sbom-windows.json
+            windows-build/THIRD_PARTY_LICENSES-windows.md
           )
 
           for file in "${required[@]}"; do
@@ -255,6 +275,8 @@ jobs:
             echo "windows-build/surfsifter-windows.exe"
             echo "linux-build/sbom.json"
             echo "linux-build/THIRD_PARTY_LICENSES.md"
+            echo "windows-build/sbom-windows.json"
+            echo "windows-build/THIRD_PARTY_LICENSES-windows.md"
             echo ""
             echo "[linux_wheels]"
             for wheel in linux-build/*.whl; do

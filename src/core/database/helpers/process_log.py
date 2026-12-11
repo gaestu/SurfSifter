@@ -16,6 +16,7 @@ __all__ = [
     "get_process_logs",
     "create_process_log",
     "finalize_process_log",
+    "get_tool_call_rows",
 ]
 
 
@@ -133,6 +134,49 @@ def get_process_logs(
     ).fetchall()
 
     return [dict(row) for row in rows]
+
+
+def get_tool_call_rows(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+) -> List[Dict[str, Any]]:
+    """
+    The process_log rows of the external program calls of an evidence.
+
+    A call of an external program has a row of its own whose
+    ``extractor_name`` is ``<extractor>:<task>``, ``task`` being the tool
+    (the rows of ``extractors._shared.tool_calls``, issue #126, and the icat
+    row of Firefox Cache, issue #120). The tool record (path, version) is in
+    ``warnings_json``. The SwiftBeaver call that an ingestion records for
+    output of a version before #126 has ``<extractor>:tool`` (``task``
+    ``swiftbeaver``, no tool record); it is returned too. Rows of extractor
+    runs, ingestions and summaries (``<name>:ingest``,
+    ``<name>:ingest_summary``) do not have these forms and are not returned.
+
+    Args:
+        conn: SQLite connection to evidence database
+        evidence_id: Evidence ID
+
+    Returns:
+        The rows as dicts, in the order they were written (``id``)
+    """
+    cursor = conn.execute(
+        """
+        SELECT * FROM process_log
+        WHERE evidence_id = ?
+          AND task IS NOT NULL AND task != ''
+          AND (
+                (length(extractor_name) > length(task) + 1
+                 AND substr(extractor_name, -length(task) - 1) = ':' || task)
+             OR (length(extractor_name) > 5
+                 AND substr(extractor_name, -5) = ':tool')
+          )
+        ORDER BY id
+        """,
+        (evidence_id,),
+    )
+    columns = [description[0] for description in cursor.description]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
 def create_process_log(

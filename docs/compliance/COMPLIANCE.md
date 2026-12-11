@@ -21,3 +21,5 @@ This produces:
 - `dist/THIRD_PARTY_LICENSES.md` – Markdown summary (with authors and URLs) for included dependencies.
 
 Store these alongside release artifacts to make downstream reviews easier.
+
+The release workflow runs the script before the PyInstaller builds, on Linux and on Windows, and both executables bundle the two files under `dist/` (`packaging/*.spec`). The release publishes the Linux files as `sbom.json` and `THIRD_PARTY_LICENSES.md` and the Windows files as `sbom-windows.json` and `THIRD_PARTY_LICENSES-windows.md`; `SHA256SUMS.txt` lists all four. The **Tooling & Dependencies Manifest** report appendix names the bundled files with their SHA-256, so a report can be matched to the SBOM of the build that made it. A local build bundles whatever `dist/` holds at that time; run the script first.

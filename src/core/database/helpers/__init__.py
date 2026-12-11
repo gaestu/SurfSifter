@@ -21,7 +21,7 @@ Exports:
 - URLs: insert_url*, get_urls, delete_urls_by_run
 - URL search index: ensure_url_search_index, build_url_search_index_step, plan_url_search_candidates
 - Timeline: insert_timeline_*, get_timeline_*, delete_timeline_by_run
-- Process Log: insert_process_log, get_process_logs
+- Process Log: insert_process_log, get_process_logs, get_tool_call_rows
 - Artifacts (bulk_extractor): insert_bitcoins, insert_emails, insert_ips, etc.
 - Autofill: insert_autofill_*, get_autofill_*, credentials, credit cards
 - Sessions: insert_session_*, get_session_*, closed_tabs
@@ -298,6 +298,7 @@ from .process_log import (
     get_process_logs,
     create_process_log,
     finalize_process_log,
+    get_tool_call_rows,
 )
 
 # Artifacts (bulk_extractor output)
@@ -959,6 +960,7 @@ __all__ = [
     "get_process_logs",
     "create_process_log",
     "finalize_process_log",
+    "get_tool_call_rows",
     # Artifacts (bulk_extractor)
     "insert_bitcoins",
     "insert_bitcoin_addresses",

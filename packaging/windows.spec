@@ -27,6 +27,11 @@ _add_if_exists(additional_dirs, project_root / "docs", "docs")
 _add_if_exists(additional_dirs, project_root / "src" / "reports", "src/reports")
 _add_if_exists(additional_dirs, project_root / "reference_lists", "reference_lists")
 _add_if_exists(additional_dirs, project_root / "pyproject.toml", ".")
+# SBOM and license list of the build (scripts/gen-sbom.sh, run before the
+# build by the release workflow): the Tooling & Dependencies Manifest appendix
+# names them with their SHA-256 (issue #2)
+_add_if_exists(additional_dirs, project_root / "dist" / "sbom.json", "dist")
+_add_if_exists(additional_dirs, project_root / "dist" / "THIRD_PARTY_LICENSES.md", "dist")
 
 # Database migration SQL files — required for case/evidence DB initialization
 _add_if_exists(

@@ -559,6 +559,8 @@ class ReportBuilder:
             render_config["_locale"] = self._locale
             render_config["_translations"] = self._translations
             render_config["_date_format"] = self._data.date_format
+            # The date of the report, as the page footer shows it
+            render_config["_report_date"] = self._format_author_date()
             # Forward progress / cancellation hooks to modules
             if progress_callback is not None:
                 render_config["_progress_callback"] = progress_callback
