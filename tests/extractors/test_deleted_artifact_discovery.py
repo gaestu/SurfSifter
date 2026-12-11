@@ -12,6 +12,7 @@ import pytest
 from unittest.mock import MagicMock, patch
 
 from extractors._shared.file_list_discovery import (
+    FileListDiscoveryResult,
     FileListMatch,
     discover_from_file_list,
 )
@@ -191,9 +192,9 @@ class TestExtractorConfigPassthrough:
         with patch(
             "extractors.browser.ie_legacy.tab_recovery.extractor.discover_from_file_list"
         ) as mock_discover:
-            mock_discover.return_value = MagicMock(
-                is_empty=True, matches_by_partition={}, get_all_matches=lambda: []
-            )
+            # An empty result of the real type: the discovery keeps one row
+            # per path of it (one_row_per_path, #159)
+            mock_discover.return_value = FileListDiscoveryResult()
             extractor._discover_files_multi_partition(
                 mock_conn, 1, mock_callbacks, include_deleted=True
             )
@@ -215,9 +216,9 @@ class TestExtractorConfigPassthrough:
         with patch(
             "extractors.browser.ie_legacy.tab_recovery.extractor.discover_from_file_list"
         ) as mock_discover:
-            mock_discover.return_value = MagicMock(
-                is_empty=True, matches_by_partition={}, get_all_matches=lambda: []
-            )
+            # An empty result of the real type: the discovery keeps one row
+            # per path of it (one_row_per_path, #159)
+            mock_discover.return_value = FileListDiscoveryResult()
             extractor._discover_files_multi_partition(
                 mock_conn, 1, mock_callbacks
             )

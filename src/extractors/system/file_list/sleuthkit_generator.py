@@ -738,11 +738,13 @@ class SleuthKitFileListGenerator:
         stderr_thread.start()
 
         # Track how many new rows were actually inserted into SQLite.
-        # IMPORTANT: The schema enforces a unique path per evidence+partition:
-        #   idx_file_list_unique_path (evidence_id, COALESCE(partition_index,-1), file_path)
-        # and we use INSERT OR IGNORE, so many parsed entries (especially deleted)
-        # will be ignored as duplicates. Returning inserted counts keeps UI/manifest
-        # consistent with what's actually stored in the DB.
+        # IMPORTANT: The schema enforces a unique key per row (#159):
+        #   idx_file_list_unique_entry (evidence_id, COALESCE(partition_index,-1),
+        #   file_path, COALESCE(deleted,0), COALESCE(inode,''))
+        # and we use INSERT OR IGNORE, so an entry listed again with the same
+        # key (every entry of the deleted pass, an entry already in the list
+        # from an earlier run) is ignored. Returning inserted counts keeps
+        # UI/manifest consistent with what's actually stored in the DB.
         before_count = 0
         try:
             before_count = self.evidence_conn.execute(
@@ -895,7 +897,8 @@ class SleuthKitFileListGenerator:
 
         if ignored_as_duplicates:
             logger.info(
-                "Partition %d (%s): %d parsed, %d inserted, %d ignored (duplicate file_path)",
+                "Partition %d (%s): %d parsed, %d inserted, %d ignored "
+                "(same path, deleted flag and metadata address)",
                 partition_index,
                 pass_type,
                 parsed_in_pass,
@@ -909,15 +912,15 @@ class SleuthKitFileListGenerator:
         """
         Insert batch of entries using executemany.
 
-        Uses INSERT OR IGNORE which means:
-        - First occurrence of a (evidence_id, partition_index, file_path) wins
-        - Since allocated files are processed before deleted files, allocated wins
-        - A deleted file with same path as an allocated file is silently skipped
-
-        This is acceptable because:
-        - The allocated version has more reliable metadata
-        - The deleted flag can be inferred from inode analysis if needed
-        - For forensic completeness, both versions would need schema changes
+        Uses INSERT OR IGNORE on the key (evidence_id, partition_index,
+        file_path, deleted, inode) (#159), which means:
+        - A live file and a deleted entry with the same path are both kept;
+          the first pass (no -d) lists both, in the order of the directories
+        - Deleted entries of one path with different metadata addresses are
+          all kept
+        - A row equal in the whole key is dropped: it names the same metadata
+          record, from which fls takes times and size. The deleted pass (-d)
+          lists again what the first pass listed, so its rows are dropped
 
         Args:
             entries: List of BodyfileEntry objects

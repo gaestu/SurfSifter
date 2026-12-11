@@ -52,6 +52,8 @@ from ...._shared.extracted_paths import (
 )
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
+    one_row_per_path,
+    record_discovery_notes,
     require_file_list,
     abort_on_discovery_error,
     open_listed_partition,
@@ -207,10 +209,12 @@ class IETabRecoveryExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
         include_deleted = config.get("include_deleted", False)
+        discovery_notes: List[str] = []
         try:
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, callbacks,
                 include_deleted=include_deleted,
+                discovery_notes=discovery_notes,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -218,6 +222,7 @@ class IETabRecoveryExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
             )
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Flatten for counting
         all_files = []
@@ -500,14 +505,27 @@ class IETabRecoveryExtractor(BaseExtractor):
         except Exception:
             return None
 
+    @staticmethod
+    def _is_recovery_file(match) -> bool:
+        """A .dat file in a Recovery path: the files this extractor reads."""
+        return (
+            match.file_name.lower().endswith(".dat")
+            and "recovery" in match.file_path.lower()
+        )
+
     def _discover_files_multi_partition(
         self,
         evidence_conn,
         evidence_id: int,
         callbacks: ExtractorCallbacks,
         include_deleted: bool = False,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[int, List[Dict]]:
-        """Discover recovery files across ALL partitions using file_list."""
+        """Discover recovery files across ALL partitions using file_list.
+
+        ``discovery_notes`` gets a note for each deleted row left out because
+        its path has another row (``one_row_per_path``, #159).
+        """
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
@@ -515,6 +533,12 @@ class IETabRecoveryExtractor(BaseExtractor):
             path_patterns=["%Recovery%Active%", "%Recovery%Last Active%", "%Recovery%Immersive%"],
             exclude_deleted=not include_deleted,
         )
+        # One row per path: read by its path, a deleted row of a path that
+        # has a live row would give the live file again (#159). Only the rows
+        # this extractor reads count (.dat files in Recovery paths).
+        result = one_row_per_path(result, wanted=self._is_recovery_file)
+        if discovery_notes is not None:
+            discovery_notes.extend(result.notes)
 
         if result.is_empty:
             callbacks.on_log("No tab recovery files found in file_list", "info")
@@ -526,9 +550,7 @@ class IETabRecoveryExtractor(BaseExtractor):
             files_list = []
             for match in matches:
                 # Only include .dat files in Recovery paths
-                if not match.file_name.lower().endswith(".dat"):
-                    continue
-                if "recovery" not in match.file_path.lower():
+                if not self._is_recovery_file(match):
                     continue
 
                 user = extract_user_from_path(match.file_path)

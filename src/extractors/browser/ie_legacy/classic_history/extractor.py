@@ -46,6 +46,8 @@ from ...._shared.extracted_paths import (
 )
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
+    one_row_per_path,
+    record_discovery_notes,
     require_file_list,
     abort_on_discovery_error,
     open_listed_partition,
@@ -187,10 +189,12 @@ class IEClassicHistoryExtractor(BaseExtractor):
 
         # include_deleted defaults to True for classic history (high-value deleted artifacts)
         include_deleted = config.get("include_deleted", True)
+        discovery_notes: List[str] = []
         try:
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, callbacks,
                 include_deleted=include_deleted,
+                discovery_notes=discovery_notes,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -198,6 +202,7 @@ class IEClassicHistoryExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
             )
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         all_files = []
         for files_list in files_by_partition.values():
@@ -496,8 +501,13 @@ class IEClassicHistoryExtractor(BaseExtractor):
         evidence_id: int,
         callbacks: ExtractorCallbacks,
         include_deleted: bool = True,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[int, List[Dict]]:
-        """Discover History.IE5 files across all partitions using file_list."""
+        """Discover History.IE5 files across all partitions using file_list.
+
+        ``discovery_notes`` gets a note for each deleted row left out because
+        its path has another row (``one_row_per_path``, #159).
+        """
         # Use patterns from _patterns.py for discovery
         all_patterns = get_all_patterns("history")
 
@@ -515,6 +525,11 @@ class IEClassicHistoryExtractor(BaseExtractor):
             path_patterns=["%History.IE5%", "%Content.IE5%"],
             exclude_deleted=not include_deleted,
         )
+        # One row per path: read by its path, a deleted row of a path that
+        # has a live row would give the live file again (#159)
+        result = one_row_per_path(result)
+        if discovery_notes is not None:
+            discovery_notes.extend(result.notes)
 
         if result.is_empty:
             callbacks.on_log("No History.IE5 files found in file_list", "info")

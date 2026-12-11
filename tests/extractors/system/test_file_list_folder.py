@@ -280,7 +280,9 @@ def test_indexes_are_there_after_the_walk(folder_fs, evidence_db, case_context):
     FolderFileListGenerator(evidence_db, case_context.evidence_id, folder_fs).generate()
 
     names = index_names(evidence_db)
-    assert "idx_file_list_unique_path" in names
+    # The unique key of #159; the former path-only index is gone
+    assert "idx_file_list_unique_entry" in names
+    assert "idx_file_list_unique_path" not in names
     assert set(FILE_LIST_INDEXES) <= names
 
 

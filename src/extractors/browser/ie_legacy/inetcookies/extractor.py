@@ -48,6 +48,8 @@ from ...._shared.extracted_paths import (
 )
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
+    one_row_per_path,
+    record_discovery_notes,
     require_file_list,
     abort_on_discovery_error,
     open_listed_partition,
@@ -202,6 +204,10 @@ class IEINetCookiesExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
             )
+        # One row per path: read by its path, a deleted row of a path that
+        # has a live row would give the live file again (#159)
+        result = one_row_per_path(result)
+        record_discovery_notes(manifest_data, callbacks, result.notes)
         # Convert FileListMatch objects to expected dict format
         discovered_files = [
             {

@@ -1206,13 +1206,15 @@ class TestV18xUpgradePath:
         migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
         _ensure_file_list_partition_columns(conn)
 
-        # Verify unique index was updated to include partition_index
-        # Get index definition
+        # Verify the unique key replaced the path-only index (#159)
         index_sql = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_file_list_unique_path'"
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_file_list_unique_entry'"
         ).fetchone()[0]
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='idx_file_list_unique_path'"
+        ).fetchone()[0] == 0
 
-        # The new index should include COALESCE(partition_index, -1)
+        # The key should include COALESCE(partition_index, -1)
         assert "partition_index" in index_sql.lower(), f"Index not updated: {index_sql}"
 
         # Now test: insert same path on two different partitions - should succeed
@@ -1333,7 +1335,8 @@ class TestV18xUpgradePath:
         index_names = [row[0] for row in indexes]
         auto_indexes = [name for name in index_names if name.startswith("sqlite_autoindex_")]
         assert len(auto_indexes) == 0, f"Auto-index should have been removed: {auto_indexes}"
-        assert "idx_file_list_unique_path" in index_names
+        assert "idx_file_list_unique_entry" in index_names
+        assert "idx_file_list_unique_path" not in index_names
 
         # Verify columns were added
         columns = {row[1] for row in conn.execute("PRAGMA table_info(file_list)")}
@@ -1397,11 +1400,14 @@ class TestV18xUpgradePath:
         # Run the upgrade helper (columns won't be added, but index should be fixed)
         _ensure_file_list_partition_columns(conn)
 
-        # Verify index was updated
+        # Verify the unique key replaced the old index (#159)
         new_sql = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE name='idx_file_list_unique_path'"
+            "SELECT sql FROM sqlite_master WHERE name='idx_file_list_unique_entry'"
         ).fetchone()[0]
         assert "partition_index" in new_sql.lower(), f"Index not updated: {new_sql}"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='idx_file_list_unique_path'"
+        ).fetchone()[0] == 0
 
         # Verify duplicate paths across partitions now work
         conn.execute("""

@@ -553,7 +553,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         if db_exists:
             _assert_evidence_baseline(conn, real_path)
         migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
-        # Ensure  columns exist (handles v1.8.x upgrade path)
+        # Ensure  columns exist (handles v1.8.x upgrade path), and the unique
+        # key of a file_list row (issue #159)
         _ensure_file_list_partition_columns(conn)
         # Ensure  columns exist (handles  upgrade path)
         _ensure_cookies_origin_attributes_columns(conn)
@@ -605,8 +606,9 @@ def _ensure_file_list_partition_columns(conn: sqlite3.Connection) -> None:
     didn't include these columns. SQLite doesn't support "ALTER TABLE ... ADD
     COLUMN IF NOT EXISTS", so we check via PRAGMA and add if missing.
 
-    Also updates unique constraints to include partition_index, allowing the same
-    file path to exist on different partitions (multi-partition EWF support).
+    Also ensures the unique key of a row (``_ensure_file_list_unique_index``):
+    the same file path on different partitions (multi-partition EWF support),
+    and a live and a deleted entry of one path (#159), are separate rows.
     Handles both named indexes and table-level UNIQUE constraints (auto-indexes).
 
     Called after migrate() to ensure columns exist before any code uses them.
@@ -634,6 +636,12 @@ def _ensure_file_list_partition_columns(conn: sqlite3.Connection) -> None:
         LOGGER.info("Added inode column to file_list (v1.8.x upgrade)")
         needs_commit = True
 
+    # Part of the unique key (#159); the baseline has it, older tables may not
+    if "deleted" not in columns:
+        conn.execute("ALTER TABLE file_list ADD COLUMN deleted BOOLEAN DEFAULT 0")
+        LOGGER.info("Added deleted column to file_list")
+        needs_commit = True
+
     # Ensure partition index exists (idempotent)
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_file_list_partition
@@ -648,93 +656,89 @@ def _ensure_file_list_partition_columns(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+# Unique key of file_list since migration 0021 (#159), and the index it
+# replaces. A live file and a deleted entry with the same path are two rows, and
+# so are deleted entries of one path with different metadata addresses. Rows
+# equal in all five parts name the same metadata record, from which fls takes
+# times and size: the first one stays (INSERT OR IGNORE).
+FILE_LIST_UNIQUE_KEY_INDEX = "idx_file_list_unique_entry"
+FILE_LIST_FORMER_UNIQUE_INDEX = "idx_file_list_unique_path"
+FILE_LIST_UNIQUE_KEY_SQL = (
+    f"CREATE UNIQUE INDEX IF NOT EXISTS {FILE_LIST_UNIQUE_KEY_INDEX} ON file_list("
+    "evidence_id, COALESCE(partition_index, -1), file_path, "
+    "COALESCE(deleted, 0), COALESCE(inode, ''))"
+)
+
+
 def _ensure_file_list_unique_index(conn: sqlite3.Connection) -> None:
     """
-    Ensure file_list unique constraint includes partition_index.
+    Ensure file_list has its unique key (marker migration 0021, #159).
 
     Handles three cases:
-    1. Named index 'idx_file_list_unique_path' without partition_index → drop and recreate
-    2. Table-level UNIQUE constraint (auto-index) → recreate table
-    3. Correct index already exists → no-op
+    1. Table-level UNIQUE constraint (auto-index of a test or very old
+       database) → recreate the table without it, with the key
+    2. Key index present, former index gone → no-op
+    3. Otherwise → create the key index, drop the former path-only index
+
+    The former key (evidence, partition, path) is stricter than the new one,
+    so creating the new index cannot fail on rows the former index allowed.
+    Without any unique index (a database the helper never saw) duplicates are
+    possible: then the later rows of a key are removed first.
     """
-    # Get all indexes on file_list
     indexes = conn.execute("""
-        SELECT name, sql FROM sqlite_master
+        SELECT name FROM sqlite_master
         WHERE type='index' AND tbl_name='file_list'
     """).fetchall()
-
-    # Check if we already have the correct unique index
-    for name, sql in indexes:
-        if name == "idx_file_list_unique_path" and sql:
-            # Check if it includes partition_index
-            if "partition_index" in sql.lower():
-                LOGGER.debug("idx_file_list_unique_path already includes partition_index")
-                return
-
-    # Check for named index that needs updating
     index_names = {row[0] for row in indexes}
-    if "idx_file_list_unique_path" in index_names:
-        conn.execute("DROP INDEX idx_file_list_unique_path")
-        try:
-            conn.execute("""
-                CREATE UNIQUE INDEX idx_file_list_unique_path
-                ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-            """)
-        except sqlite3.IntegrityError:
-            _dedupe_file_list(conn)
-            conn.execute("""
-                CREATE UNIQUE INDEX idx_file_list_unique_path
-                ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-            """)
-        LOGGER.info("Updated idx_file_list_unique_path to include partition_index")
-        conn.commit()
-        return
 
-    # Check for auto-indexes from table-level UNIQUE constraints
-    # These have names like 'sqlite_autoindex_file_list_1'
-    auto_indexes = [name for name in index_names if name.startswith("sqlite_autoindex_")]
-
-    if auto_indexes:
-        # Table has a UNIQUE constraint - need to recreate the table
+    # Auto-indexes from table-level UNIQUE constraints have names like
+    # 'sqlite_autoindex_file_list_1'; they would hold a path to one row
+    if any(name.startswith("sqlite_autoindex_") for name in index_names):
         LOGGER.info("Detected table-level UNIQUE constraint, rebuilding file_list table")
         _rebuild_file_list_without_unique_constraint(conn)
         return
 
-    # No conflicting unique constraint found, create the correct one
+    if (
+        FILE_LIST_UNIQUE_KEY_INDEX in index_names
+        and FILE_LIST_FORMER_UNIQUE_INDEX not in index_names
+    ):
+        LOGGER.debug("%s already present", FILE_LIST_UNIQUE_KEY_INDEX)
+        return
+
     try:
-        conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_file_list_unique_path
-            ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-        """)
+        conn.execute(FILE_LIST_UNIQUE_KEY_SQL)
     except sqlite3.IntegrityError:
         _dedupe_file_list(conn)
-        conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_file_list_unique_path
-            ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-        """)
+        conn.execute(FILE_LIST_UNIQUE_KEY_SQL)
+    conn.execute(f"DROP INDEX IF EXISTS {FILE_LIST_FORMER_UNIQUE_INDEX}")
     conn.commit()
+    LOGGER.info(
+        "file_list unique key includes the deleted flag and the metadata address"
+    )
 
 
 def _dedupe_file_list(conn: sqlite3.Connection) -> None:
     """
-    Remove duplicate file_list rows that violate the unique path constraint.
+    Remove duplicate file_list rows that violate the unique key; the first row
+    of a key stays.
     """
     dupes = conn.execute("""
         SELECT COUNT(*) FROM (
-            SELECT evidence_id, COALESCE(partition_index, -1) AS partition_key, file_path
-            FROM file_list
-            GROUP BY evidence_id, partition_key, file_path
+            SELECT 1 FROM file_list
+            GROUP BY evidence_id, COALESCE(partition_index, -1), file_path,
+                     COALESCE(deleted, 0), COALESCE(inode, '')
             HAVING COUNT(*) > 1
         )
     """).fetchone()[0]
     if not dupes:
         return
-    LOGGER.warning("Deduplicating %d file_list key(s) before recreating unique index", dupes)
+    LOGGER.warning("Deduplicating %d file_list key(s) before creating the unique index", dupes)
     conn.execute("""
         DELETE FROM file_list
         WHERE id NOT IN (
             SELECT MIN(id) FROM file_list
-            GROUP BY evidence_id, COALESCE(partition_index, -1), file_path
+            GROUP BY evidence_id, COALESCE(partition_index, -1), file_path,
+                     COALESCE(deleted, 0), COALESCE(inode, '')
         )
     """)
     conn.commit()
@@ -782,11 +786,9 @@ def _rebuild_file_list_without_unique_constraint(conn: sqlite3.Connection) -> No
     conn.execute("DROP TABLE file_list")
     conn.execute("ALTER TABLE file_list_new RENAME TO file_list")
 
-    # Create correct indexes (only for columns that exist)
-    conn.execute("""
-        CREATE UNIQUE INDEX idx_file_list_unique_path
-        ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-    """)
+    # Create correct indexes (only for columns that exist). The table-level
+    # constraint was stricter than the key, so the key cannot fail.
+    conn.execute(FILE_LIST_UNIQUE_KEY_SQL)
 
     if "partition_index" in col_set:
         conn.execute("""
@@ -805,7 +807,7 @@ def _rebuild_file_list_without_unique_constraint(conn: sqlite3.Connection) -> No
         """)
 
     conn.commit()
-    LOGGER.info("Rebuilt file_list table with partition-aware unique index")
+    LOGGER.info("Rebuilt file_list table with its unique key")
 
 
 def _ensure_extensions_preferences_columns(conn: sqlite3.Connection) -> None:

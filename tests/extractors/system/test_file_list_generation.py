@@ -574,7 +574,75 @@ def test_indexes_exist_after_a_failed_generation(generator, fake_fls, detected, 
         "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'file_list'"
     )}
     assert set(generator_module.FILE_LIST_INDEXES) <= names
-    assert "idx_file_list_unique_path" in names
+    # The unique key of #159; the former path-only index is gone
+    assert "idx_file_list_unique_entry" in names
+    assert "idx_file_list_unique_path" not in names
+
+
+# ---------------------------------------------------------------------------
+# A live file and deleted entries with the same path (#159)
+# ---------------------------------------------------------------------------
+
+def _listing_with_twins(fake_fls) -> None:
+    """The first pass lists deleted names too, in the order of the directory:
+    here a deleted entry before the live file of its path. The deleted pass
+    lists the deleted entries once more."""
+    deleted = [
+        bodyfile_line("/Windows/System32/config/SOFTWARE", inode="0", size=0, deleted=True),
+        bodyfile_line("/Users/a/Preferences", inode="200-128-1", deleted=True),
+        bodyfile_line("/Users/a/Preferences", inode="300-128-1", deleted=True),
+    ]
+    allocated = deleted[:1] + [
+        bodyfile_line("/Windows/System32/config/SOFTWARE", inode="42105-128-3", size=4096),
+        bodyfile_line("/Users/a/Preferences", inode="100-128-1"),
+    ] + deleted[1:]
+    (fake_fls.folder / f"allocated_{WINDOWS}").write_text("".join(f"{line}\n" for line in allocated))
+    (fake_fls.folder / f"deleted_{WINDOWS}").write_text("".join(f"{line}\n" for line in deleted))
+
+
+def test_live_and_deleted_entries_of_one_path_are_all_kept(generator, fake_fls, detected, evidence_db):
+    detected.partitions = [partition(2, WINDOWS)]
+    _listing_with_twins(fake_fls)
+
+    result = generator.generate()
+
+    assert result.success is True
+    rows = evidence_db.execute(
+        "SELECT file_path, deleted, inode, size_bytes FROM file_list ORDER BY id"
+    ).fetchall()
+    # In the order fls listed them; the deleted pass adds nothing
+    assert [tuple(row) for row in rows] == [
+        ("/Windows/System32/config/SOFTWARE", 1, "0", 0),
+        ("/Windows/System32/config/SOFTWARE", 0, "42105-128-3", 4096),
+        ("/Users/a/Preferences", 0, "100-128-1", 10),
+        ("/Users/a/Preferences", 1, "200-128-1", 10),
+        ("/Users/a/Preferences", 1, "300-128-1", 10),
+    ]
+    assert result.total_files == 5
+
+
+def test_discovery_gives_the_live_file_and_on_request_every_deleted_entry(
+    generator, fake_fls, detected, evidence_db, case_context
+):
+    detected.partitions = [partition(2, WINDOWS)]
+    _listing_with_twins(fake_fls)
+    generator.generate()
+
+    live = discover_from_file_list(
+        evidence_db, case_context.evidence_id, filename_patterns=["SOFTWARE", "Preferences"],
+    )
+    assert sorted((m.file_path, m.inode) for m in live.get_all_matches()) == [
+        ("/Users/a/Preferences", 100),
+        ("/Windows/System32/config/SOFTWARE", 42105),
+    ]
+
+    every = discover_from_file_list(
+        evidence_db, case_context.evidence_id, filename_patterns=["Preferences"],
+        exclude_deleted=False,
+    )
+    assert sorted((m.deleted, m.inode) for m in every.get_all_matches()) == [
+        (False, 100), (True, 200), (True, 300),
+    ]
 
 
 # ---------------------------------------------------------------------------

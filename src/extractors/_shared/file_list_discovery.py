@@ -58,9 +58,9 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
 from core.logging import get_logger
 from .file_list_marks import is_realloc as _is_realloc
@@ -79,6 +79,7 @@ __all__ = [
     "discover_from_file_list",
     "discover_root_globs",
     "listed_file_states",
+    "one_row_per_path",
     "same_listed_partition",
     "LISTED",
     "LISTED_DELETED",
@@ -691,6 +692,109 @@ def listed_file_states(
         LOGGER.error("file_list query failed: %s", e)
         raise FileListQueryError(str(e)) from e
     return states
+
+
+def _may_hold_data(match: FileListMatch) -> bool:
+    """A deleted row whose metadata record can hold data of its own: it has a
+    metadata address other than 0 and is not listed with size 0 (the rule of
+    Firefox Cache, #121)."""
+    return match.inode not in (None, 0) and match.size_bytes != 0
+
+
+def one_row_per_path(
+    result: FileListDiscoveryResult,
+    wanted: Optional[Callable[[FileListMatch], bool]] = None,
+) -> FileListDiscoveryResult:
+    """
+    Keep one row per path and partition, for an extractor that reads a file
+    by its path and includes deleted rows (#159).
+
+    The file list holds a live file and a deleted entry with the same path as
+    two rows, and deleted entries of one path with different metadata
+    addresses as several rows. Read by path, all of them give one file: the
+    live one when the path has one. Per path and partition (folder and name
+    compared without case, as ``listed_file_states`` compares them) this
+    keeps the live rows (a file system that tells case apart can have two),
+    or one deleted row when the path has no live row: the first by
+    ``(no data, metadata address)``, so the choice does not depend on the
+    order of the query. Which deleted entry a read by path gives is up to
+    SleuthKit.
+
+    A row left out gets a note (``notes`` of the result, for
+    ``record_discovery_notes``, which makes the run ``partial``) with its
+    path, partition and metadata address when it names data that was not
+    read. No note for a row that names the same metadata record as a kept
+    row (that record was read) or that has no metadata address or size 0
+    (nothing to read).
+
+    An extractor that reads a deleted file by its metadata address (Firefox
+    Cache with icat, #121) needs every row and does not call this.
+
+    Args:
+        result: Result of ``discover_from_file_list``
+        wanted: The extractor's own selection of the rows; a row it does not
+            want is dropped first, without a note
+
+    Returns:
+        A result with the kept rows in their order, the notes of the given
+        result and the notes of the rows left out, ordered by partition, path
+        and metadata address. The given result is unchanged.
+    """
+    groups: Dict[Tuple[int, str], List[FileListMatch]] = {}
+    for match in result.get_all_matches():
+        if wanted is not None and not wanted(match):
+            continue
+        key = (match.partition_index, _listing_key(match.file_path))
+        groups.setdefault(key, []).append(match)
+
+    kept_ids: Set[int] = set()
+    notes = list(result.notes)
+    for key in sorted(groups):
+        rows = groups[key]
+        # Every live row stays: on a file system that tells case apart, two
+        # live names that differ only in case are two files
+        live = [m for m in rows if not m.deleted]
+        if live:
+            keep = live
+            heading = "Deleted file not read"
+            reason = (
+                "a file that is not deleted has the same path, and this "
+                "extractor reads files by their path"
+            )
+        else:
+            keep = [min(rows, key=lambda m: (not _may_hold_data(m), m.inode or 0, m.file_path))]
+            # The entry named may be the one SleuthKit gives for the path
+            heading = "Deleted entry not read separately"
+            reason = (
+                "the path has several deleted entries, and this extractor reads "
+                "files by their path: one of them is read (SleuthKit chooses which)"
+            )
+        kept_ids.update(id(m) for m in keep)
+        kept_records = {m.inode for m in keep}
+        left_out = sorted(
+            (m for m in rows if id(m) not in kept_ids),
+            key=lambda m: (m.inode is None, m.inode or 0, m.file_path),
+        )
+        for match in left_out:
+            if not _may_hold_data(match) or match.inode in kept_records:
+                continue
+            notes.append(
+                f"{heading}: {match.file_path} (partition "
+                f"{match.partition_index:d}, metadata address {match.inode:d}): {reason}"
+            )
+
+    matches_by_partition: Dict[int, List[FileListMatch]] = {}
+    for partition_index, matches in result.matches_by_partition.items():
+        kept = [m for m in matches if id(m) in kept_ids]
+        if kept:
+            matches_by_partition[partition_index] = kept
+    return replace(
+        result,
+        matches_by_partition=matches_by_partition,
+        total_matches=sum(len(m) for m in matches_by_partition.values()),
+        partitions_with_matches=sorted(matches_by_partition),
+        notes=notes,
+    )
 
 
 def discover_root_globs(
