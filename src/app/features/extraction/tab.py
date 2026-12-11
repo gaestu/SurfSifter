@@ -57,6 +57,7 @@ from extractors._shared.output_reuse import (
     unusable_output_message,
     unusable_run_status,
 )
+from extractors._shared.run_check import check_failed_reason
 from core.database import slugify_label
 from core.logging import get_logger
 from core.process_log_service import get_extractor_run_status
@@ -265,6 +266,7 @@ class ExtractionTab(QWidget):
                         self._run_all_worker.extractor_started,
                         self._run_all_worker.extractor_finished,
                         self._run_all_worker.batch_finished,
+                        self._run_all_worker.run_error,
                     ):
                         try:
                             signal.disconnect()
@@ -673,6 +675,8 @@ class ExtractionTab(QWidget):
         # All was pressed (#177)
         self._run_all_running_display = None
         self._run_all_cancel_requested = False
+        # The error the worker ended on without batch_finished (#220)
+        self._run_all_error = None
         # Track cumulative phase index for progress bar
         self._run_all_phase_index = {}  # meta.name -> cumulative_phase_start
         self._run_all_name_to_display = {}  # name -> display_name for reverse lookup
@@ -691,6 +695,10 @@ class ExtractionTab(QWidget):
         self._run_all_worker.extractor_started.connect(self._on_run_all_extractor_started)
         self._run_all_worker.extractor_finished.connect(self._on_run_all_extractor_finished)
         self._run_all_worker.batch_finished.connect(self._on_run_all_finished)
+        # A run() that ends on an error emits no batch_finished: the end of
+        # the thread closes the dialog then (#220)
+        self._run_all_worker.run_error.connect(self._on_run_all_error)
+        self._run_all_worker.finished.connect(self._on_run_all_thread_ended)
         self._run_all_worker.log_message.connect(lambda msg: self.log_message.emit(self.evidence_id, msg))
 
         # Handle cancel button
@@ -809,6 +817,46 @@ class ExtractionTab(QWidget):
         # Refresh extractor cards to show updated extraction/ingestion dates;
         # a failed or cancelled run can also have written its manifest, which
         # the status rows show
+        self.refresh_status(status_rows=True)
+
+    def _on_run_all_error(self, error: str) -> None:
+        """The Run All worker ended on an error, without batch_finished (#220)."""
+        self._run_all_error = error
+
+    def _on_run_all_thread_ended(self) -> None:
+        """
+        The thread of Run All has ended (#220).
+
+        ``batch_finished`` comes before the end of the thread, and its slot
+        has cleaned up the worker. If it has not, the run ended without a
+        summary: the dialog is closed, the worker cleaned up as after a
+        summary, and a box says that the run ended on an error. The end of
+        the thread of an earlier run changes nothing.
+        """
+        worker = self._run_all_worker
+        if worker is None or self.sender() is not worker:
+            return
+        error = self._run_all_error
+        self._run_all_progress.close()
+
+        worker.wait()
+        self._close_stats_write_scopes(worker)
+        worker.deleteLater()
+        self._run_all_worker = None
+
+        msg = PlainMessageBox(self)
+        msg.setWindowTitle("Run All")
+        msg.setIcon(QMessageBox.Critical)
+        msg.setText("Run All ended on an error.")
+        msg.setInformativeText(
+            f"{error or 'The run ended without a summary.'}\n\n"
+            "The extractors that ended before keep their results. The run log and "
+            "the evidence log have the details."
+        )
+        msg.exec()
+
+        # Extractors that ended before the error may have written data
+        self.data_changed.emit()
         self.refresh_status(status_rows=True)
 
     def _show_run_all_summary(
@@ -1120,13 +1168,18 @@ class ExtractionTab(QWidget):
 
         # Call can_run_extraction with the parameter it expects
         can_run_params = inspect.signature(extractor.can_run_extraction).parameters
-        if 'evidence_source_path' in can_run_params:
-            LOGGER.info("Checking if %s can run (evidence_source_path=%s)", extractor.metadata.name, evidence_source_path)
-            can_run, reason = extractor.can_run_extraction(evidence_source_path)
-        else:
-            # Default: evidence_fs (for modular extractors)
-            LOGGER.info("Checking if %s can run (evidence_fs=%s)", extractor.metadata.name, evidence_fs)
-            can_run, reason = extractor.can_run_extraction(evidence_fs)
+        try:
+            if 'evidence_source_path' in can_run_params:
+                LOGGER.info("Checking if %s can run (evidence_source_path=%s)", extractor.metadata.name, evidence_source_path)
+                can_run, reason = extractor.can_run_extraction(evidence_source_path)
+            else:
+                # Default: evidence_fs (for modular extractors)
+                LOGGER.info("Checking if %s can run (evidence_fs=%s)", extractor.metadata.name, evidence_fs)
+                can_run, reason = extractor.can_run_extraction(evidence_fs)
+        except Exception as exc:
+            # Answered as "cannot run", with the error as the reason (#220)
+            LOGGER.warning("The extraction check of %s failed", extractor.metadata.name, exc_info=True)
+            can_run, reason = False, check_failed_reason(exc)
         if not can_run:
             LOGGER.warning("Cannot run %s: %s", extractor.metadata.name, reason)
             raise _ExtractionNotPrepared("cannot_run", reason)
@@ -1654,8 +1707,13 @@ class ExtractionTab(QWidget):
             )
             return
 
-        # Check if can run
-        can_run, reason = extractor.can_run_ingestion(output_dir)
+        # Check if can run; a check that raises is answered as "cannot run",
+        # with the error as the reason (#220)
+        try:
+            can_run, reason = extractor.can_run_ingestion(output_dir)
+        except Exception as exc:
+            LOGGER.warning("The ingestion check of %s failed", extractor.metadata.name, exc_info=True)
+            can_run, reason = False, check_failed_reason(exc)
         if not can_run:
             QMessageBox.warning(
                 self,

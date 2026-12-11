@@ -11,6 +11,7 @@ from .database.helpers.statistics import sync_process_log_counters
 
 from extractors import ExtractorRegistry
 from extractors.callbacks import ExtractorCallbacks
+from extractors._shared.run_check import check_failed_reason
 
 LOGGER = get_logger("core.extraction_orchestrator")
 
@@ -129,6 +130,21 @@ def _raise_if_not_kept(result) -> None:
         raise RuntimeError(f"ingestion ended {status}" + (f": {reason}" if reason else ""))
 
 
+def _checked(check: Callable[[Any], Any], argument: Any, name: str) -> tuple:
+    """
+    ``check(argument)``, the ``can_run_extraction`` or ``can_run_ingestion``
+    of the extractor ``name``.
+
+    A check that raises is answered as "cannot run", with the error as the
+    reason (issue #220); the traceback goes to the log.
+    """
+    try:
+        return check(argument)
+    except Exception as exc:
+        LOGGER.warning("The check of %s failed", name, exc_info=True)
+        return False, check_failed_reason(exc)
+
+
 def run_extraction_pipeline(
     fs: Any,
     *,
@@ -228,7 +244,7 @@ def run_extraction_pipeline(
                 # source_path-based extractor
                 source_path = getattr(fs, "source_path", None)
                 if source_path:
-                    can_run, reason = extractor.can_run_extraction(source_path)
+                    can_run, reason = _checked(extractor.can_run_extraction, source_path, name)
                     if can_run:
                         try:
                             extraction_succeeded = extractor.run_extraction(
@@ -247,7 +263,7 @@ def run_extraction_pipeline(
                     skipped_extractors.append(f"{name} extraction: missing source_path")
             else:
                 # Others use fs
-                can_run, reason = extractor.can_run_extraction(fs)
+                can_run, reason = _checked(extractor.can_run_extraction, fs, name)
                 if can_run:
                     try:
                         extraction_succeeded = extractor.run_extraction(
@@ -277,7 +293,7 @@ def run_extraction_pipeline(
                     # Use parent extractor's output dir — downstream ingesters
                     # read manifest.json from the parent's output
                     ingest_dir = output_dir
-                    can_ingest, reason = ds_ext.can_run_ingestion(ingest_dir)
+                    can_ingest, reason = _checked(ds_ext.can_run_ingestion, ingest_dir, ds_name)
                     if can_ingest:
                         try:
                             LOGGER.info("Auto-triggering downstream ingestion: %s", ds_name)
@@ -303,7 +319,7 @@ def run_extraction_pipeline(
              if callbacks.is_cancelled():
                  break
 
-             can_run, reason = extractor.can_run_ingestion(output_dir)
+             can_run, reason = _checked(extractor.can_run_ingestion, output_dir, name)
              if can_run:
                  try:
                      _raise_if_not_kept(

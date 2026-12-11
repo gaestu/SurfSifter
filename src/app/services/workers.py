@@ -32,6 +32,7 @@ from app.services.net_download import TLS_ERROR_PREFIX, DownloadRequest, downloa
 from app.config.settings import NetworkSettings
 from app.data.case_data import CaseDataAccess
 from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
+from extractors._shared.run_check import check_failed_reason, error_text as _error_text
 
 _worker_logger = get_logger("app.services.workers")
 
@@ -1197,9 +1198,14 @@ class ExtractAndIngestWorker(QThread):
             cancelled before it started; they are in no other list (issue
             #177).
         log_message(str): message for logging
+        run_error(str): ``run()`` ended on an error that nothing else
+            caught; ``batch_finished`` is not emitted then (issue #220).
 
     ``cancel()`` reaches the extraction or ingestion that is running through
     its callbacks, and no extractor starts after it (issue #177).
+
+    An exception in one extractor's check or phase counts that extractor as
+    failed, and the batch goes on with the next one (issue #220).
 
     Moved to services/workers.py to fix dependency direction violation.
     """
@@ -1209,6 +1215,7 @@ class ExtractAndIngestWorker(QThread):
     # succeeded, partial, skipped, failed, cancelled, cancelled_extractors
     batch_finished = Signal(list, list, list, list, bool, list)
     log_message = Signal(str)  # log message
+    run_error = Signal(str)  # the error run() ended on; no batch_finished
 
     def __init__(
         self,
@@ -1264,6 +1271,41 @@ class ExtractAndIngestWorker(QThread):
                 callbacks.cancel()
 
     def run(self):
+        """
+        Run the batch (``_run_batch``).
+
+        An error that nothing else caught ends the batch without
+        ``batch_finished``: it goes to processing.log with the traceback, to
+        the run log and the evidence log, and ``run_error`` reports it, so
+        that the dialog of the run is closed (issue #220).
+        """
+        try:
+            self._run_batch()
+        except Exception as exc:
+            text = _error_text(exc)
+            _worker_logger.exception("Extract & Ingest of %s ended on an error", self.evidence_label)
+            message = f"Extract & Ingest ended on an error: {text}"
+            self._log_to_evidence("general", message, "error")
+            self.log_message.emit(f"❌ {message}")
+            self.run_error.emit(text)
+
+    def _phase_raised(self, meta, phase: str, exc: Exception, reason: Optional[str] = None) -> str:
+        """
+        Record an exception of one extractor's check or phase (issue #220).
+
+        The traceback goes to processing.log and the reason to the evidence
+        log; the caller counts the extractor as failed, and the run log gets
+        the reason through that. Returns the reason (``reason``, else the
+        type and the text of the error). Called inside the ``except``.
+        """
+        what = phase if reason is None else f"{phase} check"
+        if reason is None:
+            reason = _error_text(exc)
+        _worker_logger.error("The %s of %s raised an error", what, meta.name, exc_info=True)
+        self._log_to_evidence(meta.name, f"{phase.capitalize()} failed: {reason}", "error")
+        return reason
+
+    def _run_batch(self):
         """Run extraction + ingestion in two phases: extract all, then ingest successes."""
         import inspect
         import json
@@ -1318,6 +1360,9 @@ class ExtractAndIngestWorker(QThread):
             self.extractor_started.emit(i, meta.name, "extract")
             try:
                 outcome = self._run_single_extraction(extractor, evidence_slug, run_id)
+            except Exception as exc:
+                # Counted as failed; the batch goes on (#220)
+                outcome = _ExtractionOutcome(False, self._phase_raised(meta, "extraction", exc))
             finally:
                 self._track_callbacks(None)
             extract_success, extract_msg = outcome
@@ -1390,6 +1435,9 @@ class ExtractAndIngestWorker(QThread):
 
             try:
                 outcome = self._run_single_ingestion(extractor, evidence_slug, run_id)
+            except Exception as exc:
+                # Counted as failed; the batch goes on (#220)
+                outcome = _IngestionOutcome(False, self._phase_raised(meta, "ingestion", exc))
             finally:
                 self._track_callbacks(None)
             ingest_success, ingest_msg = outcome
@@ -1529,10 +1577,16 @@ class ExtractAndIngestWorker(QThread):
         can_run_sig = inspect.signature(extractor.can_run_extraction)
         can_run_params = list(can_run_sig.parameters.keys())
 
-        if 'evidence_source_path' in can_run_params:
-            can_run, reason = extractor.can_run_extraction(self.evidence_source_path)
-        else:
-            can_run, reason = extractor.can_run_extraction(self.evidence_fs)
+        try:
+            if 'evidence_source_path' in can_run_params:
+                can_run, reason = extractor.can_run_extraction(self.evidence_source_path)
+            else:
+                can_run, reason = extractor.can_run_extraction(self.evidence_fs)
+        except Exception as exc:
+            # Failed, not skipped: the check did not answer (#220)
+            return _ExtractionOutcome(
+                False, self._phase_raised(meta, "extraction", exc, check_failed_reason(exc))
+            )
 
         if not can_run:
             return _ExtractionOutcome(None, reason)
@@ -2021,7 +2075,13 @@ class ExtractAndIngestWorker(QThread):
         can_run_params = list(can_run_sig.parameters.keys())
 
         if 'output_dir' in can_run_params:
-            can_run, reason = extractor.can_run_ingestion(output_dir)
+            try:
+                can_run, reason = extractor.can_run_ingestion(output_dir)
+            except Exception as exc:
+                # Failed, not skipped: the check did not answer (#220)
+                return _IngestionOutcome(
+                    False, self._phase_raised(meta, "ingestion", exc, check_failed_reason(exc))
+                )
         else:
             # Fallback: check if has output
             try:
@@ -2271,8 +2331,15 @@ class CaseWideExtractAndIngestWorker(QThread):
             while they ran or before they started), and ``succeeded``,
             ``partial``, ``failed`` and ``skipped`` as the sub-worker
             reported them; ``run_cancelled`` says whether the run was
-            cancelled, also between two evidences (issue #177)
+            cancelled, also between two evidences (issue #177). An entry
+            under ``failed`` has ``error`` when the run of its evidence
+            ended on an error (issue #220).
         log_message(int, str): evidence_id, message
+        run_error(str): ``run()`` ended on an error that nothing else
+            caught; ``batch_finished`` is not emitted then (issue #220).
+
+    An evidence whose run ended on an error counts as failed, and the run
+    goes on with the next evidence (issue #220).
     """
 
     evidence_started = Signal(int, str)  # evidence_id, label
@@ -2280,6 +2347,7 @@ class CaseWideExtractAndIngestWorker(QThread):
     progress = Signal(int, int, str)  # current_phase, total_phases, message
     batch_finished = Signal(dict)  # Summary dict
     log_message = Signal(int, str)  # evidence_id, message
+    run_error = Signal(str)  # the error run() ended on; no batch_finished
 
     def __init__(
         self,
@@ -2319,6 +2387,23 @@ class CaseWideExtractAndIngestWorker(QThread):
             sub_worker.cancel()
 
     def run(self):
+        """
+        Run extraction + ingestion for all evidences (``_run_evidences``).
+
+        An error that nothing else caught ends the run without
+        ``batch_finished``: it goes to processing.log with the traceback, and
+        ``run_error`` reports it, so that the dialog of the run is closed
+        (issue #220).
+        """
+        try:
+            self._run_evidences()
+        except Exception as exc:
+            text = _error_text(exc)
+            _worker_logger.exception("Case-wide extract & ingest ended on an error")
+            self.log_message.emit(0, f"❌ Case-wide processing ended on an error: {text}")
+            self.run_error.emit(text)
+
+    def _run_evidences(self):
         """Run extraction + ingestion for all evidences."""
         from core.logging import get_logger
         from extractors import ExtractorRegistry
@@ -2446,6 +2531,8 @@ class CaseWideExtractAndIngestWorker(QThread):
                 "skipped": [],
                 "cancelled": False,
                 "cancelled_extractors": [],
+                # The error the run of the evidence ended on (#220)
+                "error": None,
             }
 
             # Connect sub-worker signals for logging, progress, and results
@@ -2481,6 +2568,11 @@ class CaseWideExtractAndIngestWorker(QThread):
                     "cancelled": cancel,
                     "cancelled_extractors": cancelled_extractors,
                 })
+            )
+
+            # Without batch_finished: the evidence counts as failed (#220)
+            self._current_sub_worker.run_error.connect(
+                lambda text: sub_results.update({"error": text})
             )
 
             # Run sub-worker synchronously (we're already in a thread)
@@ -2531,6 +2623,7 @@ class CaseWideExtractAndIngestWorker(QThread):
         """
         Group one evidence that was not cancelled by the outcome of its extractors.
 
+        - its run ended on an error (``error``) -> ``failed`` (issue #220)
         - an extractor failed -> ``failed``
         - else an extractor ended ``partial`` -> ``partial`` (issue #107)
         - else an extractor succeeded -> ``succeeded``
@@ -2543,8 +2636,24 @@ class CaseWideExtractAndIngestWorker(QThread):
         partial = sub_results.get("partial", [])
         failed = sub_results.get("failed", [])
         skipped = sub_results.get("skipped", [])
+        error = sub_results.get("error")
 
-        if failed:
+        if error:
+            # The run of the evidence ended without reporting its
+            # extractors; the error is in its evidence log (#220)
+            results['failed'].append({
+                'evidence_id': evidence_id,
+                'label': evidence_label,
+                'succeeded': succeeded,
+                'partial': partial,
+                'failed': failed,
+                'skipped': skipped,
+                'error': error,
+            })
+            self.evidence_finished.emit(
+                evidence_id, evidence_label, False, f"The run ended on an error: {error}"
+            )
+        elif failed:
             results['failed'].append({
                 'evidence_id': evidence_id,
                 'label': evidence_label,

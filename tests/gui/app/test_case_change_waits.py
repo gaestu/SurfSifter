@@ -951,6 +951,7 @@ class _HeldRunAll(_HeldWorker):
     extractor_finished = Signal(int, str, str, bool, str)
     batch_finished = Signal(list, list, list, list, bool, list)
     log_message = Signal(str)
+    run_error = Signal(str)
 
     def cancel(self) -> None:
         pass
@@ -968,6 +969,7 @@ def test_extractors_shutdown_keeps_a_run_all_that_does_not_end(case_window, held
         ("started", worker.extractor_started),
         ("finished", worker.extractor_finished),
         ("batch", worker.batch_finished),
+        ("error", worker.run_error),
     ])
     extraction_tab._run_all_worker = worker
     # As Run All opens it when it starts its worker
@@ -980,6 +982,7 @@ def test_extractors_shutdown_keeps_a_run_all_that_does_not_end(case_window, held
     worker.extractor_started.emit(0, "x", "extract")
     worker.extractor_finished.emit(0, "x", "extract", True, "")
     worker.batch_finished.emit([], [], [], [], False, [])
+    worker.run_error.emit("RuntimeError")
     assert calls == []
     # The write scope is still open
     assert window._open_writes_refusal() is not None

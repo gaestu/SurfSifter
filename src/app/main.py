@@ -4143,6 +4143,11 @@ class MainWindow(QMainWindow):
         self._case_wide_worker.progress.connect(self._on_case_wide_progress)
         self._case_wide_worker.log_message.connect(self._on_case_wide_log)
         self._case_wide_worker.batch_finished.connect(self._on_case_wide_finished)
+        # A run() that ends on an error emits no batch_finished: the end of
+        # the thread closes the dialog then (#220)
+        self._case_wide_error = None
+        self._case_wide_worker.run_error.connect(self._on_case_wide_error)
+        self._case_wide_worker.finished.connect(self._on_case_wide_thread_ended)
 
         # The worker writes to every selected evidence DB: no statistics are
         # cached for them until it ends, whatever the outcome (issue #63).
@@ -4223,6 +4228,45 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, summary.title, plain_text(summary.text))
 
+        self._refresh_after_case_wide()
+
+    def _on_case_wide_error(self, error: str) -> None:
+        """The case-wide worker ended on an error, without batch_finished (#220)."""
+        self._case_wide_error = error
+
+    def _on_case_wide_thread_ended(self) -> None:
+        """
+        The thread of the case-wide run has ended (#220).
+
+        ``batch_finished`` comes before the end of the thread, and its slot
+        has cleared the worker. If it has not, the run ended without a
+        summary: the dialog is closed and a box says that the run ended on
+        an error. The end of the thread of an earlier run changes nothing.
+        """
+        worker = getattr(self, '_case_wide_worker', None)
+        if worker is None or self.sender() is not worker:
+            return
+        error = getattr(self, '_case_wide_error', None)
+        self._close_case_wide_stats_scopes()
+        if getattr(self, '_case_wide_progress', None) is not None:
+            self._case_wide_progress.close()
+            self._case_wide_progress = None
+        self._case_wide_worker = None
+
+        QMessageBox.critical(
+            self,
+            "Case-Wide Extract & Ingest",
+            plain_text(
+                "Case-wide processing ended on an error.\n\n"
+                f"{error or 'The run ended without a summary.'}\n\n"
+                "The evidences processed before keep their results. "
+                "The application log and the evidence logs have the details."
+            ),
+        )
+        self._refresh_after_case_wide()
+
+    def _refresh_after_case_wide(self) -> None:
+        """Refresh what the case-wide run may have changed."""
         # Show the new data: the current evidence refreshes what is shown,
         # the others refresh their sub-tabs when shown (issue #63).
         processed_ids = getattr(self, '_case_wide_evidence_ids', set())
