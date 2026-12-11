@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .run_id import is_run_id
+
 # Manifest statuses whose output is neither reused nor ingested
 NOT_REUSED_STATUSES = frozenset({"error", "cancelled"})
 
@@ -67,12 +69,51 @@ def last_run_manifest(output_dir: Path) -> Optional[Path]:
         return top_level
     try:
         run_manifests = sorted(
-            path for path in output_dir.glob(f"*/{MANIFEST_NAME}")
-            if _RUN_FOLDER_NAME.match(path.parent.name) and path.is_file()
+            (
+                path for path in output_dir.glob(f"*/{MANIFEST_NAME}")
+                if _RUN_FOLDER_NAME.match(path.parent.name) and path.is_file()
+            ),
+            key=lambda path: run_folder_sort_key(path.parent.name),
         )
     except OSError:
         return None
     return run_manifests[-1] if run_manifests else None
+
+
+def run_folder_sort_key(name: str) -> Tuple[str, str]:
+    """
+    The sort key of a run folder: its time without the separator, then the
+    name. A folder named by an older id (``20261201_090000``) and one named
+    by a newer id (``20261201T100000_...``, #168) sort by their time.
+    Every choice of the last run folder uses it.
+    """
+    return name[:8] + name[9:15], name
+
+
+def run_manifests_by_time(output_dir: Path) -> List[Path]:
+    """
+    The ``manifest.json`` files in the subfolders of ``output_dir``, the
+    last run last: sorted by ``run_folder_sort_key`` of their folder (#168).
+    Every extractor with run folders takes its last run from here.
+    """
+    return sorted(
+        Path(output_dir).glob(f"*/{MANIFEST_NAME}"),
+        key=lambda path: run_folder_sort_key(path.parent.name),
+    )
+
+
+def manifest_run_id(output_dir: Path) -> Optional[str]:
+    """
+    The ``run_id`` of the last run's manifest, or None (issue #168).
+
+    None when there is no manifest, it cannot be read, it is not a JSON
+    object, or its run id is not a text in the form of a run id. An
+    ingestion belongs to the run whose output it reads: its ``process_log``
+    row and its rows take this id.
+    """
+    manifest = _read_last_run_manifest(output_dir)
+    run_id = manifest.get("run_id") if manifest else None
+    return run_id if is_run_id(run_id) else None
 
 
 def _load_manifest(manifest_path: Path) -> Tuple[Any, Optional[BaseException]]:
@@ -232,11 +273,11 @@ def _read_decision_manifest(
 
 
 def _run_folder_manifests(output_dir: Path) -> List[Path]:
-    """The ``manifest.json`` files of the run folders, sorted by folder name."""
-    return sorted(
-        path for path in output_dir.glob(f"*/{MANIFEST_NAME}")
+    """The ``manifest.json`` files of the run folders, the last run last."""
+    return [
+        path for path in run_manifests_by_time(output_dir)
         if _RUN_FOLDER_NAME.match(path.parent.name) and path.is_file()
-    )
+    ]
 
 
 def _other_last_run(output_dir: Path, manifest_path: Path) -> Optional[str]:
@@ -264,17 +305,20 @@ def _other_last_run(output_dir: Path, manifest_path: Path) -> Optional[str]:
 
     run_folder = manifest_path.parent.name
     later_runs = sorted(
-        entry.name for entry in output_dir.iterdir()
-        if _RUN_FOLDER_NAME.match(entry.name) and entry.name > run_folder and entry.is_dir()
+        (
+            entry.name for entry in output_dir.iterdir()
+            if _RUN_FOLDER_NAME.match(entry.name)
+            and run_folder_sort_key(entry.name) > run_folder_sort_key(run_folder)
+            and entry.is_dir()
+        ),
+        key=run_folder_sort_key,
     )
     if later_runs:
         return _not_reused(
             f"the folder named by a run id that sorts last, {_one_line(later_runs[-1])}, "
             f"has no {MANIFEST_NAME}"
         )
-    all_manifests = sorted(
-        path for path in output_dir.glob(f"*/{MANIFEST_NAME}") if path.is_file()
-    )
+    all_manifests = [path for path in run_manifests_by_time(output_dir) if path.is_file()]
     if all_manifests and all_manifests[-1] != manifest_path:
         return _not_reused(
             "more than one manifest.json may be the last run's: "

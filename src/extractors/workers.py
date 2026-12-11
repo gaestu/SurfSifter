@@ -4,19 +4,100 @@ Qt worker threads for extraction and ingestion.
 
 from PySide6.QtCore import QObject, Signal, QThread
 from pathlib import Path
-from typing import Dict, Any, Optional, TYPE_CHECKING
+from typing import Dict, Any, Optional, Tuple, TYPE_CHECKING
 import traceback
 import inspect
 import time
-import uuid
 
 from core.logging import get_logger, one_line
 
 from .base import BaseExtractor
 from ._shared.ingestion_frame import as_ingestion_result
+from ._shared.output_reuse import last_run_status
+from ._shared.run_id import new_run_id
 
 if TYPE_CHECKING:
     from core.audit_logging import EvidenceLogger
+
+
+def extraction_records(evidence_id: Optional[int], extractor_name: str, run_id: str) -> Optional[int]:
+    """
+    The ``records_extracted`` of an extraction's process_log row (#168):
+    the total of ``discovered`` in the statistics of this run, None when
+    the extractor reported none (or the statistics are not running).
+    """
+    if evidence_id is None:
+        return None
+    try:
+        from core.statistics_collector import StatisticsCollector
+
+        stats = StatisticsCollector.instance()
+        return stats.discovered_total(evidence_id, extractor_name, run_id) if stats else None
+    except Exception:
+        get_logger(__name__).warning(
+            "Could not read the statistics of %s for its process_log row", extractor_name,
+            exc_info=True,
+        )
+        return None
+
+
+def extraction_status(success: bool, output_dir: Path, *, cancelled: bool = False) -> str:
+    """
+    The ``status`` of an extraction's process_log row (#168): ``cancelled``
+    when the run was cancelled or its manifest says so (some extractors
+    write a cancelled manifest and still return True), ``error`` when it
+    failed or its manifest says ``error``, ``partial`` when the manifest
+    says so, else ``success``.
+    """
+    if cancelled:
+        return "cancelled"
+    try:
+        manifest_status = last_run_status(output_dir)
+    except Exception:
+        manifest_status = None
+    if manifest_status == "cancelled":
+        return "cancelled"
+    if not success or manifest_status == "error":
+        return "error"
+    return "partial" if manifest_status == "partial" else "success"
+
+
+def extraction_outcome(
+    success: bool, output_dir: Path, callbacks, *, cancelled: bool = False
+) -> Tuple[str, Optional[str]]:
+    """
+    The ``status`` of an extraction's process_log row and the reason for
+    its ``stderr`` (None for ``success`` and ``partial``), #168.
+    """
+    status = extraction_status(success, output_dir, cancelled=cancelled)
+    if status in ("success", "partial"):
+        return status, None
+    if status == "cancelled":
+        return status, "The extraction was cancelled"
+    reported = callbacks.reported_error() if callbacks is not None else None
+    if reported:
+        return status, reported
+    if not success:
+        return status, "The extraction returned failure"
+    return status, "The manifest of the run says error"
+
+
+def ingestion_run_id(extractor: BaseExtractor, output_dir: Path, fallback: Optional[str] = None) -> str:
+    """
+    The run id of an ingestion of ``output_dir`` by ``extractor`` (#168):
+    the run id of the output (``extractor.output_run_id``, by default that
+    of the last run's manifest), else ``fallback`` (the id of the
+    extraction that wrote the output, when the caller knows it), else a
+    new one.
+    """
+    try:
+        run_id = extractor.output_run_id(output_dir)
+    except Exception:
+        get_logger(__name__).warning(
+            "Could not read the run id of the output of %s", extractor.metadata.name, exc_info=True
+        )
+        run_id = None
+    return run_id or fallback or new_run_id()
 
 
 class WorkerCallbacks(QObject):
@@ -183,10 +264,6 @@ class ExtractionWorker(QThread):
             extractor_name=extractor.metadata.name if extractor and extractor.metadata else "unknown"
         )
 
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID for process_log tracking."""
-        return f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
-
     def run(self):
         """Run extraction in background thread."""
         logger = get_logger(__name__)
@@ -203,8 +280,10 @@ class ExtractionWorker(QThread):
             # Some extractors (file_list) need db_manager to open their own connections
             config.setdefault("db_manager", self.db_manager)
 
-        # Generate run_id and log extraction start
-        run_id = self._generate_run_id()
+        # The run id of this extractor run (#168): the process_log row, the
+        # manifest, the rows and the statistics carry it
+        run_id = new_run_id()
+        config["run_id"] = run_id
         process_log_id = None
         start_time = time.time()
 
@@ -217,9 +296,6 @@ class ExtractionWorker(QThread):
                 )
             except Exception as e:
                 logger.warning(f"Failed to log extraction start: {e}")
-
-        records_count = 0
-        errors_count = 0
 
         try:
             # Call extractor's run_extraction with appropriate parameters
@@ -277,17 +353,25 @@ class ExtractionWorker(QThread):
 
             logger.info(f"Extractor {self.extractor.metadata.name} returned: {success}")
 
-            # Log extraction result with timing
+            # Log extraction result with timing; the count and the status
+            # are those of this run (#168)
             elapsed = time.time() - start_time
+            status, reason = extraction_outcome(
+                success, self.output_dir, self.callbacks, cancelled=self.callbacks.is_cancelled()
+            )
             if self._evidence_logger:
                 try:
                     self._evidence_logger.log_extraction_result(
                         extractor=self.extractor.metadata.name,
                         run_id=run_id,
-                        records=records_count,
-                        errors=0 if success else 1,
+                        records=extraction_records(
+                            self.evidence_id, self.extractor.metadata.name, run_id
+                        ),
+                        errors=0 if status in ("success", "partial") else 1,
                         elapsed_sec=elapsed,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status=status,
+                        reason=reason,
                     )
                 except Exception as e:
                     logger.warning(f"Failed to log extraction result: {e}")
@@ -303,10 +387,14 @@ class ExtractionWorker(QThread):
                     self._evidence_logger.log_extraction_result(
                         extractor=self.extractor.metadata.name,
                         run_id=run_id,
-                        records=0,
+                        records=extraction_records(
+                            self.evidence_id, self.extractor.metadata.name, run_id
+                        ),
                         errors=1,
                         elapsed_sec=elapsed,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status="error",
+                        reason=f"{type(e).__name__}: {e}",
                     )
                 except Exception as log_e:
                     logger.warning(f"Failed to log extraction error: {log_e}")
@@ -379,10 +467,6 @@ class IngestionWorker(QThread):
             extractor_name=extractor.metadata.name if extractor and extractor.metadata else "unknown"
         )
 
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID for process_log tracking."""
-        return f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
-
     def run(self):
         """Run ingestion in background thread."""
         logger = get_logger(__name__)
@@ -395,8 +479,10 @@ class IngestionWorker(QThread):
         if self.evidence_label:
             config.setdefault("evidence_label", self.evidence_label)
 
-        # Generate run_id and track timing
-        run_id = self._generate_run_id()
+        # The ingestion belongs to the run whose output it reads (#168): its
+        # row and its rows take the run id of that output's manifest
+        run_id = ingestion_run_id(self.extractor, self.output_dir)
+        config["run_id"] = run_id
         process_log_id = None
         start_time = time.time()
 

@@ -8,7 +8,6 @@ secrets (passwords, cookies, credit cards) using offline DPAPI techniques.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -22,6 +21,7 @@ from ..._shared.extracted_paths import (
 )
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.system.dpapi_decrypt")
 
@@ -110,7 +110,7 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
 
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
 
         stats = StatisticsCollector.instance()
         if stats:
@@ -211,7 +211,7 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
             return False
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
+        run_id = manifest_data.get("run_id") or run_id_for(config)
 
         # A file the manifest names and that is not there stops the run
         # and the rows of the earlier ingestion stay (#174)
@@ -286,8 +286,3 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
         )
         return True
 
-    def _generate_run_id(self) -> str:
-        import uuid
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"

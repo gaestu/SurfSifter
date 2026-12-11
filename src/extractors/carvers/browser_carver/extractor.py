@@ -27,7 +27,6 @@ import hashlib
 import json
 import shutil
 import subprocess
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -61,6 +60,7 @@ from core.database import (
 from core.statistics_collector import StatisticsCollector
 from .sqlite_validator import identify_browser_db, BROWSER_SCHEMAS
 from .resilient_sqlite import parse_sqlite_best_effort, scan_for_urls
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser_carver")
 
@@ -293,7 +293,7 @@ class BrowserCarverExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing browser carver extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
 
@@ -608,12 +608,6 @@ class BrowserCarverExtractor(BaseExtractor):
         return results
 
     # Helper Methods
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _write_manifest(self, data: dict, output_dir: Path) -> None:
         """Write manifest file."""

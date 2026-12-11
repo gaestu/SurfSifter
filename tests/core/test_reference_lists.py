@@ -651,6 +651,30 @@ def test_match_filelist_wildcard(evidence_db, ref_manager):
     assert len(matches) == 2
 
 
+def test_matches_carry_the_run_id_of_their_run(evidence_db, ref_manager):
+    """The matches of a list matching run carry its run id (issue #168)."""
+    conn, evidence_id = evidence_db
+    ref_manager.create_list(
+        "hashlist", "run_hashes", {"NAME": "Run", "TYPE": "hashlist"},
+        ["d41d8cd98f00b204e9800998ecf8427e"],
+    )
+    ref_manager.create_list(
+        "filelist", "run_files", {"NAME": "Run", "TYPE": "filelist", "REGEX": "false"},
+        ["*freeze*.exe"],
+    )
+
+    matcher = ReferenceListMatcher(conn, evidence_id, run_id="20261211T080000_aaaaaaaa")
+    matcher.ref_manager = ref_manager
+    assert matcher.match_hashlist("run_hashes") > 0
+    assert matcher.match_filelist("run_files") > 0
+
+    run_ids = conn.execute(
+        "SELECT DISTINCT run_id FROM file_list_matches "
+        "WHERE reference_list_name IN ('run_hashes', 'run_files')"
+    ).fetchall()
+    assert [tuple(row) for row in run_ids] == [("20261211T080000_aaaaaaaa",)]
+
+
 def test_match_filelist_regex(evidence_db, ref_manager):
     """Test matching file_list entries against regex patterns."""
     conn, evidence_id = evidence_db

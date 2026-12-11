@@ -7,7 +7,6 @@ from typing import List, Optional, Dict, Callable, Any
 
 from .logging import get_logger
 from .database import slugify_label
-from .database.helpers.statistics import sync_process_log_counters
 
 from extractors import ExtractorRegistry
 from extractors.callbacks import ExtractorCallbacks
@@ -301,11 +300,6 @@ def run_extraction_pipeline(
                             _raise_if_not_kept(
                                 ds_ext.run_ingestion(ingest_dir, evidence_conn, evidence_id, config, callbacks)
                             )
-                            # Sync process_log counters for downstream extractor
-                            try:
-                                sync_process_log_counters(evidence_conn, evidence_id, ds_name)
-                            except Exception as sync_err:
-                                LOGGER.debug("process_log sync for %s: %s", ds_name, sync_err)
                         except Exception as e:
                             LOGGER.error("Downstream %s ingestion failed: %s", ds_name, e)
                             failed_extractors.append(
@@ -325,11 +319,6 @@ def run_extraction_pipeline(
                      _raise_if_not_kept(
                          extractor.run_ingestion(output_dir, evidence_conn, evidence_id, config, callbacks)
                      )
-                     # Sync process_log counters from extractor_statistics
-                     try:
-                         sync_process_log_counters(evidence_conn, evidence_id, name)
-                     except Exception as sync_err:
-                         LOGGER.debug("process_log sync for %s: %s", name, sync_err)
                  except Exception as e:
                      LOGGER.error(f"Extractor {name} failed ingestion: {e}")
                      failed_extractors.append(

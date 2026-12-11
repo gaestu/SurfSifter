@@ -24,7 +24,6 @@ Note: Safari support is EXPERIMENTAL.
 from __future__ import annotations
 
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
@@ -64,6 +63,7 @@ from core.database import (
     insert_storage_tokens,
     insert_storage_identifiers,
 )
+from ...._shared.run_id import run_id_for
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
@@ -162,7 +162,7 @@ class SafariStorageExtractor(BaseExtractor):
         """
         from core.statistics_collector import StatisticsCollector
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -768,12 +768,6 @@ class SafariStorageExtractor(BaseExtractor):
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"storage_safari_{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context safely."""

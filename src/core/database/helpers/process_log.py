@@ -39,6 +39,7 @@ def insert_process_log(
     extractor_version: Optional[str] = None,
     record_count: Optional[int] = None,
     metadata: Optional[str] = None,
+    records_ingested: Optional[int] = None,
 ) -> int:
     """
     Insert a process log entry (forensic audit trail).
@@ -56,7 +57,11 @@ def insert_process_log(
         extractor_name: Extractor identifier for ``extractor_name`` column;
             defaults to *tool_name* when not given
         extractor_version: Extractor version string
-        record_count: Number of records processed
+        record_count: Number of records an extraction found
+            (``records_extracted``)
+        records_ingested: Number of rows an ingestion wrote (#168): a row
+            written by an ingestion puts its count here, not in
+            ``record_count``
         metadata: JSON-serialized additional metadata (stored in
             ``warnings_json`` column for schema compatibility)
 
@@ -71,14 +76,14 @@ def insert_process_log(
         INSERT INTO process_log (
             evidence_id, task, command, started_at_utc, finished_at_utc,
             exit_code, log_file_path, run_id, extractor_name, extractor_version,
-            records_extracted, warnings_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            records_extracted, warnings_json, records_ingested
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             evidence_id, tool_name, command_line, started_at, finished_at,
             exit_code, output_path, run_id,
             extractor_name if extractor_name is not None else tool_name,
-            extractor_version, record_count, metadata,
+            extractor_version, record_count, metadata, records_ingested,
         )
     )
     conn.commit()
@@ -135,6 +140,8 @@ def create_process_log(
     evidence_id: Optional[int],
     task: str,
     command: Optional[str],
+    *,
+    run_id: Optional[str] = None,
 ) -> int:
     """
     Create a new process log entry (for tracking task start).
@@ -144,6 +151,8 @@ def create_process_log(
         evidence_id: Evidence ID (can be None for case-level tasks)
         task: Task/tool name
         command: Command line or invocation details
+        run_id: The run id of the task (issue #168): the one the rows it
+            writes carry
 
     Returns:
         Process log row ID
@@ -152,10 +161,10 @@ def create_process_log(
         cur = conn.execute(
             """
             INSERT INTO process_log(
-                evidence_id, task, command, started_at_utc
-            ) VALUES (?, ?, ?, ?)
+                evidence_id, task, command, started_at_utc, run_id
+            ) VALUES (?, ?, ?, ?, ?)
             """,
-            (evidence_id, task, command, _utc_now()),
+            (evidence_id, task, command, _utc_now(), run_id),
         )
     return int(cur.lastrowid)
 
@@ -167,9 +176,14 @@ def finalize_process_log(
     exit_code: int,
     stdout: Optional[str],
     stderr: Optional[str],
-) -> None:
+    status: Optional[str] = None,
+    records_ingested: Optional[int] = None,
+) -> bool:
     """
     Finalize a process log entry with completion status.
+
+    A row is completed once: a row that has ended (``finished_at_utc`` is
+    set) is not changed (issue #168, audit records are append-only).
 
     Args:
         conn: SQLite connection
@@ -177,13 +191,32 @@ def finalize_process_log(
         exit_code: Process exit code (0=success)
         stdout: Standard output content
         stderr: Standard error content
+        status: How the task ended, as for an ingestion (migration 0017):
+            ``success``; ``partial`` (it kept part of its work, ``stderr``
+            says what is missing or why it stopped); ``error`` or
+            ``cancelled`` (the database was not changed). None leaves the
+            column NULL.
+        records_ingested: The number of rows the task wrote or changed
+
+    Returns:
+        Whether the row was completed (False: it had ended already, or
+        there is no such row)
     """
+    assignments = ["finished_at_utc = ?", "exit_code = ?", "stdout = ?", "stderr = ?"]
+    values: List[Any] = [_utc_now(), exit_code, stdout, stderr]
+    # Named only when given: a row of a caller that records neither keeps
+    # working on a table without the status column
+    if status is not None:
+        assignments.append("status = ?")
+        values.append(status)
+    if records_ingested is not None:
+        assignments.append("records_ingested = ?")
+        values.append(records_ingested)
+    values.append(log_id)
     with conn:
-        conn.execute(
-            """
-            UPDATE process_log
-            SET finished_at_utc = ?, exit_code = ?, stdout = ?, stderr = ?
-            WHERE id = ?
-            """,
-            (_utc_now(), exit_code, stdout, stderr, log_id),
+        cursor = conn.execute(
+            f"UPDATE process_log SET {', '.join(assignments)} "
+            "WHERE id = ? AND finished_at_utc IS NULL",
+            values,
         )
+    return cursor.rowcount > 0

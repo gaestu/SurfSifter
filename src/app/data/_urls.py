@@ -1384,9 +1384,16 @@ class UrlQueryMixin(BaseDataAccess):
         unique_by_last_seen: bool = True,
         unique_by_source: bool = False,
         progress_callback: Optional[callable] = None,
+        run_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Deduplicate URLs based on uniqueness constraints.
+
+        The run is one ``process_log`` row (task ``url_deduplication``) with
+        the run id ``run_id`` (issue #168). Its ``status`` says how it
+        ended: ``success`` (``records_ingested`` is the number of
+        duplicates removed), ``cancelled`` (no URL was changed) or
+        ``error`` (``stderr`` says whether URLs were changed).
 
         Merges duplicate rows by consolidating source_paths, aggregating
         timestamps, and merging tags.
@@ -1400,6 +1407,7 @@ class UrlQueryMixin(BaseDataAccess):
             progress_callback: Optional callback(current, total) for progress;
                 it is called before each group of duplicates is merged and
                 may raise ``UrlDeduplicationCancelled`` to stop the run
+            run_id: The run id of the run, for its process_log row
 
         Returns:
             Dict with total_before, total_after, duplicates_removed,
@@ -1452,6 +1460,7 @@ class UrlQueryMixin(BaseDataAccess):
                             evidence_id,
                             task="url_deduplication",
                             command=f"Deduplicate URLs from {', '.join(sources)} (constraints: url, {', '.join(constraints)})",
+                            run_id=run_id,
                         )
 
                         try:
@@ -1474,6 +1483,7 @@ class UrlQueryMixin(BaseDataAccess):
                                     exit_code=1,
                                     stdout=None,
                                     stderr="Cancelled; no URL was changed",
+                                    status="cancelled",
                                 )
                             except sqlite3.Error as exc:
                                 get_logger(__name__).warning(
@@ -1498,7 +1508,10 @@ class UrlQueryMixin(BaseDataAccess):
                             "duplicates_removed": result["duplicates_removed"],
                         })
                         try:
-                            finalize_process_log(conn, log_id, exit_code=0, stdout=stdout, stderr=None)
+                            finalize_process_log(
+                                conn, log_id, exit_code=0, stdout=stdout, stderr=None,
+                                status="success", records_ingested=result["duplicates_removed"],
+                            )
                         except Exception as exc:
                             result["process_log_error"] = str(exc)
                             get_logger(__name__).warning(
@@ -1592,7 +1605,9 @@ class UrlQueryMixin(BaseDataAccess):
             failure = UrlDeduplicationFailed(str(exc))
             stderr = f"{exc}; no URL was changed"
         try:
-            finalize_process_log(conn, log_id, exit_code=1, stdout=None, stderr=stderr)
+            finalize_process_log(
+                conn, log_id, exit_code=1, stdout=None, stderr=stderr, status="error"
+            )
         except Exception as row_exc:
             logger.warning(
                 "URL deduplication of evidence %s failed: %s; its process log row could not be finished: %s",

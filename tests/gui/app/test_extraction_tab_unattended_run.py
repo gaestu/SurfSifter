@@ -459,7 +459,8 @@ def test_evidence_that_cannot_be_opened_is_reported_with_the_reason(tab, env, mo
         "The evidence could not be opened.\nFailed to mount E01 image.E01: no partition table",
     )
     assert tab.evidence_fs is None
-    assert process_log_rows(env) == []
+    # The run that was asked for has its row, an error (issue #168)
+    assert process_log_rows(env) == [("extract:file_list", "file_list", 1, 1, 1)]
 
 
 def test_evidence_is_mounted_on_demand_and_kept(tab, env, monkeypatch, three_partitions):

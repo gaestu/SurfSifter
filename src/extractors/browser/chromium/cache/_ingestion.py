@@ -160,6 +160,7 @@ def parse_and_ingest_cache_file(
     index_lookup: Optional[Dict[int, IndexEntry]] = None,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    run_folder: Optional[str] = None,
 ) -> Dict[str, int]:
     """
     Parse a single cache file and insert URLs/images into database.
@@ -299,8 +300,9 @@ def parse_and_ingest_cache_file(
                     source_file=inventory_path(cache_file_path, extraction_dir),
                 )
 
+                # In the folder of the run, also of a resumed one (#168)
                 image_info = carve_and_hash_image(
-                    body, extraction_dir, entry, run_id
+                    body, extraction_dir, entry, run_folder or run_id
                 )
 
                 if image_info:

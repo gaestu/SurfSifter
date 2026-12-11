@@ -45,9 +45,7 @@ import queue
 import re
 import threading
 import time
-import uuid
 from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Dict, Any, Optional, List, Tuple
@@ -185,6 +183,8 @@ from .blockfile import (
     read_stream_data,
     BlockfileCacheEntry,
 )
+from ...._shared.output_reuse import run_manifests_by_time
+from ...._shared.run_id import run_id_for
 
 if TYPE_CHECKING:
     pass  # Future type imports if needed
@@ -295,7 +295,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
     def can_run_ingestion(self, output_dir: Path) -> tuple[bool, str]:
         """Check if ingestion can run (latest manifest, from a run without an error)."""
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if not manifests:
             return False, "No manifest.json found - run extraction first"
         try:
@@ -577,10 +577,17 @@ class CacheSimpleExtractor(BaseExtractor):
                     partial_path.unlink()
                 incomplete = None
 
-        # Determine run_id and output directory
+        # Determine run_id and output directory. A resumed run has the id of
+        # this run (#168) and writes into the folder of the run it resumes,
+        # which keeps its name; a note in the manifest names that run.
+        run_id = run_id_for(config)
+        resume_notes: List[str] = []
         if incomplete:
-            run_id = incomplete["run_id"]
             run_output = incomplete["run_dir"]
+            resume_notes.append(
+                f"This run resumed the run {incomplete['run_id'] or run_output.name}; "
+                f"its files are in the folder {run_output.name}"
+            )
             already_copied = {
                 (f.get("partition_index"), f.get("source_path"))
                 for f in incomplete["files"]
@@ -592,7 +599,10 @@ class CacheSimpleExtractor(BaseExtractor):
             # are tried again; this run counts and records its own failures
             extraction_stats["cache_files_failed"] = 0
             hash_mode = incomplete.get("hash_mode", hash_mode)
-            LOGGER.info("Resuming extraction run_id=%s, %d files already copied", run_id, len(already_copied))
+            LOGGER.info(
+                "Resuming extraction %s as run_id=%s, %d files already copied",
+                incomplete["run_id"], run_id, len(already_copied),
+            )
             callbacks.on_log(f"Resuming extraction: {len(already_copied)} files already copied")
             # The files of one cache folder stay in one output folder
             short_dir_ids = _resumed_run_has_short_cache_dir_ids(
@@ -605,7 +615,6 @@ class CacheSimpleExtractor(BaseExtractor):
                     "info",
                 )
         else:
-            run_id = self._generate_run_id()
             run_output = output_dir / run_id
             run_output.mkdir(parents=True, exist_ok=True)
             already_copied = set()
@@ -674,7 +683,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
         # Partitions that cannot be read and file list files that are not
         # found are recorded here, and reach the final manifest (#90, #111)
-        run_record: Dict[str, Any] = {"status": "ok", "notes": [], "skipped_files": []}
+        run_record: Dict[str, Any] = {"status": "ok", "notes": list(resume_notes), "skipped_files": []}
 
         def listed_paths(partition_index: Optional[int]) -> List[str]:
             """File list paths of a partition; its embedded roots if it has none."""
@@ -870,6 +879,7 @@ class CacheSimpleExtractor(BaseExtractor):
                     callbacks,
                     failed_copies=failed_copies,
                     cache_dir_id_length=cache_dir_id_length,
+                    run_folder=run_output.name,
                 )
                 if unavailable:
                     # No worker could open the partition: the files that
@@ -1155,12 +1165,17 @@ class CacheSimpleExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         failed_copies: Optional[List[Tuple[str, str]]] = None,
         cache_dir_id_length: int = CACHE_DIR_ID_LENGTH,
+        run_folder: Optional[str] = None,
     ) -> Optional[Tuple[str, List[str]]]:
         """
         Run concurrent extraction with worker threads.
 
         Files that could not be copied are added to ``failed_copies`` as
         (path, error) and counted in ``cache_files_failed``.
+
+        ``run_folder``: the name of the folder of the run in ``output_dir``;
+        ``run_id`` when not given. A resumed run writes into the folder of
+        the run it resumes (#168).
 
         Returns:
             (reason, paths) if no worker could open the partition: the paths
@@ -1172,7 +1187,8 @@ class CacheSimpleExtractor(BaseExtractor):
         compute_hash = hash_mode == "extraction"
         ewf_paths = evidence_fs.ewf_paths
         partition_index = evidence_fs.partition_index
-        run_output = output_dir / run_id
+        run_folder = run_folder or run_id
+        run_output = output_dir / run_folder
 
         work_queue = queue.Queue(maxsize=WORK_QUEUE_SIZE)
         result_queue = queue.Queue()
@@ -1184,7 +1200,7 @@ class CacheSimpleExtractor(BaseExtractor):
                 target=_extraction_worker,
                 args=(
                     ewf_paths, partition_index, work_queue, result_queue,
-                    output_dir, run_id, compute_hash, stop_event, i
+                    output_dir, run_folder, compute_hash, stop_event, i
                 ),
                 daemon=True,
             )
@@ -1496,15 +1512,19 @@ class CacheSimpleExtractor(BaseExtractor):
 
         evidence_label = config.get("evidence_label", "")
 
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if not manifests:
             LOGGER.warning("No manifests found in %s", output_dir)
             callbacks.on_error("No manifest found - run extraction first", str(output_dir))
             return {"urls": 0, "images": 0, "records": 0}
 
+        # The last run by its time (#168)
         manifest_path = manifests[-1]
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
+        # The folder of the run: a resumed run keeps the folder of the run
+        # it resumed and has an id of its own (#168); carved images go there
+        run_folder = manifest_path.parent.name
 
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174). Paths are relative to the
@@ -1588,6 +1608,7 @@ class CacheSimpleExtractor(BaseExtractor):
                             extraction_dir=output_dir,
                             callbacks=callbacks,
                             warning_collector=warning_collector,
+                            run_folder=run_folder,
                             manifest_data=manifest_data,
                             file_entries=blockfile_file_entries,
                         )
@@ -1648,6 +1669,7 @@ class CacheSimpleExtractor(BaseExtractor):
                             extraction_dir=output_dir,
                             callbacks=callbacks,
                             warning_collector=warning_collector,
+                            run_folder=run_folder,
                             manifest_data=manifest_data,
                             file_entries=appcache_file_entries,
                         )
@@ -1723,6 +1745,7 @@ class CacheSimpleExtractor(BaseExtractor):
                         callbacks,
                         index_lookup=index_lookup,
                         warning_collector=warning_collector,
+                        run_folder=run_folder,
                     )
 
                     update_inventory_ingestion_status(
@@ -1794,12 +1817,6 @@ class CacheSimpleExtractor(BaseExtractor):
     # Helper Methods
     # -------------------------------------------------------------------------
 
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
-
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
         return {
@@ -1849,6 +1866,7 @@ class CacheSimpleExtractor(BaseExtractor):
         index_lookup: Optional[Dict[int, IndexEntry]] = None,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        run_folder: Optional[str] = None,
     ) -> Dict[str, int]:
         """Parse cache file and insert into database."""
         return parse_and_ingest_cache_file(
@@ -1861,6 +1879,7 @@ class CacheSimpleExtractor(BaseExtractor):
             extractor_version=self.metadata.version,
             index_lookup=index_lookup,
             warning_collector=warning_collector,
+            run_folder=run_folder,
         )
 
     def _build_index_lookup(
@@ -1898,6 +1917,7 @@ class CacheSimpleExtractor(BaseExtractor):
         warning_collector: Optional[ExtractionWarningCollector] = None,
         manifest_data: Optional[Dict[str, Any]] = None,
         file_entries: Optional[List[Dict[str, Any]]] = None,
+        run_folder: Optional[str] = None,
     ) -> Dict[str, int]:
         """Parse and ingest a blockfile cache directory."""
         return ingest_blockfile_directory(
@@ -1913,6 +1933,7 @@ class CacheSimpleExtractor(BaseExtractor):
             warning_collector=warning_collector,
             manifest_data=manifest_data,
             file_entries=file_entries,
+            run_folder=run_folder,
         )
 
     # -------------------------------------------------------------------------
@@ -1942,6 +1963,7 @@ class CacheSimpleExtractor(BaseExtractor):
         warning_collector: Optional[ExtractionWarningCollector] = None,
         manifest_data: Optional[Dict[str, Any]] = None,
         file_entries: Optional[List[Dict[str, Any]]] = None,
+        run_folder: Optional[str] = None,
     ) -> Dict[str, int]:
         """Parse and ingest an Application Cache directory."""
         return ingest_appcache_directory(
@@ -1958,4 +1980,5 @@ class CacheSimpleExtractor(BaseExtractor):
             warning_collector=warning_collector,
             manifest_data=manifest_data,
             file_entries=file_entries,
+            run_folder=run_folder,
         )

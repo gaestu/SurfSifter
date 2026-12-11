@@ -9,13 +9,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, TYPE_CHECKING
 
-from .sql_utils import escape_like
-from core.logging import get_logger
-
 if TYPE_CHECKING:
     from core.statistics_collector import ExtractorRunStats
-
-LOGGER = get_logger(__name__)
 
 
 def _compute_json_total(
@@ -187,115 +182,3 @@ def get_extractor_statistics_by_name(
 
     columns = [desc[0] for desc in cursor.description]
     return dict(zip(columns, row))
-
-
-def sync_process_log_from_statistics(
-    db_manager,
-    evidence_id: int,
-    evidence_label: str,
-    extractor_name: str,
-) -> bool:
-    """
-    Sync process_log records_ingested from extractor_statistics.
-
-    This ensures process_log audit entries have accurate counts by copying
-    the total ingested count from extractor_statistics.ingested JSON.
-
-    Args:
-        db_manager: DatabaseManager instance
-        evidence_id: Evidence ID
-        evidence_label: Evidence label for db access
-        extractor_name: Extractor name to sync
-
-    Returns:
-        True if sync succeeded, False if no matching records found
-
-    Added for process_log/extractor_statistics audit sync
-    """
-    conn = db_manager.get_evidence_conn(evidence_id, evidence_label)
-
-    # Get statistics for this extractor
-    stats = get_extractor_statistics_by_name(
-        db_manager, evidence_id, evidence_label, extractor_name
-    )
-    if not stats:
-        return False
-
-    total_ingested = _compute_json_total(stats.get("ingested", "{}"), ("records",))
-    total_discovered = _compute_json_total(stats.get("discovered", "{}"), ("records", "files"))
-
-    run_id = stats.get("run_id")
-    if not run_id:
-        return False
-
-    # Update process_log entries for this extractor run
-    # Match by run_id and extractor_name (or task containing extractor_name)
-    escaped_name = escape_like(extractor_name)
-    cursor = conn.execute("""
-        UPDATE process_log
-        SET records_extracted = ?,
-            records_ingested = ?
-        WHERE evidence_id = ?
-          AND run_id = ?
-          AND (extractor_name = ? OR task LIKE ? ESCAPE '\\')
-    """, (total_discovered, total_ingested, evidence_id, run_id,
-          extractor_name, f"%{escaped_name}%"))
-
-    conn.commit()
-    return cursor.rowcount > 0
-
-
-def sync_process_log_counters(
-    evidence_conn,
-    evidence_id: int,
-    extractor_name: str,
-) -> bool:
-    """
-    Sync process_log records from extractor_statistics using evidence_conn directly.
-
-    Variant of sync_process_log_from_statistics that works without db_manager,
-    suitable for use in the extraction orchestrator.
-
-    Args:
-        evidence_conn: SQLite connection to evidence database
-        evidence_id: Evidence ID
-        extractor_name: Extractor name to sync
-
-    Returns:
-        True if sync succeeded, False if no matching records found
-    """
-    # Get statistics directly from evidence_conn
-    try:
-        cursor = evidence_conn.execute(
-            "SELECT * FROM extractor_statistics WHERE evidence_id = ? AND extractor_name = ?",
-            (evidence_id, extractor_name),
-        )
-        row = cursor.fetchone()
-        if not row:
-            return False
-        columns = [desc[0] for desc in cursor.description]
-        stats = dict(zip(columns, row))
-    except Exception as exc:
-        LOGGER.debug("Failed to read extractor_statistics for %s: %s", extractor_name, exc)
-        return False
-
-    total_ingested = _compute_json_total(stats.get("ingested", "{}"), ("records",))
-    total_discovered = _compute_json_total(stats.get("discovered", "{}"), ("records", "files"))
-
-    run_id = stats.get("run_id")
-    if not run_id:
-        return False
-
-    escaped_name = escape_like(extractor_name)
-    cursor = evidence_conn.execute("""
-        UPDATE process_log
-        SET records_extracted = ?,
-            records_ingested = ?
-        WHERE evidence_id = ?
-          AND run_id = ?
-          AND (extractor_name = ? OR task LIKE ? ESCAPE '\\')
-    """, (total_discovered, total_ingested, evidence_id, run_id,
-          extractor_name, f"%{escaped_name}%"))
-
-    evidence_conn.commit()
-    return cursor.rowcount > 0

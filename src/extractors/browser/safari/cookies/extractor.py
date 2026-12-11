@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -46,6 +45,7 @@ from core.database import (
     insert_urls,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.safari.cookies")
 
@@ -116,7 +116,7 @@ class SafariCookiesExtractor(BaseExtractor):
         """Extract Safari Cookies.binarycookies files from evidence."""
         from core.statistics_collector import StatisticsCollector
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
 
@@ -469,12 +469,6 @@ class SafariCookiesExtractor(BaseExtractor):
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
         return {"cookies": total_cookies, "domains": total_domains, "failed_files": failed_files}
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context safely."""

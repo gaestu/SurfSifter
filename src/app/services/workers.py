@@ -6,7 +6,7 @@ import threading
 import traceback
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
@@ -33,6 +33,7 @@ from app.config.settings import NetworkSettings
 from app.data.case_data import CaseDataAccess
 from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
 from extractors._shared.run_check import check_failed_reason, error_text as _error_text
+from extractors._shared.run_id import new_run_id
 
 _worker_logger = get_logger("app.services.workers")
 
@@ -1228,9 +1229,18 @@ class ExtractAndIngestWorker(QThread):
         db_manager,
         overwrite_mode: str = 'overwrite',
         evidence_logger: Optional["EvidenceLogger"] = None,
-        parent=None
+        parent=None,
+        batch_id: Optional[str] = None,
     ):
         super().__init__(parent)
+        # The id of the batch (#168), in the command of every process_log
+        # row the batch writes; the case-wide run passes its own, so the
+        # rows of all evidences name it. Every extractor run of the batch
+        # has a run id of its own.
+        self.batch_id = batch_id
+        # The run id of each extraction of the batch, by extractor name: an
+        # ingestion of output without a run id in its manifest takes it
+        self._extraction_run_ids: Dict[str, str] = {}
         self.extractors = extractors
         self.evidence_fs = evidence_fs
         self.evidence_source_path = evidence_source_path
@@ -1340,10 +1350,11 @@ class ExtractAndIngestWorker(QThread):
                 succeeded.append(display_name)
                 self.log_message.emit(done_message)
 
-        # Generate run_id for this batch
-        run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        self._current_run_id = run_id  # Store for helper methods
-        self.log_message.emit(f"🔄 Extract & Ingest batch started (run_id: {run_id})")
+        # The id of this batch; each extractor run gets its own run id (#168)
+        if not self.batch_id:
+            self.batch_id = new_run_id()
+        batch_id = self.batch_id
+        self.log_message.emit(f"🔄 Extract & Ingest batch started (batch id: {batch_id})")
 
         # === PHASE 1: EXTRACTION ===
         extraction_results = []  # List of (extractor, success, message, ended_partial)
@@ -1359,7 +1370,7 @@ class ExtractAndIngestWorker(QThread):
 
             self.extractor_started.emit(i, meta.name, "extract")
             try:
-                outcome = self._run_single_extraction(extractor, evidence_slug, run_id)
+                outcome = self._run_single_extraction(extractor, evidence_slug, batch_id)
             except Exception as exc:
                 # Counted as failed; the batch goes on (#220)
                 outcome = _ExtractionOutcome(False, self._phase_raised(meta, "extraction", exc))
@@ -1410,7 +1421,7 @@ class ExtractAndIngestWorker(QThread):
             return
 
         # === PHASE 2: INGESTION ===
-        self.log_message.emit(f"📥 Starting ingestion phase (run_id: {run_id})")
+        self.log_message.emit(f"📥 Starting ingestion phase (batch id: {batch_id})")
 
         ingest_index = 0
         for i, (extractor, extract_success, extract_msg, ended_partial) in enumerate(extraction_results):
@@ -1434,7 +1445,7 @@ class ExtractAndIngestWorker(QThread):
             self.extractor_started.emit(i, meta.name, "ingest")
 
             try:
-                outcome = self._run_single_ingestion(extractor, evidence_slug, run_id)
+                outcome = self._run_single_ingestion(extractor, evidence_slug, batch_id)
             except Exception as exc:
                 # Counted as failed; the batch goes on (#220)
                 outcome = _IngestionOutcome(False, self._phase_raised(meta, "ingestion", exc))
@@ -1542,9 +1553,14 @@ class ExtractAndIngestWorker(QThread):
         )
         return callbacks
 
-    def _run_single_extraction(self, extractor, evidence_slug: str, run_id: str) -> tuple:
+    def _run_single_extraction(self, extractor, evidence_slug: str, batch_id: str) -> tuple:
         """
         Run extraction phase for a single extractor.
+
+        The run gets a run id of its own (#168), passed in
+        ``config["run_id"]``; reused output keeps the run id of its
+        manifest. The process_log row names the batch in its command. A run
+        that the check refuses, or whose check fails, gets a row too.
 
         Returns:
             An ``_ExtractionOutcome``:
@@ -1566,6 +1582,7 @@ class ExtractAndIngestWorker(QThread):
             last_run_manifest,
             output_reuse_decision,
         )
+        from extractors.workers import extraction_outcome, extraction_records, ingestion_run_id
 
         logger = get_logger("app.services.workers")
         meta = extractor.metadata
@@ -1584,54 +1601,23 @@ class ExtractAndIngestWorker(QThread):
                 can_run, reason = extractor.can_run_extraction(self.evidence_fs)
         except Exception as exc:
             # Failed, not skipped: the check did not answer (#220)
-            return _ExtractionOutcome(
-                False, self._phase_raised(meta, "extraction", exc, check_failed_reason(exc))
-            )
+            reason = self._phase_raised(meta, "extraction", exc, check_failed_reason(exc))
+            self._log_not_run(meta.name, reason, status="error")
+            return _ExtractionOutcome(False, reason)
 
         if not can_run:
+            # Refused: recorded with its reason (#168)
+            self._log_not_run(meta.name, reason)
             return _ExtractionOutcome(None, reason)
 
         # Get config and inject standard params
         config = getattr(extractor, '_config', {}).copy()
         config['evidence_id'] = self.evidence_id
         config['evidence_label'] = self.evidence_label
-        config['run_id'] = run_id
         config['db_manager'] = self.db_manager  # For extractors that need DB access
 
         # Get output directory
         output_dir = extractor.get_output_dir(self.workspace_dir, evidence_slug)
-
-        # Log extraction start and track timing
-        process_log_id = None
-        fallback_conn = None  # Used if evidence_logger is unavailable
-        if self.evidence_logger and run_id:
-            try:
-                process_log_id = self.evidence_logger.log_extraction_start(
-                    extractor=meta.name,
-                    run_id=run_id,
-                    config=config
-                )
-            except Exception as e:
-                logger.warning(f"Failed to log extraction start: {e}")
-        elif run_id and self.db_manager:
-            try:
-                from core.audit_logging import create_process_log_enhanced
-                fallback_conn = self.db_manager.get_evidence_conn(
-                    self.evidence_id,
-                    self.evidence_label
-                )
-                process_log_id = create_process_log_enhanced(
-                    fallback_conn,
-                    self.evidence_id,
-                    task=f"extract:{meta.name}",
-                    command=None,
-                    run_id=run_id,
-                    extractor_name=meta.name,
-                    log_file_path=None,
-                )
-                fallback_conn.commit()
-            except Exception as e:
-                logger.warning(f"Failed to log extraction start (fallback): {e}")
 
         start_time = time.time()
 
@@ -1676,6 +1662,46 @@ class ExtractAndIngestWorker(QThread):
                         f"{decision.reason}; the output folder was deleted with everything in it, to extract again",
                         level=decision.level,
                     )
+
+        # The run id of this extractor run (#168); reused output keeps the
+        # one of its manifest
+        run_id = new_run_id() if should_extract else ingestion_run_id(extractor, output_dir)
+        config['run_id'] = run_id
+        self._extraction_run_ids[meta.name] = run_id
+
+        # Log extraction start
+        process_log_id = None
+        fallback_conn = None  # Used if evidence_logger is unavailable
+        command = self._batch_command(reused=not should_extract)
+        if self.evidence_logger:
+            try:
+                process_log_id = self.evidence_logger.log_extraction_start(
+                    extractor=meta.name,
+                    run_id=run_id,
+                    command=command,
+                    config=config
+                )
+            except Exception as e:
+                logger.warning(f"Failed to log extraction start: {e}")
+        elif self.db_manager:
+            try:
+                from core.audit_logging import create_process_log_enhanced
+                fallback_conn = self.db_manager.get_evidence_conn(
+                    self.evidence_id,
+                    self.evidence_label
+                )
+                process_log_id = create_process_log_enhanced(
+                    fallback_conn,
+                    self.evidence_id,
+                    task=f"extract:{meta.name}",
+                    command=command,
+                    run_id=run_id,
+                    extractor_name=meta.name,
+                    log_file_path=None,
+                )
+                fallback_conn.commit()
+            except Exception as e:
+                logger.warning(f"Failed to log extraction start (fallback): {e}")
 
         callbacks = self._make_callbacks(meta.name)
         # Cancel reaches this run from here on; a cancel that came before
@@ -1771,42 +1797,39 @@ class ExtractAndIngestWorker(QThread):
                     elapsed_sec, started_at,
                 )
 
-            # Count records from the manifest that last_run_manifest finds
-            # (also in a run folder, #191) if available
-            records_extracted = 0
-            if success:
-                try:
-                    manifest_path = last_run_manifest(output_dir)
-                    if manifest_path is not None:
-                        with open(manifest_path) as f:
-                            manifest_data = json.load(f)
-                            records_extracted = manifest_data.get('record_count', 0)
-                except Exception:
-                    pass
+            # The count and the status of this run (#168): what the run
+            # reported to the statistics, and the status of its manifest
+            records_extracted = extraction_records(self.evidence_id, meta.name, run_id)
+            status, failure_reason = extraction_outcome(success, output_dir, callbacks)
+            failed = status not in ("success", "partial")
 
             # Log extraction result to process_log for card updates
-            if self.evidence_logger and run_id:
+            if self.evidence_logger:
                 try:
                     self.evidence_logger.log_extraction_result(
                         extractor=meta.name,
                         run_id=run_id,
                         records=records_extracted,
-                        errors=0 if success else 1,
+                        errors=1 if failed else 0,
                         elapsed_sec=elapsed_sec,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status=status,
+                        reason=failure_reason,
                     )
                 except Exception as e:
                     logger.warning(f"Failed to log extraction result: {e}")
-            elif process_log_id and fallback_conn and run_id:
+            elif process_log_id and fallback_conn:
                 try:
                     from core.audit_logging import finalize_process_log_enhanced
                     finalize_process_log_enhanced(
                         fallback_conn,
                         process_log_id,
-                        exit_code=0 if success else 1,
+                        exit_code=1 if failed else 0,
+                        stderr=failure_reason,
                         records_extracted=records_extracted,
-                        records_ingested=0,
+                        records_ingested=None,
                         warnings_json=None,
+                        status=status,
                     )
                     fallback_conn.commit()
                 except Exception as e:
@@ -1835,28 +1858,33 @@ class ExtractAndIngestWorker(QThread):
             logger.exception(f"Extraction error for {meta.name}")
 
             # Log failed extraction
-            if self.evidence_logger and run_id:
+            records_extracted = extraction_records(self.evidence_id, meta.name, run_id)
+            if self.evidence_logger:
                 try:
                     self.evidence_logger.log_extraction_result(
                         extractor=meta.name,
                         run_id=run_id,
-                        records=0,
+                        records=records_extracted,
                         errors=1,
                         elapsed_sec=elapsed_sec,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status="error",
+                        reason=str(e) or type(e).__name__,
                     )
                 except Exception as ex:
                     logger.warning(f"Failed to log extraction error: {ex}")
-            elif process_log_id and fallback_conn and run_id:
+            elif process_log_id and fallback_conn:
                 try:
                     from core.audit_logging import finalize_process_log_enhanced
                     finalize_process_log_enhanced(
                         fallback_conn,
                         process_log_id,
                         exit_code=1,
-                        records_extracted=0,
-                        records_ingested=0,
-                        warnings_json=str(e),
+                        stderr=str(e) or type(e).__name__,
+                        records_extracted=records_extracted,
+                        records_ingested=None,
+                        warnings_json=None,
+                        status="error",
                     )
                     fallback_conn.commit()
                 except Exception as ex:
@@ -1904,12 +1932,15 @@ class ExtractAndIngestWorker(QThread):
                 meta.name, f"Extraction ended with an error after the cancel: {error}", "warning"
             )
 
-        if self.evidence_logger and run_id:
+        from extractors.workers import extraction_records
+
+        records_extracted = extraction_records(self.evidence_id, meta.name, run_id)
+        if self.evidence_logger:
             try:
                 self.evidence_logger.log_extraction_result(
                     extractor=meta.name,
                     run_id=run_id,
-                    records=0,
+                    records=records_extracted,
                     errors=1,
                     elapsed_sec=elapsed_sec,
                     process_log_id=process_log_id,
@@ -1918,7 +1949,7 @@ class ExtractAndIngestWorker(QThread):
                 )
             except Exception as e:
                 _worker_logger.warning("Failed to log the cancelled extraction of %s: %s", meta.name, e)
-        elif process_log_id and fallback_conn and run_id:
+        elif process_log_id and fallback_conn:
             try:
                 from core.audit_logging import finalize_process_log_enhanced
                 finalize_process_log_enhanced(
@@ -1926,8 +1957,8 @@ class ExtractAndIngestWorker(QThread):
                     process_log_id,
                     exit_code=1,
                     stderr=error or None,
-                    records_extracted=0,
-                    records_ingested=0,
+                    records_extracted=records_extracted,
+                    records_ingested=None,
                     warnings_json=None,
                     status="cancelled",
                 )
@@ -2012,6 +2043,38 @@ class ExtractAndIngestWorker(QThread):
             False, "; ".join(parts), cancelled=True, output_unmarked=output_unmarked,
         )
 
+    def _batch_command(self, *, reused: bool = False) -> str:
+        """The ``command`` of a process_log row of this batch (#168)."""
+        command = f"batch_id={self.batch_id}"
+        if reused:
+            command += "; the output of the run was reused, not extracted again"
+        return command
+
+    def _log_not_run(
+        self, extractor_name: str, reason: str, *, status: str = "skipped",
+        run_id: Optional[str] = None,
+    ) -> None:
+        """
+        Write the process_log row of a step that did not run (#168): refused
+        (``skipped``) or with a check that failed (``error``; the caller
+        has written the error to the evidence log).
+
+        ``run_id``: the run the step belonged to (an ingestion: the run of
+        the output); a new id when it has none.
+        """
+        if not self.evidence_logger:
+            return
+        try:
+            # A failed check is in the evidence log already (_phase_raised)
+            self.evidence_logger.log_not_run(
+                extractor_name, run_id or new_run_id(), reason,
+                status=status, command=self._batch_command(), log=status != "error",
+            )
+        except Exception as exc:
+            _worker_logger.warning(
+                "Failed to record in process_log that %s did not run: %s", extractor_name, exc
+            )
+
     def _log_to_evidence(self, extractor_name: str, message: str, level: str) -> None:
         """Write ``message`` to the evidence log, if there is one."""
         if not self.evidence_logger:
@@ -2029,14 +2092,20 @@ class ExtractAndIngestWorker(QThread):
         for line in result.change_lines():
             self.log_message.emit(f"    {line}")
 
-    def _run_single_ingestion(self, extractor, evidence_slug: str, run_id: str) -> tuple:
+    def _run_single_ingestion(self, extractor, evidence_slug: str, batch_id: str) -> tuple:
         """
         Run ingestion phase for a single extractor.
+
+        The ingestion belongs to the run whose output it reads (#168): its
+        process_log row and its rows take the run id of that output's
+        manifest (the id of this batch's extraction if the manifest has
+        none). An ingestion that is refused, or whose check fails, gets a
+        row too.
 
         Args:
             extractor: Extractor instance
             evidence_slug: Evidence slug for output directory
-            run_id: Run ID for this batch operation
+            batch_id: The id of this batch, in the command of the row
 
         Returns:
             An ``_IngestionOutcome``: a pair as below, with the
@@ -2054,13 +2123,16 @@ class ExtractAndIngestWorker(QThread):
         import time
         from core.logging import get_logger
         from extractors._shared.output_reuse import unusable_output_message, unusable_run_status
+        from extractors.workers import ingestion_run_id
 
         logger = get_logger("app.services.workers")
         meta = extractor.metadata
+        ingest_name = f"{meta.name}:ingest"
         evidence_conn = None
 
         # Get output directory
         output_dir = extractor.get_output_dir(self.workspace_dir, evidence_slug)
+        run_id = ingestion_run_id(extractor, output_dir, self._extraction_run_ids.get(meta.name))
 
         # Output of a run that ended with error or cancelled is not ingested
         # (#96); some extractors report success for a cancelled run. The
@@ -2068,7 +2140,9 @@ class ExtractAndIngestWorker(QThread):
         # "already exists", and the run's reason is already in this run's log.
         unusable_status = unusable_run_status(output_dir)
         if unusable_status:
-            return (None, unusable_output_message(meta.display_name, unusable_status))
+            reason = unusable_output_message(meta.display_name, unusable_status)
+            self._log_not_run(ingest_name, reason, run_id=run_id)
+            return (None, reason)
 
         # Check if can run ingestion
         can_run_sig = inspect.signature(extractor.can_run_ingestion)
@@ -2079,18 +2153,22 @@ class ExtractAndIngestWorker(QThread):
                 can_run, reason = extractor.can_run_ingestion(output_dir)
             except Exception as exc:
                 # Failed, not skipped: the check did not answer (#220)
-                return _IngestionOutcome(
-                    False, self._phase_raised(meta, "ingestion", exc, check_failed_reason(exc))
-                )
+                reason = self._phase_raised(meta, "ingestion", exc, check_failed_reason(exc))
+                self._log_not_run(ingest_name, reason, status="error", run_id=run_id)
+                return _IngestionOutcome(False, reason)
         else:
             # Fallback: check if has output
             try:
                 can_run = extractor.has_existing_output(output_dir)
                 reason = "No output to ingest" if not can_run else ""
             except Exception as e:
-                return (False, f"Failed to check output: {e}")
+                reason = f"Failed to check output: {e}"
+                self._log_not_run(ingest_name, reason, status="error", run_id=run_id)
+                return (False, reason)
 
         if not can_run:
+            # Refused: recorded with its reason (#168)
+            self._log_not_run(ingest_name, reason, run_id=run_id)
             return (None, reason)
 
         # Check if should skip based on mode
@@ -2105,7 +2183,9 @@ class ExtractAndIngestWorker(QThread):
                 evidence_conn = None
 
                 if has_data:
-                    return (None, "Data already exists (skip mode)")
+                    reason = "Data already exists (skip mode)"
+                    self._log_not_run(ingest_name, reason, run_id=run_id)
+                    return (None, reason)
             except Exception as e:
                 logger.warning(f"Failed to check existing data: {e}")
                 if evidence_conn:
@@ -2138,11 +2218,12 @@ class ExtractAndIngestWorker(QThread):
             )
 
             # Now we can log ingestion start (database exists with process_log table)
-            if self.evidence_logger and run_id:
+            if self.evidence_logger:
                 try:
                     process_log_id = self.evidence_logger.log_extraction_start(
-                        extractor=f"{meta.name}:ingest",
+                        extractor=ingest_name,
                         run_id=run_id,
+                        command=self._batch_command(),
                         config=config
                     )
                 except Exception as e:
@@ -2412,7 +2493,9 @@ class CaseWideExtractAndIngestWorker(QThread):
 
         logger = get_logger("app.workers.case_wide")
         registry = ExtractorRegistry()
-        run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        # The batch id of the case-wide run: the process_log rows of every
+        # evidence name it; each extractor run has a run id of its own (#168)
+        run_id = new_run_id()
 
         # Resolve extractor names once and compute total phases
         resolved_names = []
@@ -2515,7 +2598,8 @@ class CaseWideExtractAndIngestWorker(QThread):
                 db_manager=self.db_manager,
                 overwrite_mode=self.overwrite_mode,
                 evidence_logger=evidence_logger,
-                parent=None  # No parent - we manage lifecycle
+                parent=None,  # No parent - we manage lifecycle
+                batch_id=run_id,
             )
             with self._cancel_lock:
                 self._current_sub_worker = sub_worker

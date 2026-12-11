@@ -444,7 +444,9 @@ def test_reused_partial_run_folder_keeps_partial_and_its_record_count(
         ).fetchone()[0]
     finally:
         conn.close()
-    assert records == 7
+    # The count of the extraction is what the run reported to the
+    # statistics (#168), not the record_count of the manifest
+    assert records == 3
 
 
 # ---------------------------------------------------------------------------
@@ -666,7 +668,8 @@ def test_run_all_extracts_again_when_the_manifest_cannot_be_read(
     name = f"{folder}/manifest.json" if folder else "manifest.json"
     assert_deleted_with(log, evidence_logger, reason.format(name=name))
     # What was ingested is the output of the new run
-    assert urls_of(case_context) == [(url, worker._current_run_id) for url in URLS]
+    # The rows carry the run id of the new extraction (#168)
+    assert urls_of(case_context) == [(url, worker._extraction_run_ids[NAME]) for url in URLS]
 
 
 @pytest.mark.parametrize("folder", MANIFEST_LAYOUTS.values(), ids=MANIFEST_LAYOUTS.keys())
@@ -788,4 +791,5 @@ def test_run_all_with_a_manifest_that_is_not_an_object_runs_the_other_ingestions
     assert [entry[0] for entry in skipped] == [display]
     assert f"{run_folder}/manifest.json is not a JSON object" in skipped[0][1]
     assert other.ingested == 1
-    assert urls_of(case_context) == [(url, worker._current_run_id) for url in URLS]
+    # The rows carry the run id of the new extraction (#168)
+    assert urls_of(case_context) == [(url, worker._extraction_run_ids[NAME]) for url in URLS]

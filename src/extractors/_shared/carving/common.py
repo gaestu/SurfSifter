@@ -13,8 +13,7 @@ code duplication.
 """
 
 import json
-import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,18 +26,6 @@ from core.logging import get_logger
 from ..extracted_paths import stored_path
 
 LOGGER = get_logger("extractors._shared.carving.common")
-
-
-def generate_run_id() -> str:
-    """
-    Generate a unique run ID for extraction jobs.
-
-    Format: YYYYMMDD_HHMM_UUID (e.g., 20240101_1200_a1b2c3d4)
-    Includes UUID to prevent collisions if multiple runs occur simultaneously.
-    """
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
-    unique_id = str(uuid.uuid4())[:8]
-    return f"{timestamp}_{unique_id}"
 
 
 def verify_image(path: Path) -> Tuple[Optional[bool], Optional[str]]:

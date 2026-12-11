@@ -48,7 +48,7 @@ from app.common.screen_fit import limit_to_screen
 from app.common.widgets import ExtractorRunStatusWidget, CollapsibleSection, wrap_in_scroll_area
 from app.services.query_loader import wait_or_retire
 from extractors import ExtractorRegistry
-from extractors.workers import ExtractionWorker, IngestionWorker
+from extractors.workers import ExtractionWorker, IngestionWorker, ingestion_run_id
 from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
 from extractors._shared.output_reuse import (
     has_reusable_output,
@@ -58,6 +58,7 @@ from extractors._shared.output_reuse import (
     unusable_run_status,
 )
 from extractors._shared.run_check import check_failed_reason
+from extractors._shared.run_id import new_run_id
 from core.database import slugify_label
 from core.logging import get_logger
 from core.process_log_service import get_extractor_run_status
@@ -1154,6 +1155,12 @@ class ExtractionTab(QWidget):
                 self.log_message.emit(self.evidence_id, mount_message)
             if evidence_fs is None:
                 LOGGER.error("Failed to mount evidence filesystem")
+                self._log_not_run(
+                    extractor.metadata.name,
+                    "The evidence filesystem could not be opened"
+                    + (f": {mount_message}" if mount_message else ""),
+                    status="error",
+                )
                 raise _ExtractionNotPrepared("mount", mount_message)
             # Store for future use
             self.evidence_fs = evidence_fs
@@ -1180,8 +1187,16 @@ class ExtractionTab(QWidget):
             # Answered as "cannot run", with the error as the reason (#220)
             LOGGER.warning("The extraction check of %s failed", extractor.metadata.name, exc_info=True)
             can_run, reason = False, check_failed_reason(exc)
+            check_failed = True
+        else:
+            check_failed = False
         if not can_run:
             LOGGER.warning("Cannot run %s: %s", extractor.metadata.name, reason)
+            # A run that was asked for and refused is recorded (#168); a
+            # check that failed is an error, as in Run All
+            self._log_not_run(
+                extractor.metadata.name, reason, status="error" if check_failed else "skipped"
+            )
             raise _ExtractionNotPrepared("cannot_run", reason)
 
         # Slugify evidence label for filesystem-safe folder name
@@ -1621,6 +1636,27 @@ class ExtractionTab(QWidget):
                 LOGGER.warning("Could not write to the evidence log: %s", exc)
         self.log_message.emit(self.evidence_id, f"[{extractor_name}] {message}")
 
+    def _log_not_run(
+        self, extractor_name: str, reason: str, *, status: str = "skipped",
+        run_id: Optional[str] = None,
+    ) -> None:
+        """
+        Write the process_log row of a run that was asked for and did not
+        run (#168): refused (``skipped``) or not started on an error
+        (``error``). ``extractor_name`` is ``<name>:ingest`` for an
+        ingestion; ``run_id`` the run it belonged to (a new id without one).
+        """
+        if self.evidence_logger is None:
+            return
+        try:
+            self.evidence_logger.log_not_run(
+                extractor_name, run_id or new_run_id(), reason or "", status=status
+            )
+        except Exception:
+            LOGGER.warning(
+                "Could not record in process_log that %s did not run", extractor_name, exc_info=True
+            )
+
     def log_unattended_run(self, extractor_name: str, message: str, level: str = "info") -> None:
         """
         Write a line about an unattended run to the evidence log and the log panel.
@@ -1698,6 +1734,12 @@ class ExtractionTab(QWidget):
         # Output of a run that ended with error or cancelled is not ingested (#96)
         unusable_status = unusable_run_status(output_dir)
         if unusable_status:
+            # A run that was asked for and refused is recorded (#168)
+            self._log_not_run(
+                f"{extractor.metadata.name}:ingest",
+                unusable_output_message(extractor.metadata.display_name, unusable_status),
+                run_id=ingestion_run_id(extractor, output_dir),
+            )
             QMessageBox.warning(
                 self,
                 "Cannot Run Ingestion",
@@ -1714,7 +1756,14 @@ class ExtractionTab(QWidget):
         except Exception as exc:
             LOGGER.warning("The ingestion check of %s failed", extractor.metadata.name, exc_info=True)
             can_run, reason = False, check_failed_reason(exc)
+            check_failed = True
+        else:
+            check_failed = False
         if not can_run:
+            self._log_not_run(
+                f"{extractor.metadata.name}:ingest", reason, run_id=ingestion_run_id(extractor, output_dir),
+                status="error" if check_failed else "skipped",
+            )
             QMessageBox.warning(
                 self,
                 "Cannot Run Ingestion",

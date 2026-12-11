@@ -115,7 +115,9 @@ class TestIngestedCounts:
         assert row["ingested"] == {"records": 4, "urls": 4}
         assert row["failed"] == {"files": 3}
 
-    def test_process_log_gets_the_last_ingestion(self, collector, case_context):
+    def test_the_statistics_do_not_change_a_process_log_row(self, collector, case_context):
+        """A process_log row is written by its own step only (#168): the
+        statistics of the run do not copy their counts into it."""
         conn = case_context.manager.get_evidence_conn(case_context.evidence_id, case_context.evidence_label)
         with conn:
             conn.execute(
@@ -128,7 +130,14 @@ class TestIngestedCounts:
         _ingest(collector, case_context, records=4)
         _ingest(collector, case_context, records=4)
 
-        assert _process_log_records_ingested(case_context) == 4
+        assert _process_log_records_ingested(case_context) is None
+
+    def test_discovered_total_is_that_of_the_run(self, collector, case_context):
+        """The count of an extraction's process_log row (#168)."""
+        _extract(collector, case_context, status="success")
+        assert collector.discovered_total(case_context.evidence_id, EXTRACTOR, "run-1") == 3
+        assert collector.discovered_total(case_context.evidence_id, EXTRACTOR, "run-2") is None
+        assert collector.discovered_total(case_context.evidence_id, "other", "run-1") is None
 
 
 class TestFailedAndSkippedCounts:

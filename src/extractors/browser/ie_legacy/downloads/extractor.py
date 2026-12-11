@@ -26,8 +26,6 @@ from __future__ import annotations
 import json
 import sqlite3
 import re
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from urllib.parse import urlparse, unquote
@@ -61,6 +59,7 @@ from core.database import (
     insert_urls,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.downloads")
@@ -194,7 +193,7 @@ class IEDownloadsExtractor(BaseExtractor):
             return {"downloads": 0}
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
+        run_id = manifest_data.get("run_id") or run_id_for(config)
 
         # A file the manifest names and that is not there stops the run
         # before anything is written (#174)
@@ -338,12 +337,6 @@ class IEDownloadsExtractor(BaseExtractor):
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""

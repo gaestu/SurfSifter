@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import plistlib
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -43,6 +42,7 @@ from ..._shared.listed_file_copy import copy_listed_files, safe_name
 from ..._shared.sqlite_companions import companion_stored_paths
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.system.macos_plist")
 
@@ -210,7 +210,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
 
         stats = StatisticsCollector.instance()
         if stats:
@@ -380,7 +380,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
             return False
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
+        run_id = manifest_data.get("run_id") or run_id_for(config)
 
         # A file the manifest names and that is not there stops the run
         # and the rows of the earlier ingestion stay (#174). ``local_path``
@@ -554,8 +554,3 @@ class SystemMacosPlistExtractor(BaseExtractor):
     # Helpers
     # ------------------------------------------------------------------
 
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"

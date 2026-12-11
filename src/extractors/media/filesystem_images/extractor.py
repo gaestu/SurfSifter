@@ -27,7 +27,6 @@ from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterator, List, Optional, Set, TYPE_CHECKING
-from uuid import uuid4
 
 from PySide6.QtWidgets import QWidget
 
@@ -66,6 +65,7 @@ from extractors._shared.file_list_discovery import (
     require_file_list,
 )
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.filesystem_images")
 
@@ -97,13 +97,6 @@ def _file_list_rows(evidence_conn, query: str, params: List[Any]) -> Iterator[An
     except sqlite3.Error as exc:
         LOGGER.error("file_list query failed: %s", exc)
         raise FileListQueryError(str(exc)) from exc
-
-
-def generate_run_id() -> str:
-    """Generate unique run ID for this extraction."""
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    uid = uuid4().hex[:8]
-    return f"fs_{ts}_{uid}"
 
 
 class FilesystemImagesExtractor(BaseExtractor):
@@ -741,7 +734,7 @@ class FilesystemImagesExtractor(BaseExtractor):
         from core.config import ParallelConfig
         from extractors.image_signatures import SUPPORTED_IMAGE_EXTENSIONS
 
-        run_id = generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         callbacks.on_step(f"Starting extraction (run_id: {run_id})")

@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -69,6 +68,7 @@ from core.database import (
     insert_urls,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.firefox.downloads")
@@ -181,7 +181,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         callbacks.on_step("Initializing Firefox downloads extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Firefox downloads extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -524,12 +524,6 @@ class FirefoxDownloadsExtractor(BaseExtractor):
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""

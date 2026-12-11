@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -60,6 +59,7 @@ from core.database import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.typed_urls")
@@ -178,7 +178,7 @@ class IETypedURLsExtractor(BaseExtractor):
         callbacks.on_step("Initializing IE Typed URLs extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting IE Typed URLs extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -372,7 +372,7 @@ class IETypedURLsExtractor(BaseExtractor):
         from regipy.registry import RegistryHive
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
+        run_id = manifest_data.get("run_id") or run_id_for(config)
         evidence_label = config.get("evidence_label", "")
         files = manifest_data.get("files", [])
 
@@ -507,12 +507,6 @@ class IETypedURLsExtractor(BaseExtractor):
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""

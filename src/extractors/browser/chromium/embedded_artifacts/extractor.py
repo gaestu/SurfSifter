@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -75,6 +74,7 @@ from core.database import (
     insert_urls,
     insert_process_log,
 )
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.embedded_artifacts")
 
@@ -159,7 +159,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         """Discover and copy embedded Chromium artifact files from evidence."""
         callbacks.on_step("Initialising embedded artifacts extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_conn = config.get("evidence_conn")
 
@@ -480,8 +480,11 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 # The output folder, below the evidence folder (#174)
                 output_path=output_dir.name,
                 run_id=run_id,
+                # A summary beside the row of the ingestion step; its count
+                # is one of an ingestion (#168)
+                extractor_name=f"{self.metadata.name}:ingest_summary",
                 extractor_version=self.metadata.version,
-                record_count=total_urls,
+                records_ingested=total_urls,
                 metadata=json.dumps({
                     "log_entries_parsed": total_entries,
                     "unique_urls_ingested": total_urls,
@@ -542,11 +545,6 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 "notes": "; ".join(notes_parts),
             })
         return records
-
-    def _generate_run_id(self) -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"emb_artifacts_{timestamp}_{unique_id}"
 
     @staticmethod
     def _write_manifest(output_dir: Path, manifest: Dict[str, Any]) -> None:

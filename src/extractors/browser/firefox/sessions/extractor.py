@@ -41,7 +41,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -92,6 +91,7 @@ from core.database import (
     insert_urls,
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.sessions")
 
@@ -179,7 +179,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
         """Extract Firefox session files from evidence."""
         callbacks.on_step("Initializing Firefox sessions extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -490,12 +490,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: sess_firefox_{timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"sess_firefox_{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""

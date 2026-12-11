@@ -7,7 +7,6 @@ Main extractor class for forensic image carving using foremost/scalpel.
 from __future__ import annotations
 
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
@@ -29,12 +28,12 @@ if TYPE_CHECKING:
 from .ingestion import carving_stored_paths, run_image_ingestion
 from ..extracted_paths import missing_files, report_missing_files
 from .common import (
-    generate_run_id,
     get_evidence_context,
     create_manifest,
     summarize_carved_files,
     verify_image,
 )
+from ..run_id import run_id_for
 
 LOGGER = get_logger("extractors._shared.carving")
 
@@ -216,7 +215,7 @@ class ImageCarvingExtractor(BaseExtractor):
         start_time = datetime.now(timezone.utc)
 
         # Generate run_id
-        run_id = generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting image carving (run_id=%s)", run_id)
 
         # Create output directory
@@ -488,7 +487,7 @@ class ImageCarvingExtractor(BaseExtractor):
 
         # Generate manifest
         callbacks.on_step("Generating manifest")
-        run_id = generate_run_id()
+        run_id = run_id_for(config)
         start_time = datetime.now(timezone.utc)
 
         try:

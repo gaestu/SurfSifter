@@ -408,7 +408,6 @@ class StatisticsCollector(QObject):
             stats.duration_seconds = (stats.finished_at - stats.started_at).total_seconds()
 
         self._persist(stats)
-        self._sync_process_log(stats)  # Sync counts to process_log
         self.run_finished.emit(evidence_id, extractor_name)
         LOGGER.debug("Finished run: evidence=%d, extractor=%s, status=%s, duration=%.1fs",
                      evidence_id, extractor_name, stats.status, stats.duration_seconds or 0)
@@ -438,7 +437,6 @@ class StatisticsCollector(QObject):
         stats.extraction_status = "cancelled"
         stats.status = "cancelled"
         self._persist(stats)
-        self._sync_process_log(stats)
         self.run_finished.emit(evidence_id, extractor_name)
         LOGGER.info(
             "Extraction of %s (evidence %d) was cancelled after its statistics run "
@@ -494,7 +492,6 @@ class StatisticsCollector(QObject):
         if stats.started_at:
             stats.duration_seconds = (stats.finished_at - stats.started_at).total_seconds()
         self._persist(stats)
-        self._sync_process_log(stats)
         self.run_finished.emit(evidence_id, extractor_name)
         LOGGER.debug("Ingestion ended: evidence=%d, extractor=%s, status=%s",
                      evidence_id, extractor_name, stats.status)
@@ -608,6 +605,28 @@ class StatisticsCollector(QObject):
         """Get statistics for a specific extractor run."""
         return self._cache.get(self._cache_key(evidence_id, extractor_name))
 
+    def discovered_total(
+        self,
+        evidence_id: int,
+        extractor_name: str,
+        run_id: str,
+    ) -> Optional[int]:
+        """
+        What the run ``run_id`` of an extractor found: the total of the
+        ``discovered`` counts it reported (``records`` or ``files`` if it
+        reported one of them, else the sum of all), for the
+        ``records_extracted`` of its process_log row (issue #168).
+
+        None when the statistics hold no run with this id for the
+        extractor, or the run reported no discovered count.
+        """
+        from .database.helpers.statistics import _compute_json_total
+
+        stats = self._cache.get(self._cache_key(evidence_id, extractor_name))
+        if stats is None or stats.run_id != run_id or not stats.discovered:
+            return None
+        return _compute_json_total(stats.discovered)
+
     def get_all_stats_for_evidence(
         self,
         evidence_id: int
@@ -667,32 +686,6 @@ class StatisticsCollector(QObject):
             upsert_extractor_statistics(self._db_manager, stats)
         except Exception as exc:
             LOGGER.warning("Failed to persist statistics: %s", exc)
-
-    def _sync_process_log(self, stats: ExtractorRunStats) -> None:
-        """
-        Sync extractor statistics to process_log for audit trail consistency.
-
-        This ensures the process_log records_extracted and records_ingested
-        columns reflect the accurate counts from extractor_statistics.
-
-        Added for Option B audit sync.
-        """
-        if not self._db_manager:
-            return
-
-        if not stats.evidence_label:
-            return
-
-        from .database import sync_process_log_from_statistics
-        try:
-            sync_process_log_from_statistics(
-                self._db_manager,
-                stats.evidence_id,
-                stats.evidence_label,
-                stats.extractor_name,
-            )
-        except Exception as exc:
-            LOGGER.debug("Failed to sync process_log from statistics: %s", exc)
 
     def clear_evidence_stats(self, evidence_id: int, evidence_label: str) -> None:
         """Clear all statistics for an evidence (e.g., on purge)."""

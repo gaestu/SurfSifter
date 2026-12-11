@@ -329,3 +329,39 @@ def test_a_complete_deduplication_has_no_process_log_error(case):
     assert result["process_log_error"] is None
     assert result["duplicates_removed"] == 3
     assert case.read(_ROW_SQL)[0][0] == 0
+
+
+# --- the process_log row of the run (issue #168) ----------------------------
+
+_STATUS_SQL = "SELECT run_id, status, exit_code, records_ingested FROM process_log WHERE task = 'url_deduplication'"
+RUN_ID = "20261211T080000_aaaaaaaa"
+
+
+def test_the_row_of_a_complete_deduplication_has_its_run_id_status_and_count(case):
+    case.data.deduplicate_urls(case.evidence_id, ["dup"], run_id=RUN_ID)
+
+    assert case.read(_STATUS_SQL) == [(RUN_ID, "success", 0, 3)]
+
+
+def test_the_row_of_a_cancelled_deduplication_is_cancelled(case):
+    from app.data import UrlDeduplicationCancelled
+
+    before = case.read(_ROWS_SQL)
+
+    def cancel(current, total):  # noqa: ARG001
+        raise UrlDeduplicationCancelled()
+
+    with pytest.raises(UrlDeduplicationCancelled):
+        case.data.deduplicate_urls(case.evidence_id, ["dup"], run_id=RUN_ID, progress_callback=cancel)
+
+    assert case.read(_ROWS_SQL) == before
+    assert case.read(_STATUS_SQL) == [(RUN_ID, "cancelled", 1, None)]
+
+
+def test_the_row_of_a_failed_deduplication_is_an_error(case, monkeypatch):
+    _fail_in_the_second_group(case, monkeypatch)
+
+    with pytest.raises(UrlDeduplicationFailed):
+        case.data.deduplicate_urls(case.evidence_id, ["dup"], run_id=RUN_ID)
+
+    assert case.read(_STATUS_SQL) == [(RUN_ID, "error", 1, None)]

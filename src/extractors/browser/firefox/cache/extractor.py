@@ -34,7 +34,6 @@ import json
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
@@ -46,6 +45,8 @@ from extractors._shared.gui_text import PlainLabel
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.output_reuse import run_manifests_by_time
+from ...._shared.run_id import run_id_for
 from ...._shared.file_list_discovery import (
     FileListError,
     FileListQueryError,
@@ -144,11 +145,11 @@ class CacheFirefoxExtractor(BaseExtractor):
         ``partial`` is a finished run in which files of a partition that could
         not be read were skipped; the copied files are complete.
         """
-        manifests = list(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if not manifests:
             return False, "No extraction manifests found. Run extraction first."
 
-        latest_manifest = sorted(manifests)[-1]
+        latest_manifest = manifests[-1]
         name = f"{latest_manifest.parent.name}/{latest_manifest.name}"
         try:
             manifest_data = json.loads(latest_manifest.read_text())
@@ -261,7 +262,7 @@ class CacheFirefoxExtractor(BaseExtractor):
         hash_mode = merged_config.get("hash_mode", "extraction")
         evidence_id = merged_config.get("evidence_id", 0)
         evidence_label = merged_config.get("evidence_label", "")
-        run_id = merged_config.get("run_id") or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        run_id = run_id_for(merged_config)
 
         compute_hash = hash_mode == "extraction"
 

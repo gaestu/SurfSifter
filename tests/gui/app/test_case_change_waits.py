@@ -1201,8 +1201,10 @@ def _hash_check_cancelled_while_held(window, qtbot, monkeypatch, tmp_path, kept_
         # The matches of the list done before the cancel stay (issue #63);
         # the list in work has none
         assert _read(db_file, "SELECT list_name FROM hash_matches") == [("first",)]
-        assert _read(db_file, "SELECT exit_code, stdout, stderr FROM process_log WHERE task = 'hash_check'") == [
-            (1, "matches=1", '{"error": "cancelled"}')
+        # A cancel that kept matches is partial (issue #168)
+        assert _read(db_file, "SELECT exit_code, status, stdout, stderr FROM process_log WHERE task = 'hash_check'") == [
+            (0, "partial", "matches=1",
+             '{"error": "cancelled after 1 of 2 lists; the matches of those lists are kept"}')
         ]
 
     images_tab._start_hash_check(["first", "second"])
@@ -1671,8 +1673,12 @@ def _hash_check_held_at_its_end(window, qtbot, monkeypatch, tmp_path, kept_worke
 
     def check_database() -> None:
         assert _read(db_file, "SELECT list_name FROM hash_matches ORDER BY list_name") == [("first",), ("second",)]
-        expected = (1, "", json.dumps({"error": _FAILURE})) if fail else (0, "matches=2", "")
-        assert _read(db_file, "SELECT exit_code, stdout, stderr FROM process_log WHERE task = 'hash_check'") == [
+        # An error after the matches were kept is partial (issue #168)
+        expected = (
+            (0, "partial", "matches=2", json.dumps({"error": _FAILURE})) if fail
+            else (0, "success", "matches=2", "")
+        )
+        assert _read(db_file, "SELECT exit_code, status, stdout, stderr FROM process_log WHERE task = 'hash_check'") == [
             expected
         ]
 

@@ -32,7 +32,6 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -86,6 +85,7 @@ from extractors._shared.extraction_warnings import (
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.cookies")
 
@@ -183,7 +183,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
         callbacks.on_step("Initializing Chromium cookies extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Chromium cookies extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -445,12 +445,6 @@ class ChromiumCookiesExtractor(BaseExtractor):
     # =========================================================================
     # Private helpers
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"
 
     def _get_tool_version(self) -> str:
         """Get tool version string."""

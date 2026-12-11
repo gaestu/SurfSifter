@@ -181,14 +181,14 @@ def test_a_batch_without_an_error_keeps_its_summary_and_log_lines(
 
     assert run.errors == []
     assert run.finished == [(["FIRST", "SECOND"], [], [], [], False, [])]
-    run_id = run.worker._current_run_id
+    batch_id = run.worker.batch_id
     assert run.log == [
-        f"🔄 Extract & Ingest batch started (run_id: {run_id})",
+        f"🔄 Extract & Ingest batch started (batch id: {batch_id})",
         "🔄 Extracting FIRST (1/2)",
         "✅ Extraction completed for FIRST",
         "🔄 Extracting SECOND (2/2)",
         "✅ Extraction completed for SECOND",
-        f"📥 Starting ingestion phase (run_id: {run_id})",
+        f"📥 Starting ingestion phase (batch id: {batch_id})",
         "📥 Ingesting FIRST (1/2)",
         "✅ Completed FIRST",
         "📥 Ingesting SECOND (2/2)",

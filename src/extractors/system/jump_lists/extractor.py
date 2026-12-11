@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -69,6 +68,7 @@ from extractors._shared.file_list_discovery import (
     record_skipped_partition,
 )
 from core.logging import get_logger
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger(__name__)
 
@@ -269,7 +269,7 @@ class SystemJumpListsExtractor(BaseExtractor):
         """
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         stats = StatisticsCollector.instance()
 
         if stats:
@@ -498,7 +498,7 @@ class SystemJumpListsExtractor(BaseExtractor):
             except (json.JSONDecodeError, IOError):
                 pass
         if not run_id:
-            run_id = self._generate_run_id()
+            run_id = run_id_for(config)
 
         # A file the manifest names and that is not there stops the run
         # and the rows of the earlier ingestion stay (#174)
@@ -733,12 +733,6 @@ class SystemJumpListsExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status)
 
     # Helper Methods
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"
 
     def _discover_jumplist_files(
         self,

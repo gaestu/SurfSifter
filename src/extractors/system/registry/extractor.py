@@ -8,7 +8,6 @@ Includes StatisticsCollector integration for run tracking.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional
 
@@ -22,6 +21,7 @@ from ..._shared.extracted_paths import (
 )
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.system.registry")
 
@@ -121,7 +121,7 @@ class SystemRegistryExtractor(BaseExtractor):
 
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
 
         # Start statistics tracking
         stats = StatisticsCollector.instance()
@@ -243,7 +243,7 @@ class SystemRegistryExtractor(BaseExtractor):
             return False
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
+        run_id = manifest_data.get("run_id") or run_id_for(config)
 
         # A hive the manifest names and that is not there stops the run
         # before anything is deleted or written (#174)
@@ -303,9 +303,3 @@ class SystemRegistryExtractor(BaseExtractor):
         # findings written the ingestion ends partial, without any error
         return {"indicators": inserted, "errors": errors}
 
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        import uuid
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -43,6 +42,7 @@ from core.database.helpers.browser_config import insert_browser_configs
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.config")
 
@@ -106,7 +106,7 @@ class FirefoxConfigExtractor(BaseExtractor):
     ) -> bool:
         callbacks.on_step("Initializing Firefox browser config extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -596,10 +596,6 @@ class FirefoxConfigExtractor(BaseExtractor):
         if filename == "user.js":
             return "user_js"
         return None
-
-    def _generate_run_id(self) -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        return f"{timestamp}_{str(uuid.uuid4())[:8]}"
 
     @staticmethod
     def _sorted_partitions(mapping) -> List[Optional[int]]:

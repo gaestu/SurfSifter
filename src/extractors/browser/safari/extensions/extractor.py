@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -18,6 +17,7 @@ from core.database import (
 )
 from core.logging import get_logger
 from core.output_paths import OutputNames, OutputPathError, safe_name
+from extractors._shared.output_reuse import run_manifests_by_time
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -56,6 +56,7 @@ from .._parsers import (
 )
 from .._patterns import extract_user_from_path
 from ._discovery import discover_app_extensions
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.safari.extensions")
 
@@ -134,7 +135,7 @@ class SafariExtensionsExtractor(BaseExtractor):
     ) -> bool:
         from core.statistics_collector import StatisticsCollector
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         callbacks.on_step("Initializing Safari extensions extraction")
@@ -932,18 +933,13 @@ class SafariExtensionsExtractor(BaseExtractor):
 
     @staticmethod
     def _find_latest_manifest(output_dir: Path) -> Optional[Path]:
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if manifests:
             return manifests[-1]
         fallback = output_dir / "manifest.json"
         if fallback.exists():
             return fallback
         return None
-
-    @staticmethod
-    def _generate_run_id() -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        return f"{timestamp}_{str(uuid.uuid4())[:8]}"
 
     @staticmethod
     def _get_e01_context(evidence_fs) -> Dict[str, Any]:

@@ -302,6 +302,7 @@ def ingest_appcache_directory(
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     manifest_data: Optional[Dict[str, Any]] = None,
     file_entries: Optional[List[Dict[str, Any]]] = None,
+    run_folder: Optional[str] = None,
 ) -> Dict[str, int]:
     """
     Parse and ingest an Application Cache directory.
@@ -537,6 +538,7 @@ def ingest_appcache_directory(
                     cache_dir=cache_dir,
                     extraction_dir=extraction_dir,
                     run_id=run_id,
+                    run_folder=run_folder,
                     extractor_version=extractor_version,
                     discovered_by=discovered_by,
                     response_id_to_url=response_id_to_url,
@@ -597,6 +599,7 @@ def _process_appcache_blockfile_entry(
     stats: Dict[str, int],
     base_forensic_path: Optional[str] = None,
     base_logical_path: Optional[str] = None,
+    run_folder: Optional[str] = None,
 ) -> None:
     """
     Process a single blockfile entry from an Application Cache.
@@ -651,7 +654,7 @@ def _process_appcache_blockfile_entry(
                         fmt=fmt,
                         entry=entry,
                         extraction_dir=extraction_dir,
-                        run_id=run_id,
+                        run_id=run_folder or run_id,
                     )
 
                     if image_info:

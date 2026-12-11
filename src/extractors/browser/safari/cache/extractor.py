@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -13,6 +12,7 @@ from PySide6.QtWidgets import QWidget
 
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_relative_path
+from extractors._shared.output_reuse import run_manifests_by_time
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.extracted_paths import stored_path
 from extractors._shared.file_list_discovery import (
@@ -27,6 +27,7 @@ from ....callbacks import ExtractorCallbacks
 from .._discovery import discover_safari_files
 from .._patterns import extract_user_from_path, get_patterns
 from .ingestion import CacheIngestionHandler
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.safari.cache")
 
@@ -106,7 +107,7 @@ class SafariCacheExtractor(BaseExtractor):
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks,
     ) -> bool:
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         output_dir.mkdir(parents=True, exist_ok=True)
         run_dir = output_dir / run_id
@@ -405,17 +406,13 @@ class SafariCacheExtractor(BaseExtractor):
         return None, None
 
     def _find_latest_manifest(self, output_dir: Path) -> Optional[Path]:
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if manifests:
             return manifests[-1]
         fallback = output_dir / "manifest.json"
         if fallback.exists():
             return fallback
         return None
-
-    def _generate_run_id(self) -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        return f"{timestamp}_{str(uuid.uuid4())[:8]}"
 
     def _get_e01_context(self, evidence_fs) -> Dict[str, Any]:
         try:

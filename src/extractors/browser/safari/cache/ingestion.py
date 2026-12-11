@@ -14,6 +14,7 @@ from core.database import (
     update_inventory_ingestion_status,
 )
 from core.logging import get_logger
+from extractors._shared.output_reuse import run_manifests_by_time
 from extractors._shared.file_unit import file_unit
 from extractors._shared.extracted_paths import (
     inventory_path,
@@ -536,7 +537,7 @@ class CacheIngestionHandler:
         )
 
     def _find_latest_manifest(self, output_dir: Path) -> Optional[Path]:
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if manifests:
             return manifests[-1]
         fallback = output_dir / "manifest.json"

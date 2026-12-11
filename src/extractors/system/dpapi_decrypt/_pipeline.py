@@ -1308,7 +1308,10 @@ def _write_process_log(
                 0 if summary.get("failed", 0) == 0 and not summary.get("cancelled") else 1
             ),
             run_id=run_id,
-            record_count=summary.get("decrypted", 0),
+            # The pipeline runs in the ingestion: a row of its own beside
+            # the row of the ingestion step, with the count of an ingestion (#168)
+            extractor_name="system_dpapi_decrypt:pipeline",
+            records_ingested=summary.get("decrypted", 0),
             metadata=json.dumps(summary),
         )
     except Exception as e:

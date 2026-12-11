@@ -187,14 +187,6 @@ class TestFirefoxPermissionsExtraction:
         expected = tmp_path / "evidences" / "evidence_1" / "firefox_permissions"
         assert output_dir == expected
 
-    def test_generate_run_id(self, extractor):
-        """Test run ID generation."""
-        run_id = extractor._generate_run_id()
-        assert "_" in run_id  # timestamp_uuid format
-        parts = run_id.split("_")
-        assert len(parts) == 2
-        # Timestamp part should be 15 chars (YYYYMMDDTHHmmss)
-        assert len(parts[0]) == 15
 
 
 # ===========================================================================

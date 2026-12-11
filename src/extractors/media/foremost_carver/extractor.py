@@ -37,11 +37,11 @@ from extractors._shared.carving.ingestion import (
 )
 from extractors._shared.extracted_paths import missing_files, report_missing_files
 from extractors._shared.carving.common import (
-    generate_run_id,
     get_evidence_context,
     create_manifest,
 )
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.foremost_carver")
 
@@ -174,7 +174,7 @@ class ForemostCarverExtractor(BaseExtractor):
     ) -> bool:
         callbacks.on_step("Initializing Foremost carving")
         start_time = datetime.now(timezone.utc)
-        run_id = generate_run_id()
+        run_id = run_id_for(config)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         evidence_id = config.get("evidence_id", 1)

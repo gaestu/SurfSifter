@@ -153,6 +153,17 @@ def process_log_rows(case_context) -> int:
         conn.close()
 
 
+def process_log_statuses_after(case_context, rows_before: int) -> list[tuple]:
+    """Task, status and exit code of the rows written after the first ``rows_before``."""
+    conn = case_context.manager.get_evidence_conn(case_context.evidence_id, case_context.evidence_label)
+    try:
+        return [tuple(row) for row in conn.execute(
+            "SELECT task, status, exit_code FROM process_log ORDER BY id LIMIT -1 OFFSET ?", (rows_before,)
+        )]
+    finally:
+        conn.close()
+
+
 # --- Run All ---------------------------------------------------------------
 
 
@@ -222,7 +233,8 @@ def test_ingest_results_shows_the_error_of_a_check_and_changes_nothing(
     }]
     assert extractor.ingested == 0
     assert tab._active_workers == {}
-    assert process_log_rows(case_context) == rows_before
+    # Only the row of the check that failed, an error (issue #168)
+    assert process_log_statuses_after(case_context, rows_before) == [("extract:bad:ingest", "error", 1)]
 
 
 def test_run_extraction_shows_the_error_of_a_check(tab, shown, case_context, tmp_path):
@@ -238,7 +250,35 @@ def test_run_extraction_shows_the_error_of_a_check(tab, shown, case_context, tmp
     }]
     assert extractor.extracted == 0
     assert tab._active_workers == {}
-    assert process_log_rows(case_context) == rows_before
+    # Only the row of the check that failed, an error (issue #168)
+    assert process_log_statuses_after(case_context, rows_before) == [("extract:bad", "error", 1)]
+
+
+@pytest.mark.parametrize("phase", ["extraction", "ingestion"])
+def test_a_refused_single_run_has_a_skipped_row_with_its_reason(tab, shown, case_context, tmp_path, phase):
+    """A check that says no is not an error: ``skipped``, exit code empty (issue #168)."""
+    extractor = _Extractor("bad", tmp_path / "bad")
+    refused = "No <b>files</b>\nin the file list"
+    if phase == "extraction":
+        extractor.can_run_extraction = lambda evidence_fs: (False, refused)  # noqa: ARG005
+    else:
+        extractor.can_run_ingestion = lambda output_dir: (False, refused)  # noqa: ARG005
+    rows_before = process_log_rows(case_context)
+
+    if phase == "extraction":
+        tab._run_extraction(extractor)
+    else:
+        tab._run_ingestion(extractor)
+
+    assert len(shown) == 1
+    task = "extract:bad" if phase == "extraction" else "extract:bad:ingest"
+    assert process_log_statuses_after(case_context, rows_before) == [(task, "skipped", None)]
+    conn = case_context.manager.get_evidence_conn(case_context.evidence_id, case_context.evidence_label)
+    try:
+        stderr = conn.execute("SELECT stderr FROM process_log ORDER BY id DESC LIMIT 1").fetchone()[0]
+    finally:
+        conn.close()
+    assert stderr == refused
 
 
 # --- the case-wide run -----------------------------------------------------

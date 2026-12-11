@@ -10,11 +10,12 @@ from pathlib import Path
 from ._base import RUN_ID, TIMESTAMP, ReingestFixture, write_manifest
 
 SAFARI_DIR = "Users/alice/Library/Safari/"
-# The run folder of Safari Cache and Safari Favicons. It is not named by the
-# run id: the test gives the output of a new extraction by replacing the run
-# id, and the stored path of a copy names its folder, which a new extraction
-# does not rename.
-RUN_FOLDER = "run_20260101"
+# The run folder of Safari Cache and Safari Favicons. It is named as a run
+# folder is (it starts with the time, so the last run's manifest is found),
+# but not by the run id: the test gives the output of a new extraction by
+# replacing the run id, and the stored path of a copy names its folder, which
+# a new extraction does not rename.
+RUN_FOLDER = "20260101T000000_folder"
 
 
 def _entry(path: Path, source: str, artifact_type=None, **extra) -> dict:

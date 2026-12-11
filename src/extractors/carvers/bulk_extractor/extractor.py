@@ -23,8 +23,12 @@ from extractors._shared.carving.enrichment import ingest_with_enrichment
 from extractors._shared.extracted_files_audit import record_carved_files
 from extractors._shared.extracted_paths import stored_path
 from core.statistics_collector import StatisticsCollector
+from extractors._shared.run_id import is_run_id, run_id_for
 
 LOGGER = get_logger("extractors.bulk_extractor")
+
+# Written by a successful extraction: the run id of the output (#168)
+EXTRACTION_INFO_NAME = "extraction_info.json"
 
 # Default scanners - all enabled by default to match config widget UI
 DEFAULT_SCANNERS = ["email", "accts"]  # email produces url.txt, accts produces telephone.txt etc.
@@ -155,6 +159,16 @@ class BulkExtractorExtractor(BaseExtractor):
 
         return True, ""
 
+    def output_run_id(self, output_dir: Path) -> Optional[str]:
+        """The run id in ``extraction_info.json`` (issue #168); None for
+        output of an earlier version, which wrote none."""
+        try:
+            data = json.loads((output_dir / EXTRACTION_INFO_NAME).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        run_id = data.get("run_id") if isinstance(data, dict) else None
+        return run_id if is_run_id(run_id) else None
+
     def has_existing_output(self, output_dir: Path) -> bool:
         """
         Check if output directory has existing bulk_extractor output files.
@@ -216,10 +230,8 @@ class BulkExtractorExtractor(BaseExtractor):
         # Start statistics tracking (may be None in tests)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
-        run_id = config.get("run_id")
-        if not run_id:
-            run_id = self._generate_run_id()
-            config["run_id"] = run_id
+        run_id = run_id_for(config)
+        config["run_id"] = run_id
         stats = StatisticsCollector.instance()
         if stats:
             stats.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -352,6 +364,14 @@ class BulkExtractorExtractor(BaseExtractor):
             output_files = list(output_dir.glob("*.txt"))
             recognized = [f for f in output_files if f.name in BULK_EXTRACTOR_OUTPUT_FILES]
             callbacks.on_log(f"Generated {len(recognized)} artifact files", "info")
+            # The run id of this output, for its ingestion (#168)
+            try:
+                (output_dir / EXTRACTION_INFO_NAME).write_text(
+                    json.dumps({"run_id": run_id, "extractor": self.metadata.name}, indent=2),
+                    encoding="utf-8",
+                )
+            except OSError as e:
+                LOGGER.warning("Failed to write %s: %s", EXTRACTION_INFO_NAME, e)
 
             # Report discovered files and complete extraction phase
             # Ingestion will continue_run() to add ingested counts
@@ -403,10 +423,8 @@ class BulkExtractorExtractor(BaseExtractor):
         # Continue statistics tracking from extraction phase (unified card)
         # This continues the same run started during extraction, preserving discovered counts
         evidence_label = config.get("evidence_label", "")
-        run_id = config.get("run_id")
-        if not run_id:
-            run_id = self._generate_run_id()
-            config["run_id"] = run_id
+        run_id = run_id_for(config)
+        config["run_id"] = run_id
         stats = StatisticsCollector.instance()
         if stats:
             # Use continue_run to preserve extraction stats in the same card
@@ -493,13 +511,6 @@ class BulkExtractorExtractor(BaseExtractor):
             )
         return results
 
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        import uuid
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"
-
     def _detect_carved_images(self, output_dir: Path) -> List[Path]:
         """
         Detect carved images from bulk_extractor output.
@@ -558,10 +569,8 @@ class BulkExtractorExtractor(BaseExtractor):
         processor = ParallelImageProcessor(enable_parallel=enable_parallel)
         results = processor.process_images(image_files, output_dir)
 
-        run_id = config.get("run_id")
-        if not run_id:
-            run_id = self._generate_run_id()
-            config["run_id"] = run_id
+        run_id = run_id_for(config)
+        config["run_id"] = run_id
         discovered_by = "bulk_extractor"
         extractor_version = self.metadata.version
 

@@ -865,28 +865,10 @@ class TestRunIngestion:
             # Last call should be the ingestion log
             last_call_kwargs = mock_log.call_args_list[-1][1]
             assert last_call_kwargs["tool_name"] == "swiftbeaver"
-            assert last_call_kwargs["extractor_name"] == "swiftbeaver"
+            # Not taken for the extraction (#168)
+            assert last_call_kwargs["extractor_name"] == "swiftbeaver:ingest_summary"
+            assert "record_count" not in last_call_kwargs
             assert last_call_kwargs["exit_code"] == 0
-
-
-# ---------------------------------------------------------------------------
-# _generate_run_id tests
-# ---------------------------------------------------------------------------
-
-
-class TestGenerateRunId:
-    def test_format(self, extractor):
-        run_id = extractor._generate_run_id()
-        # Format: YYYYMMDD_HHMMSS_<8-hex-chars>
-        parts = run_id.split("_")
-        assert len(parts) == 3
-        assert len(parts[0]) == 8  # YYYYMMDD
-        assert len(parts[1]) == 6  # HHMMSS
-        assert len(parts[2]) == 8  # UUID hex
-
-    def test_uniqueness(self, extractor):
-        ids = {extractor._generate_run_id() for _ in range(10)}
-        assert len(ids) == 10
 
 
 # ---------------------------------------------------------------------------

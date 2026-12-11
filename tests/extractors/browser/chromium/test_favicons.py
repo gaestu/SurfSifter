@@ -514,28 +514,6 @@ class TestChromiumFaviconsStatistics:
 # =============================================================================
 
 
-class TestChromiumFaviconsRunId:
-    """Test run ID generation."""
-
-    def test_generate_run_id_format(self):
-        """Test run ID format."""
-        extractor = ChromiumFaviconsExtractor()
-        run_id = extractor._generate_run_id()
-
-        # Format: YYYYMMDDTHHMMSS_xxxxxxxx
-        assert "_" in run_id
-        parts = run_id.split("_")
-        assert len(parts) == 2
-        assert len(parts[0]) == 15  # YYYYMMDDTHHMMSS
-        assert len(parts[1]) == 8   # UUID first 8 chars
-
-    def test_generate_run_id_unique(self):
-        """Test run IDs are unique."""
-        extractor = ChromiumFaviconsExtractor()
-        run_ids = {extractor._generate_run_id() for _ in range(10)}
-        assert len(run_ids) == 10
-
-
 # =============================================================================
 # Same Path on Two Partitions (#112)
 # =============================================================================

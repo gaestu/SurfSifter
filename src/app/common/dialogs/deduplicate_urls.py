@@ -36,6 +36,7 @@ from app.common.widgets import add_dialog_body
 from app.data import UrlDeduplicationCancelled, UrlDeduplicationFailed
 from app.services.query_loader import wait_or_retire
 from core.logging import get_logger
+from extractors._shared.run_id import new_run_id
 
 logger = get_logger(__name__)
 
@@ -141,6 +142,7 @@ class DeduplicationExecuteWorker(QThread):
                 unique_by_last_seen=self.config.unique_by_last_seen,
                 unique_by_source=self.config.unique_by_source,
                 progress_callback=self._report_progress,
+                run_id=new_run_id(),
             )
             self.finished.emit(result)
         except UrlDeduplicationCancelled:

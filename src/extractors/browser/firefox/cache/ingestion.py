@@ -22,6 +22,7 @@ from core.database import (
     insert_firefox_cache_index_entries,
 )
 from core.statistics_collector import StatisticsCollector
+from ...._shared.output_reuse import run_manifests_by_time
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -277,7 +278,8 @@ class CacheIngestionHandler:
 
     def _find_latest_manifest(self, output_dir: Path) -> Optional[Path]:
         """Find latest manifest.json in extraction runs."""
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        # Run folders sort by their time, older and newer run ids alike (#168)
+        manifests = run_manifests_by_time(output_dir)
         return manifests[-1] if manifests else None
 
     def _compute_deferred_hashes(

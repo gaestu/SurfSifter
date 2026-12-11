@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from core.logging import get_logger
+from extractors._shared.output_reuse import run_manifests_by_time
 from ._workers import CACHE_DIR_ID_LENGTH
 
 LOGGER = get_logger("extractors.cache_simple.manifest")
@@ -194,5 +195,5 @@ def get_latest_manifest(output_dir: Path) -> Optional[Path]:
     Returns:
         Path to latest manifest.json or None if none found
     """
-    manifests = sorted(output_dir.glob("*/manifest.json"))
+    manifests = run_manifests_by_time(output_dir)
     return manifests[-1] if manifests else None

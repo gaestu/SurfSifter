@@ -12,15 +12,30 @@ from PySide6.QtCore import QThread, Signal
 from core.database import create_process_log, finalize_process_log, insert_hash_matches
 from core.logging import get_logger
 from core.matching import ReferenceListManager
+from extractors._shared.run_id import new_run_id
 
 if TYPE_CHECKING:
     from core.database import DatabaseManager
 
 logger = get_logger(__name__)
 
+# The process_log task of a list matching run of the File List (#168)
+FILE_LIST_MATCHING_TASK = "file_list_matching"
+
 
 class HashCheckWorker(QThread):
-    """Worker thread for checking images against text hash lists."""
+    """
+    Worker thread for checking images against text hash lists.
+
+    The run is one ``process_log`` row (task ``hash_check``) with a run id
+    of its own, which the ``hash_matches`` rows it writes carry too (issue
+    #168). The matches of a list are committed when the list is done, so a
+    cancel or an error keeps the lists done before it, whole. The row says
+    how the run ended, in the form of migration 0017: ``success``;
+    ``partial`` (matches were kept, ``stderr`` names the lists that failed
+    or why the run stopped); ``error`` or ``cancelled`` (no match was
+    written). ``records_ingested`` is the number of matches written.
+    """
 
     progress = Signal(int, int)  # current, total
     finished = Signal(dict)  # results: {list_name: match_count}
@@ -36,9 +51,12 @@ class HashCheckWorker(QThread):
         """Run hash checking in background thread."""
         evidence_conn = None
         log_id = None
-        finalized = False
         results = {}
         list_errors = []
+        # Lists whose matching was committed, and the matches written
+        lists_done = 0
+        matches_written = 0
+        valid_total = 0
         try:
             with closing(sqlite3.connect(self.db_manager.case_db_path)) as conn:
                 conn.row_factory = sqlite3.Row
@@ -67,6 +85,7 @@ class HashCheckWorker(QThread):
                     results[hashlist_name] = f"Error: {e}"
                     list_errors.append(_format_list_error(hashlist_name, str(e)))
 
+            run_id = new_run_id()
             log_id = create_process_log(
                 evidence_conn,
                 self.evidence_id,
@@ -75,8 +94,8 @@ class HashCheckWorker(QThread):
                     lists=json.dumps(sorted(self.selected_hashlists), ensure_ascii=True),
                     images=total_images,
                 ),
+                run_id=run_id,
             )
-            run_id = f"hash_check:{log_id}"
             valid_total = len(valid_hashlists)
 
             for list_idx, hashlist_name in enumerate(valid_hashlists):
@@ -85,6 +104,7 @@ class HashCheckWorker(QThread):
                     hashes, list_version = ref_manager.load_hashlist_with_version(hashlist_name)
                     if not hashes:
                         results[hashlist_name] = 0
+                        lists_done += 1
                         continue
 
                     matches = []
@@ -120,6 +140,10 @@ class HashCheckWorker(QThread):
 
                     if matches:
                         insert_hash_matches(evidence_conn, self.evidence_id, matches)
+                    # The matches of a list are kept whole or not at all
+                    evidence_conn.commit()
+                    lists_done += 1
+                    matches_written += len(matches)
 
                     results[hashlist_name] = len(matches)
 
@@ -130,48 +154,84 @@ class HashCheckWorker(QThread):
                     results[hashlist_name] = f"Error: {message}"
                     list_errors.append(_format_list_error(hashlist_name, message))
                 except Exception as e:
+                    # Nothing of this list is kept
+                    evidence_conn.rollback()
                     results[hashlist_name] = f"Error: {e}"
                     list_errors.append(_format_list_error(hashlist_name, str(e)))
 
             evidence_conn.commit()
-            if log_id is not None:
-                total_matches = sum(v for v in results.values() if isinstance(v, int))
-                finalize_process_log(
-                    evidence_conn,
-                    log_id,
-                    exit_code=1 if list_errors else 0,
-                    stdout=f"matches={total_matches}",
-                    stderr="\n".join(list_errors),
-                )
-                finalized = True
+            if not list_errors:
+                status = "success"
+            elif matches_written:
+                status = "partial"
+            else:
+                status = "error"
+            # An error here goes to the error path below: the box says it,
+            # and the row is written there with the error
+            self._finalize_row(
+                evidence_conn, log_id, status, matches_written, "\n".join(list_errors),
+                raise_errors=True,
+            )
 
             self.finished.emit(results)
 
         except _HashCheckCancelled:
-            if evidence_conn is not None and log_id is not None and not finalized:
-                total_matches = sum(v for v in results.values() if isinstance(v, int))
-                finalize_process_log(
-                    evidence_conn,
-                    log_id,
-                    exit_code=1,
-                    stdout=f"matches={total_matches}",
-                    stderr=_format_error("cancelled"),
+            if evidence_conn is not None:
+                evidence_conn.rollback()
+            # Kept: the lists done before the cancel
+            status = "partial" if matches_written else "cancelled"
+            reason = "cancelled"
+            if status == "partial":
+                reason = (
+                    f"cancelled after {lists_done} of {valid_total} lists; "
+                    "the matches of those lists are kept"
                 )
-                finalized = True
+            self._finalize_row(
+                evidence_conn, log_id, status, matches_written,
+                "\n".join(list_errors + [_format_error(reason)]),
+            )
         except Exception as e:
-            if evidence_conn is not None and log_id is not None and not finalized:
-                finalize_process_log(
-                    evidence_conn,
-                    log_id,
-                    exit_code=1,
-                    stdout="",
-                    stderr=_format_error(str(e)),
-                )
-                finalized = True
+            if evidence_conn is not None:
+                try:
+                    evidence_conn.rollback()
+                except sqlite3.Error:
+                    logger.warning("Rollback of the hash check failed", exc_info=True)
+            self._finalize_row(
+                evidence_conn, log_id, "partial" if matches_written else "error",
+                matches_written, _format_error(str(e)), stdout_on_error=bool(matches_written),
+            )
             self.error.emit(str(e))
         finally:
             if evidence_conn is not None:
                 evidence_conn.close()
+
+    def _finalize_row(
+        self, evidence_conn, log_id: Optional[int], status: str, matches_written: int,
+        stderr: str, *, stdout_on_error: bool = True, raise_errors: bool = False,
+    ) -> None:
+        """
+        Complete the process_log row of the run (once; #168).
+
+        With ``raise_errors`` an error is passed on, else it is logged.
+        """
+        if evidence_conn is None or log_id is None:
+            return
+        try:
+            finalize_process_log(
+                evidence_conn,
+                log_id,
+                exit_code=0 if status in ("success", "partial") else 1,
+                stdout=f"matches={matches_written}" if stdout_on_error else "",
+                stderr=stderr,
+                status=status,
+                records_ingested=matches_written,
+            )
+        except Exception:
+            if raise_errors:
+                raise
+            logger.warning(
+                "Could not finalize the process_log row %s of the hash check", log_id, exc_info=True
+            )
 
     def _raise_if_interrupted(self) -> None:
         if self.isInterruptionRequested():
@@ -238,6 +298,13 @@ class FileListMatchWorker(QThread):
         matcher commits a list when it is done, so the matches of the lists
         done before the stop stay; those of the list in work are rolled back.
         A stopped run emits neither ``finished`` nor ``error``.
+
+        The run is one ``process_log`` row (task ``file_list_matching``)
+        with a run id of its own, which the matches it writes carry too
+        (issue #168). It says how the run ended, in the form of migration
+        0017: ``success``; ``partial`` (matches were kept, ``stderr`` says
+        why the run stopped); ``error`` or ``cancelled`` (no match was
+        written). ``records_ingested`` is the number of matches written.
         """
         try:
             from core.matching import ReferenceListMatcher
@@ -250,9 +317,21 @@ class FileListMatchWorker(QThread):
                 self.evidence_id, label=label
             )
 
+            log_id = None
+            results = {}
             try:
-                matcher = ReferenceListMatcher(evidence_conn, self.evidence_id)
-                results = {}
+                run_id = new_run_id()
+                log_id = create_process_log(
+                    evidence_conn,
+                    self.evidence_id,
+                    FILE_LIST_MATCHING_TASK,
+                    "lists={lists}".format(lists=json.dumps(
+                        [f"{list_type}:{list_name}" for list_type, list_name in self.selected_lists],
+                        ensure_ascii=True,
+                    )),
+                    run_id=run_id,
+                )
+                matcher = ReferenceListMatcher(evidence_conn, self.evidence_id, run_id=run_id)
 
                 total_lists = len(self.selected_lists)
                 for i, (list_type, list_name) in enumerate(self.selected_lists):
@@ -275,6 +354,7 @@ class FileListMatchWorker(QThread):
 
                     results[list_name] = matches
 
+                self._finalize_row(evidence_conn, log_id, "success", results, None)
                 self.finished.emit(results)
 
             except _FileListMatchCancelled:
@@ -284,12 +364,56 @@ class FileListMatchWorker(QThread):
                     "FileListMatchWorker cancelled; lists matched before the cancel: %d",
                     len(results),
                 )
+                if sum(results.values()):
+                    self._finalize_row(
+                        evidence_conn, log_id, "partial", results,
+                        f"cancelled after {len(results)} of {len(self.selected_lists)} lists; "
+                        "the matches of those lists are kept",
+                    )
+                else:
+                    self._finalize_row(evidence_conn, log_id, "cancelled", results, "cancelled")
+            except Exception as e:
+                # The matches of the list in work are not committed yet
+                try:
+                    evidence_conn.rollback()
+                except sqlite3.Error:
+                    logger.warning("Rollback of the list matching failed", exc_info=True)
+                self._finalize_row(
+                    evidence_conn, log_id, "partial" if sum(results.values()) else "error",
+                    results, f"{type(e).__name__}: {e}",
+                )
+                raise
             finally:
                 evidence_conn.close()
 
         except Exception as e:
             logger.exception("FileListMatchWorker error")
             self.error.emit(str(e))
+
+    def _finalize_row(
+        self, evidence_conn, log_id: Optional[int], status: str,
+        results: Dict[str, int], reason: Optional[str],
+    ) -> None:
+        """Complete the process_log row of the run (once; #168)."""
+        if log_id is None:
+            return
+        written = sum(results.values())
+        try:
+            finalize_process_log(
+                evidence_conn,
+                log_id,
+                exit_code=0 if status in ("success", "partial") else 1,
+                stdout=json.dumps(
+                    {"matches": written, "lists": results}, ensure_ascii=True, sort_keys=True
+                ),
+                stderr=reason,
+                status=status,
+                records_ingested=written,
+            )
+        except Exception:
+            logger.warning(
+                "Could not finalize the process_log row %s of the list matching", log_id, exc_info=True
+            )
 
     def _raise_if_interrupted(self) -> None:
         if self.isInterruptionRequested():

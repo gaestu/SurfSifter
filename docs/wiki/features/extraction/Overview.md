@@ -132,6 +132,18 @@ An ingestion runs when **Ingest Results** is clicked, and for every extractor of
 - A case can hold the rows of an extractor several times (one set per extraction that was ingested). They are removed the next time the extractor is ingested: one set stays.
 - 14 tables that several extractors write (Browser Config, Extensions, Favicons, Top Sites, Local Storage, IndexedDB, Storage Keys, Auth Tokens, Sync Data, OS Artifacts and the list of the Browser Inventory) did not record which extractor wrote a row. When the evidence database is opened with this version, each row is given its extractor where that is certain: the run of the row is recorded for exactly one extractor that writes the table. A row for which it is not certain is left as it is and is not replaced by a later ingestion; the application log says how many such rows a table has. To remove them, use **Purge Data** and ingest again.
 
+## Run records (process_log)
+
+Every extraction and every ingestion has one row in `process_log` of the evidence database (task `extract:<extractor>` and `extract:<extractor>:ingest`).
+
+- **One run id per extractor run.** The extraction row, its `manifest.json`, the rows it writes, **Audit → Statistics** and the ingestion row of that output carry the same `run_id` (time of the start in UTC and 8 random hex characters, for example `20261211T080000_3fa2c1d9`). An ingestion takes the run id of the output it reads (Bulk Extractor and Swiftbeaver keep it in `extraction_info.json`); an output of an earlier version without one gets a run id of its own.
+- **Run All and the case-wide run** have a batch id, in the `command` of each of their rows (`batch_id=…`). An output that was reused keeps the run id of the run that wrote it, and its row says so in `command`.
+- **Counts.** `records_extracted` of an extraction row is what the run found, as in **Audit → Statistics** (empty when the extractor reports no count); `records_ingested` of an ingestion row is the rows the ingestion wrote. Each count is on the row of its own step.
+- **A step that did not run** has a row too: `skipped` (exit code empty) when the extractor refused it, for example "No History files in the file list", or when its output cannot be ingested; `error` (exit code 1) when its check failed. The reason is in `stderr`. A skipped row is not shown as the last extraction of the evidence.
+- **A row is written once.** When its step has ended, nothing changes it: a later ingestion or the statistics do not rewrite an earlier row.
+- **Chromium Cache** resumes an interrupted run in the folder of that run: the resumed run has a run id of its own, and a note in its `manifest.json` names the run it resumed.
+- **Hash check** (Images), **List matching** (File List) and **Deduplicate URLs** have a row of the same form (tasks `hash_check`, `file_list_matching`, `url_deduplication`), with a run id that their matches carry too, and `records_ingested` the number of matches written or duplicates removed. A cancel or an error after matches of a list were kept ends `partial`, with the reason in `stderr`; `cancelled` and `error` mean that nothing was written. One exception: when the rollback of a failed deduplication fails too, its `error` row says in `stderr` that it is not known whether URLs were changed.
+
 ## Cancel in Run All and the case-wide run
 
 **Cancel All** in the **Run All** dialog, and **Cancel** in the dialog of the case-wide run, stop the run. Closing the window of the dialog does the same.

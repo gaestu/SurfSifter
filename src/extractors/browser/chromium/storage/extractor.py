@@ -36,7 +36,6 @@ Initial implementation
 from __future__ import annotations
 
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, TYPE_CHECKING
@@ -74,6 +73,7 @@ from ._parsers import (
 from core.logging import get_logger
 from core.output_paths import OutputNames
 from core.statistics_collector import StatisticsCollector
+from ...._shared.run_id import is_run_id, run_id_for
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
@@ -152,7 +152,7 @@ class ChromiumStorageExtractor(BaseExtractor):
         """Extract Chromium storage directories from evidence."""
         callbacks.on_step("Initializing Chromium storage extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -386,7 +386,11 @@ class ChromiumStorageExtractor(BaseExtractor):
             return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data["run_id"]
+        run_id = manifest_data.get("run_id")
+        # The run id names the folder of the pictures (#168)
+        if not is_run_id(run_id):
+            callbacks.on_error("The manifest has no valid run id", str(manifest_path))
+            return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
         storage_locations = manifest_data.get("storage_locations", [])
         manifest_config = manifest_data.get("config", {})
 
@@ -692,12 +696,6 @@ class ChromiumStorageExtractor(BaseExtractor):
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"storage_chromium_{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""

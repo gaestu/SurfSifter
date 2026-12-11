@@ -255,6 +255,20 @@ class BaseExtractor(ABC):
         """
         return None
 
+    def output_run_id(self, output_dir: Path) -> Optional[str]:
+        """
+        The run id of the extraction whose output is in ``output_dir``, or
+        None when the output does not say (issue #168).
+
+        An ingestion belongs to that run: its process_log row and its rows
+        take this id (the worker passes it in ``config["run_id"]``). By
+        default the ``run_id`` of the last run's manifest; an extractor that
+        keeps its run id elsewhere returns it from there.
+        """
+        from ._shared.output_reuse import manifest_run_id
+
+        return manifest_run_id(output_dir)
+
     @abstractmethod
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """

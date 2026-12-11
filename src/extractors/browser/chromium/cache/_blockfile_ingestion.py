@@ -132,6 +132,7 @@ def ingest_blockfile_directory(
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     manifest_data: Optional[Dict[str, Any]] = None,
     file_entries: Optional[List[Dict[str, Any]]] = None,
+    run_folder: Optional[str] = None,
 ) -> Dict[str, int]:
     """
     Parse and ingest a blockfile cache directory.
@@ -236,6 +237,7 @@ def ingest_blockfile_directory(
                     cache_dir=cache_dir,
                     extraction_dir=extraction_dir,
                     run_id=run_id,
+                    run_folder=run_folder,
                     extractor_version=extractor_version,
                     warning_collector=warning_collector,
                 )
@@ -281,6 +283,7 @@ def ingest_blockfile_directory(
                     cache_dir=cache_dir,
                     extraction_dir=extraction_dir,
                     run_id=run_id,
+                    run_folder=run_folder,
                     extractor_version=extractor_version,
                     discovered_by=discovered_by,
                     warning_collector=warning_collector,
@@ -348,6 +351,7 @@ def _process_blockfile_entry(
     stats: Dict[str, int],
     base_forensic_path: Optional[str] = None,
     base_logical_path: Optional[str] = None,
+    run_folder: Optional[str] = None,
 ) -> None:
     """Process a single blockfile cache entry."""
     timestamp = entry.last_used_time or entry.creation_time
@@ -433,7 +437,7 @@ def _process_blockfile_entry(
                         fmt=fmt,
                         entry=entry,
                         extraction_dir=extraction_dir,
-                        run_id=run_id,
+                        run_id=run_folder or run_id,
                     )
 
                     if image_info:
@@ -528,6 +532,7 @@ def _carve_orphan_data_files(
     extractor_version: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    run_folder: Optional[str] = None,
 ) -> int:
     """
     Scan orphan blockfile data files for images when the index has no entries.
@@ -598,7 +603,7 @@ def _carve_orphan_data_files(
                 fmt=fmt,
                 entry=None,  # No entry metadata available
                 extraction_dir=extraction_dir,
-                run_id=run_id,
+                run_id=run_folder or run_id,
             )
             if not image_info:
                 continue

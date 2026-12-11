@@ -32,7 +32,6 @@ import io
 import json
 import re
 import sqlite3
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
@@ -80,6 +79,7 @@ from extractors._shared.extraction_warnings import ExtractionWarningCollector
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.phash import compute_phash, compute_phash_prefix
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.favicons")
 
@@ -168,7 +168,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Firefox favicon extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Firefox favicons extraction (run_id=%s)", run_id)
 
         # Start statistics tracking
@@ -772,12 +772,6 @@ class FirefoxFaviconsExtractor(BaseExtractor):
     # =========================================================================
     # Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance if available."""

@@ -139,8 +139,6 @@ from .helpers.statistics import (
     get_extractor_statistics_by_name,
     delete_extractor_statistics_by_evidence,
     delete_extractor_statistics_by_run,
-    sync_process_log_from_statistics,
-    sync_process_log_counters,
 )
 
 # Domain-specific helpers (all re-exported from helpers package)
@@ -661,7 +659,6 @@ __all__ = [
     "get_extractor_statistics_by_name",
     "delete_extractor_statistics_by_evidence",
     "delete_extractor_statistics_by_run",
-    "sync_process_log_from_statistics",
     # Browser History
     "insert_browser_history",
     "insert_browser_history_row",

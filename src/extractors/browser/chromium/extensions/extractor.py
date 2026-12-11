@@ -39,7 +39,6 @@ Refactored into multiple modules, added schema warning support,
 from __future__ import annotations
 
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -99,6 +98,7 @@ from ._scripts import (
 
 # Import warning support
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.extensions")
 
@@ -226,7 +226,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Chromium extension extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Chromium extensions extraction (run_id=%s)", run_id)
 
         # Start statistics tracking
@@ -1005,12 +1005,6 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     )
 
         return sorted(partitions)
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _normalize_text_field(self, value) -> Optional[str]:
         """Normalize a value for insertion into a TEXT column."""

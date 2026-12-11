@@ -8,8 +8,6 @@ required.
 """
 
 import json
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional
 from PySide6.QtWidgets import QWidget
@@ -30,6 +28,7 @@ from .run_status import (
     partitions_with_missing_entries,
 )
 from .ui import FileListStatusWidget
+from ..._shared.run_id import run_id_for
 
 UNSUPPORTED_EVIDENCE_TITLE = "No file list is available for this evidence"
 UNSUPPORTED_EVIDENCE_DETAILS = (
@@ -105,12 +104,6 @@ class SystemFileListExtractor(BaseExtractor):
             return StatisticsCollector.instance()
         except Exception:
             return None
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def can_run_extraction(self, evidence_fs) -> tuple[bool, str]:
         """
@@ -210,7 +203,7 @@ class SystemFileListExtractor(BaseExtractor):
 
         # Statistics tracking
         collector = self._get_statistics_collector()
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id")
         evidence_label = config.get("evidence_label", "")
 

@@ -182,6 +182,7 @@ class EvidenceMetadataMixin(BaseDataAccess):
                     FROM process_log
                     WHERE evidence_id = ?
                       AND task IS NOT ?
+                      AND status IS NOT 'skipped'
                     """,
                     (evidence_id, URL_SEARCH_INDEX_BUILD_TASK),
                 )

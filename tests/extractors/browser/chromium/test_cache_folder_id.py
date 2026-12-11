@@ -219,7 +219,10 @@ def _record_partial_manifests(monkeypatch) -> list:
     return lengths
 
 
-def _resume(monkeypatch, evidence, tmp_path, evidence_db, case_context, copied_folder_name, recorded_length=None):
+def _resume(
+    monkeypatch, evidence, tmp_path, evidence_db, case_context, copied_folder_name,
+    recorded_length=None, **config,
+):
     """
     Resume a run that has copied ``index`` of application 1 into a folder of the given name.
 
@@ -261,7 +264,8 @@ def _resume(monkeypatch, evidence, tmp_path, evidence_db, case_context, copied_f
     callbacks = mock_callbacks()
 
     ok = CacheSimpleExtractor().run_extraction(
-        fs, output_dir, _config(evidence_db, case_context.evidence_id, resume_enabled=True), callbacks
+        fs, output_dir, _config(evidence_db, case_context.evidence_id, resume_enabled=True, **config),
+        callbacks,
     )
 
     assert ok is True
@@ -317,6 +321,27 @@ def test_a_resumed_run_of_this_version_goes_on_with_the_long_names(
     assert sorted(path.name for path in folder.iterdir()) == sorted(CACHE_FILES)
     assert not any("short names" in line for line in log)
     assert set(written) == {CACHE_DIR_ID_LENGTH}
+
+
+def test_a_resumed_run_has_the_run_id_of_this_run_and_names_the_run_it_resumed(
+    monkeypatch, evidence, tmp_path, evidence_db, case_context
+):
+    """Issue #168: the run id of the worker, in the folder of the run it resumes."""
+    run_id = "20261211T080000_aaaaaaaa"
+
+    _resume(
+        monkeypatch, evidence, tmp_path, evidence_db, case_context, cache_dir_id(_cache_dir(1)),
+        recorded_length=CACHE_DIR_ID_LENGTH, run_id=run_id,
+    )
+
+    output_dir = tmp_path / "output"
+    assert [path.name for path in output_dir.iterdir()] == ["20260101T000000_resumed"]
+    manifest = json.loads((output_dir / "20260101T000000_resumed" / "manifest.json").read_text())
+    assert manifest["run_id"] == run_id
+    assert (
+        "This run resumed the run 20260101T000000_resumed; its files are in the folder "
+        "20260101T000000_resumed"
+    ) in manifest["notes"]
 
 
 def test_a_new_run_records_the_length_of_its_ids(monkeypatch, evidence, tmp_path, evidence_db, case_context):

@@ -47,7 +47,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -100,6 +99,7 @@ from core.database.helpers.sync_data import (
     insert_synced_devices,
 )
 from core.database.helpers.transactions import write_transaction
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.sync_data")
 
@@ -175,7 +175,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         """Extract Chromium Preferences files containing sync data."""
         callbacks.on_step("Initializing Chromium sync data extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -607,12 +607,6 @@ class ChromiumSyncDataExtractor(BaseExtractor):
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: sync_chromium_{timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"sync_chromium_{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""

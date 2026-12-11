@@ -566,10 +566,6 @@ class EvidenceLogger:
 
         self._logger = self._setup_logger(max_bytes)
 
-        # Track active process_log entries for enrichment
-        self._active_process_log_id: Optional[int] = None
-        self._active_run_id: Optional[str] = None
-
     def _setup_logger(self, max_bytes: int) -> ExtractorLoggerAdapter:
         # Create unique logger name to avoid conflicts
         base_logger = logging.getLogger(f"audit.evidence.{self.evidence_id}.{id(self)}")
@@ -616,16 +612,20 @@ class EvidenceLogger:
         """
         Log extraction phase start.
 
-        Creates process_log entry and returns log_id for later enrichment.
+        Creates the process_log row of the step and returns its id, which
+        ``log_extraction_result`` or ``log_ingestion_complete`` completes.
 
         Args:
-            extractor: Extractor name
-            run_id: Unique run ID
-            command: Optional command string for external tools
+            extractor: Extractor name (``<name>:ingest`` for an ingestion)
+            run_id: The run id of the extractor run (#168): the one in its
+                manifest and its rows
+            command: Stored in ``command`` of the row: the batch id of
+                **Run All** and the case-wide run, or the command line of
+                an external tool
             config: Optional config dict
 
         Returns:
-            process_log row ID for use with finalize_extraction()
+            The id of the process_log row
         """
         extra = {"extractor": extractor}
         config_str = f", config={config}" if config else ""
@@ -644,8 +644,65 @@ class EvidenceLogger:
                 log_file_path=str(self.log_path)
             )
             conn.commit()
-            self._active_process_log_id = log_id
-            self._active_run_id = run_id
+            return log_id
+        finally:
+            conn.close()
+
+    def log_not_run(
+        self,
+        extractor: str,
+        run_id: str,
+        reason: str,
+        *,
+        status: str = "skipped",
+        command: Optional[str] = None,
+        log: bool = True,
+    ) -> int:
+        """
+        Record a step that was asked for and did not run (issue #168).
+
+        One process_log row, written whole: its start and end are now. With
+        ``status`` ``skipped`` (the default) the extractor or the run
+        refused the step (its check said no, its output cannot be used);
+        the exit code is NULL, as the step did not fail. With ``error`` the
+        check of the step failed; the exit code is 1. ``reason`` goes to
+        ``stderr`` and, with the status, to the evidence log.
+
+        Args:
+            extractor: Extractor name (``<name>:ingest`` for an ingestion)
+            run_id: The run id the step would have had
+            reason: Why it did not run
+            status: ``skipped`` or ``error``
+            command: As for ``log_extraction_start``
+            log: False when the caller has written the reason to the
+                evidence log already
+
+        Returns:
+            The id of the process_log row
+        """
+        if log:
+            write = self._logger.error if status == "error" else self._logger.info
+            write(f"Not run ({status}): run_id={run_id}: {reason}", extra={"extractor": extractor})
+
+        exit_code = 1 if status == "error" else None
+        conn = self._get_db_conn()
+        try:
+            log_id = create_process_log_enhanced(
+                conn,
+                self.evidence_id,
+                task=f"extract:{extractor}",
+                command=command,
+                run_id=run_id,
+                extractor_name=extractor,
+                log_file_path=str(self.log_path),
+            )
+            finalize_process_log_enhanced(
+                conn, log_id,
+                exit_code=exit_code,
+                stderr=reason or None,
+                status=status,
+            )
+            conn.commit()
             return log_id
         finally:
             conn.close()
@@ -654,7 +711,7 @@ class EvidenceLogger:
         self,
         extractor: str,
         run_id: str,
-        records: int,
+        records: Optional[int],
         errors: int,
         elapsed_sec: float,
         process_log_id: Optional[int] = None,
@@ -668,17 +725,22 @@ class EvidenceLogger:
         Args:
             extractor: Extractor name
             run_id: Run ID from log_extraction_start
-            records: Number of records extracted
+            records: What the extraction found: the total of ``discovered``
+                in the statistics of this run (#168); None when the
+                extractor reports none
             errors: Number of errors
             elapsed_sec: Elapsed time in seconds
-            process_log_id: process_log row ID (uses active if not provided)
+            process_log_id: The row of this step, from
+                ``log_extraction_start``. Without it no row is written: a
+                row of another step is never completed here.
             status: How the extraction ended, stored in the ``status``
-                column of the row: **Run All** and the case-wide run pass
-                ``cancelled`` for a run that was cancelled (#177). Without
-                it the column is left as it is.
+                column of the row: ``success``, ``partial`` (the manifest
+                says so), ``error``, or ``cancelled`` for a run that was
+                cancelled (#177). The exit code is 0 for ``success`` and
+                ``partial``, else 1. Without a status the exit code follows
+                ``errors`` and the column stays NULL.
             reason: Stored in ``stderr`` of the row (not written to the log
-                file here): the error an extraction ended with after the
-                cancel (#177).
+                file here): the error an extraction ended with.
         """
         extra = {"extractor": extractor}
         if status == "cancelled":
@@ -688,44 +750,29 @@ class EvidenceLogger:
             )
         else:
             self._logger.info(
-                f"Extraction completed: run_id={run_id}, {records} records, {errors} errors, {elapsed_sec:.1f}s elapsed",
+                f"Extraction {'completed' if status in (None, 'success') else status}: run_id={run_id}, "
+                f"{'no count of' if records is None else f'{records:d}'} records, "
+                f"{errors} errors, {elapsed_sec:.1f}s elapsed",
                 extra=extra
             )
 
-        # Finalize process_log entry
-        log_id = process_log_id or self._active_process_log_id
-        if log_id:
+        if status is None:
+            exit_code = 0 if errors == 0 else 1
+        else:
+            exit_code = 0 if status in ("success", "partial") else 1
+
+        # Complete the row of this step (an extraction ingests nothing)
+        if process_log_id:
             conn = self._get_db_conn()
             try:
                 finalize_process_log_enhanced(
-                    conn, log_id,
-                    exit_code=0 if errors == 0 else 1,
+                    conn, process_log_id,
+                    exit_code=exit_code,
                     stderr=reason or None,
                     records_extracted=records,
-                    records_ingested=0,  # Updated by log_ingestion_result
+                    records_ingested=None,
                     warnings_json=None,
                     status=status,
-                )
-                conn.commit()
-            finally:
-                conn.close()
-
-        self._active_process_log_id = None
-        self._active_run_id = None
-
-    def log_ingestion_result(self, extractor: str, table: str, rows_inserted: int, process_log_id: Optional[int] = None):
-        """Log ingestion completion and update process_log."""
-        extra = {"extractor": extractor}
-        self._logger.info(f"Ingested {rows_inserted} rows into {table}", extra=extra)
-
-        # Update process_log with ingestion count
-        log_id = process_log_id or self._active_process_log_id
-        if log_id:
-            conn = self._get_db_conn()
-            try:
-                conn.execute(
-                    "UPDATE process_log SET records_ingested = COALESCE(records_ingested, 0) + ? WHERE id = ?",
-                    (rows_inserted, log_id)
                 )
                 conn.commit()
             finally:
@@ -754,7 +801,9 @@ class EvidenceLogger:
             records_ingested: Total records ingested
             errors: Number of errors (0 = success)
             elapsed_sec: Elapsed time in seconds
-            process_log_id: process_log row ID (uses active if not provided)
+            process_log_id: The row of this step, from
+                ``log_extraction_start``. Without it no row is written: a
+                row of another step is never completed here.
             status: How the ingestion ended (``success``, ``partial``,
                 ``error``, ``cancelled``). The exit code of the row is 0
                 for an ingestion that was kept (``success``, ``partial``),
@@ -783,16 +832,15 @@ class EvidenceLogger:
                 extra=extra,
             )
 
-        # Finalize process_log entry with ingestion counts
-        log_id = process_log_id or self._active_process_log_id
-        if log_id:
+        # Complete the row of this step (an ingestion extracts nothing)
+        if process_log_id:
             conn = self._get_db_conn()
             try:
                 finalize_process_log_enhanced(
-                    conn, log_id,
+                    conn, process_log_id,
                     exit_code=exit_code,
                     stderr=reason or None,
-                    records_extracted=0,  # Ingestion doesn't extract
+                    records_extracted=None,
                     records_ingested=records_ingested,
                     warnings_json=None,
                     status=status,
@@ -800,9 +848,6 @@ class EvidenceLogger:
                 conn.commit()
             finally:
                 conn.close()
-
-        self._active_process_log_id = None
-        self._active_run_id = None
 
     # --- General logging methods ---
 
@@ -975,41 +1020,47 @@ def finalize_process_log_enhanced(
     conn: sqlite3.Connection,
     log_id: int,
     *,
-    exit_code: int,
+    exit_code: Optional[int],
     stdout: Optional[str] = None,
     stderr: Optional[str] = None,
     records_extracted: Optional[int] = None,
     records_ingested: Optional[int] = None,
     warnings_json: Optional[str] = None,
     status: Optional[str] = None,
-) -> None:
+) -> bool:
     """
     Finalize process_log entry with enhanced fields.
 
     Backward compatible: new columns are optional. ``status`` says how the
-    step ended (``success``, ``partial``, ``error``, ``cancelled``); a step
-    that records none leaves the column as it is.
+    step ended (``success``, ``partial``, ``error``, ``cancelled``;
+    ``skipped`` for a step that did not run, #168); a step that records none
+    leaves the column as it is.
+
+    A row is completed once: a row that has ended (``finished_at_utc`` is
+    set) is not changed (issue #168, audit records are append-only).
+    Returns whether the row was completed.
     """
     ts_utc = datetime.now(timezone.utc).isoformat()
     if status is not None:
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE process_log
             SET finished_at_utc = ?, exit_code = ?, stdout = ?, stderr = ?,
                 records_extracted = ?, records_ingested = ?, warnings_json = ?,
                 status = ?
-            WHERE id = ?
+            WHERE id = ? AND finished_at_utc IS NULL
             """,
             (ts_utc, exit_code, stdout, stderr, records_extracted, records_ingested,
              warnings_json, status, log_id)
         )
-        return
-    conn.execute(
+        return cursor.rowcount > 0
+    cursor = conn.execute(
         """
         UPDATE process_log
         SET finished_at_utc = ?, exit_code = ?, stdout = ?, stderr = ?,
             records_extracted = ?, records_ingested = ?, warnings_json = ?
-        WHERE id = ?
+        WHERE id = ? AND finished_at_utc IS NULL
         """,
         (ts_utc, exit_code, stdout, stderr, records_extracted, records_ingested, warnings_json, log_id)
     )
+    return cursor.rowcount > 0

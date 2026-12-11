@@ -8,7 +8,6 @@ from urllib.parse import urlparse
 import subprocess
 import os
 import time
-import uuid
 
 from PySide6.QtWidgets import QWidget
 
@@ -25,6 +24,7 @@ from extractors._shared.carving.enrichment import ingest_with_enrichment
 from extractors._shared.extracted_files_audit import record_carved_files
 from extractors._shared.extracted_paths import stored_path
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import is_run_id, run_id_for
 
 LOGGER = get_logger("extractors.swiftbeaver")
 
@@ -210,7 +210,7 @@ class SwiftbeaverExtractor(BaseExtractor):
         # Start statistics tracking
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         stats = StatisticsCollector.instance()
         if stats:
             stats.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -427,7 +427,7 @@ class SwiftbeaverExtractor(BaseExtractor):
         # extraction-phase run_id when available so process_log entries and
         # discovery records correlate across phases.
         evidence_label = config.get("evidence_label", "")
-        run_id = self._read_extraction_run_id(output_dir) or self._generate_run_id()
+        run_id = self._read_extraction_run_id(output_dir) or run_id_for(config)
         stats = StatisticsCollector.instance()
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -512,9 +512,10 @@ class SwiftbeaverExtractor(BaseExtractor):
                     exit_code=ext_info.get("exit_code", 0),
                     output_path=str(output_dir),
                     run_id=run_id,
-                    extractor_name=self.metadata.name,
+                    # The tool call of the extraction: a row of its own, not
+                    # taken for the extraction (#168)
+                    extractor_name=f"{self.metadata.name}:tool",
                     extractor_version=self.metadata.version,
-                    record_count=0,
                 )
             except Exception as e:
                 LOGGER.warning("Failed to read extraction_info.json: %s", e)
@@ -529,9 +530,11 @@ class SwiftbeaverExtractor(BaseExtractor):
             exit_code=0,
             output_path=str(output_dir),
             run_id=run_id,
-            extractor_name=self.metadata.name,
+            # A summary beside the row of the ingestion step; its count is
+            # one of an ingestion (#168)
+            extractor_name=f"{self.metadata.name}:ingest_summary",
             extractor_version=self.metadata.version,
-            record_count=total_records,
+            records_ingested=total_records,
         )
 
         callbacks.on_log(f"🎉 Ingestion complete! Total artifacts: {total_records:,}", "info")
@@ -558,15 +561,13 @@ class SwiftbeaverExtractor(BaseExtractor):
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"
-
     def _find_latest_run_dir(self, output_dir: Path) -> Optional[Path]:
         """Find the latest SwiftBeaver run directory."""
         return find_latest_run_dir(output_dir)
+
+    def output_run_id(self, output_dir: Path) -> Optional[str]:
+        """The run id in ``extraction_info.json`` (issue #168)."""
+        return self._read_extraction_run_id(output_dir)
 
     def _read_extraction_run_id(self, output_dir: Path) -> Optional[str]:
         """Read the run_id persisted by run_extraction, if available."""
@@ -578,8 +579,8 @@ class SwiftbeaverExtractor(BaseExtractor):
         except (OSError, json.JSONDecodeError) as exc:
             LOGGER.warning("Failed to read extraction_info.json: %s", exc)
             return None
-        run_id = data.get("run_id")
-        return run_id if isinstance(run_id, str) and run_id else None
+        run_id = data.get("run_id") if isinstance(data, dict) else None
+        return run_id if is_run_id(run_id) else None
 
     @staticmethod
     def _report_failed_images(failed: List[str], callbacks: ExtractorCallbacks) -> None:

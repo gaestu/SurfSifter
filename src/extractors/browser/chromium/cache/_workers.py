@@ -213,7 +213,8 @@ def extraction_worker(
         work_queue: Queue of (file_info, cache_dir_info) tuples to extract
         result_queue: Queue for extraction results
         output_dir: Base output directory
-        run_id: Extraction run ID
+        run_id: The name of the run's folder in ``output_dir`` (the run id,
+            or for a resumed run the id of the run it resumes)
         compute_hash: Whether to compute hashes inline
         stop_event: Signal to stop the worker
         worker_id: Worker identifier for logging

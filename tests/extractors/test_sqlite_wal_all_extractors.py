@@ -54,6 +54,7 @@ from core.database import DatabaseManager
 from core.evidence_fs import MountedFS
 from tests.extractors.reingest_fixtures import FIXTURES
 from tests.extractors.reingest_fixtures._base import registry
+from tests.extractors.reingest_fixtures.safari import RUN_FOLDER as SAFARI_RUN_FOLDER
 from tests.extractors.test_reingest_all_extractors import (  # noqa: F401  (template_case is a fixture)
     EVIDENCE_ID as REINGEST_EVIDENCE_ID,
     template_case,
@@ -181,9 +182,9 @@ CASES = [
     WalCase("safari_history", f"{SAFARI}/History.db", from_fixture("safari_history", "History.db"),
             "browser_history"),
     WalCase("safari_cache", "Users/alice/Library/Caches/com.apple.Safari/Cache.db",
-            from_fixture("safari_cache", "run_20260101/Cache.db"), "urls"),
+            from_fixture("safari_cache", f"{SAFARI_RUN_FOLDER}/Cache.db"), "urls"),
     WalCase("safari_favicons", f"{SAFARI}/Favicon Cache/Favicons.db",
-            from_fixture("safari_favicons", "run_20260101/favicons/alice/Favicons.db"),
+            from_fixture("safari_favicons", f"{SAFARI_RUN_FOLDER}/favicons/alice/Favicons.db"),
             "favicons", more_files=safari_favicon_icon),
     WalCase("safari_storage", f"{SAFARI}/LocalStorage/https_a.example_0.localstorage",
             from_fixture("safari_storage", "https_a.example_0.localstorage"), "local_storage"),

@@ -11,6 +11,8 @@ from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
 import pytest
+
+from extractors._shared.run_id import is_run_id
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QDialog, QMessageBox
 
@@ -82,8 +84,11 @@ class _CaseData:
         return {"total": 10, "unique_count": 10 - len(sources), "duplicates": len(sources)}
 
     def deduplicate_urls(
-        self, evidence_id, sources, *, unique_by_first_seen, unique_by_last_seen, unique_by_source, progress_callback
+        self, evidence_id, sources, *, unique_by_first_seen, unique_by_last_seen, unique_by_source, progress_callback,
+        run_id,
     ):
+        # Every run has a run id of its own (issue #168)
+        assert is_run_id(run_id)
         self._call(
             self.deduplications,
             sources=list(sources),

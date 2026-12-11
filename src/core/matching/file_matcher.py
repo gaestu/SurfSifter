@@ -24,16 +24,24 @@ logger = get_logger(__name__)
 class ReferenceListMatcher:
     """Match file list entries against reference lists."""
 
-    def __init__(self, evidence_conn: sqlite3.Connection, evidence_id: int):
+    def __init__(
+        self,
+        evidence_conn: sqlite3.Connection,
+        evidence_id: int,
+        run_id: Optional[str] = None,
+    ):
         """
         Initialize matcher.
 
         Args:
             evidence_conn: SQLite connection to evidence database
             evidence_id: Evidence ID
+            run_id: The run id of the matching run, written on the matches
+                it writes (issue #168); None leaves the column empty
         """
         self.evidence_conn = evidence_conn
         self.evidence_id = evidence_id
+        self.run_id = run_id
         self.ref_manager = ReferenceListManager()
 
     def match_hashlist(
@@ -97,8 +105,8 @@ class ReferenceListMatcher:
                         """
                         INSERT INTO file_list_matches (
                             evidence_id, file_list_id, reference_list_name,
-                            match_type, matched_value, matched_at
-                        ) VALUES (?, ?, ?, ?, ?, ?)
+                            match_type, matched_value, matched_at, run_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                         (
                             self.evidence_id,
@@ -107,6 +115,7 @@ class ReferenceListMatcher:
                             "hash",
                             matched_value,
                             matched_at,
+                            self.run_id,
                         ),
                     )
                     match_count += 1
@@ -207,8 +216,8 @@ class ReferenceListMatcher:
                             """
                             INSERT INTO file_list_matches (
                                 evidence_id, file_list_id, reference_list_name,
-                                match_type, matched_value, matched_at
-                            ) VALUES (?, ?, ?, ?, ?, ?)
+                                match_type, matched_value, matched_at, run_id
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                             (
                                 self.evidence_id,
@@ -217,6 +226,7 @@ class ReferenceListMatcher:
                                 "filename",
                                 matched_value,
                                 matched_at,
+                                self.run_id,
                             ),
                         )
                         match_count += 1
