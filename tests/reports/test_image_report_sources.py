@@ -17,11 +17,18 @@ import pytest
 from core.database.helpers.images import insert_image_with_discovery
 from core.database.schema.validator import _baseline_connection
 from reports.appendix.image_list.module import AppendixImageListModule
-from reports.image_sources import CARD_SOURCE_CHARS, CARD_SOURCE_LINES, card_source_lines, image_source_lines
+from reports.image_sources import IMAGE_LIST_CARD, IMAGES_CARD, card_source_lines, image_source_lines
 from reports.locales import get_translations
 from reports.modules.images.module import ImagesModule
 
 EV = 1
+# The source limits of a card (#212): the same number of lines on both cards;
+# a source of digits is as many characters wide as it is long
+CARD_SOURCE_LINES = IMAGE_LIST_CARD.source_lines
+CARD_SOURCE_CHARS = IMAGE_LIST_CARD.source_chars
+assert IMAGES_CARD.source_lines == CARD_SOURCE_LINES
+# A folder name wider than the sources of either card
+TOO_WIDE = "0" * max(IMAGES_CARD.source_chars, IMAGE_LIST_CARD.source_chars)
 FS_PATH = "Users/alice/Pictures/holiday_2019.jpg"
 CACHE_URL = "https://cdn.example.com/img/IMG_0042.jpg?w=800"
 OFFSET = 123456 * 512
@@ -206,7 +213,7 @@ def test_a_picture_with_many_paths_lists_every_one_after_the_grid(render, prefix
     "render, prefix", [(render_images, "image"), (render_appendix, "appendix-image")], ids=["images", "appendix"],
 )
 def test_a_card_holds_only_as_many_characters_as_fit_a_page(render, prefix):
-    conn = _many_paths(3, folder="Users/" + "x" * CARD_SOURCE_CHARS)
+    conn = _many_paths(3, folder="Users/" + TOO_WIDE)
 
     html = render(conn)
 
@@ -240,7 +247,7 @@ def test_short_source_lists_stay_on_the_card():
 def test_card_source_lines(lengths, shown):
     lines = [str(number) * length for number, length in enumerate(lengths)]
 
-    card, left_out = card_source_lines(lines)
+    card, left_out = card_source_lines(lines, IMAGE_LIST_CARD)
 
     assert card == lines[:shown]
     assert left_out == len(lines) - shown
@@ -333,7 +340,7 @@ def test_pictures_with_one_name_keep_their_order_whatever_the_ingestion_order(re
     "render, prefix", [(render_images, "image"), (render_appendix, "appendix-image")], ids=["images", "appendix"],
 )
 def test_one_overlong_source_is_named_in_the_singular(render, prefix, locale, expected):
-    conn = _many_paths(1, folder="Users/" + "x" * CARD_SOURCE_CHARS)
+    conn = _many_paths(1, folder="Users/" + TOO_WIDE)
 
     html = render(conn, locale)
 

@@ -14,7 +14,7 @@
         {% for row in images | batch(2) %}
         <div class="downloaded-images-row">
         {% for image in row %}
-        <div class="download-card">
+        <div class="download-card" data-card-name="{{ image.filename }}" data-card-md5="{{ image.md5 or '' }}">
             <div class="download-thumbnail">
                 {% if image.thumbnail_b64 %}
                 <img src="{{ image.thumbnail_b64 }}" alt="{{ image.filename }}" />

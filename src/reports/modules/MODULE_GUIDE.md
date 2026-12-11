@@ -538,9 +538,18 @@ The sources of a picture come from `reports.image_sources.image_source_lines`:
 one line per source, `"<extractor>: <fact>"` (path on the evidence, URL of
 the cache entry, offset of the carver), in a fixed order. A grid card is not
 split over two pages by WeasyPrint, and a card taller than a page is left out
-of the PDF: show the lines of `card_source_lines` on the card and list every
-line of a picture with lines left out after the grid, as the Images module
-and the Image List appendix do.
+of the PDF: give a card only what fits its budget and list the rest after the
+grid, as the Images module and the Image List appendix do. `card_values` of
+`reports.image_sources` takes a `CardBudget` and the sources, the path of the
+copy, the URLs and the cache keys of a card, and says what the card shows and
+what is listed after the grid; `reports.card_budget` counts a text by its
+printed width; every entry counts its width and one line more. A new card, or
+a card with more lines, needs a budget measured in
+`tests/reports/test_report_card_grid_pages.py`. Give the element of a card the
+attributes `data-card-name` and `data-card-md5`: before it writes a PDF,
+`ReportGenerator.generate_pdf` checks that every such element is on a page
+whole (`reports.pdf_cards`), and names a card that is not at the end of the
+PDF.
 
 ---
 

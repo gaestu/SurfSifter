@@ -25,7 +25,7 @@ from jinja2 import FileSystemLoader
 from reports.jinja_environment import report_environment
 
 from ...dates import format_datetime
-from ...image_sources import card_source_lines, image_source_lines
+from ...image_sources import IMAGES_CARD, card_values, image_source_lines
 from ...partitions import fetch_image_partitions, image_partition_labels
 from ..base import (
     BaseReportModule,
@@ -372,10 +372,17 @@ class ImagesModule(BaseReportModule):
             )
             image_data["partition_label"] = partition_labels.get(row_dict["id"], "")
             image_data["sources"] = source_lines.get(row_dict["id"], [])
-            # A card taller than a page is lost in the PDF: the card shows the
-            # first lines, the full list follows the grid
-            image_data["card_sources"], image_data["more_sources"] = card_source_lines(
-                image_data["sources"]
+            # A card taller than a page is lost in the PDF: the card shows what
+            # fits its budget, the rest follows the grid (#212)
+            image_data.update(
+                card_values(
+                    IMAGES_CARD,
+                    image_data["sources"],
+                    image_data["rel_path"] if include_filepath else "",
+                    image_data["urls"],
+                    image_data["cache_keys"],
+                    exif_lines=len(image_data["exif_display"]),
+                )
             )
             images.append(image_data)
 

@@ -34,7 +34,7 @@ from reports.jinja_environment import escaped_text, report_environment
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
 from ...dates import format_datetime
-from ...image_sources import card_source_lines, image_source_lines
+from ...image_sources import IMAGE_LIST_CARD, card_values, image_source_lines
 from ...partitions import (
     fetch_image_partitions,
     has_partition_column,
@@ -290,9 +290,6 @@ class AppendixImageListModule(BaseAppendixModule):
             for img in processed:
                 raw_sources = image_sources.get(img["id"], [])
                 img["found_by"] = source_lines.get(img["id"], [])
-                # A card taller than a page is lost in the PDF: the card shows
-                # the first lines, the full list follows the grid
-                img["card_sources"], img["more_sources"] = card_source_lines(img["found_by"])
                 img["partition_label"] = partition_labels.get(img["id"], "")
 
                 # Use filesystem creation date when available for fs images
@@ -331,6 +328,20 @@ class AppendixImageListModule(BaseAppendixModule):
             image_cache_keys = self._get_image_cache_keys(db_conn, image_ids)
             for img in processed:
                 img["cache_keys"] = image_cache_keys.get(img["id"], [])
+
+        # A card taller than a page is lost in the PDF: the card shows what
+        # fits its budget, the rest follows the grid (#212)
+        for img in processed:
+            img.update(
+                card_values(
+                    IMAGE_LIST_CARD,
+                    img.get("found_by", []),
+                    (img.get("rel_path") or "") if include_filepath else "",
+                    img.get("urls", []),
+                    img.get("cache_keys", []),
+                    exif_lines=len(img.get("exif_display") or []),
+                )
+            )
 
         if progress_cb:
             progress_cb(80, "Rendering template")

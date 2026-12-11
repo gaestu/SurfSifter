@@ -49,6 +49,7 @@ from .appendix import AppendixRegistry
 from .database import get_custom_sections, get_section_modules, get_appendix_modules
 from .locales import get_translations, DEFAULT_LOCALE, TranslationDict
 from .paths import get_templates_dir
+from .pdf_cards import cards_not_printed, language_of, with_notice
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -1056,8 +1057,8 @@ class ReportGenerator:
 
         try:
             # Create PDF with WeasyPrint
-            doc = weasyprint.HTML(string=html_content, base_url=str(TEMPLATES_DIR))
-            doc.write_pdf(str(output_path))
+            document = self._layout_with_every_card_named(weasyprint, html_content)
+            document.write_pdf(str(output_path))
 
             logger.info(f"PDF generated: {output_path}")
             return True
@@ -1065,6 +1066,43 @@ class ReportGenerator:
         except Exception as e:
             logger.error(f"Failed to generate PDF: {e}")
             raise
+
+    @staticmethod
+    def _layout_with_every_card_named(weasyprint: Any, html_content: str) -> Any:
+        """
+        Lay out ``html_content``; a card that the pages do not hold whole is named at the end (#212).
+
+        WeasyPrint leaves out a card of an image or download grid that is
+        taller than a page. The pages laid out are checked
+        (``reports.pdf_cards``); when a card is not held whole, the document is
+        laid out again with a notice at its end that names the picture. The
+        notice comes after every card, so it does not move one; the check is
+        made again on the new layout all the same.
+        """
+        source = weasyprint.HTML(string=html_content, base_url=str(TEMPLATES_DIR))
+        document = source.render()
+        translations = get_translations(language_of(source))
+        missing: List[Tuple[str, str]] = []
+        while True:
+            try:
+                found = cards_not_printed(source, document)
+            except Exception:
+                # The check reads boxes of WeasyPrint; the PDF is written all the same
+                logger.warning("The cards of the PDF could not be checked", exc_info=True)
+                return document
+            new = [card for card in found if card not in missing]
+            if not new:
+                return document
+            missing += new
+            logger.warning(
+                "%d picture card(s) did not fit on a page and are named at the end of the PDF: %s",
+                len(missing),
+                "; ".join(name for name, _ in missing),
+            )
+            source = weasyprint.HTML(
+                string=with_notice(html_content, missing, translations), base_url=str(TEMPLATES_DIR)
+            )
+            document = source.render()
 
     def generate_appendix_pdf(
         self,

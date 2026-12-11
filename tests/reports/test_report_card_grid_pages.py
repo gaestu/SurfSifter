@@ -9,10 +9,16 @@ line) widened the columns of the grid, so that cards lay beside the page
 area. The templates now print every row of cards as a grid of its own,
 with columns of equal width.
 
-A card taller than a page is left out of the PDF, before the change and
-after it (``reports.image_sources``). The test covers cards lower than a
-page only: a card of Images or Image List shows its URLs and cache keys in
-full, so the test cuts them to keep every card lower than a page.
+A card taller than a page is left out of the PDF. A card therefore shows its
+texts of variable length only up to a budget (``reports.card_budget``): the
+sources, the path of the copy, the URLs and the cache keys of Images and
+Image List (``reports.image_sources``), the URL of Download List. The test
+builds the cards with the budgets the modules use, and lays out the worst
+cards of each template: every option on, a long name, the EXIF lines, the
+notes under the lists, and texts of the widest letter whose lengths put the
+line breaks at their worst, in English and German, and in the slow
+selection also in DejaVu Sans, which a system without Arial and Liberation
+Sans prints instead.
 
 The count: the HTML of a real report (or of the appendix document) is laid
 out with ``weasyprint.HTML(...).render()``; ``write_pdf()`` of that document
@@ -40,10 +46,10 @@ off at the edge of the card without a mark: a card with a value without a
 break point in each of its texts must show no text beyond the left or right
 edge of the card, or of a block in it that cuts what overflows it, except a
 text cut with an ellipsis (``white-space: nowrap`` with
-``text-overflow: ellipsis``: file name, hash, EXIF line). A text cut at the
-bottom by a max-height (the path of Images and the URL of Download List, two
-lines each) is not checked. Every report of the tests goes through both
-checks.
+``text-overflow: ellipsis``: file name, hash, EXIF line). The path of Images
+and the URL of Download List are no longer cut after two lines: they are
+shown whole within the budget, or cut with "…" and listed in full after the
+grid. Every report of the tests goes through both checks.
 """
 
 from __future__ import annotations
@@ -51,6 +57,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import io
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -60,7 +67,9 @@ from jinja2 import FileSystemLoader
 from PIL import Image
 
 import reports
-from reports.image_sources import card_source_lines
+from reports.appendix.download_list.module import CARD_DOMAIN_CHARS, CARD_URL_CHARS
+from reports.card_budget import card_text
+from reports.image_sources import IMAGE_LIST_CARD, IMAGES_CARD, card_values
 from reports.jinja_environment import report_environment
 from reports.locales import get_translations
 
@@ -137,9 +146,47 @@ def _png(width: int, height: int, color: Tuple[int, int, int]) -> str:
 
 THUMBNAILS = [_png(200, 120, (200, 80, 80)), _png(90, 200, (80, 160, 90)), _png(300, 300, (60, 90, 200))]
 
+BUDGETS = {"images": IMAGES_CARD, "image_list": IMAGE_LIST_CARD}
 
-def _rows(key: str, count: int) -> List[Dict[str, Any]]:
+
+def _with_card_values(key: str, row: Dict[str, Any], sources: List[str], options: Dict[str, Any]) -> None:
+    """Give an image row what its card shows, as the module gives it (#212)."""
+    if key == "images":
+        include = (
+            options.get("include_sources", True), options.get("include_filepath", False),
+            options.get("include_url", False), options.get("include_cache_key", False),
+        )
+    else:
+        include = (
+            True, options.get("include_filepath", False),
+            options.get("include_url", False), options.get("include_cache_key", False),
+        )
+    row.update(card_values(
+        BUDGETS[key],
+        sources if include[0] else [],
+        row["rel_path"] if include[1] else "",
+        row["urls"] if include[2] else [],
+        row["cache_keys"] if include[3] else [],
+        exif_lines=len(row["exif_display"]),
+    ))
+    if key == "images":
+        row["sources"] = sources if include[0] else []
+    else:
+        row["found_by"] = sources
+
+
+def _with_card_url(row: Dict[str, Any], options: Dict[str, Any]) -> None:
+    """Give a Download List row what its card shows of the URL and the domain, as the module gives it (#212)."""
+    if options.get("include_url", True):
+        row["card_url"], row["url_cut"] = card_text(row["url"] or "", CARD_URL_CHARS)
+    else:
+        row["card_url"], row["url_cut"] = "", False
+    row["card_domain"], row["domain_cut"] = card_text(row["domain"] or "", CARD_DOMAIN_CHARS)
+
+
+def _rows(key: str, count: int, options: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """The cards of a module, of different heights, as a real report has them."""
+    options = options or {}
     rows = []
     for number in range(1, count + 1):
         # Long names without a space, long URLs, long EXIF lines and domains
@@ -171,17 +218,13 @@ def _rows(key: str, count: int) -> List[Dict[str, Any]]:
                 height=30,
                 tls_not_verified=number % 5 == 2,
             )
+            if key == "download_list":
+                _with_card_url(row, options)
         else:
             sources = [
                 f"/Users/user/AppData/Local/{'folder/' * ((number + line) % 6)}cache_{line}/{name}"
                 for line in range((number * 3) % 14)
             ]
-            card_sources, more_sources = card_source_lines(sources)
-            # A card taller than a page is not in the PDF (reports.image_sources),
-            # and a card shows its URLs and cache keys in full: cut to 120
-            # characters, up to two URLs and a cache key keep every card lower
-            # than a page
-            short_url = url[:120]
             row.update(
                 rel_path=f"carved/{'sub/' * ((number * 5) % 9)}{name}",
                 timestamp=f"0{1 + number % 9}.01.2024 10:00:{number % 60:02d}",
@@ -190,16 +233,12 @@ def _rows(key: str, count: int) -> List[Dict[str, Any]]:
                     ["Camera: " + "Maker" * 40] if number % 5 == 0
                     else ["Taken: 2024:01:01 10:00:00", "Camera: Maker", "Model: X"][: number % 4]
                 ),
-                urls=[f"{short_url}&n={line}" for line in range(number % 3)],
-                cache_keys=[f"1/0/_dk_https://example.com {short_url}"] * (number % 2),
+                urls=[f"{url}&n={line}" for line in range((number * 5) % 7)],
+                cache_keys=[f"1/0/_dk_https://example.com {url}&k={line}" for line in range((number * 3) % 4)],
                 partition_label=f"Partition {number % 3 + 1}" if number % 2 else "",
-                card_sources=card_sources,
-                more_sources=more_sources,
             )
-            if key == "images":
-                row["sources"] = sources
-            else:
-                row["found_by"] = sources
+            _with_card_values(key, row, sources, options)
+            if key == "image_list":
                 row["timestamp_label"] = "Source Date"
         row["thumbnail_b64" if key in ("downloaded_images", "images") else "thumbnail_src"] = thumbnail
         rows.append(row)
@@ -212,7 +251,7 @@ def _module_html(
 ) -> str:
     """The HTML of the module, rendered from its template as the module renders it."""
     translations = get_translations(locale)
-    images = rows if rows is not None else _rows(key, count)
+    images = rows if rows is not None else _rows(key, count, options)
     context: Dict[str, Any] = {
         "images": images,
         "t": translations,
@@ -223,6 +262,8 @@ def _module_html(
     }
     if key in ("downloaded_images", "download_list"):
         context["any_tls_not_verified"] = any(image["tls_not_verified"] for image in images)
+    if key == "images":
+        context.setdefault("include_sources", True)
     if key == "downloaded_images":
         context.update(section_title="Downloaded Images", section_description="Pictures downloaded from the URLs.")
     if key == "images":
@@ -256,6 +297,11 @@ def _report_html(
         return builder.render_report_html()
     finally:
         conn.close()
+
+
+def _in_font(html: str, family: str) -> str:
+    """``html`` with every font that is not monospace replaced by ``family``."""
+    return re.sub(r"font-family:(?![^;}]*monospace)[^;}]*", f'font-family: "{family}"', html)
 
 
 def _layout(html: str, pdf_path: Optional[Path] = None) -> Tuple[Any, Any]:
@@ -404,19 +450,111 @@ def _long_text_rows(key: str) -> List[Dict[str, Any]]:
                 url=long("url"), domain=long("domain"), downloaded_at=long("date"),
                 size_display=long("size"), tls_not_verified=number == 1,
             )
+            if key == "download_list":
+                _with_card_url(row, OPTIONS[key][0])
         else:
             sources = [long("source"), "File system: /a.jpg", "File system: /b.jpg"]
             row.update(
                 timestamp=long("timestamp"), partition_label=long("partition"),
                 exif_display=["Camera: " + long("exif")], rel_path=long("path"),
                 urls=[long("url")], cache_keys=[long("cachekey")],
-                card_sources=sources[:1], more_sources=2,
             )
-            if key == "images":
-                row["sources"] = sources
-            else:
-                row.update(found_by=sources, timestamp_label=long("label"))
+            _with_card_values(key, row, sources, OPTIONS[key][0])
+            if key == "image_list":
+                row["timestamp_label"] = long("label")
     return rows
+
+
+# Lengths of the texts of the worst cards: one, two or three lines of the
+# letter W and a character more, so that the last line of an entry is nearly
+# empty, in the fonts and columns of the templates (the tallest cards of the
+# measurement had texts of these lengths)
+WORST_LENGTHS = (1, 2, 18, 19, 20, 21, 22, 23, 24, 25, 26, 38, 40, 41, 42, 43, 44, 45, 46, 47, 62, 63, 64, 65, 66, 67)
+FEW_LENGTHS = (1, 21, 42, 64)
+
+
+def _w(length: int) -> str:
+    return "W" * length
+
+
+def _worst_values(lengths: Tuple[int, ...], mixed: int) -> List[Tuple[List[str], str, List[str], List[str]]]:
+    """
+    Sources, path, URLs and cache keys of the worst image cards.
+
+    For each length: every list of that length, with a path of that length or
+    one far too long; the URLs or the cache keys alone after a source and a
+    path of one letter; and no source. Then ``mixed`` cards whose lists mix
+    lengths, drawn with a fixed seed.
+    """
+    import random
+
+    values = []
+    for n in lengths:
+        values += [
+            ([_w(n)] * 15, _w(n), [_w(n)] * 30, [_w(n)] * 30),
+            ([_w(n)] * 15, _w(3000), [_w(n)] * 30, [_w(n)] * 30),
+            (["W"], "W", [_w(n)] * 30, [_w(3000)]),
+            (["W"], "W", [_w(3000)], [_w(n)] * 30),
+            ([], "", ["W"] * 2 + [_w(n)] * 30, [_w(n)] * 30),
+        ]
+    draw = random.Random(1)
+
+    def mix(*parts: Tuple[int, int]) -> List[str]:
+        return [_w(n) for n, count in parts for _ in range(count)]
+
+    for _ in range(mixed):
+        sources = mix((draw.choice(lengths), draw.randint(0, 10)), (draw.choice(lengths), 15))
+        urls = mix((draw.choice(lengths), draw.randint(0, 6)), (draw.choice(lengths), draw.randint(0, 6)), (draw.choice(lengths), 30))
+        keys = mix((draw.choice(lengths), draw.randint(0, 6)), (draw.choice(lengths), 30))
+        path = _w(draw.choice([1, 21, 42, 3000]))
+        values.append((draw.choice([sources, ["W"], []]), path, draw.choice([urls, []]), draw.choice([keys, []])))
+    return values
+
+
+def _worst_rows(key: str, exif_lines: int, lengths: Tuple[int, ...] = WORST_LENGTHS, mixed: int = 80) -> List[Dict[str, Any]]:
+    """
+    Cards as tall as the budget lets them be, with every option of the module on.
+
+    Every text of variable length is of the letter W, the widest letter
+    (``_worst_values``; for Download List URLs and domains of several
+    lengths). The other texts are as long as their lines allow: a name and
+    EXIF lines cut with "…", a partition line of two lines, the notes under
+    each list.
+    """
+    if key == "download_list":
+        values: List[Any] = [(_w(n), _w(d)) for n in (1, 500, 1000, 1200, 1300, 1400, 2000) for d in (10, 100, 150, 190, 200, 300)]
+    else:
+        values = _worst_values(lengths, mixed)
+    rows = _rows(key, len(values))
+    worst = []
+    for row, value in zip(rows, values):
+        row = dict(row)
+        row.update(
+            filename="F" * 200, md5="f" * 32, thumbnail_b64=THUMBNAILS[2], thumbnail_src=THUMBNAILS[2],
+            timestamp="31.12.2024 23:59:59",
+        )
+        if key == "download_list":
+            url, domain = value
+            row.update(
+                url=url, domain=domain, downloaded_at="31.12.2024 23:59:59",
+                size_display="1023.9 MB", tls_not_verified=True,
+            )
+            _with_card_url(row, OPTIONS[key][0])
+        else:
+            sources, path, urls, cache_keys = value
+            row.update(
+                partition_label="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, Not recorded",
+                exif_display=[f"{label}: " + "W" * 80 for label in ("Taken", "Camera", "Model", "GPS Lat", "GPS Lon")][:exif_lines],
+                rel_path=path, urls=urls, cache_keys=cache_keys,
+                timestamp_label="Creation Date (Partition 12)",
+            )
+            _with_card_values(key, row, sources, OPTIONS[key][0])
+        worst.append(row)
+    return worst
+
+
+# The worst cards of each template: (key, number of EXIF lines)
+WORST_CARDS = [("images", 0), ("images", 5), ("image_list", 5), ("download_list", 0)]
 
 
 def _template_dir(key: str) -> Path:
@@ -428,7 +566,7 @@ def test_a_report_that_lost_cards_holds_every_card(key, locale, tmp_path):
     count, position = LOST_BEFORE[(key, locale)]
     html = _report_html(key, count, position, _template_dir(key))
 
-    assert html.count(f'<div class="{TEMPLATES[key][1]}">') == count
+    assert html.count(f'<div class="{TEMPLATES[key][1]}" ') == count
     assert card_faults(html, TEMPLATES[key][1], tmp_path / "report.pdf") == []
     assert (tmp_path / "report.pdf").stat().st_size > 0
 
@@ -438,7 +576,28 @@ def test_a_long_text_in_a_card_is_not_cut_off_without_a_mark(key, locale):
     rows = _long_text_rows(key)
     html = _report_html(key, len(rows), (0, locale, 0), _template_dir(key), rows)
 
-    assert html.count(f'<div class="{TEMPLATES[key][1]}">') == len(rows)
+    assert html.count(f'<div class="{TEMPLATES[key][1]}" ') == len(rows)
+    assert card_faults(html, TEMPLATES[key][1]) == []
+
+
+@pytest.mark.parametrize("locale", ["en", "de"])
+@pytest.mark.parametrize("key, exif_lines", WORST_CARDS)
+def test_a_card_at_its_budget_is_lower_than_a_page(key, exif_lines, locale):
+    rows = _worst_rows(key, exif_lines, FEW_LENGTHS, mixed=6)
+    html = _report_html(key, len(rows), (0, locale, 0), _template_dir(key), rows)
+
+    assert html.count(f'<div class="{TEMPLATES[key][1]}" ') == len(rows)
+    assert card_faults(html, TEMPLATES[key][1]) == []
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("font", ["Liberation Sans", "DejaVu Sans"])
+@pytest.mark.parametrize("locale", ["en", "de"])
+@pytest.mark.parametrize("key, exif_lines", WORST_CARDS + [("images", 2), ("image_list", 0)])
+def test_every_card_at_its_budget_is_lower_than_a_page(key, exif_lines, locale, font):
+    rows = _worst_rows(key, exif_lines)
+    html = _in_font(_report_html(key, len(rows), (0, locale, 0), _template_dir(key), rows), font)
+
     assert card_faults(html, TEMPLATES[key][1]) == []
 
 

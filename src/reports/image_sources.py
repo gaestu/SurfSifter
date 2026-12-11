@@ -16,16 +16,18 @@ The lines are in the order of ``core.database.helpers.image_names.
 fetch_image_sources``, which does not depend on the order of the ingestions.
 
 WeasyPrint does not split a card of the image grid over two pages: a card
-taller than a page is left out of the PDF. A card therefore shows at most
-``CARD_SOURCE_LINES`` lines and ``CARD_SOURCE_CHARS`` characters of them, and
-the number of the others; the modules then list every source of such a
-picture after the grid.
+taller than a page is left out of the PDF (``reports.card_budget``). A card
+therefore shows only the first source lines that fit its budget
+(``CardBudget``), and the number of the others; the modules then list every
+source of such a picture after the grid. The sources, the path of the copy,
+the URLs and the cache keys of a card share one budget (``card_values``).
 """
 
 from __future__ import annotations
 
 import sqlite3
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.database.helpers.image_names import (
     SOURCE_CACHE_URL,
@@ -35,23 +37,72 @@ from core.database.helpers.image_names import (
     fetch_image_sources,
 )
 
+from .card_budget import CHAR_WIDTH, cut_to_width, printed_width, take_in_order
 from .partitions import count_partitions, partition_heading
 
 __all__ = [
-    "CARD_SOURCE_CHARS",
-    "CARD_SOURCE_LINES",
+    "CACHE_KEY_PREFIX",
     "EXTRACTOR_DISPLAY_NAMES",
+    "IMAGES_CARD",
+    "IMAGE_LIST_CARD",
+    "CardBudget",
     "card_source_lines",
+    "card_values",
     "humanize_extractor",
     "image_source_lines",
 ]
 
-# Source lines and characters a card of the image grid shows; a picture with
-# more has its full list after the grid. On A4 at 11pt a card with about
-# 1,200 characters of sources and nothing else still fits a page; the limit
-# leaves room for the hashes, the dates, the URLs and the cache keys.
-CARD_SOURCE_LINES = 10
-CARD_SOURCE_CHARS = 600
+
+@dataclass(frozen=True)
+class CardBudget:
+    """What a card of an image grid shows of its texts of variable length.
+
+    A character is counted by its width (``reports.card_budget``): 600
+    characters are 600 digits or about 680 characters of an ordinary path or
+    URL.
+
+    - ``source_lines``, ``source_chars``: the sources, which come first; a
+      picture with more has its full list after the grid
+    - ``entries``, ``chars``: the sources, the path of the copy, the URLs and
+      the cache keys together; in ``chars`` every entry counts its width and
+      ``entry_chars`` more
+    - ``entry_chars``: at least the characters of one line of the card. An
+      entry begins a line and its last line can be nearly empty, so an entry
+      takes at most its width and one line: with ``entry_chars`` counted for
+      it, ``chars`` holds what the card can print whatever the lengths of the
+      entries are
+    - ``exif_line_chars``: characters an EXIF line of the card takes off
+      ``source_chars`` and ``chars``
+    """
+
+    source_lines: int
+    source_chars: int
+    entries: int
+    chars: int
+    entry_chars: int
+    exif_line_chars: int = 0
+
+    def with_exif_lines(self, count: int) -> "CardBudget":
+        """The budget of a card with ``count`` EXIF lines."""
+        less = self.exif_line_chars * count
+        return replace(self, source_chars=self.source_chars - less, chars=self.chars - less)
+
+
+# Measured on A4 in both languages, in Liberation Sans and in DejaVu Sans,
+# with every option on, a long name, no to five EXIF lines, a note under each
+# list, and texts of the widest letter whose lengths, alike or mixed, leave the
+# last line of each entry nearly empty: a card with this much is lower than a
+# page (tests/reports/test_report_card_grid_pages.py). ``entry_chars`` is the
+# most a line of the card holds. The budget leaves room after the sources for
+# the start of a path. The text of an Images card is larger, and its budget
+# smaller by 40 characters for each EXIF line.
+IMAGES_CARD = CardBudget(
+    source_lines=10, source_chars=450, entries=12, chars=880, entry_chars=36, exif_line_chars=40
+)
+IMAGE_LIST_CARD = CardBudget(source_lines=10, source_chars=600, entries=16, chars=1200, entry_chars=42)
+
+# What the templates print before a cache key
+CACHE_KEY_PREFIX = "\U0001f511 "
 
 # Human-readable display names for extractor identifiers
 EXTRACTOR_DISPLAY_NAMES: Dict[str, str] = {
@@ -148,19 +199,88 @@ def image_source_lines(
     return result
 
 
-def card_source_lines(lines: List[str]) -> Tuple[List[str], int]:
+def card_source_lines(lines: Sequence[str], budget: CardBudget) -> Tuple[List[str], int]:
     """The source lines a grid card shows, and the number left out of it.
 
     The card shows the first lines in their fixed order, as long as they are
-    at most ``CARD_SOURCE_LINES`` lines and ``CARD_SOURCE_CHARS`` characters.
-    The modules print every line of a picture with lines left out after the
-    grid.
+    at most ``budget.source_lines`` lines and ``budget.source_chars``
+    characters wide as printed (``reports.card_budget``). The modules print
+    every line of a picture with lines left out after the grid.
     """
-    shown: List[str] = []
-    chars = 0
-    for line in lines:
-        chars += len(line)
-        if len(shown) == CARD_SOURCE_LINES or chars > CARD_SOURCE_CHARS:
-            break
-        shown.append(line)
-    return shown, len(lines) - len(shown)
+    count = 0
+    used = 0
+
+    def fits(width: int) -> bool:
+        nonlocal count, used
+        if count == budget.source_lines or used + width > budget.source_chars * CHAR_WIDTH:
+            return False
+        count += 1
+        used += width
+        return True
+
+    return take_in_order(lines, fits)
+
+
+def card_values(
+    budget: CardBudget,
+    sources: Sequence[str] = (),
+    path: str = "",
+    urls: Sequence[str] = (),
+    cache_keys: Sequence[str] = (),
+    exif_lines: int = 0,
+) -> Dict[str, Any]:
+    """What a card of the image grid shows of its texts of variable length.
+
+    Pass only what the card prints (an option that is off gives an empty
+    value), and the number of its EXIF lines. The texts are taken in the
+    order of the card: the sources (as ``card_source_lines`` gives them), the
+    path of the copy, the URLs, the cache keys, as long as all of them
+    together are at most ``budget.entries`` entries and ``budget.chars``
+    characters wide. A path that does not fit is cut to the width left
+    (``path_cut``); a URL or a cache key that does not fit ends its list on
+    the card. Returns, for the template:
+
+    - ``card_sources``, ``more_sources``: the source lines shown and the
+      number left out
+    - ``card_path``, ``path_cut``: the start of the path, and whether it is cut
+    - ``card_urls``, ``more_urls`` and ``card_cache_keys``,
+      ``more_cache_keys``: as for the sources
+    - ``listed_after``: whether the module lists something of the picture
+      after the grid
+    """
+    budget = budget.with_exif_lines(exif_lines)
+    total = budget.chars * CHAR_WIDTH
+    entry = budget.entry_chars * CHAR_WIDTH
+    card_sources, more_sources = card_source_lines(sources, budget)
+    entries = len(card_sources)
+    used = sum(printed_width(line) + entry for line in card_sources)
+
+    def fits(width: int) -> bool:
+        nonlocal entries, used
+        if entries >= budget.entries or used + width + entry > total:
+            return False
+        entries += 1
+        used += width + entry
+        return True
+
+    card_path, path_cut = path, False
+    if path and not fits(printed_width(path)):
+        # The sources take at most budget.source_chars and budget.source_lines,
+        # so there is room for the start of a path
+        card_path, path_cut = cut_to_width(path, total - used - entry), True
+        entries += 1
+        used = total
+    card_urls, more_urls = take_in_order(urls, fits)
+    # The card prints a key after the sign of a key
+    card_cache_keys, more_cache_keys = take_in_order(cache_keys, fits, CACHE_KEY_PREFIX)
+    return {
+        "card_sources": card_sources,
+        "more_sources": more_sources,
+        "card_path": card_path,
+        "path_cut": path_cut,
+        "card_urls": card_urls,
+        "more_urls": more_urls,
+        "card_cache_keys": card_cache_keys,
+        "more_cache_keys": more_cache_keys,
+        "listed_after": bool(more_sources or path_cut or more_urls or more_cache_keys),
+    }

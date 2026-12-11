@@ -121,8 +121,36 @@
     margin-bottom: 2px;
     word-break: break-all;
     line-height: 1.2;
-    max-height: 2.4em;
-    overflow: hidden;
+}
+
+.appendix-download-cut-note {
+    color: #888;
+    font-style: italic;
+}
+
+.appendix-download-urls-after {
+    margin-top: 8px;
+    font-size: 7pt;
+}
+
+.appendix-download-urls-after-title {
+    font-weight: bold;
+    margin-bottom: 4px;
+}
+
+.appendix-download-urls-entry {
+    margin-bottom: 6px;
+}
+
+.appendix-download-urls-entry-name {
+    font-weight: bold;
+    word-break: break-all;
+}
+
+.appendix-download-url-listed {
+    color: #333;
+    word-break: break-all;
+    padding-left: 12px;
 }
 
 .appendix-url-value {
@@ -183,7 +211,7 @@
         {% for row in images | batch(3) %}
         <div class="appendix-downloads-row">
         {% for image in row %}
-        <div class="appendix-download-card">
+        <div class="appendix-download-card" data-card-name="{{ image.filename }}" data-card-md5="{{ image.md5 if include_hash and image.md5 else '' }}">
             <div class="appendix-download-thumbnail">
                 {% if image.thumbnail_src %}
                 <img src="{{ image.thumbnail_src }}" alt="{{ image.filename }}" />
@@ -197,7 +225,7 @@
                 {% if include_url and image.url %}
                 <div class="appendix-download-url" title="{{ image.url }}">
                     <span class="appendix-info-label">{{ t.url | default('URL') }}:</span>
-                    <span class="appendix-url-value">{{ image.url }}</span>
+                    <span class="appendix-url-value">{{ image.card_url }}{% if image.url_cut %}…{% endif %}</span>{% if image.url_cut %} <span class="appendix-download-cut-note">{{ t.value_after | default('listed in full after the images') }}</span>{% endif %}
                 </div>
                 {% endif %}{% if image.tls_not_verified %}
                 <div class="appendix-download-tls" style="color: #b71c1c; font-weight: 600; margin-bottom: 2px;">{{ t.audit_tls_not_verified | default('not verified') }}</div>{% endif %}
@@ -205,7 +233,7 @@
                 {% if image.domain %}
                 <div class="appendix-download-domain">
                     <span class="appendix-info-label">{{ t.domain | default('Domain') }}:</span>
-                    <span class="appendix-domain-value">{{ image.domain }}</span>
+                    <span class="appendix-domain-value">{{ image.card_domain }}{% if image.domain_cut %}…{% endif %}</span>{% if image.domain_cut %} <span class="appendix-download-cut-note">{{ t.value_after | default('listed in full after the images') }}</span>{% endif %}
                 </div>
                 {% endif %}
                 
@@ -237,6 +265,25 @@
     </div>
     <p class="download-count">{{ total_count }} {{ t.images | default('images') }}</p>{% if any_tls_not_verified %}
     <p class="appendix-download-tls-note" style="font-size: 7pt; color: #b71c1c; margin-top: 2px;">{{ t.audit_tls_note | default("Downloads marked 'not verified' were made without checking the TLS certificate of the server.") }}</p>{% endif %}
+    {% set cut_urls = images | selectattr("url_cut") | list %}
+    {% set cut_domains = images | selectattr("domain_cut") | list %}
+    {% if cut_urls or cut_domains %}
+    {# A grid card is not split over two pages: a URL or a domain too long for its card goes here #}
+    <div class="appendix-download-urls-after">
+        <div class="appendix-download-urls-after-title">{% if cut_domains %}{{ t.all_download_values | default('URLs and domains not shown in full on the cards') }}{% else %}{{ t.all_download_urls | default('URLs not shown in full on the cards') }}{% endif %}</div>
+        {% for image in images if image.url_cut or image.domain_cut %}
+        <div class="appendix-download-urls-entry">
+            <div class="appendix-download-urls-entry-name">{{ image.filename }}{% if include_hash and image.md5 %} ({{ t.md5 | default('MD5') }}: {{ image.md5 }}){% endif %}</div>
+            {% if image.url_cut %}
+            <div class="appendix-download-url-listed">{{ t.url | default('URL') }}: {{ image.url }}</div>
+            {% endif %}
+            {% if image.domain_cut %}
+            <div class="appendix-download-url-listed">{{ t.domain | default('Domain') }}: {{ image.domain }}</div>
+            {% endif %}
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
 {% else %}
     <p class="empty-message">{{ t.appendix_download_list_empty | default('No downloaded images found.') }}</p>
 {% endif %}

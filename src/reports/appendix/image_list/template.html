@@ -131,7 +131,8 @@
     word-break: break-all;
 }
 
-.appendix-image-sources-more {
+.appendix-image-sources-more,
+.appendix-image-values-more {
     color: #888;
     font-style: italic;
 }
@@ -158,6 +159,11 @@
 .appendix-image-source-listed {
     color: #333;
     word-break: break-all;
+    padding-left: 12px;
+}
+
+.appendix-image-listed-label {
+    color: #888;
     padding-left: 12px;
 }
 
@@ -227,7 +233,7 @@
         {% for row in images | batch(3) %}
         <div class="appendix-images-row">
         {% for image in row %}
-        <div class="appendix-image-card">
+        <div class="appendix-image-card" data-card-name="{{ image.filename }}" data-card-md5="{{ image.md5 or '' }}">
             <div class="appendix-image-thumbnail">
                 {% if image.thumbnail_src %}
                 <img src="{{ image.thumbnail_src }}" alt="{{ image.filename }}" />
@@ -273,20 +279,26 @@
                 </div>
                 {% endif %}
                 {% if include_filepath and image.rel_path %}
-                <div class="appendix-image-path" title="{{ image.rel_path }}"><span class="appendix-found-by-label">{{ t.copy_path | default('Copy') }}:</span> {{ image.rel_path }}</div>
+                <div class="appendix-image-path" title="{{ image.rel_path }}"><span class="appendix-found-by-label">{{ t.copy_path | default('Copy') }}:</span> {{ image.card_path }}{% if image.path_cut %}… <span class="appendix-image-values-more">{{ t.value_after | default('listed in full after the images') }}</span>{% endif %}</div>
                 {% endif %}
                 {% if include_url and image.urls %}
                 <div class="appendix-image-urls">
-                    {% for url in image.urls %}
+                    {% for url in image.card_urls %}
                     <div class="appendix-image-url">{{ url }}</div>
                     {% endfor %}
+                    {% if image.more_urls %}
+                    <div class="appendix-image-values-more">{% if image.card_urls and image.more_urls == 1 %}{{ t.more_card_url | default('and 1 more URL, listed after the images') }}{% elif image.card_urls %}{{ t.more_card_urls | default('and {count} more URLs, listed after the images') | replace('{count}', image.more_urls|string) }}{% elif image.more_urls == 1 %}{{ t.card_url_after | default('1 URL, listed after the images') }}{% else %}{{ t.card_urls_after | default('{count} URLs, listed after the images') | replace('{count}', image.more_urls|string) }}{% endif %}</div>
+                    {% endif %}
                 </div>
                 {% endif %}
                 {% if include_cache_key and image.cache_keys %}
                 <div class="appendix-image-urls">
-                    {% for key in image.cache_keys %}
+                    {% for key in image.card_cache_keys %}
                     <div class="appendix-image-cache-key">🔑 {{ key }}</div>
                     {% endfor %}
+                    {% if image.more_cache_keys %}
+                    <div class="appendix-image-values-more">{% if image.card_cache_keys and image.more_cache_keys == 1 %}{{ t.more_card_cache_key | default('and 1 more cache key, listed after the images') }}{% elif image.card_cache_keys %}{{ t.more_card_cache_keys | default('and {count} more cache keys, listed after the images') | replace('{count}', image.more_cache_keys|string) }}{% elif image.more_cache_keys == 1 %}{{ t.card_cache_key_after | default('1 cache key, listed after the images') }}{% else %}{{ t.card_cache_keys_after | default('{count} cache keys, listed after the images') | replace('{count}', image.more_cache_keys|string) }}{% endif %}</div>
+                    {% endif %}
                 </div>
                 {% endif %}
             </div>
@@ -295,17 +307,37 @@
         </div>
         {% endfor %}
     </div>
-    {% set listed_after = images | selectattr("more_sources") | list %}
+    {% set listed_after = images | selectattr("listed_after") | list %}
     {% if listed_after %}
-    {# A grid card is not split over two pages: a long list goes here #}
+    {# A grid card is not split over two pages: what does not fit its card goes here #}
+    {% set only_sources = not (listed_after | selectattr("path_cut") | list or listed_after | selectattr("more_urls") | list or listed_after | selectattr("more_cache_keys") | list) %}
     <div class="appendix-image-sources-after">
-        <div class="appendix-image-sources-after-title">{{ t.all_sources | default('Sources of images with long source lists') }}</div>
+        <div class="appendix-image-sources-after-title">{% if only_sources %}{{ t.all_sources | default('Sources of images with long source lists') }}{% else %}{{ t.all_card_values | default('Sources, paths, URLs and cache keys not shown in full on the cards') }}{% endif %}</div>
         {% for image in listed_after %}
         <div class="appendix-image-sources-entry">
             <div class="appendix-image-sources-entry-name">{{ image.filename }}{% if image.md5 %} ({{ t.md5 | default('MD5') }}: {{ image.md5 }}){% endif %}</div>
+            {% if image.more_sources %}
+            {% if not only_sources %}<div class="appendix-image-listed-label">{{ t.found_by | default('Found by') }}:</div>{% endif %}
             {% for source in image.found_by %}
             <div class="appendix-image-source-listed">{{ source }}</div>
             {% endfor %}
+            {% endif %}
+            {% if image.path_cut %}
+            <div class="appendix-image-listed-label">{{ t.copy_path | default('Copy') }}:</div>
+            <div class="appendix-image-source-listed">{{ image.rel_path }}</div>
+            {% endif %}
+            {% if image.more_urls %}
+            <div class="appendix-image-listed-label">{{ t.urls | default('URLs') }}:</div>
+            {% for url in image.urls %}
+            <div class="appendix-image-source-listed">{{ url }}</div>
+            {% endfor %}
+            {% endif %}
+            {% if image.more_cache_keys %}
+            <div class="appendix-image-listed-label">{{ t.cache_keys_label | default('Cache keys') }}:</div>
+            {% for key in image.cache_keys %}
+            <div class="appendix-image-source-listed">{{ key }}</div>
+            {% endfor %}
+            {% endif %}
         </div>
         {% endfor %}
     </div>

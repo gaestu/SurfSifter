@@ -126,7 +126,7 @@ def _marks(module_key: str, html: str) -> list:
 def _cards(module_key: str, html: str) -> list:
     """The text of each image card, in order."""
     card = "download-card" if module_key == "downloaded_images" else "appendix-download-card"
-    return html.split(f'<div class="{card}">')[1:]
+    return html.split(f'<div class="{card}" ')[1:]
 
 
 @pytest.mark.parametrize("locale", LOCALES)

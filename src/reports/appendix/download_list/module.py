@@ -23,6 +23,7 @@ from jinja2 import FileSystemLoader
 from reports.jinja_environment import escaped_text, report_environment
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
+from ...card_budget import card_text
 from ...dates import format_datetime
 from ...paths import get_module_template_dir
 from core.image_codecs import (
@@ -45,6 +46,17 @@ HAS_PIL = PIL_AVAILABLE
 
 # Maximum number of SQL parameters per query (conservative, SQLite default is 999)
 _SQL_CHUNK_SIZE = 500
+
+# Characters of the URL and of the domain a card shows, counted by their width
+# (``reports.card_budget``); a longer value is cut on the card and listed in
+# full after the grid (#212). A domain is the host part of the URL as stored,
+# which can hold a user name and a port; an ordinary host name of DNS (at most 253
+# characters) fits whole. Measured on A4 in both languages, in
+# Liberation Sans and in DejaVu Sans, with texts of each width: a card with
+# this much URL and domain is lower than a page
+# (tests/reports/test_report_card_grid_pages.py).
+CARD_URL_CHARS = 1800
+CARD_DOMAIN_CHARS = 260
 
 # Number of parallel threads for thumbnail generation
 _THUMB_WORKERS = 2
@@ -260,6 +272,15 @@ class AppendixDownloadListModule(BaseAppendixModule):
                 thumbnail_map.get(row["id"], ""),
             )
             processed.append(image_data)
+
+        # A card taller than a page is lost in the PDF: a URL or a domain too
+        # long for the card is cut there and follows the grid in full (#212)
+        for image in processed:
+            if include_url:
+                image["card_url"], image["url_cut"] = card_text(image["url"] or "", CARD_URL_CHARS)
+            else:
+                image["card_url"], image["url_cut"] = "", False
+            image["card_domain"], image["domain_cut"] = card_text(image["domain"] or "", CARD_DOMAIN_CHARS)
 
         if progress_cb:
             progress_cb(80, "Rendering template")

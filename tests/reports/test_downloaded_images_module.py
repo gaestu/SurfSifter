@@ -209,7 +209,7 @@ class TestDownloadedImagesRender:
         # 12 total images, limited to 9
         assert "download-card" in html
         # Count actual card div elements (not CSS references)
-        card_count = html.count('<div class="download-card">')
+        card_count = html.count('<div class="download-card" ')
         assert card_count == 9
 
     def test_render_limit_all(
@@ -223,7 +223,7 @@ class TestDownloadedImagesRender:
             "_translations": get_translations("en"),
         }
         html = module.render(test_db, 1, config)
-        card_count = html.count('<div class="download-card">')
+        card_count = html.count('<div class="download-card" ')
         assert card_count == 12
 
     def test_render_shows_limit_note(
