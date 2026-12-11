@@ -161,7 +161,7 @@ class TestBulkExtractorExtraction:
     """Test extraction phase (running bulk_extractor subprocess)."""
 
     @patch('extractors.carvers.bulk_extractor.extractor.discover_tools')
-    @patch('extractors.carvers.bulk_extractor.extractor.subprocess.Popen')
+    @patch('extractors._shared.tool_calls.subprocess.Popen')
     def test_run_extraction_success(self, mock_popen, mock_discover):
         """Test successful extraction run."""
         # Mock tool discovery

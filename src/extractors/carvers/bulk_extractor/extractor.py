@@ -5,16 +5,13 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional, List
 from urllib.parse import urlparse
-import subprocess
 import os
-import time
 
 from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata, ExtractorCallbacks
 from core.tool_discovery import discover_tools
 from core.logging import get_logger
-from core.subprocess_env import clean_subprocess_env
 from core.database import TABLE_SCHEMAS, insert_rows
 from core.database.helpers import write_transaction
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
@@ -24,11 +21,14 @@ from extractors._shared.extracted_files_audit import record_carved_files
 from extractors._shared.extracted_paths import stored_path
 from core.statistics_collector import StatisticsCollector
 from extractors._shared.run_id import is_run_id, run_id_for
+from extractors._shared.carving.common import (
+    image_manifest_tool_fields,
+    read_extraction_info,
+    write_extraction_info,
+)
+from extractors._shared.tool_calls import ToolCallLog, run_streamed
 
 LOGGER = get_logger("extractors.bulk_extractor")
-
-# Written by a successful extraction: the run id of the output (#168)
-EXTRACTION_INFO_NAME = "extraction_info.json"
 
 # Default scanners - all enabled by default to match config widget UI
 DEFAULT_SCANNERS = ["email", "accts"]  # email produces url.txt, accts produces telephone.txt etc.
@@ -162,11 +162,7 @@ class BulkExtractorExtractor(BaseExtractor):
     def output_run_id(self, output_dir: Path) -> Optional[str]:
         """The run id in ``extraction_info.json`` (issue #168); None for
         output of an earlier version, which wrote none."""
-        try:
-            data = json.loads((output_dir / EXTRACTION_INFO_NAME).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        run_id = data.get("run_id") if isinstance(data, dict) else None
+        run_id = read_extraction_info(output_dir).get("run_id")
         return run_id if is_run_id(run_id) else None
 
     def has_existing_output(self, output_dir: Path) -> bool:
@@ -278,8 +274,8 @@ class BulkExtractorExtractor(BaseExtractor):
         # Create parent directories only; let bulk_extractor create the leaf
         output_dir.parent.mkdir(parents=True, exist_ok=True)
 
-        # Get tool
-        tools = discover_tools()
+        # Get tool (fresh probe: the version recorded is the one that runs)
+        tools = discover_tools(refresh=True)
         tool = tools.get("bulk_extractor")
         if not tool or not tool.available:
             callbacks.on_error("bulk_extractor not available", "Tool not found in PATH")
@@ -315,35 +311,59 @@ class BulkExtractorExtractor(BaseExtractor):
         callbacks.on_log(f"Running: {' '.join(cmd)}", "info")
         callbacks.on_step(f"Running bulk_extractor ({num_threads} threads)")
 
+        # The process_log row of the call, written before it starts (#126)
+        tool_calls = ToolCallLog.for_run(
+            config,
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            run_dir=output_dir,
+        )
+        call = tool_calls.start(
+            "bulk_extractor", cmd, path=str(tool.path), version=tool.version,
+        )
+        started_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+        def record_call() -> None:
+            """extraction_info.json: the run id of this output (#168) and the
+            record of the call (#126), for every outcome of the call, so that
+            output left by a failed or cancelled call is not taken for
+            output of an earlier version"""
+            write_extraction_info(output_dir, {
+                "run_id": run_id,
+                "extractor": self.metadata.name,
+                "started_at": started_at,
+                "finished_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+                "tool_call": call.record(),
+                "notes": list(tool_calls.notes),
+            })
+
+        def on_line(line: str) -> None:
+            if "Offset" in line and "%" in line:
+                import re
+                match = re.search(r'Offset\\s+(\\d+)([KMG]?B)\\s+\\((\\d+(?:\\.\\d+)?)%\\)', line)
+                if match:
+                    percent = float(match.group(3))
+                    callbacks.on_progress(int(percent), 100, f"Processing... {percent:.1f}%")
+            callbacks.on_log(line.strip(), "debug")
+
         try:
-            start_time = time.time()
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                env=clean_subprocess_env(),
-            )
-            stdout_lines: list[str] = []
-            for line in process.stdout:
-                if callbacks.is_cancelled():
-                    process.terminate()
-                    callbacks.on_log("bulk_extractor cancelled by user", "warning")
-                    if stats:
-                        stats.complete_run(self.metadata.name, evidence_id, "cancelled")
-                    return False
-                stdout_lines.append(line)
-                if "Offset" in line and "%" in line:
-                    import re
-                    match = re.search(r'Offset\\s+(\\d+)([KMG]?B)\\s+\\((\\d+(?:\\.\\d+)?)%\\)', line)
-                    if match:
-                        percent = float(match.group(3))
-                        callbacks.on_progress(int(percent), 100, f"Processing... {percent:.1f}%")
-                callbacks.on_log(line.strip(), "debug")
-            stdout_str, stderr_str = "".join(stdout_lines), process.stderr.read()
-            exit_code = process.wait()
-            duration = time.time() - start_time
+            try:
+                ended = run_streamed(call, on_line=on_line, is_cancelled=callbacks.is_cancelled)
+            except Exception:
+                if call.exit_code is not None or output_dir.exists():
+                    record_call()
+                raise
+            record_call()
+            if ended.cancelled:
+                callbacks.on_log("bulk_extractor cancelled by user", "warning")
+                if stats:
+                    stats.complete_run(self.metadata.name, evidence_id, "cancelled")
+                return False
+            exit_code = ended.exit_code
+            stderr_str = ended.stderr
+            duration = ended.duration_seconds
             if exit_code != 0:
                 log_path = output_dir / "bulk_extractor_stderr.log"
                 try:
@@ -364,14 +384,6 @@ class BulkExtractorExtractor(BaseExtractor):
             output_files = list(output_dir.glob("*.txt"))
             recognized = [f for f in output_files if f.name in BULK_EXTRACTOR_OUTPUT_FILES]
             callbacks.on_log(f"Generated {len(recognized)} artifact files", "info")
-            # The run id of this output, for its ingestion (#168)
-            try:
-                (output_dir / EXTRACTION_INFO_NAME).write_text(
-                    json.dumps({"run_id": run_id, "extractor": self.metadata.name}, indent=2),
-                    encoding="utf-8",
-                )
-            except OSError as e:
-                LOGGER.warning("Failed to write %s: %s", EXTRACTION_INFO_NAME, e)
 
             # Report discovered files and complete extraction phase
             # Ingestion will continue_run() to add ingested counts
@@ -633,7 +645,10 @@ class BulkExtractorExtractor(BaseExtractor):
             callbacks.on_error(f"{len(failed)} carved image(s) could not be ingested", shown)
 
         # Write manifest
-        manifest = self._build_image_manifest(run_id, output_dir, image_files, inserted, error_count, enriched)
+        manifest = self._build_image_manifest(
+            run_id, output_dir, image_files, inserted, error_count, enriched,
+            tool_call=read_extraction_info(output_dir).get("tool_call"),
+        )
         manifest_path = output_dir / "bulk_extractor_images_manifest.json"
         try:
             validate_image_carving_manifest(manifest)
@@ -665,18 +680,20 @@ class BulkExtractorExtractor(BaseExtractor):
         inserted: int,
         errors: int,
         enriched: int,
+        tool_call: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Build manifest for carved image ingestion."""
-        return {
+        """Build manifest for carved image ingestion.
+
+        ``tool`` and ``process`` come from the record of the bulk_extractor
+        call in ``extraction_info.json`` (#126); output of an earlier
+        version has none, and the manifest then says so in ``notes``.
+        """
+        tool, recorded, notes = image_manifest_tool_fields("bulk_extractor", tool_call)
+        manifest: Dict[str, Any] = {
             "schema_version": "1.0.0",
             "run_id": run_id,
             "extractor": "bulk_extractor",
-            "tool": {
-                "name": "bulk_extractor",
-                "version": None,
-                "path": None,
-                "arguments": [],
-            },
+            "tool": tool,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "input": {
@@ -699,13 +716,7 @@ class BulkExtractorExtractor(BaseExtractor):
                 "by_type": {},
             },
             "warnings": [],
-            "notes": [],
-            "process": {
-                "command": [],
-                "returncode": 0,
-                "stdout": "",
-                "stderr": "",
-            },
+            "notes": notes,
             "carved_files": [
                 {
                     "rel_path": stored_path(f, output_dir) if output_dir in f.parents else f.name,
@@ -726,6 +737,8 @@ class BulkExtractorExtractor(BaseExtractor):
                 "skipped_duplicates": enriched,
             },
         }
+        manifest.update(recorded)
+        return manifest
 
     def _import_artifact_file(
         self,

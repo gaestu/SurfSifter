@@ -219,7 +219,7 @@ class TestRunExtraction:
             "evidence_id": 1,
         }
 
-        with patch("extractors.carvers.swiftbeaver.extractor.subprocess.Popen") as mock_popen, \
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
              patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
             mock_stats.instance.return_value = None  # Disable stats
 
@@ -258,7 +258,7 @@ class TestRunExtraction:
             "evidence_id": 1,
         }
 
-        with patch("extractors.carvers.swiftbeaver.extractor.subprocess.Popen") as mock_popen, \
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
              patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
             mock_stats.instance.return_value = None
 
@@ -310,7 +310,7 @@ class TestRunExtraction:
             "num_workers": 1,
         }
 
-        with patch("extractors.carvers.swiftbeaver.extractor.subprocess.Popen") as mock_popen, \
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
              patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
             mock_stats.instance.return_value = None
 
@@ -338,7 +338,7 @@ class TestRunExtraction:
 
         mock_callbacks.is_cancelled.return_value = True
 
-        with patch("extractors.carvers.swiftbeaver.extractor.subprocess.Popen") as mock_popen, \
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
              patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
             mock_stats.instance.return_value = None
 

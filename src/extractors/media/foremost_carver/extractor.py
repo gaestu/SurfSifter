@@ -42,6 +42,7 @@ from extractors._shared.carving.common import (
 )
 from core.statistics_collector import StatisticsCollector
 from ..._shared.run_id import run_id_for
+from ..._shared.tool_calls import ToolCallLog
 
 LOGGER = get_logger("extractors.foremost_carver")
 
@@ -197,12 +198,24 @@ class ForemostCarverExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, "failed")
             return False
 
+        # A process_log row for every program call of the run: ewfmount,
+        # foremost, fusermount (#126)
+        tool_calls = ToolCallLog.for_run(
+            config,
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            run_dir=output_dir,
+        )
         try:
             run_result = run_carving_extraction(
                 evidence_fs=evidence_fs,
                 output_dir=output_dir,
                 carving_tool="foremost",
                 tool_path=foremost.path,
+                tool_calls=tool_calls,
+                carver_version=foremost.version,
                 file_types=file_types,
                 callbacks=callbacks,
             )
@@ -238,6 +251,8 @@ class ForemostCarverExtractor(BaseExtractor):
                 returncode=run_result.returncode,
                 stdout=run_result.stdout,
                 stderr=run_result.stderr,
+                tool_calls=run_result.tool_calls,
+                notes=run_result.notes,
                 audit_entries=audit_entries,
             )
         except ManifestValidationError as exc:

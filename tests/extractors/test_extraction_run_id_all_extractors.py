@@ -140,6 +140,9 @@ def test_an_extraction_writes_the_run_id_of_its_config(name, case_context, stati
 def test_the_run_id_of_an_output_kept_in_extraction_info(name, tmp_path):
     extractor = type(ExtractorRegistry().get(name))()
     assert extractor.output_run_id(tmp_path) is None
+    if name == "swiftbeaver":
+        # The run id belongs to the run folder of the output (#126)
+        (tmp_path / "20261211_120000" / "metadata").mkdir(parents=True)
     (tmp_path / "extraction_info.json").write_text(json.dumps({"run_id": RUN_ID}))
     assert extractor.output_run_id(tmp_path) == RUN_ID
     (tmp_path / "extraction_info.json").write_text(json.dumps({"run_id": "../x"}))

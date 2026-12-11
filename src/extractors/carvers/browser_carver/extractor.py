@@ -61,6 +61,13 @@ from core.statistics_collector import StatisticsCollector
 from .sqlite_validator import identify_browser_db, BROWSER_SCHEMAS
 from .resilient_sqlite import parse_sqlite_best_effort, scan_for_urls
 from ..._shared.run_id import run_id_for
+from ..._shared.tool_calls import (
+    CANCELLED,
+    ERROR,
+    PARTIAL,
+    ToolCallLog,
+    status_of_exit,
+)
 
 LOGGER = get_logger("extractors.browser_carver")
 
@@ -72,6 +79,23 @@ DEFAULT_MAX_CARVED_FILES = 50000   # 50,000 files maximum
 INGESTED_EXTENSIONS = {'.sqlite', '.db', ''}  # Empty string = no extension (SQLite files)
 # Directories created by carving tools that we don't process
 PRUNABLE_DIRS = {'ldblog', 'sst', 'ldb'}
+
+
+def _json_settings(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The values of the run config that are JSON, for the manifest.
+
+    The config of a run in the application also holds the evidence database
+    connection and the database manager, which are no settings and cannot be
+    written as JSON: a manifest with them was never written (#126).
+    """
+    settings: Dict[str, Any] = {}
+    for key, value in config.items():
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError):
+            continue
+        settings[key] = value
+    return settings
 
 
 class BrowserCarverConfigWidget(QWidget):
@@ -316,7 +340,7 @@ class BrowserCarverExtractor(BaseExtractor):
             "evidence_id": evidence_id,
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "tool": tool,
-            "config": config,
+            "config": _json_settings(config),
             "carved_count": 0,
             "browser_files": [],
             "status": "ok",
@@ -344,12 +368,24 @@ class BrowserCarverExtractor(BaseExtractor):
         max_files = config.get("max_carved_files", DEFAULT_MAX_CARVED_FILES)
         prune_non_ingested = config.get("prune_non_ingested", True)
 
+        # The process_log row of the foremost or scalpel call (#126)
+        tool_calls = ToolCallLog.for_run(
+            config,
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            run_dir=output_dir,
+        )
         success, carved_files, carve_notes = self._run_carving_tool(
             tool, image_path, carve_output, config, callbacks,
-            max_size_mb=max_size_mb, max_files=max_files
+            max_size_mb=max_size_mb, max_files=max_files,
+            tool_calls=tool_calls,
         )
 
         manifest_data["notes"].extend(carve_notes)
+        manifest_data["tool_calls"] = tool_calls.records()
+        manifest_data["notes"].extend(tool_calls.notes)
 
         # Check if run was limited (vs actual error)
         # Limited runs have "Carving terminated:" in notes, regardless of carved_files count
@@ -637,17 +673,25 @@ class BrowserCarverExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         max_size_mb: int = DEFAULT_MAX_CARVED_SIZE_MB,
-        max_files: int = DEFAULT_MAX_CARVED_FILES
+        max_files: int = DEFAULT_MAX_CARVED_FILES,
+        tool_calls: Optional[ToolCallLog] = None,
     ) -> tuple[bool, List[Path], List[str]]:
         """Run foremost or scalpel on disk image with active limit monitoring.
 
         Monitors output directory during carving and terminates the process
         if size or file count limits are exceeded.
 
+        The call is recorded by ``tool_calls`` (a process_log row, #126):
+        exit code, stderr, and ``partial`` when a limit stopped it,
+        ``cancelled`` after Cancel.
+
         Returns:
             Tuple of (success, carved_files, notes)
         """
         notes: List[str] = []
+        if tool_calls is None:
+            # Recorded only in the result of the call
+            tool_calls = ToolCallLog.records_only()
 
         # Get config file
         config_path = self._get_carving_config()
@@ -657,7 +701,8 @@ class BrowserCarverExtractor(BaseExtractor):
             return False, [], [f"Unknown carving tool: {tool}"]
 
         # The tool is started with the path it was found at, not by its name
-        tool_info = discover_tools().get(tool)
+        # (fresh probe: the version recorded is the one that runs)
+        tool_info = discover_tools(refresh=True).get(tool)
         if not tool_info or not tool_info.available:
             callbacks.on_error(f"{tool} not available", "Tool not found in PATH")
             return False, [], [f"{tool} not available"]
@@ -675,6 +720,10 @@ class BrowserCarverExtractor(BaseExtractor):
 
         callbacks.on_log(f"Running: {' '.join(cmd)}", "info")
         callbacks.on_log(f"Limits: {max_size_mb} MB, {max_files} files", "info")
+
+        call = tool_calls.start(tool, cmd, path=tool_path, version=tool_info.version)
+        cancelled = False
+        process: Optional[subprocess.Popen] = None
 
         try:
             import time
@@ -738,10 +787,22 @@ class BrowserCarverExtractor(BaseExtractor):
                             process.kill()
                             process.wait()
                         notes.append("Carving cancelled by user")
+                        cancelled = True
                         break
 
             # Get any remaining output
             stdout, stderr = process.communicate()
+            stderr_text = stderr.decode("utf-8", errors="replace") if stderr else None
+            if limit_exceeded:
+                call.finish(
+                    exit_code=process.returncode, stderr=stderr_text, status=PARTIAL,
+                    details={"stopped": f"terminated: {limit_reason}"},
+                )
+            elif cancelled:
+                call.finish(
+                    exit_code=process.returncode, stderr=stderr_text, status=CANCELLED,
+                    details={"stopped": "terminated after Cancel"},
+                )
 
             # Final post-process check (catches fast runs that complete between checks)
             if not limit_exceeded and not callbacks.is_cancelled():
@@ -752,6 +813,12 @@ class BrowserCarverExtractor(BaseExtractor):
                     limit_exceeded = True
                     limit_reason = reason
                     callbacks.on_log(f"⚠️ Limit exceeded after carving completed: {reason}", "warning")
+            # The tool ended by itself: its exit code says how (a limit
+            # found after the end does not change the call)
+            call.finish(
+                exit_code=process.returncode, stderr=stderr_text,
+                status=status_of_exit(process.returncode),
+            )
 
             if limit_exceeded:
                 notes.append(f"Carving terminated: {limit_reason}")
@@ -785,10 +852,26 @@ class BrowserCarverExtractor(BaseExtractor):
 
             return True, carved_files, notes
 
-        except FileNotFoundError:
+        except FileNotFoundError as e:
+            call.finish(exit_code=None, stderr=f"{type(e).__name__}: {e}", status=ERROR)
             callbacks.on_error(f"{tool} not found", f"Install with: apt install {tool}")
             return False, [], [f"{tool} not found"]
         except Exception as e:
+            # A tool that still runs is stopped: it would write on into the
+            # output folder after the run ended
+            details = None
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                details = {"stopped": f"terminated after an error ({type(e).__name__}: {e})"}
+            call.finish(
+                exit_code=process.returncode if process is not None else None,
+                stderr=f"{type(e).__name__}: {e}", status=ERROR, details=details,
+            )
             callbacks.on_error(f"{tool} execution error", str(e))
             return False, [], [f"{tool} error: {str(e)[:200]}"]
 

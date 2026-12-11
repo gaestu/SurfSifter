@@ -996,22 +996,27 @@ def create_process_log_enhanced(
     extractor_name: Optional[str] = None,
     extractor_version: Optional[str] = None,
     log_file_path: Optional[str] = None,
+    warnings_json: Optional[str] = None,
 ) -> int:
     """
     Create process_log entry with enhanced fields.
 
     Backward compatible: new columns are optional and default to NULL.
     Existing code using create_process_log() continues to work.
+    ``warnings_json`` can be set when the row is created (the tool record of
+    a program call, #126), so that a row that is never finished has it.
     """
     ts_utc = datetime.now(timezone.utc).isoformat()
     cursor = conn.execute(
         """
         INSERT INTO process_log (
             evidence_id, task, command, started_at_utc,
-            run_id, extractor_name, extractor_version, log_file_path
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            run_id, extractor_name, extractor_version, log_file_path,
+            warnings_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (evidence_id, task, command, ts_utc, run_id, extractor_name, extractor_version, log_file_path)
+        (evidence_id, task, command, ts_utc, run_id, extractor_name, extractor_version,
+         log_file_path, warnings_json)
     )
     return cursor.lastrowid
 

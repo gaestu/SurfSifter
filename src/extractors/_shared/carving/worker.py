@@ -7,20 +7,28 @@ Reuses logic from src/workers/carving_worker.py with extractor adaptations.
 
 from __future__ import annotations
 
+import errno
+import os
 import shutil
 import tempfile
 import subprocess
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Generator, Tuple
 
 from extractors.callbacks import ExtractorCallbacks
-from core.tool_registry import find_tool
+from core.tool_registry import find_tool, tool_version
 from core.logging import get_logger
 from core.subprocess_env import clean_subprocess_env
+from ..tool_calls import ERROR, ToolCallLog
 
 LOGGER = get_logger("extractors._shared.carving.worker")
+
+# ewfmount ends once the image is mounted (FUSE goes on in the background);
+# one that has not ended by then is stopped, and the E01 is read directly
+EWFMOUNT_TIMEOUT = 300  # seconds
+FUSERMOUNT_TIMEOUT = 60  # seconds
 
 
 @dataclass(slots=True)
@@ -43,16 +51,144 @@ class CarvingRunResult:
     input_source: str
     input_type: str
     audit_path: Optional[Path] = None
+    # Every external program call of the run (ewfmount, the carver,
+    # fusermount): ToolCall.record, in the order of the calls (#126)
+    tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    # Why a process_log row of a call could not be written
+    notes: List[str] = field(default_factory=list)
+
+
+def _text(value: Any) -> Optional[str]:
+    """Output of a program as text (None when it wrote nothing)."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    return value or None
+
+
+def _remove_mount_dir(
+    fusermount_path: Optional[str], mount_dir: Path, tool_calls: ToolCallLog, *, unmounted: bool,
+) -> None:
+    """Remove the temporary mount folder. A folder that is still a mount
+    (EBUSY), or the mount of a FUSE process that is gone (ENOTCONN, which
+    ``os.path.ismount`` does not see), is unmounted first, unless that was
+    just tried."""
+    try:
+        mount_dir.rmdir()
+        return
+    except OSError as exc:
+        if unmounted or exc.errno not in (errno.EBUSY, errno.ENOTCONN):
+            return
+    _unmount(fusermount_path, mount_dir, tool_calls)
+    try:
+        mount_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _mount_e01(
+    ewfmount_path: str, image: str, mount_dir: Path, tool_calls: ToolCallLog,
+) -> bool:
+    """Mount the E01 with ewfmount; True when ewfmount exited 0."""
+    cmd = [ewfmount_path, str(image), str(mount_dir)]
+    LOGGER.info("Mounting E01 for carving with %s: %s -> %s", ewfmount_path, image, mount_dir)
+    call = tool_calls.start(
+        "ewfmount", cmd, path=ewfmount_path, version=tool_version("ewfmount", ewfmount_path),
+    )
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            check=False,
+            timeout=EWFMOUNT_TIMEOUT,
+            env=clean_subprocess_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        call.finish(
+            exit_code=None, stderr=_text(exc.stderr), status=ERROR,
+            details={"stopped": f"did not end within {EWFMOUNT_TIMEOUT} s and was stopped"},
+        )
+        LOGGER.error(
+            "%s did not end within %d s; the E01 is read directly", ewfmount_path, EWFMOUNT_TIMEOUT,
+        )
+        return False
+    except OSError as exc:
+        # A custom path can be a folder or a file that cannot be executed:
+        # the E01 is read directly, as after a failed mount
+        call.finish(exit_code=None, stderr=f"{type(exc).__name__}: {exc}", status=ERROR)
+        LOGGER.error("ewfmount could not be started (%s): %s", ewfmount_path, exc)
+        return False
+    stderr = _text(completed.stderr)
+    call.finish(exit_code=completed.returncode, stderr=stderr)
+    if completed.returncode != 0:
+        LOGGER.error(
+            "Failed to mount E01 with %s (exit code %d): %s",
+            ewfmount_path, completed.returncode, stderr or "",
+        )
+        return False
+    return True
+
+
+def _unmount(fusermount_path: Optional[str], mount_dir: Path, tool_calls: ToolCallLog) -> None:
+    """Unmount ``mount_dir`` with fusermount; a failure is logged and recorded."""
+    if not fusermount_path:
+        LOGGER.warning("fusermount3 or fusermount not found; %s stays mounted", mount_dir)
+        return
+    cmd = [fusermount_path, "-u", str(mount_dir)]
+    call = tool_calls.start(
+        "fusermount", cmd, path=fusermount_path,
+        version=tool_version("fusermount", fusermount_path),
+    )
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            check=False,
+            timeout=FUSERMOUNT_TIMEOUT,
+            env=clean_subprocess_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        call.finish(
+            exit_code=None, stderr=_text(exc.stderr), status=ERROR,
+            details={"stopped": f"did not end within {FUSERMOUNT_TIMEOUT} s and was stopped"},
+        )
+        LOGGER.warning(
+            "%s did not end within %d s; %s can stay mounted",
+            fusermount_path, FUSERMOUNT_TIMEOUT, mount_dir,
+        )
+        return
+    except OSError as exc:
+        call.finish(exit_code=None, stderr=f"{type(exc).__name__}: {exc}", status=ERROR)
+        LOGGER.warning("%s could not be started (%s); %s stays mounted", fusermount_path, exc, mount_dir)
+        return
+    stderr = _text(completed.stderr)
+    call.finish(exit_code=completed.returncode, stderr=stderr)
+    if completed.returncode != 0:
+        LOGGER.warning(
+            "Unmounting %s with %s failed (exit code %d): %s; it stays mounted",
+            mount_dir, fusermount_path, completed.returncode, stderr or "",
+        )
 
 
 @contextmanager
-def _resolve_input_source(evidence_fs) -> Generator[Tuple[str, str], None, None]:
+def _resolve_input_source(
+    evidence_fs, tool_calls: Optional[ToolCallLog] = None,
+) -> Generator[Tuple[str, str], None, None]:
     """
     Resolve the input source for carving, mounting E01s if necessary.
+
+    An E01 is mounted with ewfmount and unmounted with fusermount when the
+    caller is done; both calls are recorded by ``tool_calls`` (#126). When
+    the mount fails, the E01 is read directly. An exception the caller
+    raises is passed on as it is, after the unmount.
 
     Yields:
         (input_path, input_type)
     """
+    if tool_calls is None:
+        tool_calls = ToolCallLog.records_only()
+
     # Try mount point first (MountedFS)
     mount_root = getattr(evidence_fs, "mount_point", None)
     if isinstance(mount_root, (str, Path)) and Path(mount_root).exists():
@@ -65,68 +201,39 @@ def _resolve_input_source(evidence_fs) -> Generator[Tuple[str, str], None, None]
         # ewfmount and fusermount: the custom path of the Tools tab if it is
         # an absolute path that exists, else PATH (fusermount3 first)
         ewfmount_path = find_tool("ewfmount")
-        if ewfmount_path:
-            fusermount_path = find_tool("fusermount")
-            temp_mount = Path(tempfile.mkdtemp(prefix="waba_ewf_"))
-            mounted = False
-            start_failed = False
-            try:
-                LOGGER.info("Mounting E01 for carving: %s -> %s", ewf_paths[0], temp_mount)
-                try:
-                    subprocess.run(
-                        [ewfmount_path, str(ewf_paths[0]), str(temp_mount)],
-                        check=True,
-                        capture_output=True,
-                        env=clean_subprocess_env(),
-                    )
-                except OSError as exc:
-                    # A custom path can be a folder or a file that cannot be
-                    # executed: the E01 is read directly, as after a failed mount
-                    LOGGER.error("ewfmount could not be started (%s): %s", ewfmount_path, exc)
-                    start_failed = True
-
-                if not start_failed:
-                    mounted = True
-
-                    # Find raw image (usually 'ewf1')
-                    raw_files = list(temp_mount.iterdir())
-                    if raw_files:
-                        # Prefer 'ewf1' if present, else first file
-                        ewf1 = temp_mount / "ewf1"
-                        input_path = str(ewf1) if ewf1.exists() else str(raw_files[0])
-                        LOGGER.info("Using mounted raw image: %s", input_path)
-                        yield input_path, "ewf_mount"
-                    else:
-                        raise RuntimeError("ewfmount created empty directory")
-            except subprocess.CalledProcessError as exc:
-                LOGGER.error("Failed to mount E01: %s", exc.stderr)
-                # Fallback to direct E01
-                yield str(ewf_paths[0]), "ewf"
-            finally:
-                # Unmount
-                if fusermount_path:
-                    try:
-                        subprocess.run([fusermount_path, "-u", str(temp_mount)], check=False,
-                                       env=clean_subprocess_env())
-                    except OSError as exc:
-                        if mounted:
-                            LOGGER.warning("%s could not be started (%s); %s stays mounted",
-                                           fusermount_path, exc, temp_mount)
-                        else:
-                            LOGGER.warning("%s could not be started: %s", fusermount_path, exc)
-                elif mounted:
-                    LOGGER.warning("fusermount3 or fusermount not found; %s stays mounted", temp_mount)
-                try:
-                    temp_mount.rmdir()
-                except OSError:
-                    pass
-            if start_failed:
-                # Outside the try above: an exception the caller raises here
-                # is not taken for a failed mount
-                yield str(ewf_paths[0]), "ewf"
-        else:
+        if not ewfmount_path:
             LOGGER.warning("ewfmount not found. Foremost may fail on E01 files.")
             yield str(ewf_paths[0]), "ewf"
+            return
+
+        fusermount_path = find_tool("fusermount")
+        temp_mount = Path(tempfile.mkdtemp(prefix="waba_ewf_"))
+        if not _mount_e01(ewfmount_path, ewf_paths[0], temp_mount, tool_calls):
+            # Nothing is unmounted unless an ewfmount that was stopped left
+            # a mount behind
+            unmounted = False
+            if os.path.ismount(temp_mount):
+                _unmount(fusermount_path, temp_mount, tool_calls)
+                unmounted = True
+            _remove_mount_dir(fusermount_path, temp_mount, tool_calls, unmounted=unmounted)
+            # Fallback to direct E01; outside any handler, so an exception
+            # the caller raises here is not taken for a failed mount
+            yield str(ewf_paths[0]), "ewf"
+            return
+
+        try:
+            # Find raw image (usually 'ewf1')
+            raw_files = list(temp_mount.iterdir())
+            if not raw_files:
+                raise RuntimeError("ewfmount created empty directory")
+            # Prefer 'ewf1' if present, else first file
+            ewf1 = temp_mount / "ewf1"
+            input_path = str(ewf1) if ewf1.exists() else str(raw_files[0])
+            LOGGER.info("Using mounted raw image: %s", input_path)
+            yield input_path, "ewf_mount"
+        finally:
+            _unmount(fusermount_path, temp_mount, tool_calls)
+            _remove_mount_dir(fusermount_path, temp_mount, tool_calls, unmounted=True)
         return
 
     # Error if no source found
@@ -177,9 +284,15 @@ def run_carving_extraction(
     config_file: Optional[Path] = None,
     file_types: Optional[Dict[str, Any]] = None,
     timeout: Optional[int] = None,
+    tool_calls: Optional[ToolCallLog] = None,
+    carver_version: Optional[str] = None,
 ) -> CarvingRunResult:
     """
     Run forensic carving tool on evidence image.
+
+    Every external program call (ewfmount, the carver, fusermount) gets a
+    process_log row through ``tool_calls`` (#126); the result has the
+    records of the calls.
 
     Args:
         evidence_fs: Mounted evidence filesystem (PyEwfTskFS or MountedFS)
@@ -190,15 +303,20 @@ def run_carving_extraction(
         config_file: Path to existing config file (optional)
         file_types: Dict of file type configs to generate config (optional)
         timeout: Timeout in seconds (default: 12 hours)
+        tool_calls: The log of the run's program calls; None records them
+            only in the result
+        carver_version: Version of the carving tool, for its record
 
     Returns:
         CarvingRunResult with carved file paths and process metadata
     """
     if timeout is None:
         timeout = DEFAULT_CARVING_TIMEOUT
+    if tool_calls is None:
+        tool_calls = ToolCallLog.records_only()
     callbacks.on_step(f"Configuring {carving_tool}")
 
-    with _resolve_input_source(evidence_fs) as (input_source, input_type):
+    with _resolve_input_source(evidence_fs, tool_calls) as (input_source, input_type):
         # Create output subdirectory for carved files
         carved_dir = output_dir / "carved"
 
@@ -242,7 +360,8 @@ def run_carving_extraction(
         callbacks.on_step(f"Running {carving_tool} (this may take several hours, timeout: {timeout_hours:.1f}h)")
         LOGGER.info("Running carving command: %s (timeout: %ds)", " ".join(cmd), timeout)
 
-        # Execute carving tool
+        # Execute carving tool; its row is written before it starts (#126)
+        call = tool_calls.start(carving_tool, cmd, path=str(tool_path), version=carver_version)
         try:
             completed = subprocess.run(
                 cmd,
@@ -261,12 +380,18 @@ def run_carving_extraction(
 
             LOGGER.info("Carving complete (exit code %d)", completed.returncode)
 
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            call.finish(
+                exit_code=None, stderr=_text(exc.stderr), status=ERROR,
+                details={"stopped": f"did not end within {timeout} s and was stopped"},
+            )
             callbacks.on_error(f"Carving operation timed out after {timeout_hours:.1f} hours")
             raise RuntimeError(f"Carving operation timed out after {timeout_hours:.1f} hours")
         except OSError as exc:
+            call.finish(exit_code=None, stderr=f"{type(exc).__name__}: {exc}", status=ERROR)
             callbacks.on_error(f"Failed to execute {carving_tool}: {exc}")
             raise
+        call.finish(exit_code=completed.returncode, stderr=completed.stderr or None)
 
         # Collect carved files
         callbacks.on_step("Collecting carved files")
@@ -274,7 +399,7 @@ def run_carving_extraction(
 
         LOGGER.info("Collected %d carved files", len(carved_files))
         audit_path = carved_dir / "audit.txt"
-        return CarvingRunResult(
+        result = CarvingRunResult(
             carved_files=carved_files,
             stdout=completed.stdout or "",
             stderr=completed.stderr or "",
@@ -284,6 +409,11 @@ def run_carving_extraction(
             input_type=input_type,
             audit_path=audit_path if audit_path.exists() else None,
         )
+
+    # After the unmount: the records include the fusermount call
+    result.tool_calls = tool_calls.records()
+    result.notes = list(tool_calls.notes)
+    return result
 
 
 def _collect_carved_files(carved_dir: Path) -> List[Path]:

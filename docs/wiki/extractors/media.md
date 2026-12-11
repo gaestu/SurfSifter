@@ -24,6 +24,7 @@ Source: `src/extractors/media/`
 - Extraction (source): Runs `foremost` on mounted paths or EWF images (via ewfmount when available) with a generated config from `DEFAULT_FILE_TYPES` signatures.
 - Extraction (processing): Writes to `carved/`, collects carved files by image extension, verifies with Pillow, computes MD5/SHA256, and builds a validated manifest.
 - Outputs: `manifest.json`, `carved/` tree, `carver.conf`, and `carved/audit.txt` when produced by Foremost.
+- Records: `ewfmount` (mount of the E01), `foremost` and `fusermount` (unmount) each have a `process_log` row per call (extractor names `foremost_carver:ewfmount`, `foremost_carver:foremost`, `foremost_carver:fusermount`) with command, path, version, exit code and error output; `tool_calls` in `manifest.json` names them with the ids of the rows. A mount that fails or does not end within 5 minutes is recorded, and the E01 is read directly; nothing is unmounted then, unless the stopped ewfmount left a mount behind. The unmount has 1 minute; a failed unmount is recorded and logged with the folder that stays mounted.
 - Ingestion (transform + store): `run_image_ingestion` computes pHash/EXIF and inserts/enriches images via `insert_image_with_discovery`; manifest updated with ingestion stats.
 - Notes: Records `extracted_files` audit rows with byte offsets derived from Foremost audit data; requires the `foremost` tool.
 
@@ -34,6 +35,7 @@ Pay attention this extractor is working single threathed an is slow for that rea
 - Extraction (source): Runs `scalpel` on mounted paths or EWF images (via ewfmount when available) using a config file (default `default.conf` or configured).
 - Extraction (processing): Writes to `carved/`, collects carved files by image extension, verifies with Pillow, computes MD5/SHA256, and builds a validated manifest.
 - Outputs: `manifest.json`, `carved/` tree, and `carver.conf` (copy of the config used).
+- Records: as Foremost Carver: `process_log` rows for `ewfmount`, `scalpel` and `fusermount` (extractor names `scalpel:<program>`), named in `tool_calls` of `manifest.json`.
 - Ingestion (transform + store): `run_image_ingestion` computes pHash/EXIF and inserts/enriches images via `insert_image_with_discovery`; manifest updated with ingestion stats.
 - Notes: Records `extracted_files` audit rows with offsets stored in manifest entries; requires the `scalpel` tool.
 

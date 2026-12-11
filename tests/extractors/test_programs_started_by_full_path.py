@@ -54,7 +54,7 @@ def test_browser_carver_starts_the_tool_it_found(carver, monkeypatch, tmp_path, 
     module, extractor, started = carver
     found = Path("/opt/tools/bin") / tool
     monkeypatch.setattr(
-        module, "discover_tools", lambda: {tool: ToolInfo(name=tool, path=found, version="1")}
+        module, "discover_tools", lambda **kwargs: {tool: ToolInfo(name=tool, path=found, version="1")}
     )
 
     try:
@@ -70,7 +70,7 @@ def test_browser_carver_starts_the_tool_it_found(carver, monkeypatch, tmp_path, 
 @pytest.mark.parametrize("tools", [{}, {"foremost": ToolInfo(name="foremost", path=None, version=None)}])
 def test_browser_carver_does_not_start_a_tool_it_did_not_find(carver, monkeypatch, tmp_path, tools):
     module, extractor, started = carver
-    monkeypatch.setattr(module, "discover_tools", lambda: tools)
+    monkeypatch.setattr(module, "discover_tools", lambda **kwargs: tools)
     callbacks = MagicMock()
 
     success, files, notes = extractor._run_carving_tool(
@@ -109,6 +109,8 @@ def _mount_e01(monkeypatch, tmp_path, programs):
         return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(worker.subprocess, "run", fake_run)
+    # The version probes of ewfmount and fusermount are not the calls looked at
+    monkeypatch.setattr(worker, "tool_version", lambda name, path: None)
     monkeypatch.setattr("core.executable_lookup.find_executable", lambda name: programs.get(name))
     evidence_fs = SimpleNamespace(mount_point=None, ewf_paths=[str(tmp_path / "image.E01")])
     with worker._resolve_input_source(evidence_fs) as (input_path, input_type):
@@ -136,14 +138,13 @@ def test_the_worker_does_not_start_fusermount_it_did_not_find(monkeypatch, tmp_p
 
 
 def test_the_worker_does_not_warn_when_nothing_was_mounted(monkeypatch, tmp_path, caplog):
-    import subprocess
-
     from extractors._shared.carving import worker
 
     def failing_mount(cmd, **kwargs):
-        raise subprocess.CalledProcessError(1, cmd, stderr=b"no such image")
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"no such image")
 
     monkeypatch.setattr(worker.subprocess, "run", failing_mount)
+    monkeypatch.setattr(worker, "tool_version", lambda name, path: None)
     monkeypatch.setattr(
         "core.executable_lookup.find_executable", lambda name: "/usr/bin/ewfmount" if name == "ewfmount" else None
     )

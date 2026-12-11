@@ -152,10 +152,11 @@ def generator_stub(monkeypatch):
             duration_seconds=0.0,
         )
 
-        def __init__(self, evidence_conn, evidence_id, ewf_paths):
+        def __init__(self, evidence_conn, evidence_id, ewf_paths, tool_calls=None):
             self.evidence_conn = evidence_conn
             self.evidence_id = evidence_id
             self.ewf_paths = ewf_paths
+            self.tool_calls = tool_calls
             self.fls_available = True
             self.generate_calls = 0
             self.log_callbacks = []

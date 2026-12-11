@@ -283,8 +283,13 @@ class ToolRegistry:
                 return Path(found)
         return None
 
-    def _check_tool_version(self, tool_name: str, tool_path: Path, tool_spec: dict) -> ToolInfo:
-        """Check tool version and validate against minimum version."""
+    @classmethod
+    def _check_tool_version(cls, tool_name: str, tool_path: Path, tool_spec: dict) -> ToolInfo:
+        """Check tool version and validate against minimum version.
+
+        Uses no state of a registry (no custom paths), so ``tool_version``
+        can ask it without building one.
+        """
         try:
             # Run version command
             version_cmd = [str(tool_path)] + tool_spec.get("version_command", ["--version"])
@@ -313,7 +318,7 @@ class ToolRegistry:
             # Check minimum version
             min_version = tool_spec.get("min_version")
             if min_version and version != "unknown":
-                if self._version_compare(version, min_version) < 0:
+                if cls._version_compare(version, min_version) < 0:
                     return ToolInfo(
                         name=tool_name,
                         path=tool_path,
@@ -396,7 +401,8 @@ class ToolRegistry:
                 error_message=f"Import check failed: {e}"
             )
 
-    def _version_compare(self, v1: str, v2: str) -> int:
+    @staticmethod
+    def _version_compare(v1: str, v2: str) -> int:
         """
         Compare semantic versions.
 
@@ -550,3 +556,25 @@ def find_tool(tool_name: str) -> Optional[str]:
         LOGGER.warning("Custom path of %s not read (%s); looking it up on PATH", tool_name, exc)
         tool_path = ToolRegistry.find_on_search_path(tool_name)
     return str(tool_path) if tool_path is not None else None
+
+
+def tool_version(tool_name: str, tool_path: "str | Path") -> Optional[str]:
+    """Return the version of the program ``tool_path`` of a tool of ``KNOWN_TOOLS``.
+
+    Runs the version command of the tool (ewfmount and fusermount: ``-V``)
+    and reads the version with its parser, as the Tools tab does. For a
+    tool whose version is recorded with a run (issue #126): the program
+    that is started is the one asked. None when the tool is unknown, the
+    program does not answer or gives no version. No exception is raised.
+    """
+    tool_spec = ToolRegistry.KNOWN_TOOLS.get(tool_name)
+    if tool_spec is None or "import_check" in tool_spec:
+        return None
+    try:
+        info = ToolRegistry._check_tool_version(tool_name, Path(tool_path), tool_spec)
+    except Exception as exc:
+        LOGGER.warning("Version of %s not read (%s): %s", tool_name, tool_path, exc)
+        return None
+    if info.version in (None, "", "unknown"):
+        return None
+    return info.version

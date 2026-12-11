@@ -5,16 +5,13 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional, List
 from urllib.parse import urlparse
-import subprocess
 import os
-import time
 
 from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata, ExtractorCallbacks
 from core.tool_discovery import discover_tools
 from core.logging import get_logger
-from core.subprocess_env import clean_subprocess_env
 from core.database import TABLE_SCHEMAS, insert_rows
 from core.database.helpers import write_transaction
 from core.database.helpers.process_log import insert_process_log
@@ -25,6 +22,12 @@ from extractors._shared.extracted_files_audit import record_carved_files
 from extractors._shared.extracted_paths import stored_path
 from core.statistics_collector import StatisticsCollector
 from ..._shared.run_id import is_run_id, run_id_for
+from ..._shared.carving.common import (
+    image_manifest_tool_fields,
+    read_extraction_info,
+    write_extraction_info,
+)
+from ..._shared.tool_calls import ToolCallLog, run_streamed
 
 LOGGER = get_logger("extractors.swiftbeaver")
 
@@ -249,8 +252,8 @@ class SwiftbeaverExtractor(BaseExtractor):
         # Prepare output directory
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Get tool
-        tools = discover_tools()
+        # Get tool (fresh probe: the version recorded is the one that runs)
+        tools = discover_tools(refresh=True)
         tool = tools.get("swiftbeaver")
         if not tool or not tool.available:
             callbacks.on_error("swiftbeaver not available", "Tool not found in PATH")
@@ -283,53 +286,93 @@ class SwiftbeaverExtractor(BaseExtractor):
         callbacks.on_log(f"Running: {' '.join(cmd)}", "info")
         callbacks.on_step(f"Running SwiftBeaver ({num_workers} workers)")
 
-        try:
-            start_time = time.time()
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                env=clean_subprocess_env(),
-            )
+        # extraction_info.json keeps one record per run folder (#126): a
+        # later call, also one that makes no folder, leaves the run id and
+        # the call record of the earlier folders as they are
+        runs_before = {d.name for d in output_dir.iterdir() if d.is_dir()}
+        run_records = self._run_records(read_extraction_info(output_dir), output_dir)
 
-            for line in process.stdout:
-                if callbacks.is_cancelled():
-                    process.terminate()
+        # The process_log row of the call, written before it starts (#126)
+        tool_calls = ToolCallLog.for_run(
+            config,
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            run_dir=output_dir,
+        )
+        call = tool_calls.start(
+            "swiftbeaver", cmd, path=str(tool.path), version=tool.version,
+        )
+        started_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+        def record_call() -> Optional[Path]:
+            """extraction_info.json for every outcome of the call: the
+            latest call at the top, and under ``runs`` the run id (#168)
+            and the call record (#126) of the run folder the call made;
+            an ingestion takes both only from the record of its folder.
+            Returns the run folder."""
+            latest = self._find_latest_run_dir(output_dir)
+            made = latest if latest is not None and latest.name not in runs_before else None
+            if made is not None:
+                run_records[made.name] = {
+                    "run_id": run_id,
+                    "tool_call": call.record(),
+                    "notes": list(tool_calls.notes),
+                }
+            write_extraction_info(output_dir, {
+                "command": cmd,
+                "exit_code": call.exit_code,
+                "duration_secs": call.details.get("duration_seconds"),
+                "started_at": started_at,
+                "finished_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+                "evidence_source": str(evidence_source_path),
+                "run_id": run_id,
+                "run_dir": made.name if made is not None else None,
+                # Its process_log row was written at the extraction; the
+                # ingestion writes none for it
+                "tool_call": call.record(),
+                "notes": list(tool_calls.notes),
+                "runs": run_records,
+            })
+            return made
+
+        def on_line(line: str) -> None:
+            line = line.strip()
+            if not line:
+                return
+            try:
+                log_entry = json.loads(line)
+                if "progress_percent" in log_entry:
                     try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                    callbacks.on_log("SwiftBeaver cancelled by user", "warning")
-                    if stats:
-                        stats.complete_run(self.metadata.name, evidence_id, "cancelled")
-                    return False
+                        percent = float(log_entry["progress_percent"])
+                        callbacks.on_progress(int(percent), 100, f"Processing... {percent:.1f}%")
+                    except (TypeError, ValueError):
+                        pass
+                if "message" in log_entry:
+                    callbacks.on_log(
+                        log_entry["message"],
+                        log_entry.get("level", "info").lower()
+                    )
+            except json.JSONDecodeError:
+                callbacks.on_log(line, "debug")
 
-                line = line.strip()
-                if not line:
-                    continue
+        try:
+            try:
+                ended = run_streamed(call, on_line=on_line, is_cancelled=callbacks.is_cancelled)
+            except Exception:
+                record_call()
+                raise
+            run_dir = record_call()
+            if ended.cancelled:
+                callbacks.on_log("SwiftBeaver cancelled by user", "warning")
+                if stats:
+                    stats.complete_run(self.metadata.name, evidence_id, "cancelled")
+                return False
 
-                try:
-                    log_entry = json.loads(line)
-                    if "progress_percent" in log_entry:
-                        try:
-                            percent = float(log_entry["progress_percent"])
-                            callbacks.on_progress(int(percent), 100, f"Processing... {percent:.1f}%")
-                        except (TypeError, ValueError):
-                            pass
-                    if "message" in log_entry:
-                        callbacks.on_log(
-                            log_entry["message"],
-                            log_entry.get("level", "info").lower()
-                        )
-                except json.JSONDecodeError:
-                    callbacks.on_log(line, "debug")
-
-            stderr_str = process.stderr.read()
-            exit_code = process.wait()
-            duration = time.time() - start_time
+            exit_code = ended.exit_code
+            stderr_str = ended.stderr
+            duration = ended.duration_seconds
 
             if exit_code != 0:
                 log_path = output_dir / "swiftbeaver_stderr.log"
@@ -350,26 +393,7 @@ class SwiftbeaverExtractor(BaseExtractor):
 
             callbacks.on_log(f"✓ SwiftBeaver completed in {duration:.1f}s", "info")
 
-            # Write extraction info for audit (read during ingestion)
-            extraction_info = {
-                "command": cmd,
-                "exit_code": exit_code,
-                "duration_secs": round(duration, 2),
-                "started_at": datetime.fromtimestamp(start_time, tz=timezone.utc).replace(microsecond=0).isoformat(),
-                "finished_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-                "evidence_source": str(evidence_source_path),
-                "run_id": run_id,
-            }
-            extraction_info_path = output_dir / "extraction_info.json"
-            try:
-                extraction_info_path.write_text(
-                    json.dumps(extraction_info, indent=2), encoding="utf-8"
-                )
-            except Exception as e:
-                LOGGER.warning("Failed to write extraction_info.json: %s", e)
-
             # Report discovered files
-            run_dir = self._find_latest_run_dir(output_dir)
             discovered_count = 0
             if run_dir and (run_dir / CARVED_DIR).exists():
                 discovered_count = sum(1 for _ in (run_dir / CARVED_DIR).rglob("*") if _.is_file())
@@ -498,11 +522,12 @@ class SwiftbeaverExtractor(BaseExtractor):
             elif isinstance(v, dict):
                 total_records += v.get("inserted", 0)
 
-        # Write extraction-phase process_log if extraction_info.json exists
-        extraction_info_path = output_dir / "extraction_info.json"
-        if extraction_info_path.exists():
+        # The row of the SwiftBeaver call: written at the extraction since
+        # #126 (the record of the run folder has it under tool_call). Output
+        # of an earlier version gets the row of its call here, as before.
+        ext_info = self._run_record(run_dir)
+        if ext_info.get("command") and "tool_call" not in ext_info:
             try:
-                ext_info = json.loads(extraction_info_path.read_text(encoding="utf-8"))
                 insert_process_log(
                     evidence_conn, evidence_id,
                     tool_name="swiftbeaver",
@@ -518,7 +543,7 @@ class SwiftbeaverExtractor(BaseExtractor):
                     extractor_version=self.metadata.version,
                 )
             except Exception as e:
-                LOGGER.warning("Failed to read extraction_info.json: %s", e)
+                LOGGER.warning("Failed to record the SwiftBeaver call of extraction_info.json: %s", e)
 
         # Write ingestion-phase process_log
         insert_process_log(
@@ -569,17 +594,44 @@ class SwiftbeaverExtractor(BaseExtractor):
         """The run id in ``extraction_info.json`` (issue #168)."""
         return self._read_extraction_run_id(output_dir)
 
+    def _run_records(self, info: Dict[str, Any], output_dir: Path) -> Dict[str, Dict[str, Any]]:
+        """The records per run folder of ``extraction_info.json`` (#126).
+
+        A file of an earlier version has one record, of the call that made
+        the newest run folder then: its run id, command, exit code and
+        times are kept for that folder, without ``tool_call``.
+        """
+        runs = info.get("runs")
+        if isinstance(runs, dict):
+            return {name: record for name, record in runs.items() if isinstance(record, dict)}
+        latest = self._find_latest_run_dir(output_dir)
+        if not info or latest is None:
+            return {}
+        record = {
+            key: info[key]
+            for key in ("run_id", "command", "exit_code", "started_at", "finished_at")
+            if key in info
+        }
+        return {latest.name: record} if record else {}
+
+    def _run_record(self, run_dir: Optional[Path]) -> Dict[str, Any]:
+        """The record of the call that made ``run_dir``; {} when there is none."""
+        if run_dir is None:
+            return {}
+        info = read_extraction_info(run_dir.parent)
+        return self._run_records(info, run_dir.parent).get(run_dir.name, {})
+
+    def _extraction_tool_call(self, run_dir: Path) -> Optional[Dict[str, Any]]:
+        """The record of the SwiftBeaver call that made ``run_dir``, from
+        ``extraction_info.json`` (#126); None for output of an earlier
+        version and for a run folder without a record."""
+        tool_call = self._run_record(run_dir).get("tool_call")
+        return tool_call if isinstance(tool_call, dict) else None
+
     def _read_extraction_run_id(self, output_dir: Path) -> Optional[str]:
-        """Read the run_id persisted by run_extraction, if available."""
-        info_path = output_dir / "extraction_info.json"
-        if not info_path.exists():
-            return None
-        try:
-            data = json.loads(info_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            LOGGER.warning("Failed to read extraction_info.json: %s", exc)
-            return None
-        run_id = data.get("run_id") if isinstance(data, dict) else None
+        """The run id of the extraction that made the newest run folder,
+        the one an ingestion reads (#168); None when it is not recorded."""
+        run_id = self._run_record(self._find_latest_run_dir(output_dir)).get("run_id")
         return run_id if is_run_id(run_id) else None
 
     @staticmethod
@@ -766,6 +818,7 @@ class SwiftbeaverExtractor(BaseExtractor):
             processing_started_at,
             precomputed_hashes=precomputed_hashes,
             evidence_id=evidence_id,
+            tool_call=self._extraction_tool_call(run_dir),
         )
         manifest_path = run_dir / "swiftbeaver_images_manifest.json"
         try:
@@ -918,8 +971,14 @@ class SwiftbeaverExtractor(BaseExtractor):
         started_at: Optional[str] = None,
         precomputed_hashes: Optional[Dict[str, Dict[str, Any]]] = None,
         evidence_id: Optional[int] = None,
+        tool_call: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Build manifest for carved image ingestion."""
+        """Build manifest for carved image ingestion.
+
+        ``tool`` and ``process`` come from the record of the SwiftBeaver
+        call in ``extraction_info.json`` (#126); output of an earlier
+        version has none, and the manifest then says so in ``notes``.
+        """
         precomputed_hashes = precomputed_hashes or {}
         run_dir_resolved = run_dir.resolve()
 
@@ -945,16 +1004,12 @@ class SwiftbeaverExtractor(BaseExtractor):
                 "errors": [],
             })
 
-        return {
+        tool, recorded, notes = image_manifest_tool_fields("swiftbeaver", tool_call)
+        manifest: Dict[str, Any] = {
             "schema_version": "1.0.0",
             "run_id": run_id,
             "extractor": "swiftbeaver",
-            "tool": {
-                "name": "swiftbeaver",
-                "version": None,
-                "path": None,
-                "arguments": [],
-            },
+            "tool": tool,
             "started_at": started_at or datetime.now(timezone.utc).isoformat(),
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "input": {
@@ -979,13 +1034,7 @@ class SwiftbeaverExtractor(BaseExtractor):
                 "by_type": {},
             },
             "warnings": [],
-            "notes": [],
-            "process": {
-                "command": [],
-                "returncode": 0,
-                "stdout": "",
-                "stderr": "",
-            },
+            "notes": notes,
             "carved_files": carved_files_entries,
             "ingestion": {
                 "inserted": inserted,
@@ -994,3 +1043,5 @@ class SwiftbeaverExtractor(BaseExtractor):
                 "skipped_duplicates": enriched,
             },
         }
+        manifest.update(recorded)
+        return manifest

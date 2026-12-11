@@ -26,7 +26,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 from .bodyfile_parser import BodyfileEntry, BodyfileParser
 from .table_writer import (
@@ -46,9 +46,13 @@ from .sleuthkit_utils import (
 )
 from ..._shared.file_list_marks import REALLOC_METADATA  # "(deleted-realloc)" rows (#121)
 from ..._shared.log_text import log_safe
+from ..._shared.tool_calls import CANCELLED, ERROR, ToolCallLog, status_of_exit
 from core.evidence_fs import list_ewf_partitions, pytsk3_sleuthkit_version
 from core.subprocess_env import clean_subprocess_env
 from core.logging import get_logger
+
+if TYPE_CHECKING:
+    from ..._shared.tool_calls import ToolCall
 
 logger = get_logger("extractors.system.file_list.sleuthkit_generator")
 
@@ -64,6 +68,9 @@ NO_PARTITION_LISTED = "No partition of the image could be listed"
 
 # Partitions named in that error; the others are in the result
 _MAX_PARTITIONS_IN_ERROR = 5
+
+# Seconds fls has to exit after its output ended, before it is terminated
+FLS_EXIT_WAIT = 30
 
 
 @dataclass
@@ -93,6 +100,10 @@ class GenerationResult:
             ({"fls": {"path": ..., "version": ...}})
         partition_detection: How the partitions were detected
             ({"method": ..., "sleuthkit_version": ...})
+        fls_calls: The record of every fls call of the run, in the order of
+            the calls (ToolCall.record: command, partition, pass_type,
+            exit_code, status, stderr, process_log_id; issue #126)
+        notes: Why a process_log row of an fls call could not be written
     """
     success: bool
     total_files: int
@@ -105,6 +116,8 @@ class GenerationResult:
     partitions: list = field(default_factory=list)
     tools: dict = field(default_factory=dict)
     partition_detection: dict = field(default_factory=dict)
+    fls_calls: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
 
 
 class SleuthKitFileListGenerator:
@@ -141,6 +154,7 @@ class SleuthKitFileListGenerator:
         evidence_conn: sqlite3.Connection,
         evidence_id: int,
         ewf_paths: List[Path],
+        tool_calls: Optional[ToolCallLog] = None,
     ):
         """
         Initialize generator.
@@ -149,11 +163,17 @@ class SleuthKitFileListGenerator:
             evidence_conn: SQLite connection to evidence database
             evidence_id: Evidence ID for file_list records
             ewf_paths: List of EWF segment paths (E01, E02, etc.)
+            tool_calls: Records every fls call in process_log, one row per
+                pass (issue #126); None records them only in the result
         """
         self.evidence_conn = evidence_conn
         self.evidence_id = evidence_id
         self.ewf_paths = ewf_paths
         self._fls_path = get_sleuthkit_bin("fls")
+        self._fls_version: Optional[str] = None
+        # Without a log of the run the calls are only recorded in the result
+        self._tool_calls = tool_calls if tool_calls is not None else ToolCallLog.records_only()
+        self._fls_calls: List["ToolCall"] = []
         self._log_callback: Optional[Callable[[str, str], None]] = None
 
     @property
@@ -351,6 +371,8 @@ class SleuthKitFileListGenerator:
         # Record the tool that runs: the fls on PATH or bundled can be
         # another version of The Sleuth Kit than the one in pytsk3.
         fls_version = get_sleuthkit_version(self._fls_path)
+        self._fls_version = fls_version
+        self._fls_calls = []
         tools = {"fls": {"path": self._fls_path, "version": fls_version}}
         partition_detection = {
             "method": PARTITION_DETECTION_METHOD,
@@ -499,6 +521,8 @@ class SleuthKitFileListGenerator:
             partitions=partition_records,
             tools=tools,
             partition_detection=partition_detection,
+            fls_calls=[call.record() for call in self._fls_calls],
+            notes=list(self._tool_calls.notes),
         )
 
         # Raise so the caller can handle the cancellation; the result says
@@ -669,11 +693,18 @@ class SleuthKitFileListGenerator:
             f"{log_safe(shlex.join(cmd), limit=2000)}"
         )
 
-        # Run fls with stderr going to /dev/null to avoid deadlock
-        # We check exit code for errors instead
+        # stderr is read by a thread of its own (no deadlock), the exit
+        # code says whether the pass failed
         process: Optional[subprocess.Popen] = None
         stderr_lines: List[str] = []
         errors: List[dict] = []
+
+        # The process_log row of this call, written before fls starts (#126)
+        call = self._tool_calls.start(
+            "fls", cmd, path=self._fls_path, version=self._fls_version,
+            details={"partition": partition_index, "pass_type": pass_type},
+        )
+        self._fls_calls.append(call)
 
         try:
             process = subprocess.Popen(
@@ -684,10 +715,15 @@ class SleuthKitFileListGenerator:
                 bufsize=1,  # Line buffered
                 env=clean_subprocess_env(),
             )
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            call.finish(exit_code=None, stderr=f"{type(exc).__name__}: {exc}", status=ERROR)
             raise RuntimeError(f"fls command not found at {self._fls_path}")
-        except PermissionError:
+        except PermissionError as exc:
+            call.finish(exit_code=None, stderr=f"{type(exc).__name__}: {exc}", status=ERROR)
             raise RuntimeError(f"Permission denied running fls at {self._fls_path}")
+        except Exception as exc:
+            call.finish(exit_code=None, stderr=f"{type(exc).__name__}: {exc}", status=ERROR)
+            raise
 
         # Start a thread to drain stderr to avoid deadlock
         # fls can write warnings/errors to stderr while outputting to stdout
@@ -723,6 +759,8 @@ class SleuthKitFileListGenerator:
         )
         batch: List[BodyfileEntry] = []
         parsed_in_pass = 0
+        # How the pass was stopped before fls ended: (status, reason)
+        stopped: Optional[tuple] = None
 
         try:
             # Stream and parse fls output
@@ -750,6 +788,7 @@ class SleuthKitFileListGenerator:
 
         except InterruptedError:
             # Cancellation requested - terminate fls and re-raise
+            stopped = (CANCELLED, "terminated after Cancel")
             self._log(
                 f"fls ({pass_type}) on partition {partition_index}: terminated after Cancel",
                 "warning",
@@ -765,6 +804,7 @@ class SleuthKitFileListGenerator:
 
         except Exception as exc:
             # The finally below terminates fls; say so in the run log
+            stopped = (ERROR, f"terminated after an error ({type(exc).__name__}: {exc})")
             self._log(
                 f"fls ({pass_type}) on partition {partition_index}: terminated after an error "
                 f"({type(exc).__name__}: {log_safe(exc)})",
@@ -773,6 +813,18 @@ class SleuthKitFileListGenerator:
             raise
 
         finally:
+            if process and stopped is None:
+                # stdout ended: fls is closing; its exit code, not a
+                # terminate, says how the pass ended
+                try:
+                    process.wait(timeout=FLS_EXIT_WAIT)
+                except subprocess.TimeoutExpired:
+                    stopped = (
+                        ERROR,
+                        f"did not end within {FLS_EXIT_WAIT} s after its output ended and was stopped",
+                    )
+                except BaseException:
+                    pass
             # Ensure process is cleaned up
             if process and process.poll() is None:
                 process.terminate()
@@ -781,6 +833,16 @@ class SleuthKitFileListGenerator:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+            if stopped is not None:
+                # The row of a pass that was stopped: the exit code of the
+                # terminated fls and what it wrote to stderr until then
+                stderr_thread.join(timeout=2)
+                call.finish(
+                    exit_code=process.returncode,
+                    stderr="\n".join(stderr_lines) or None,
+                    status=stopped[0],
+                    details={"stopped": stopped[1]},
+                )
 
         # Wait for stderr thread to finish
         stderr_thread.join(timeout=2)
@@ -796,6 +858,13 @@ class SleuthKitFileListGenerator:
 
         inserted_in_pass = max(0, after_count - before_count)
         ignored_as_duplicates = max(0, parsed_in_pass - inserted_in_pass)
+
+        call.finish(
+            exit_code=process.returncode,
+            stderr="\n".join(stderr_lines) or None,
+            status=status_of_exit(process.returncode),
+            details={"entries_parsed": parsed_in_pass, "entries_added": inserted_in_pass},
+        )
 
         # Check exit code. A failed pass is reported by the caller from the
         # returned errors; a successful one is written to the run log here.

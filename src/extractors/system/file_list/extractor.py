@@ -29,6 +29,7 @@ from .run_status import (
 )
 from .ui import FileListStatusWidget
 from ..._shared.run_id import run_id_for
+from ..._shared.tool_calls import ToolCallLog
 
 UNSUPPORTED_EVIDENCE_TITLE = "No file list is available for this evidence"
 UNSUPPORTED_EVIDENCE_DETAILS = (
@@ -276,10 +277,20 @@ class SystemFileListExtractor(BaseExtractor):
 
         # Create generator
         callbacks.on_log(f"Creating SleuthKit generator with {len(evidence_fs.ewf_paths)} EWF paths", "info")
+        # One process_log row per fls call (#126), on the connection of the run
+        tool_calls = ToolCallLog(
+            lambda: (evidence_conn, False),
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            run_dir=output_dir,
+        )
         generator = SleuthKitFileListGenerator(
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             ewf_paths=evidence_fs.ewf_paths,
+            tool_calls=tool_calls,
         )
 
         callbacks.on_log("Starting file list generation...", "info")
@@ -661,9 +672,10 @@ class SystemFileListExtractor(BaseExtractor):
         """
         Write manifest.json: what the generation did, per partition.
 
-        Records the fls that ran (path and version), how the partitions were
-        detected, and for every partition its entries, or the reason it has
-        none or was not listed completely. incomplete_partitions names the
+        Records the fls that ran (path and version), every fls call (command,
+        exit code, stderr and the id of its process_log row, #126), how the
+        partitions were detected, and for every partition its entries, or
+        the reason it has none or was not listed completely. incomplete_partitions names the
         partitions that make a run partial (fls failed, entries can be
         missing). record_count (the rows this run added) is what a batch run
         puts into the process_log row.
@@ -682,8 +694,10 @@ class SystemFileListExtractor(BaseExtractor):
             "fls_errors": result.fls_errors,
             "incomplete_partitions": list(incomplete_partitions or []),
             "tools": result.tools,
+            "fls_calls": result.fls_calls,
             "partition_detection": result.partition_detection,
             "partitions": result.partitions,
+            "notes": result.notes,
         }
         (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 

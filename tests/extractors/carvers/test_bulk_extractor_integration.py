@@ -270,7 +270,7 @@ def test_all_eight_artifact_types_stored_correctly(case_context, mock_fs):
         mock_tool.path = Path("/usr/local/bin/bulk_extractor")
         mock_discover.return_value = {"bulk_extractor": mock_tool}
 
-        with patch("extractors.carvers.bulk_extractor.extractor.subprocess.Popen") as mock_popen:
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen:
             # Create mock process
             mock_process = MagicMock()
             mock_process.returncode = 0
@@ -362,7 +362,7 @@ def test_provenance_tracking_in_artifacts(case_context, mock_fs):
         mock_tool.path = Path("/usr/local/bin/bulk_extractor")
         mock_discover.return_value = {"bulk_extractor": mock_tool}
 
-        with patch("extractors.carvers.bulk_extractor.extractor.subprocess.Popen") as mock_popen:
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen:
             # Create mock process
             mock_process = MagicMock()
             mock_process.returncode = 0
@@ -424,7 +424,7 @@ def test_process_log_records_execution_and_counts(case_context, mock_fs):
         mock_tool.path = Path("/usr/local/bin/bulk_extractor")
         mock_discover.return_value = {"bulk_extractor": mock_tool}
 
-        with patch("extractors.carvers.bulk_extractor.extractor.subprocess.Popen") as mock_popen:
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen:
             # Mock the process object with context manager support
             mock_process = MagicMock()
             mock_process.returncode = 0

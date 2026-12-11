@@ -189,10 +189,20 @@ def evidence_rows(env, sql: str) -> list[tuple]:
 
 
 def process_log_rows(env) -> list[tuple]:
+    """The rows of the runs; the rows of the fls calls are in fls_rows."""
     return evidence_rows(
         env,
         "SELECT task, extractor_name, exit_code, finished_at_utc IS NOT NULL, run_id IS NOT NULL "
-        "FROM process_log ORDER BY id",
+        "FROM process_log WHERE COALESCE(extractor_name, '') NOT LIKE '%:%' ORDER BY id",
+    )
+
+
+def fls_rows(env) -> list[tuple]:
+    """The rows of the fls calls (#126): one per partition and pass."""
+    return evidence_rows(
+        env,
+        "SELECT extractor_name, exit_code, run_id FROM process_log "
+        "WHERE COALESCE(extractor_name, '') LIKE '%:%' ORDER BY id",
     )
 
 
@@ -246,6 +256,10 @@ def test_successful_run_writes_process_log_manifest_and_file_list(tab, env, fake
 
     # process_log: one finished row of the extraction
     assert process_log_rows(env) == [("extract:file_list", "file_list", 0, 1, 1)]
+    (run_id,) = evidence_rows(env, "SELECT run_id FROM process_log WHERE extractor_name = 'file_list'")[0]
+    calls = fls_rows(env)
+    assert calls and {call[0] for call in calls} == {"file_list:fls"}
+    assert {call[2] for call in calls} == {run_id}
 
     # The file list, with the partition numbers of the detection
     assert file_list_rows(env) == [

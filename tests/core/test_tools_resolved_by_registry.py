@@ -76,6 +76,8 @@ def _mount_and_unmount(monkeypatch, tmp_path):
         return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(worker.subprocess, "run", fake_run)
+    # The version probes of ewfmount and fusermount are not the calls looked at
+    monkeypatch.setattr(worker, "tool_version", lambda name, path: None)
     evidence_fs = SimpleNamespace(mount_point=None, ewf_paths=[str(tmp_path / "image.E01")])
     with worker._resolve_input_source(evidence_fs) as (_input_path, input_type):
         assert input_type == "ewf_mount"
@@ -169,6 +171,7 @@ def test_a_custom_fusermount_that_cannot_be_started_leaves_the_run_intact(
         return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(worker.subprocess, "run", fake_run)
+    monkeypatch.setattr(worker, "tool_version", lambda name, path: None)
     evidence_fs = SimpleNamespace(mount_point=None, ewf_paths=[str(tmp_path / "image.E01")])
 
     with worker._resolve_input_source(evidence_fs) as (input_path, input_type):
@@ -267,6 +270,7 @@ def test_the_worker_looks_up_fusermount_before_it_starts_ewfmount(monkeypatch, t
 
     monkeypatch.setattr(worker, "find_tool", recording_find_tool)
     monkeypatch.setattr(worker.subprocess, "run", fake_run)
+    monkeypatch.setattr(worker, "tool_version", lambda name, path: None)
     evidence_fs = SimpleNamespace(mount_point=None, ewf_paths=[str(tmp_path / "image.E01")])
     with worker._resolve_input_source(evidence_fs):
         pass
