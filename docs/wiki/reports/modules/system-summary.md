@@ -21,6 +21,7 @@ Summarizes Windows system information extracted from registry artifacts.
 - Installed software list (optional).
 - Autostart entries list (optional).
 - Network configuration summary (optional).
+  - Network profiles: **Created** and **Last Connected** are written by Windows in the local time of the system. Each shows the UTC first, worked out with the time zone rules stored in the evidence, and below it the local time as written. A time without UTC (time zone not known, the hour repeated at the end of daylight saving time or skipped at its start) shows the local time and the reason. A note under the table says this and, when a UTC was worked out, names the time zone (for example `W. Europe Standard Time`); a second sentence is added when rows of an earlier run are shown. Rows of a Registry Reader run before #187 show their time as local time without UTC; ingest the results of Registry Reader again to get the UTC (see OS Artifacts → Registry Findings → Network profile times).
 - Execution history (optional): the UserAssist entries of Registry Reader with program path, run count, focus count, focus time and last run, the entry with the highest run count first.
   - Focus time: in the form `45s`, `2m 5s` or `1h 3m`, cut to whole seconds (from one hour on, to whole minutes).
   - Last run: the UTC time Registry Reader recorded, in the date format of the report, to the minute.

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from core.logging import get_logger
 from ...callbacks import ExtractorCallbacks
 from ..._shared.extracted_paths import resolve_stored_path, stored_path
+from .local_time import ExportedHive, add_utc_to_local_times
 from .parser import process_hive_file
 from .rules_util import load_registry_rules
 
@@ -88,6 +89,8 @@ def run_registry_ingestion(
     LOGGER.info("Loaded %d registry analysis targets", len(registry_targets))
 
     all_findings = []
+    # The hives read, for the time zone of each system (#187)
+    exported_hives: list = []
     # Hives, or targets of a hive, that could not be analysed
     hive_errors = 0
 
@@ -114,6 +117,18 @@ def run_registry_ingestion(
 
         callbacks.on_step(f"Analyzing {hive_info.get('filename', 'hive')}")
         summary["hives_processed"] += 1
+
+        # The parser must open the exported case-workspace copy, but
+        # persisted provenance must identify the hive path and the partition
+        # inside the source evidence.
+        source_hive_path = (
+            hive_info.get("original_path")
+            or hive_info.get("source_path")
+            or stored_path(hive_full_path, output_dir)
+        )
+        exported_hives.append(
+            ExportedHive(source_hive_path, hive_partition, hive_full_path)
+        )
 
         hive_summary = {
             "filename": hive_info.get("filename"),
@@ -161,11 +176,6 @@ def run_registry_ingestion(
                     # What a handler could not read in the hive (#19)
                     problems: list = []
                     findings = process_hive_file(hive_full_path, target, problems=problems)
-                    source_hive_path = (
-                        hive_info.get("original_path")
-                        or hive_info.get("source_path")
-                        or stored_path(hive_full_path, output_dir)
-                    )
                     for problem in problems:
                         # Reported as an error: the findings that could be
                         # read are stored, others may be missing and the
@@ -179,10 +189,6 @@ def run_registry_ingestion(
                         hive_errors += 1
                     if findings:
                         for finding in findings:
-                            # The parser must open the exported case-workspace
-                            # copy, but persisted provenance must identify the
-                            # hive path and the partition inside the source
-                            # evidence.
                             finding.hive = source_hive_path
                             all_findings.append((finding, hive_partition))
                         summary["rules_matched"] += 1
@@ -204,6 +210,14 @@ def run_registry_ingestion(
                     hive_errors += 1
 
         summary["processed_hives"].append(hive_summary)
+
+    # Times Windows wrote in the local time of the system get their UTC
+    # from the time zone rules of the same system (#187)
+    try:
+        add_utc_to_local_times(all_findings, exported_hives)
+    except Exception as e:
+        # The findings keep their local time, marked "time zone unknown"
+        LOGGER.warning("Time zones of the local times not worked out: %s", e)
 
     inserted = 0
     errors = hive_errors

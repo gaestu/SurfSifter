@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Any, Optional, Tuple, Union
 
 from core.logging import get_logger
+from .local_time import local_time_extra, local_value_text
 from .names import iter_named_values, key_name
 
 LOGGER = get_logger("extractors.system.registry.parser")
@@ -93,13 +94,17 @@ def systemtime_to_datetime(data: bytes) -> Optional[datetime]:
         WORD wMilliseconds   (2 bytes)
 
     Used in Windows registry for DateLastConnected, DateCreated in
-    NetworkList\\Profiles keys.
+    NetworkList\\Profiles keys. Windows writes these in the local time of
+    the system, not in UTC (#187): the structure holds no zone, and the time
+    is returned as read, without a zone. ``local_time`` works out its UTC
+    from the time zone rules of the evidence.
 
     Args:
         data: 16 bytes of SYSTEMTIME structure (little-endian)
 
     Returns:
-        datetime object in UTC, or None if conversion fails
+        datetime without a zone (the wall time as stored), or None if
+        conversion fails
     """
     try:
         if not isinstance(data, bytes) or len(data) != 16:
@@ -128,7 +133,6 @@ def systemtime_to_datetime(data: bytes) -> Optional[datetime]:
             minute=minute,
             second=second,
             microsecond=ms * 1000,  # milliseconds to microseconds
-            tzinfo=timezone.utc
         )
     except (ValueError, struct.error, OverflowError) as e:
         LOGGER.debug("SYSTEMTIME conversion failed: %s", e)
@@ -592,13 +596,18 @@ def _process_registry_key(
                 pass
 
         elif value_type == "systemtime_bytes":
-            # SYSTEMTIME stored as raw 16 bytes (e.g., DateLastConnected, DateCreated)
+            # SYSTEMTIME stored as raw 16 bytes (e.g., DateLastConnected,
+            # DateCreated), in the local time of the system: stored as read,
+            # its UTC is worked out at ingestion when the time zone of the
+            # system is known (local_time.add_utc_to_local_times, #187)
             try:
                 if isinstance(value_content, bytes) and len(value_content) == 16:
                     dt = systemtime_to_datetime(value_content)
                     if dt:
-                        display_value = format_datetime(dt)
-                        extra_data["timestamp_utc"] = dt.isoformat()
+                        extra_data.update(local_time_extra(dt))
+                        display_value = local_value_text(
+                            dt, extra_data["timestamp_utc_missing"]
+                        )
                     else:
                         # Keep raw hex representation for debugging
                         display_value = value_content.hex()

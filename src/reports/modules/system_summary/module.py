@@ -756,13 +756,13 @@ class SystemSummaryModule(BaseReportModule):
                 profile_key = self._get_profile_key(path)
                 if profile_key not in profiles_map:
                     profiles_map[profile_key] = {"path": path}
-                profiles_map[profile_key]["last_connected_raw"] = ind["value"] or ""
+                profiles_map[profile_key]["last_connected_time"] = self._profile_time(ind)
 
             elif ind_type == "network:profile_created":
                 profile_key = self._get_profile_key(path)
                 if profile_key not in profiles_map:
                     profiles_map[profile_key] = {"path": path}
-                profiles_map[profile_key]["created_raw"] = ind["value"] or ""
+                profiles_map[profile_key]["created_time"] = self._profile_time(ind)
 
             elif ind_type == "network:profile_name_type":
                 profile_key = self._get_profile_key(path)
@@ -821,26 +821,25 @@ class SystemSummaryModule(BaseReportModule):
 
         # Convert profiles_map to list, filtering out incomplete entries
         profiles = []
+        time_zones: set = set()
+        earlier_rows = False
         for profile_key, profile_data in profiles_map.items():
             if profile_data.get("name"):  # Only include if we have a name
+                last_connected = profile_data.get("last_connected_time") or {}
+                created = profile_data.get("created_time") or {}
+                for time in (last_connected, created):
+                    if time.get("zone"):
+                        time_zones.add(time["zone"])
+                    if time.get("missing") == self.EARLIER_EXTRACTION:
+                        earlier_rows = True
                 profiles.append({
                     "name": profile_data.get("name", unknown_label),
                     "network_type": profile_data.get("network_type", ""),
                     "category": profile_data.get("category", ""),
-                    "last_connected": format_datetime(
-                        profile_data.get("last_connected_raw", ""),
-                        date_format,
-                        include_time=True,
-                        include_seconds=True,
-                    ),
-                    "created": format_datetime(
-                        profile_data.get("created_raw", ""),
-                        date_format,
-                        include_time=True,
-                        include_seconds=True,
-                    ),
-                    "last_connected_raw": profile_data.get("last_connected_raw", ""),
-                    "created_raw": profile_data.get("created_raw", ""),
+                    "last_connected": self._shown_profile_time(last_connected, date_format, t),
+                    "created": self._shown_profile_time(created, date_format, t),
+                    "last_connected_raw": last_connected.get("utc") or last_connected.get("local", ""),
+                    "created_raw": created.get("utc") or created.get("local", ""),
                     "path": profile_data.get("path", ""),
                 })
 
@@ -850,8 +849,83 @@ class SystemSummaryModule(BaseReportModule):
         return {
             "info_items": items,
             "profiles": profiles,
+            # The time zones the UTC of the profile times was worked out with
+            "profile_time_zones": ", ".join(sorted(time_zones)),
+            "profile_times_of_earlier_run": earlier_rows,
             "mapped_drives": mapped_drives,
             "count": len(items) + len(profiles) + len(mapped_drives),
+        }
+
+    # A profile time stored before #187: its value is the local time as read
+    EARLIER_EXTRACTION = "earlier_extraction"
+    # A SYSTEMTIME that could not be read: its value is its data as hex
+    TIME_UNREADABLE = "time_unreadable"
+
+    def _profile_time(self, ind: Dict[str, Any]) -> Dict[str, Any]:
+        """Read a network profile time (``DateCreated``, ``DateLastConnected``).
+
+        Windows writes these in the local time of the system. Registry Reader
+        stores the time as read (``timestamp_local``) and, when it could be
+        worked out with the time zone rules of the evidence, its UTC
+        (``timestamp_utc``). A row of an earlier run has no
+        ``timestamp_local``: its value is the local time as read, and its
+        ``timestamp_utc`` is that same local time, so it is not used.
+        """
+        import json
+
+        try:
+            extra = json.loads(ind.get("extra_json") or "{}")
+        except (ValueError, TypeError):
+            extra = {}
+        if not isinstance(extra, dict):
+            extra = {}
+        if not extra.get("timestamp_local"):
+            # A run before #187 stored timestamp_utc whenever it could read
+            # the time; without it the SYSTEMTIME could not be read and the
+            # value is its data as hex
+            readable = bool(extra.get("timestamp_utc"))
+            return {
+                "local": ind.get("value") or "",
+                "utc": "",
+                "zone": None,
+                "missing": (
+                    (self.EARLIER_EXTRACTION if readable else self.TIME_UNREADABLE)
+                    if ind.get("value") else None
+                ),
+            }
+        utc = extra.get("timestamp_utc") or ""
+        return {
+            "local": extra["timestamp_local"],
+            "utc": utc,
+            "zone": extra.get("time_zone_key_name") if utc else None,
+            "missing": None if utc else extra.get("timestamp_utc_missing") or "time_zone_unknown",
+        }
+
+    def _shown_profile_time(
+        self, time: Dict[str, Any], date_format: str, t: Dict[str, str]
+    ) -> Dict[str, str]:
+        """The lines of a profile time in the report: UTC first, then the
+        local time as read; without UTC the local time and why."""
+        def shown(value: str) -> str:
+            return format_datetime(value, date_format, include_time=True, include_seconds=True)
+
+        if not time.get("local"):
+            return {}
+        missing_labels = {
+            "time_zone_unknown": t.get("profile_time_no_utc_zone_unknown", "time zone unknown"),
+            "rule_unreadable": t.get("profile_time_no_utc_rule", "time zone rule not readable"),
+            "repeated_hour": t.get("profile_time_no_utc_repeated", "hour repeated at the end of daylight saving time"),
+            "skipped_hour": t.get("profile_time_no_utc_skipped", "hour skipped at the start of daylight saving time"),
+            self.EARLIER_EXTRACTION: t.get("profile_time_no_utc_earlier", "earlier Registry Reader run"),
+            self.TIME_UNREADABLE: t.get("profile_time_unreadable", "time not readable (data as hex)"),
+        }
+        missing = time.get("missing")
+        if missing == self.TIME_UNREADABLE:
+            return {"utc": "", "local": "", "data": time["local"], "missing": missing_labels[missing]}
+        return {
+            "utc": shown(time["utc"]) if time.get("utc") else "",
+            "local": shown(time["local"]),
+            "missing": missing_labels.get(missing, missing or ""),
         }
 
     def _get_profile_key(self, path: str) -> str:

@@ -138,13 +138,13 @@ SYSTEM_INFO_SOFTWARE = RegistryTarget(
                             name="DateLastConnected",
                             indicator="network:profile_last_connected",
                             type="systemtime_bytes",
-                            note="Last connection time (SYSTEMTIME structure)",
+                            note="Last connection time (SYSTEMTIME, local time of the system; UTC worked out at ingestion, #187)",
                         ),
                         RegistryValue(
                             name="DateCreated",
                             indicator="network:profile_created",
                             type="systemtime_bytes",
-                            note="Profile creation time (SYSTEMTIME structure)",
+                            note="Profile creation time (SYSTEMTIME, local time of the system; UTC worked out at ingestion, #187)",
                         ),
                         RegistryValue(
                             name="NameType",

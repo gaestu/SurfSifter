@@ -6,7 +6,10 @@
   U+007F (#213), filled by ``fill_names_hive.pl``;
 - ``registry_values.hive``, the hive of the tests of values that regipy cuts
   unless it is called with ``trim_values=False`` (#219), filled by
-  ``fill_values_hive.pl``.
+  ``fill_values_hive.pl``;
+- ``time_zone_SYSTEM.hive`` and ``time_zone_SOFTWARE.hive``, the hives of the
+  tests of network profile times in local time (#187), filled by
+  ``fill_time_zone_hives.pl``.
 
 The tests read the committed hives with regipy and need nothing of this. Only
 making the hives again needs Perl with ``Win::Hivex`` (the Perl binding of
@@ -40,6 +43,9 @@ NAMES_HIVE = HERE / "registry_names.hive"
 NAMES_FILL = HERE / "fill_names_hive.pl"
 VALUES_HIVE = HERE / "registry_values.hive"
 VALUES_FILL = HERE / "fill_values_hive.pl"
+TZ_SYSTEM_HIVE = HERE / "time_zone_SYSTEM.hive"
+TZ_SOFTWARE_HIVE = HERE / "time_zone_SOFTWARE.hive"
+TZ_FILL = HERE / "fill_time_zone_hives.pl"
 
 # Written as UTF-16 by fill_names_hive.pl; the 2 bytes of the middle
 # character become a lone high surrogate
@@ -140,6 +146,15 @@ def main() -> int:
     VALUES_HIVE.write_bytes(empty_hive("VALUES"))
     subprocess.run(["perl", str(VALUES_FILL), str(VALUES_HIVE)], check=True)
     print(f"{VALUES_HIVE}: {VALUES_HIVE.stat().st_size} bytes")
+
+    TZ_SYSTEM_HIVE.write_bytes(empty_hive("SYSTEM"))
+    TZ_SOFTWARE_HIVE.write_bytes(empty_hive("SOFTWARE"))
+    subprocess.run(
+        ["perl", str(TZ_FILL), str(TZ_SYSTEM_HIVE), str(TZ_SOFTWARE_HIVE)],
+        check=True,
+    )
+    for hive in (TZ_SYSTEM_HIVE, TZ_SOFTWARE_HIVE):
+        print(f"{hive}: {hive.stat().st_size} bytes")
     return 0
 
 

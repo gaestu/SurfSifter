@@ -1,4 +1,17 @@
 {# System Summary Module Template #}
+{#- A network profile time: UTC first, then the local time as Windows wrote
+   it; without UTC the local time and why there is none (#187) -#}
+{%- macro profile_time(time) -%}
+{%- if time and time.utc -%}
+{{ time.utc }} {{ t.profile_time_utc | default('UTC') }}<br><span class="profile-time-local">{{ time.local }} {{ t.profile_time_local | default('local time') }}</span>
+{%- elif time and time.data -%}
+{{ time.data }}<br><span class="profile-time-local">{{ time.missing }}</span>
+{%- elif time and time.local -%}
+{{ time.local }} {{ t.profile_time_local | default('local time') }}<br><span class="profile-time-local">{{ t.profile_time_no_utc | default('no UTC') }}: {{ time.missing }}</span>
+{%- else -%}
+—
+{%- endif -%}
+{%- endmacro %}
 {#- One block per partition. The whitespace control keeps the output of a
    single block (rows of one partition) the same as without the loop. #}
 <div class="module-system-summary">
@@ -292,8 +305,8 @@
                         {{ profile.category | default('—') }}
                         {% endif %}
                     </td>
-                    <td class="col-last-connected">{{ profile.last_connected if profile.last_connected else '—' }}</td>
-                    <td class="col-created">{{ profile.created if profile.created else '—' }}</td>
+                    <td class="col-last-connected">{{ profile_time(profile.last_connected) }}</td>
+                    <td class="col-created">{{ profile_time(profile.created) }}</td>
                 </tr>
                 {% if show_paths %}
                 <tr class="profile-path-row">
@@ -304,6 +317,17 @@
                 {% endfor %}
             {% if not show_paths %}</tbody>{% endif %}
         </table>
+        {#- Windows writes these two times in the local time of the system (#187) #}
+        <p class="profile-time-note">
+            {%- if network_data.profile_time_zones %}
+            {{ t.network_profile_times_note | default('Windows writes Created and Last Connected in the local time of the system. The first line is UTC, worked out with the time zone rules stored in the evidence, as set when it was acquired ({zone}); the second line is the time as written. A time written while the system had another time zone or daylight saving time setting is off by the difference.') | replace('{zone}', network_data.profile_time_zones) }}
+            {%- else %}
+            {{ t.network_profile_times_note_no_zone | default('Windows writes Created and Last Connected in the local time of the system. A time is shown as written, with the reason why no UTC could be worked out.') }}
+            {%- endif %}
+            {%- if network_data.profile_times_of_earlier_run %}
+            {{ t.network_profile_times_note_earlier | default('Times of an earlier Registry Reader run are shown as written, without UTC; run Registry Reader again to get their UTC.') }}
+            {%- endif %}
+        </p>
         {% endif %}
         
         {# Mapped drives #}
@@ -687,6 +711,18 @@
 /* A row is not split across two pages (a row taller than a page still is) */
 .module-system-summary .system-table tr {
     page-break-inside: avoid;
+}
+
+/* Network profile times: the local time below the UTC (#187) */
+.module-system-summary .system-table .profile-time-local {
+    color: #555;
+    font-size: 0.9em;
+}
+
+.module-system-summary .profile-time-note {
+    font-size: 0.85em;
+    color: #555;
+    margin: 4px 0 12px 0;
 }
 
 /* Network profiles with registry paths: a profile and its path row are one
