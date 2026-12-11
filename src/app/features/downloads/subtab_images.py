@@ -29,8 +29,8 @@ from PySide6.QtWidgets import (
     QStyle,
     QFileDialog,
 )
-from PySide6.QtGui import QColor, QPainter, QPixmap, QIcon
-from app.common.file_export import ExportItem, export_files, show_export_result
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap, QIcon
+from app.common.file_export import LISTED_NAMES, ExportItem, export_files, show_export_result
 from app.common.local_files import open_file_or_explain, open_folder
 from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
 from app.common.dialogs.similar_images import (
@@ -48,11 +48,38 @@ from app.features.downloads.helpers import (
     get_downloads_folder,
     tls_state_text,
 )
+from app.services import thumbnailer
 from app.services.query_loader import wait_or_retire
 from core.logging import get_logger
 from core.phash import phash_to_int
 
 logger = get_logger(__name__)
+
+
+# The text of the placeholder of a download without a thumbnail, as the
+# report modules have it
+NO_PREVIEW = "No Preview"
+
+# Why a download has no thumbnail, by the failure the thumbnailer gives
+_NO_PREVIEW_REASONS = {
+    thumbnailer.SOURCE_MISSING: "the file is missing",
+    thumbnailer.SOURCE_NOT_READ: "the file could not be read",
+    thumbnailer.NOT_A_PICTURE: "the file could not be shown as a picture",
+    thumbnailer.NOT_WRITTEN: "the thumbnail could not be written to the thumbnail folder",
+    thumbnailer.NOT_MADE: "no thumbnail could be made",
+}
+# Failures whose reason names the error of the operating system
+_REASONS_WITH_ERROR = {thumbnailer.SOURCE_NOT_READ, thumbnailer.NOT_WRITTEN, thumbnailer.NOT_MADE}
+NO_FILE_RECORDED = "no file is recorded for this download"
+NO_THUMBNAIL_FOLDER = "the thumbnail folder of the evidence could not be determined"
+
+
+def _no_preview_reason(outcome: "thumbnailer.ThumbnailOutcome") -> str:
+    """The reason of the tooltip for a thumbnailer outcome without a thumbnail."""
+    reason = _NO_PREVIEW_REASONS.get(outcome.failure, _NO_PREVIEW_REASONS[thumbnailer.NOT_MADE])
+    if outcome.failure in _REASONS_WITH_ERROR and outcome.error:
+        reason += f" ({outcome.error})"
+    return reason
 
 
 def _download_name(download: Dict[str, Any]) -> str:
@@ -71,7 +98,8 @@ class DownloadThumbnailDelegate(QStyledItemDelegate):
         opt.features &= ~QStyleOptionViewItem.HasCheckIndicator
         super().paint(painter, opt, index)
 
-        # Only draw checkbox if item has a check state AND has an icon (valid thumbnail)
+        # Only draw checkbox if item has a check state AND has an icon (a
+        # thumbnail or the placeholder of a download without one)
         check_state = index.data(Qt.CheckStateRole)
         if check_state is None:
             return
@@ -155,6 +183,8 @@ class DownloadedImagesPanel(QWidget):
         self._downloads: List[Dict[str, Any]] = []
         self._total_count = 0
         self._selected_ids: Set[int] = set()
+        # Download id -> why its item shows the placeholder (no thumbnail)
+        self._no_preview: Dict[Any, str] = {}
         self._worker: Optional[DownloadsListWorker] = None
         self._pending_workers: List[DownloadsListWorker] = []  # Keep old workers alive until finished
         self._worker_generation = 0  # Track worker generation to ignore stale results
@@ -309,7 +339,14 @@ class DownloadedImagesPanel(QWidget):
         self._downloads = rows
         self._total_count = total
         self._populate_grid()
-        self.status_label.setText(f"{total} images downloaded")
+        # The items of the grid (one per row loaded) and, when the filters or
+        # the limit of the list leave rows out, the completed image downloads
+        # of the evidence
+        shown = len(rows)
+        if shown >= total:
+            self.status_label.setText(f"{shown:d} images downloaded")
+        else:
+            self.status_label.setText(f"Showing {shown:d} of {total:d} images downloaded")
 
         # Load domains for filter
         self._load_domains()
@@ -358,38 +395,74 @@ class DownloadedImagesPanel(QWidget):
         except Exception as e:
             logger.warning("Failed to load domains: %s", e)
 
+    def _thumbnail(self, download: Dict[str, Any], thumb_dir: Optional[Path]) -> tuple:
+        """The thumbnail of a download, or None and why there is none."""
+        dest_path = download.get("dest_path")
+        if not dest_path:
+            return None, NO_FILE_RECORDED
+        if thumb_dir is None:
+            return None, NO_THUMBNAIL_FOLDER
+        full_path = self.case_folder / dest_path
+        try:
+            full_path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None, _NO_PREVIEW_REASONS[thumbnailer.SOURCE_MISSING]
+        except OSError:
+            # Not known whether the file is there: the thumbnailer says
+            # what opening it gives
+            pass
+        try:
+            outcome = thumbnailer.make_thumbnail(full_path, thumb_dir)
+        except OSError as exc:
+            # The thumbnail folder could not be made
+            outcome = thumbnailer.ThumbnailOutcome(
+                None, thumbnailer.NOT_WRITTEN, exc.strerror or str(exc)
+            )
+        except Exception as exc:
+            logger.warning("No thumbnail for download %s: %s", download.get("id"), exc, exc_info=True)
+            outcome = thumbnailer.ThumbnailOutcome(None, thumbnailer.NOT_MADE)
+        if outcome.path is None:
+            return None, _no_preview_reason(outcome)
+        pixmap = QPixmap(str(outcome.path))
+        if pixmap.isNull():
+            # The thumbnail file was written but Qt cannot load it
+            return None, _NO_PREVIEW_REASONS[thumbnailer.NOT_MADE]
+        return pixmap, ""
+
+    def _placeholder_icon(self) -> QIcon:
+        """The picture of a download without a thumbnail: a frame with "No Preview"."""
+        size = self.list_view.iconSize()
+        palette = self.list_view.palette()
+        pixmap = QPixmap(size)
+        pixmap.fill(palette.color(QPalette.AlternateBase))
+        painter = QPainter(pixmap)
+        try:
+            painter.setPen(QPen(palette.color(QPalette.Mid), 1, Qt.DashLine))
+            painter.drawRect(pixmap.rect().adjusted(0, 0, -1, -1))
+            painter.setPen(palette.color(QPalette.PlaceholderText))
+            painter.drawText(pixmap.rect(), Qt.AlignCenter, NO_PREVIEW)
+        finally:
+            painter.end()
+        return QIcon(pixmap)
+
     def _populate_grid(self):
-        """Populate thumbnail grid."""
+        """Populate thumbnail grid: one item per download, a placeholder where there is no thumbnail."""
         from PySide6.QtGui import QStandardItemModel, QStandardItem
 
         model = QStandardItemModel()
+        self._no_preview = {}
+        placeholder: Optional[QIcon] = None
+        # Thumbnails stored inside _downloads/thumbnails/ folder; looked up once
+        thumb_dir: Optional[Path] = None
+        if self.case_folder and any(download.get("dest_path") for download in self._downloads):
+            downloads_folder = get_downloads_folder(
+                self.case_folder, self.evidence_id, self.case_db_path
+            )
+            if downloads_folder:
+                thumb_dir = downloads_folder / "thumbnails"
 
         for download in self._downloads:
-            # Load thumbnail first - only add item if we have a valid thumbnail
-            dest_path = download.get("dest_path")
-            pixmap = None
-
-            if dest_path and self.case_folder:
-                full_path = self.case_folder / dest_path
-                if full_path.exists():
-                    # Thumbnail stored inside _downloads/thumbnails/ folder
-                    downloads_folder = get_downloads_folder(
-                        self.case_folder, self.evidence_id, self.case_db_path
-                    )
-                    if downloads_folder:
-                        thumb_dir = downloads_folder / "thumbnails"
-                        from app.services.thumbnailer import ensure_thumbnail
-                        try:
-                            thumb_path = ensure_thumbnail(full_path, thumb_dir)
-                            pixmap = QPixmap(str(thumb_path))
-                            if pixmap.isNull():
-                                pixmap = None
-                        except Exception:
-                            pass
-
-            # Skip items without valid thumbnails
-            if pixmap is None:
-                continue
+            pixmap, reason = self._thumbnail(download, thumb_dir)
 
             item = QStandardItem()
             item.setData(download, Qt.UserRole)
@@ -398,7 +471,13 @@ class DownloadedImagesPanel(QWidget):
             item.setEditable(False)
             item.setCheckable(True)
             item.setCheckState(Qt.Unchecked)
-            item.setIcon(QIcon(pixmap))
+            if pixmap is not None:
+                item.setIcon(QIcon(pixmap))
+            else:
+                if placeholder is None:
+                    placeholder = self._placeholder_icon()
+                item.setIcon(placeholder)
+                self._no_preview[download.get("id")] = reason
 
             # A download whose run did not verify TLS certificates is marked
             # with a text under its thumbnail, as in Other Files (#198); a
@@ -408,12 +487,20 @@ class DownloadedImagesPanel(QWidget):
                 shown_item(item, tls_state_text(download.get("tls_verified")))
                 item.setForeground(QColor(TLS_NOT_VERIFIED_COLOR))
 
-            # Set tooltip
-            tooltip = f"URL: {download.get('url', '')}\n"
+            # Set tooltip; a placeholder first says why there is no thumbnail
+            tooltip = ""
+            if pixmap is None:
+                tooltip += f"{NO_PREVIEW}: {reason}\n"
+                if download.get("dest_path"):
+                    tooltip += f"File: {download['dest_path']}\n"
+            tooltip += f"URL: {download.get('url', '')}\n"
             if tls_not_verified:
                 tooltip += f"TLS: {tls_state_text(download.get('tls_verified'))}\n"
                 tooltip += f"{TLS_NOT_VERIFIED_TOOLTIP}\n"
-            tooltip += f"Size: {self._format_size(download.get('size_bytes', 0))}\n"
+            # A row without a recorded size gets "–" (_format_size raised
+            # TypeError for it)
+            size_bytes = download.get("size_bytes")
+            tooltip += f"Size: {'–' if size_bytes is None else self._format_size(size_bytes)}\n"
             if download.get("sha256"):
                 tooltip += f"SHA256: {download['sha256'][:16]}..."
             item.setToolTip(plain_text(tooltip))
@@ -500,8 +587,20 @@ class DownloadedImagesPanel(QWidget):
         menu.exec_(self.list_view.mapToGlobal(pos))
 
     def _open_download(self, download: Dict[str, Any]):
-        """Open a downloaded image, if its type is one that is shown or played."""
+        """Open a downloaded image, if its type is one that is shown or played.
+
+        On an item with the placeholder nothing is opened: a message says
+        that no preview could be made of the download, and why.
+        """
         if not self.case_folder:
+            return
+        reason = self._no_preview.get(download.get("id"))
+        if reason is not None:
+            QMessageBox.information(
+                self,
+                "Open Image",
+                plain_text(f"This download is not opened: no preview could be made of it ({reason})."),
+            )
             return
         dest_path = download.get("dest_path")
         if dest_path:
@@ -510,13 +609,32 @@ class DownloadedImagesPanel(QWidget):
                 open_file_or_explain(self, full_path, "Open Image")
 
     def _open_containing_folder(self, download: Dict[str, Any]):
-        """Open folder containing the file."""
+        """Open folder containing the file; a message says when there is no file."""
         if not self.case_folder:
             return
+        title = "Open Containing Folder"
         dest_path = download.get("dest_path")
-        if dest_path:
-            full_path = self.case_folder / dest_path
-            open_folder(full_path.parent)
+        if not dest_path:
+            QMessageBox.information(self, title, "No file is recorded for this download.")
+            return
+        full_path = self.case_folder / dest_path
+        try:
+            full_path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            QMessageBox.information(
+                self, title, plain_text(f"The file of this download is missing:\n{dest_path}")
+            )
+            return
+        except OSError as exc:
+            QMessageBox.information(
+                self,
+                title,
+                plain_text(
+                    f"The file of this download could not be checked ({exc.strerror or exc}):\n{dest_path}"
+                ),
+            )
+            return
+        open_folder(full_path.parent)
 
     def _on_tag_clicked(self):
         """Tag selected downloaded images."""
@@ -549,6 +667,27 @@ class DownloadedImagesPanel(QWidget):
         selected = self._get_selected_downloads()
         if not selected:
             QMessageBox.information(self, "No Selection", "Select images to export.")
+            return
+
+        # export_files asks is_file(), which raises for an error other than
+        # "no such file" (a folder without search permission): such files
+        # are named and nothing is exported
+        unchecked = []
+        for download in selected:
+            dest_path = download.get("dest_path")
+            if dest_path and self.case_folder:
+                try:
+                    (self.case_folder / dest_path).stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                except OSError as exc:
+                    unchecked.append(f"{dest_path} ({exc.strerror or exc})")
+        if unchecked:
+            lines = [f"{len(unchecked):d} of the selected files could not be checked, so nothing was exported:"]
+            lines.extend(unchecked[:LISTED_NAMES])
+            if len(unchecked) > LISTED_NAMES:
+                lines.append(f"and {len(unchecked) - LISTED_NAMES:d} more")
+            QMessageBox.warning(self, "Export", plain_text("\n".join(lines)))
             return
 
         folder = QFileDialog.getExistingDirectory(self, "Export to Folder")
@@ -647,6 +786,14 @@ class DownloadedImagesPanel(QWidget):
             return
 
         target = selected[0]
+        reason = self._no_preview.get(target.get("id"))
+        if reason is not None:
+            QMessageBox.information(
+                self,
+                "Find Similar",
+                plain_text(f"This download is not compared: no preview could be made of it ({reason})."),
+            )
+            return
         target_phash = target.get("phash")
 
         if not target_phash:
