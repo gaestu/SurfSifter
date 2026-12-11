@@ -300,7 +300,9 @@ class CacheSimpleExtractor(BaseExtractor):
             return False, "No manifest.json found - run extraction first"
         try:
             manifest_data = json.loads(manifests[-1].read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            # The ingestion then ends with the error of the read (#214:
+            # also RecursionError, a manifest nested too deeply to be parsed)
             return True, ""
         if isinstance(manifest_data, dict) and manifest_data.get("status") == "error":
             reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"

@@ -75,6 +75,10 @@ class SafariTopSitesExtractor(BaseExtractor):
             manifest = json.loads(manifest_path.read_text())
         except Exception as exc:
             return False, f"Failed to read manifest: {exc}"
+        if not isinstance(manifest, dict):
+            # JSON, but not an object (#214)
+            name = manifest_path.relative_to(output_dir).as_posix()
+            return False, f"Manifest {name} is not a JSON object - re-run extraction"
         status = manifest.get("status", "ok")
         # A partial run (#79: files of a partition that cannot be opened were
         # skipped) still has the files that were copied

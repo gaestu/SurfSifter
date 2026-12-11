@@ -9,6 +9,7 @@ and ``tests/gui/app/test_extraction_tab_unusable_output.py``.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -273,13 +274,181 @@ def test_decision_when_the_extractor_reports_no_output(tmp_path):
     )
 
 
-@pytest.mark.parametrize("content", ["{not json", "[1, 2]"])
-def test_decision_with_an_unreadable_manifest_is_as_for_has_reusable_output(tmp_path, content):
-    """As has_reusable_output: a manifest that cannot be read is not taken for an error run."""
-    (tmp_path / "20261201T090000_ab").mkdir()
-    (tmp_path / "20261201T090000_ab" / "manifest.json").write_text(content)
+# A manifest.json that cannot be read (#214): the bytes, and the start of the
+# error that reading or parsing it gives
+UNREADABLE_MANIFESTS = {
+    "empty": (b"", "JSONDecodeError: Expecting value: line 1 column 1 (char 0)"),
+    "cut off": (b'{"status": "ok", "fi', "JSONDecodeError: Unterminated string starting at"),
+    "not JSON": (b"{not json", "JSONDecodeError: Expecting property name enclosed in double quotes"),
+    "not UTF-8": (b'{"status": "\xff"}', "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff"),
+    "nested too deeply": (b"[" * 100000 + b"]" * 100000, "RecursionError: maximum recursion depth exceeded"),
+}
+
+# JSON that is not an object, and what the line says it holds
+NOT_AN_OBJECT = {
+    "[]": "a JSON array",
+    "[1, 2]": "a JSON array",
+    '"x"': "a JSON string",
+    "3": "a JSON number",
+    "1.5": "a JSON number",
+    "true": "a JSON boolean",
+    "null": "JSON null",
+}
+
+# The manifest at the top of the output folder, and in a run folder
+LAYOUTS = {"output folder": "", "run folder": "20261201T090000_ab"}
+
+
+def _manifest_at(output_dir: Path, folder: str) -> Path:
+    directory = output_dir / folder if folder else output_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / "manifest.json"
+
+
+def _named(folder: str) -> str:
+    return f"{folder}/manifest.json" if folder else "manifest.json"
+
+
+@pytest.mark.parametrize("folder", LAYOUTS.values(), ids=LAYOUTS.keys())
+@pytest.mark.parametrize("kind", UNREADABLE_MANIFESTS)
+def test_decision_with_a_manifest_that_cannot_be_read(tmp_path, kind, folder):
+    """A reason of its own, not "no manifest" and not a manifest without a status (#214)."""
+    content, error = UNREADABLE_MANIFESTS[kind]
+    _manifest_at(tmp_path, folder).write_bytes(content)
+
+    decision = output_reuse_decision(_Extractor(True), tmp_path)
+
+    assert decision.reuse is False
+    assert decision.level == "warning"
+    start = not_reused(f"the manifest.json of the last run could not be read: {_named(folder)}, {error}")
+    assert decision.reason.startswith(start[:-1]), decision.reason
+    assert decision.reason.endswith(")")
+    assert "\n" not in decision.reason
+
+
+def test_decision_with_an_empty_manifest_is_the_line_of_the_issue(tmp_path):
+    _manifest_at(tmp_path, "").write_bytes(b"")
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(
+        False,
+        "Output of the last run was not reused (the manifest.json of the last run could not be read: "
+        "manifest.json, JSONDecodeError: Expecting value: line 1 column 1 (char 0))",
+    )
+
+
+def test_decision_with_an_unreadable_manifest_comes_before_the_other_reasons(tmp_path):
+    """Also when the extractor reports no output: the manifest is what failed."""
+    _manifest_at(tmp_path, "").write_bytes(b"")
+
+    decision = output_reuse_decision(_Extractor(False), tmp_path)
+
+    assert "could not be read" in decision.reason
+    assert decision.level == "warning"
+
+
+@pytest.mark.parametrize("folder", LAYOUTS.values(), ids=LAYOUTS.keys())
+@pytest.mark.parametrize("content", NOT_AN_OBJECT)
+def test_decision_with_a_manifest_that_is_not_a_json_object(tmp_path, content, folder):
+    _manifest_at(tmp_path, folder).write_text(content)
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(
+        False,
+        not_reused(
+            f"the manifest.json of the last run is not a JSON object: "
+            f"{_named(folder)} holds {NOT_AN_OBJECT[content]}"
+        ),
+    )
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs a file the user cannot read")
+def test_decision_with_a_manifest_whose_file_cannot_be_read(tmp_path):
+    path = _manifest_at(tmp_path, "20261201T090000_ab")
+    path.write_text(json.dumps({"status": "ok"}))
+    path.chmod(0)
+    try:
+        decision = output_reuse_decision(_Extractor(True), tmp_path)
+    finally:
+        path.chmod(0o600)
+
+    assert decision.reuse is False
+    assert decision.reason.startswith(not_reused(
+        "the manifest.json of the last run could not be read: "
+        "20261201T090000_ab/manifest.json, PermissionError: [Errno 13] Permission denied"
+    )[:-1])
+
+
+def test_decision_names_a_run_folder_with_a_line_break_on_one_line(tmp_path):
+    _manifest_at(tmp_path, "20261201T090000_ab\nfake").write_text("[]")
+
+    assert output_reuse_decision(_Extractor(True), tmp_path).reason == not_reused(
+        "the manifest.json of the last run is not a JSON object: "
+        "20261201T090000_ab fake/manifest.json holds a JSON array"
+    )
+
+
+@pytest.mark.parametrize("folder", LAYOUTS.values(), ids=LAYOUTS.keys())
+def test_decision_reuses_a_readable_manifest_without_a_status(tmp_path, folder):
+    """Only a manifest that cannot be read or is not an object is a reason (#214)."""
+    _manifest_at(tmp_path, folder).write_text(json.dumps({"run_id": "r", "files": []}))
 
     assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(True)
+
+
+def _count_manifest_reads(monkeypatch) -> list:
+    """Each read of a file named manifest.json through Path.read_text (the real read)."""
+    reads: list = []
+    real_read_text = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self.name == "manifest.json":
+            reads.append(self)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    return reads
+
+
+@pytest.mark.parametrize("status", ["ok", None])
+@pytest.mark.parametrize("folder", LAYOUTS.values(), ids=LAYOUTS.keys())
+def test_decision_reads_a_sound_manifest_once(tmp_path, monkeypatch, folder, status):
+    """As at HEAD before #214: the manifest is read and parsed once per decision."""
+    path = write_manifest(tmp_path / folder if folder else tmp_path, status, run_id="r", files=[])
+    reads = _count_manifest_reads(monkeypatch)
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(True)
+    assert reads == [path]
+
+
+@pytest.mark.parametrize("status", ["error", "cancelled"])
+@pytest.mark.parametrize("folder", LAYOUTS.values(), ids=LAYOUTS.keys())
+def test_decision_reads_once_and_names_an_error_or_cancelled_run_as_before(
+    tmp_path, monkeypatch, folder, status
+):
+    """The status line of #96/#191, with run id and number of files, read once."""
+    path = write_manifest(
+        tmp_path / folder if folder else tmp_path, status,
+        run_id="20261201T090000_ab", files=[{"a": 1}, {"b": 2}],
+    )
+    reads = _count_manifest_reads(monkeypatch)
+
+    assert output_reuse_decision(_Extractor(True), tmp_path) == ReuseDecision(
+        False, not_reused(f"status: {status}, run_id: 20261201T090000_ab, 2 files")
+    )
+    assert reads == [path]
+    # The public function gives the same line for its other callers
+    assert not_reused_message(tmp_path) == not_reused(
+        f"status: {status}, run_id: 20261201T090000_ab, 2 files"
+    )
+
+
+@pytest.mark.parametrize("content", [b"", b"{not json", b"[1, 2]", b"null"])
+def test_has_reusable_output_keeps_its_rule_for_a_manifest_that_cannot_be_read(tmp_path, content):
+    """Run Extraction and the unattended run keep their rule (#214): no status."""
+    _manifest_at(tmp_path, "20261201T090000_ab").write_bytes(content)
+
+    assert last_run_status(tmp_path) is None
+    assert unusable_run_status(tmp_path) is None
+    assert has_reusable_output(_Extractor(True), tmp_path) is True
 
 
 def test_decision_passes_exceptions_on(tmp_path):

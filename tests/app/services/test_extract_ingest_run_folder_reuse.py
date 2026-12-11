@@ -8,6 +8,10 @@ Safari Cache, Extensions, Favicons, Reading List, Top Sites) have their
 manifest in the run folder; the check looked for it in the output folder
 only, so they were extracted again at every run. Output that is not reused
 is deleted, and the run log and the evidence log say why.
+
+Issue #214: output whose manifest.json of the last run cannot be read or is
+not a JSON object is not reused either, for every extractor, and a manifest
+that is not an object does not end the batch in ``can_run_ingestion``.
 """
 from __future__ import annotations
 
@@ -572,3 +576,216 @@ def test_swiftbeaver_without_manifest_is_extracted_again_with_a_line(
         "[swiftbeaver] Output of the last run was not reused (no manifest.json of a run was found); "
         "the output folder was deleted with everything in it, to extract again"
     ]
+
+
+# ---------------------------------------------------------------------------
+# A manifest.json of the last run that cannot be read or is not a JSON object
+# (issue #214)
+# ---------------------------------------------------------------------------
+
+# The damaged manifests of the issue, and the start of the reason they give
+DAMAGED_MANIFESTS = {
+    "empty": (
+        b"",
+        "the manifest.json of the last run could not be read: {name}, "
+        "JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+    ),
+    "cut off": (
+        b'{"run_id": "r", "status": "ok", "fi',
+        "the manifest.json of the last run could not be read: {name}, "
+        "JSONDecodeError: Unterminated string starting at: line 1 column 33 (char 32)",
+    ),
+    "not an object": (
+        b"[]",
+        "the manifest.json of the last run is not a JSON object: {name} holds a JSON array",
+    ),
+}
+
+# Where the manifest of the last run is: at the top of the output folder
+# (most extractors) or in a run folder
+MANIFEST_LAYOUTS = {"output folder": "", "run folder": OLDER}
+
+
+class _TopLevelExtractor(_RunFolderExtractor):
+    """Writes ``output_dir/manifest.json`` beside a copied file, as most extractors do."""
+
+    def has_existing_output(self, output_dir):
+        return (output_dir / "manifest.json").exists()
+
+    def run_extraction(self, evidence_fs, output_dir, config, callbacks):  # noqa: ARG002
+        self.extracted += 1
+        self.files_seen_at_start = sorted(p.name for p in output_dir.iterdir())
+        (output_dir / "copied.bin").write_bytes(b"copied by " + config["run_id"].encode())
+        manifest = {"run_id": config["run_id"], "status": self.status, "urls": URLS}
+        (output_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return True
+
+    def run_ingestion(self, output_dir, evidence_conn, evidence_id, config, callbacks):  # noqa: ARG002
+        self.ingested += 1
+        manifest_path = output_dir / "manifest.json"
+        self.ingested_manifests.append(manifest_path)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for url in manifest["urls"]:
+            evidence_conn.execute(
+                "INSERT INTO urls (evidence_id, url, discovered_by, run_id) VALUES (?, ?, ?, ?)",
+                (evidence_id, url, NAME, manifest["run_id"]),
+            )
+        return {"urls": len(manifest["urls"])}
+
+
+def _damaged_output(output_dir: Path, folder: str, content: bytes) -> Path:
+    """Output of an earlier run whose manifest.json holds ``content``."""
+    directory = output_dir / folder if folder else output_dir
+    directory.mkdir(parents=True)
+    (directory / "copied.bin").write_bytes(b"copied by the earlier run")
+    path = directory / "manifest.json"
+    path.write_bytes(content)
+    return path
+
+
+@pytest.mark.parametrize("folder", MANIFEST_LAYOUTS.values(), ids=MANIFEST_LAYOUTS.keys())
+@pytest.mark.parametrize("kind", DAMAGED_MANIFESTS)
+def test_run_all_extracts_again_when_the_manifest_cannot_be_read(
+    case_context, tmp_path, evidence_logger, kind, folder
+):
+    content, reason = DAMAGED_MANIFESTS[kind]
+    output_dir = tmp_path / "output"
+    _damaged_output(output_dir, folder, content)
+    extractor = (_RunFolderExtractor if folder else _TopLevelExtractor)(output_dir)
+    # The extractor reports the output: before #214 it was reused
+    assert extractor.has_existing_output(output_dir)
+
+    worker, log, finished = make_worker(case_context, tmp_path, extractor, evidence_logger)
+    worker.run()
+
+    assert extractor.extracted == 1
+    # The new run starts in an empty folder: no file of the earlier run remains
+    assert extractor.files_seen_at_start == []
+    assert extractor.ingested == 1
+    assert finished[0][0] == [DISPLAY]
+    name = f"{folder}/manifest.json" if folder else "manifest.json"
+    assert_deleted_with(log, evidence_logger, reason.format(name=name))
+    # What was ingested is the output of the new run
+    assert urls_of(case_context) == [(url, worker._current_run_id) for url in URLS]
+
+
+@pytest.mark.parametrize("folder", MANIFEST_LAYOUTS.values(), ids=MANIFEST_LAYOUTS.keys())
+def test_run_all_reuses_a_readable_manifest_without_a_status(case_context, tmp_path, folder):
+    """Only a manifest that cannot be read or is not an object is a reason (#214)."""
+    output_dir = tmp_path / "output"
+    path = _damaged_output(output_dir, folder, b"")
+    path.write_text(json.dumps({"run_id": "earlier", "urls": URLS}), encoding="utf-8")
+    extractor = (_RunFolderExtractor if folder else _TopLevelExtractor)(output_dir)
+
+    worker, log, finished = make_worker(case_context, tmp_path, extractor)
+    worker.run()
+
+    assert extractor.extracted == 0
+    assert extractor.ingested == 1
+    assert (path.parent / "copied.bin").read_bytes() == b"copied by the earlier run"
+    assert finished[0][0] == [DISPLAY]
+    assert not_reused_lines(log) == []
+
+
+@pytest.mark.parametrize("kind", DAMAGED_MANIFESTS)
+@pytest.mark.parametrize("name, run_folder", REAL_RUN_FOLDER_EXTRACTORS)
+def test_real_extractor_with_a_damaged_run_folder_manifest_is_extracted_again(
+    case_context, extractor_registry, monkeypatch, tmp_path, evidence_logger, name, run_folder, kind
+):
+    content, reason = DAMAGED_MANIFESTS[kind]
+    extractor, runs = real_extractor(extractor_registry, monkeypatch, name)
+    output_dir = real_output_dir(extractor, case_context, tmp_path)
+    _damaged_output(output_dir, run_folder, content)
+
+    result, log = real_extract(case_context, tmp_path, extractor, evidence_logger)
+
+    assert result == (True, "")
+    assert runs == [1]
+    assert not (output_dir / run_folder).exists()
+    expected = f"Output of the last run was not reused ({reason.format(name=f'{run_folder}/manifest.json')})"
+    assert any(expected in line for line in log), log
+    assert any(expected in line for line in evidence_log_lines(evidence_logger))
+
+
+# Extractors that write no manifest.json of their own (as in
+# tests/extractors/_shared/test_output_reuse.py)
+NO_MANIFEST_OUTPUT = {"file_list", "bulk_extractor", "swiftbeaver"}
+RUN_FOLDERS = dict(REAL_RUN_FOLDER_EXTRACTORS)
+
+
+def _registered_names():
+    from tests.conftest import _build_extractor_registry
+
+    return sorted(e.metadata.name for e in _build_extractor_registry().get_all())
+
+
+@pytest.mark.parametrize("name", [n for n in _registered_names() if n not in NO_MANIFEST_OUTPUT])
+def test_every_real_extractor_with_an_empty_manifest_is_extracted_again(
+    case_context, extractor_registry, monkeypatch, tmp_path, name
+):
+    """For every extractor, with the manifest where the extractor writes it (#214)."""
+    extractor, runs = real_extractor(extractor_registry, monkeypatch, name)
+    output_dir = real_output_dir(extractor, case_context, tmp_path)
+    folder = RUN_FOLDERS.get(name, "")
+    _damaged_output(output_dir, folder, b"")
+
+    result, log = real_extract(case_context, tmp_path, extractor)
+
+    assert result == (True, "")
+    assert runs == [1]
+    manifest = f"{folder}/manifest.json" if folder else "manifest.json"
+    assert not_reused_lines(log) == [
+        f"[{name}] Output of the last run was not reused (the manifest.json of the last run "
+        f"could not be read: {manifest}, JSONDecodeError: Expecting value: line 1 column 1 (char 0)); "
+        "the output folder was deleted with everything in it, to extract again"
+    ]
+
+
+# The can_run_ingestion methods that used a manifest that is not a JSON object
+# as a dict and raised (#214), with a run folder as the extractor names it
+GUARDED_INGESTION_CHECKS = [
+    (name, run_folder) for name, run_folder in REAL_RUN_FOLDER_EXTRACTORS if name != "cache_simple"
+]
+
+
+@pytest.mark.parametrize("name, run_folder", GUARDED_INGESTION_CHECKS)
+def test_run_all_with_a_manifest_that_is_not_an_object_runs_the_other_ingestions(
+    case_context, extractor_registry, monkeypatch, tmp_path, name, run_folder
+):
+    """The extractor's ingestion is skipped with a reason; the batch goes on and ends."""
+    damaged = extractor_registry.get(name)
+
+    def run_extraction(output_dir, **kwargs):  # noqa: ARG001
+        # A run that leaves a manifest.json that is JSON but not an object
+        (output_dir / run_folder).mkdir(parents=True)
+        (output_dir / run_folder / "manifest.json").write_text("[]")
+        return True
+
+    monkeypatch.setattr(damaged, "run_extraction", run_extraction)
+    monkeypatch.setattr(damaged, "can_run_extraction", lambda *args, **kwargs: (True, ""))
+    other = _TopLevelExtractor(tmp_path / "other_output")
+
+    worker = ExtractAndIngestWorker(
+        extractors=[damaged, other],
+        evidence_fs=None,
+        evidence_source_path=None,
+        evidence_id=case_context.evidence_id,
+        evidence_label=case_context.evidence_label,
+        workspace_dir=tmp_path,
+        db_manager=case_context.manager,
+    )
+    log: list[str] = []
+    finished: list[tuple] = []
+    worker.log_message.connect(log.append)
+    worker.batch_finished.connect(lambda *args: finished.append(args))
+
+    worker.run()
+
+    assert len(finished) == 1
+    succeeded, partial, skipped, failed, cancelled, _ = finished[0]
+    assert (succeeded, partial, failed, cancelled) == ([DISPLAY], [], [], False)
+    display = damaged.metadata.display_name
+    assert [entry[0] for entry in skipped] == [display]
+    assert f"{run_folder}/manifest.json is not a JSON object" in skipped[0][1]
+    assert other.ingested == 1
+    assert urls_of(case_context) == [(url, worker._current_run_id) for url in URLS]

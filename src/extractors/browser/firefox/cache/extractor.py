@@ -149,13 +149,17 @@ class CacheFirefoxExtractor(BaseExtractor):
             return False, "No extraction manifests found. Run extraction first."
 
         latest_manifest = sorted(manifests)[-1]
+        name = f"{latest_manifest.parent.name}/{latest_manifest.name}"
         try:
             manifest_data = json.loads(latest_manifest.read_text())
-            status = manifest_data.get("status", "ok")
-            if status not in ("ok", "partial"):
-                return False, f"Extraction status is '{status}', not 'ok'. Re-run extraction."
-        except (json.JSONDecodeError, IOError) as e:
-            return False, f"Cannot read manifest: {e}"
+        except (ValueError, OSError, RecursionError) as e:
+            # ValueError: the JSON cannot be parsed or the text cannot be decoded (#214)
+            return False, f"Cannot read manifest {name}: {e}"
+        if not isinstance(manifest_data, dict):
+            return False, f"Manifest {name} is not a JSON object. Re-run extraction."
+        status = manifest_data.get("status", "ok")
+        if status not in ("ok", "partial"):
+            return False, f"Extraction status is '{status}', not 'ok'. Re-run extraction."
 
         return True, ""
 

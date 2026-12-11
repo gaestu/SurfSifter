@@ -8,6 +8,13 @@ Every other ending (``ok``, ``partial``, ``skipped``, no status) keeps the
 behaviour it had: the output can be ingested, and **Run All** and the
 case-wide run reuse it unless ``output_reuse_decision`` gives another reason.
 
+A ``manifest.json`` that cannot be read or is not a JSON object has no
+status for ``last_run_status``, ``unusable_run_status`` and
+``has_reusable_output`` (**Run Extraction**, the unattended run of the
+Extraction tab and **Ingest Results** keep their rule). For
+``output_reuse_decision`` it is a reason of its own: **Run All** and the
+case-wide run do not reuse such output (#214).
+
 The rule lives here, not in the extractors: callers combine the extractor's
 ``has_existing_output()`` with the status of the run's manifest.
 ``output_reuse_decision`` is the check of **Run All** and the case-wide run:
@@ -31,7 +38,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # Manifest statuses whose output is neither reused nor ingested
 NOT_REUSED_STATUSES = frozenset({"error", "cancelled"})
@@ -68,14 +75,28 @@ def last_run_manifest(output_dir: Path) -> Optional[Path]:
     return run_manifests[-1] if run_manifests else None
 
 
+def _load_manifest(manifest_path: Path) -> Tuple[Any, Optional[BaseException]]:
+    """
+    The JSON value in ``manifest_path`` and None, or None and the error with
+    which reading or parsing it failed (``OSError``, ``ValueError`` such as a
+    ``JSONDecodeError`` or ``UnicodeDecodeError``, ``RecursionError``).
+    """
+    try:
+        return json.loads(manifest_path.read_text(encoding="utf-8")), None
+    except (OSError, ValueError, RecursionError) as exc:
+        return None, exc
+
+
 def _read_last_run_manifest(output_dir: Path) -> Optional[Dict[str, Any]]:
-    """The last run's manifest, or None if there is none or it cannot be read."""
+    """
+    The last run's manifest, or None if there is none, it cannot be read, or
+    it is not a JSON object.
+    """
     manifest_path = last_run_manifest(output_dir)
     if manifest_path is None:
         return None
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
+    manifest, error = _load_manifest(manifest_path)
+    if error is not None:
         return None
     return manifest if isinstance(manifest, dict) else None
 
@@ -84,7 +105,9 @@ def last_run_status(output_dir: Path) -> Optional[str]:
     """
     The ``status`` of the last run's manifest, or None.
 
-    None when there is no manifest, it cannot be read, or it has no status.
+    None when there is no manifest, it cannot be read, it is not a JSON
+    object, or it has no status (a status that is not a text counts as
+    none).
     """
     manifest = _read_last_run_manifest(output_dir)
     status = manifest.get("status") if manifest else None
@@ -122,7 +145,10 @@ def has_reusable_output(extractor, output_dir: Path) -> bool:
 
     True when the extractor reports existing output
     (``has_existing_output()``) and the last run did not end with ``error``
-    or ``cancelled``. Exceptions of ``has_existing_output()`` are passed on.
+    or ``cancelled``. A manifest that cannot be read or is not a JSON object
+    counts here as one without a status, so it does not make this False
+    (``output_reuse_decision`` gives it a reason of its own, #214).
+    Exceptions of ``has_existing_output()`` are passed on.
     """
     if not extractor.has_existing_output(output_dir):
         return False
@@ -151,6 +177,58 @@ def _not_reused(detail: str) -> str:
 
 def _one_line(text: str) -> str:
     return " ".join(str(text).split())
+
+
+def _error_text(error: BaseException) -> str:
+    """The type and the text of ``error`` on one line."""
+    text = _one_line(str(error))
+    return f"{type(error).__name__}: {text}" if text else type(error).__name__
+
+
+def _json_kind(value: Any) -> str:
+    """
+    What a JSON value that is not an object is, for the log (``json.loads``
+    gives a list, str, bool, int, float or None for it).
+    """
+    if isinstance(value, list):
+        return "a JSON array"
+    if isinstance(value, str):
+        return "a JSON string"
+    if isinstance(value, bool):
+        return "a JSON boolean"
+    if isinstance(value, (int, float)):
+        return "a JSON number"
+    return "JSON null"
+
+
+def _read_decision_manifest(
+    output_dir: Path, manifest_path: Path
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    The manifest of the last run and None, or None and why it cannot be used
+    (#214).
+
+    It cannot be used when it could not be read (reading the file or parsing
+    its JSON failed) or when it is JSON but not a JSON object. The line names
+    the file (``manifest.json`` or ``<run folder>/manifest.json``). The file
+    is read once; ``output_reuse_decision`` takes the status from the
+    manifest returned here.
+    """
+    if manifest_path.parent == output_dir:
+        name = MANIFEST_NAME
+    else:
+        name = f"{_one_line(manifest_path.parent.name)}/{MANIFEST_NAME}"
+    manifest, error = _load_manifest(manifest_path)
+    if error is not None:
+        return None, _not_reused(
+            f"the {MANIFEST_NAME} of the last run could not be read: {name}, {_error_text(error)}"
+        )
+    if not isinstance(manifest, dict):
+        return None, _not_reused(
+            f"the {MANIFEST_NAME} of the last run is not a JSON object: "
+            f"{name} holds {_json_kind(manifest)}"
+        )
+    return manifest, None
 
 
 def _run_folder_manifests(output_dir: Path) -> List[Path]:
@@ -216,6 +294,10 @@ def output_reuse_decision(extractor, output_dir: Path) -> ReuseDecision:
     - a manifest of a run is found (``last_run_manifest``: in the output
       folder, or else in the folder named by a run id that sorts last among
       those that have one);
+    - that manifest can be read and is a JSON object (#214): a manifest whose
+      file cannot be read or whose JSON cannot be parsed, and one that is
+      JSON but not an object, are each a reason of their own, and not taken
+      for a manifest without a status;
     - that run did not end with ``error`` or ``cancelled`` (#96);
     - it can be taken as the last run (``_other_last_run``): no folder named
       by a run id that sorts after it and has no ``manifest.json``, and no
@@ -238,7 +320,10 @@ def output_reuse_decision(extractor, output_dir: Path) -> ReuseDecision:
     manifest_path = last_run_manifest(output_dir)
     if manifest_path is None:
         return ReuseDecision(False, _not_reused(f"no {MANIFEST_NAME} of a run was found"))
-    unusable = not_reused_message(output_dir)
+    manifest, damaged = _read_decision_manifest(output_dir, manifest_path)
+    if damaged:
+        return ReuseDecision(False, damaged)
+    unusable = _status_message(manifest)
     if unusable:
         return ReuseDecision(False, unusable)
     other = _other_last_run(output_dir, manifest_path)
@@ -253,9 +338,7 @@ def output_reuse_decision(extractor, output_dir: Path) -> ReuseDecision:
 
 def check_failed_message(error: BaseException) -> str:
     """Start of the log line when the check of ``output_reuse_decision`` failed."""
-    text = _one_line(str(error))
-    error_text = f"{type(error).__name__}: {text}" if text else type(error).__name__
-    return _not_reused(f"the check of the output failed: {error_text}")
+    return _not_reused(f"the check of the output failed: {_error_text(error)}")
 
 
 @dataclass(frozen=True)
@@ -444,7 +527,11 @@ def not_reused_message(output_dir: Path) -> Optional[str]:
     Example: ``Output of the last run was not reused (status: cancelled,
     run_id: 20261201_090000_ab12cd34, 3 files)``
     """
-    manifest = _read_last_run_manifest(output_dir)
+    return _status_message(_read_last_run_manifest(output_dir))
+
+
+def _status_message(manifest: Optional[Dict[str, Any]]) -> Optional[str]:
+    """``not_reused_message`` for a manifest that was read already (None: none)."""
     status = manifest.get("status") if manifest else None
     if not isinstance(status, str) or status not in NOT_REUSED_STATUSES:
         return None
