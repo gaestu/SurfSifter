@@ -17,6 +17,7 @@ from .case import (
 
 # Evidence removal dialog
 from .remove_evidence import RemoveEvidenceDialog
+from .relink_image import RelinkImageDialog
 
 # Add Folder dialog (directory evidence)
 from .add_folder_evidence import AddFolderEvidenceDialog
@@ -108,6 +109,7 @@ __all__ = [
     "PartitionSelectionDialog",
     # Evidence removal
     "RemoveEvidenceDialog",
+    "RelinkImageDialog",
     # Folder evidence
     "AddFolderEvidenceDialog",
     "EvidenceNameDialog",

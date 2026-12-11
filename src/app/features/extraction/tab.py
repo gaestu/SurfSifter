@@ -2503,7 +2503,10 @@ class ExtractionTab(QWidget):
             return None, f"❌ Cannot access evidence file: {e}"
 
         if not exists:
-            return None, f"⚠️ Evidence source not found: {source_path}"
+            return None, (
+                f"⚠️ Evidence source not found: {source_path}. "
+                "If the image was moved, use Relink Image beside Remove Evidence."
+            )
 
         # Case 1: Directory - use MountedFS
         if source_path.is_dir():

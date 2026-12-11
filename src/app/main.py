@@ -66,10 +66,12 @@ from core.database import (
     find_case_database,
     free_evidence_label,
     insert_evidence,
+    relink_evidence_source,
     slugify_label,
 )
 from core.database.manager import clear_refused_evidences
 from core.evidence_fs import MountedFS, PyEwfTskFS, find_ewf_segments, list_ewf_partitions
+from core.ewf_identity import RelinkCheck, identity_json, read_ewf_identity
 from core.logging import configure_logging, get_logger, log_traceback_text
 
 from .data import STATS_PROCESS_LOG, OverviewStats, discard_case_stats_cache
@@ -85,6 +87,10 @@ from .features.timeline import TimelineTab
 from .features.tags import TagsTab
 from .features.settings import PreferencesDialog
 from .common.dialogs import show_error_dialog, CreateCaseDialog, ValidationDialog, ExportDialog, ImportDialog, RemoveEvidenceDialog, AddFolderEvidenceDialog, EvidenceNameDialog
+from .common.dialogs import RelinkImageDialog
+from .common.dialogs.relink_image import relink_result_text
+from .services.evidence_access import is_first_segment
+from .services.relink_image_worker import RelinkCheckConfig, RelinkImageCheckTask
 from .common.dialogs.add_folder_evidence import MAX_LABEL_LENGTH
 from .common.dialogs.evidence_name import is_same_image
 from .services.workers import (
@@ -273,6 +279,16 @@ class MainWindow(QMainWindow):
             self._case_load_task = None
         self._case_load_generation += 1
 
+        # A Relink Image check reads the whole image: it is cancelled, and
+        # its end no longer shows a message (issue #41)
+        for task in list(self._active_tasks):
+            if isinstance(task, RelinkImageCheckTask):
+                try:
+                    task.signals.finished.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+                task.cancel()
+
         # Wait for thread pool to finish (with timeout)
         LOGGER.info("Waiting for background tasks to complete...")
         if not self.thread_pool.waitForDone(5000):  # 5 second timeout
@@ -392,11 +408,20 @@ class MainWindow(QMainWindow):
         self.remove_evidence_button.setEnabled(False)
         self.remove_evidence_button.clicked.connect(self._remove_evidence_dialog)
 
+        # Point an evidence at its moved image, after a hash check (issue #41)
+        self.relink_image_button = QPushButton("Relink Image")
+        self.relink_image_button.setToolTip(
+            "Point an evidence at its image after the image or the case was moved"
+        )
+        self.relink_image_button.setEnabled(False)
+        self.relink_image_button.clicked.connect(self._relink_image_dialog)
+
         header_layout.addWidget(self.open_case_button)
         header_layout.addWidget(self.create_case_button)
         header_layout.addWidget(self.add_evidence_button)
         header_layout.addWidget(self.add_folder_button)
         header_layout.addWidget(self.remove_evidence_button)
+        header_layout.addWidget(self.relink_image_button)
         header_layout.addStretch()
         header_layout.addWidget(self.case_label)
 
@@ -1555,6 +1580,7 @@ class MainWindow(QMainWindow):
         self.add_evidence_button.setEnabled(True)
         self.add_folder_button.setEnabled(True)
         self.remove_evidence_button.setEnabled(True)
+        self.relink_image_button.setEnabled(True)
         self.validate_case_action.setEnabled(True)
         self.export_case_action.setEnabled(True)
 
@@ -1738,7 +1764,8 @@ class MainWindow(QMainWindow):
 
     def _record_evidence(self, source_path: Path, partition_index: Optional[int] = None,
                         partition_info: Optional[str] = None, *,
-                        label: Optional[str] = None) -> int:
+                        label: Optional[str] = None,
+                        ewf_info_json: Optional[str] = None) -> int:
         """
         Record an evidence in the case database and in the case audit log.
 
@@ -1749,6 +1776,7 @@ class MainWindow(QMainWindow):
             partition_info: Partitions of the image as JSON
             label: Evidence name. Default: derived from the file name of the
                 image. A folder is recorded with the name given in its form.
+            ewf_info_json: Identity record of an EWF image (issue #41)
         """
         assert self.conn is not None
         assert self.case_db_id is not None
@@ -1776,6 +1804,7 @@ class MainWindow(QMainWindow):
             added_at_utc=utc_now,
             partition_index=partition_index,
             partition_info=partition_info,
+            ewf_info_json=ewf_info_json,
         )
         self.logger.info("Registered evidence %s (id=%s, partition=%s)",
                         source_path, evidence_id, partition_index)
@@ -2041,6 +2070,9 @@ class MainWindow(QMainWindow):
                                               '.e06', '.e07', '.e08', '.e09'}
 
             if is_ewf:
+                # The identity record of the image, for a later Relink Image
+                # (issue #41); read in the detection thread below
+                ewf_info_json: Optional[str] = None
                 # Discover segments and partitions in background thread.
                 # Only the partition detection is inside this try: its except
                 # branch reports a failed detection, and the evidence is then
@@ -2071,8 +2103,15 @@ class MainWindow(QMainWindow):
                             self.ewf_segments = ewf_segments
                             self.partitions = None
                             self.error = None
+                            self.identity = None
+                            self.identity_error = None
 
                         def run(self):
+                            # Read first: a failed partition detection keeps it
+                            try:
+                                self.identity = read_ewf_identity(self.ewf_segments)
+                            except Exception as e:
+                                self.identity_error = e
                             try:
                                 self.partitions = list_ewf_partitions(self.ewf_segments)
                             except Exception as e:
@@ -2087,6 +2126,14 @@ class MainWindow(QMainWindow):
                         detection_thread.wait(100)
 
                     progress.close()
+
+                    if detection_thread.identity is not None:
+                        ewf_info_json = identity_json(detection_thread.identity)
+                    else:
+                        self.logger.warning(
+                            "The image record of %s could not be read (Relink Image will compare "
+                            "less): %s", path, detection_thread.identity_error,
+                        )
 
                     # Check for errors
                     if detection_thread.error:
@@ -2111,7 +2158,9 @@ class MainWindow(QMainWindow):
 
                 # Add evidence with all partition data (None after a failed
                 # detection). No specific partition: partition_index=None.
-                evidence_id = self._record_new_evidence(path, partition_info_json, label=label)
+                evidence_id = self._record_new_evidence(
+                    path, partition_info_json, label=label, ewf_info_json=ewf_info_json
+                )
                 if evidence_id is None:
                     continue
                 added += 1
@@ -2350,6 +2399,7 @@ class MainWindow(QMainWindow):
         partition_info: Optional[str],
         *,
         label: Optional[str] = None,
+        ewf_info_json: Optional[str] = None,
     ) -> Optional[int]:
         """
         Record a selected image or folder as a new evidence of the case.
@@ -2358,6 +2408,7 @@ class MainWindow(QMainWindow):
             source_path: The image file or the folder
             partition_info: Partitions of the image as JSON
             label: Evidence name (default: the file name of the image)
+            ewf_info_json: Identity record of an EWF image (issue #41)
 
         Returns:
             The evidence id, or None if recording failed (the user is told).
@@ -2368,6 +2419,7 @@ class MainWindow(QMainWindow):
                 partition_index=None,
                 partition_info=partition_info,
                 label=label,
+                ewf_info_json=ewf_info_json,
             )
         except Exception as exc:
             self.logger.exception("Failed to add evidence %s", source_path)
@@ -2465,6 +2517,290 @@ class MainWindow(QMainWindow):
                 text += f"\n\n{failure_note}"
             _show_plain_warning(self, "Evidence Tab Failed", text)
             return None
+
+    # Relink Image (issue #41) --------------------------------------------
+
+    def _relink_image_dialog(self) -> None:
+        """
+        Point an evidence at its image in a new place, after a check.
+
+        The dialog chooses the evidence and the image. A background task
+        compares what the case recorded about the image with the selected
+        image and computes MD5 and SHA-1 of all its media data
+        (``RelinkImageCheckTask``). The path is stored only if no compared
+        value differs (``_apply_relink``). Every refusal after the choice is
+        written to the case audit log and the evidence log.
+        """
+        if self._case_change_busy():
+            return
+        if not self.case_path or not self.case_data:
+            QMessageBox.warning(self, "No Case", "Open or create a case first.")
+            return
+        evidences = []
+        for row in self.case_data.list_evidences():
+            evidence = self.case_data.get_evidence(int(row["id"]))
+            if evidence:
+                evidences.append(evidence)
+        dialog = RelinkImageDialog(evidences, start_folder=self.case_path, parent=self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        evidence = dialog.selected_evidence()
+        image_path = dialog.selected_image()
+        if evidence is None or image_path is None:
+            return
+        self._start_relink_check(evidence, image_path)
+
+    def _start_relink_check(self, evidence: Dict[str, Any], image_path: Path) -> None:
+        """Refuse what cannot be relinked, else start the check of the image."""
+        evidence_id = int(evidence["id"])
+        old_path = evidence.get("source_path") or ""
+        if not is_first_segment(image_path):
+            self._refuse_relink(
+                evidence, image_path,
+                f"{image_path.name} is not the first segment of an EWF image (.E01).",
+            )
+            return
+        if str(image_path) == old_path:
+            QMessageBox.information(
+                self,
+                "Image Not Relinked",
+                plain_text(f"{image_path} is already the image of evidence '{evidence.get('label')}'. "
+                           "Nothing was changed."),
+            )
+            return
+        if self.case_data is not None and self.case_data.stats_cache.writes_open(evidence_id):
+            self._refuse_relink(
+                evidence, image_path,
+                "The evidence is being extracted or ingested. Cancel the run or wait until it "
+                "has ended, then relink the image again.",
+            )
+            return
+
+        task = RelinkImageCheckTask(RelinkCheckConfig(evidence=dict(evidence), image_path=image_path))
+        state = {"result": None, "error": None}
+        progress = QProgressDialog(
+            plain_text(f"Checking {image_path.name}…"), "Cancel", 0, 100, self
+        )
+        progress.setWindowTitle("Relink Image")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumWidth(500)
+        # Open until the task has ended, also after Cancel
+        keep_open_after_cancel(progress)
+        task_ref = weakref.ref(task)
+
+        def on_progress(percent: int, message: str) -> None:
+            current = task_ref()
+            if current is not None and current.is_cancelled():
+                return  # the dialog says that the cancel is on its way
+            progress.setValue(max(0, min(100, int(percent))))
+            progress.setLabelText(plain_text(message))
+
+        def on_cancel() -> None:
+            show_cancel_pending(progress, "Cancelling the check…")
+            current = task_ref()
+            if current is not None:
+                current.cancel()
+
+        def on_result(check: object) -> None:
+            state["result"] = check
+
+        def on_error(message: str, _details: str) -> None:
+            state["error"] = message
+
+        def on_finished() -> None:
+            finished_task = task_ref()
+            # A result that arrived after Cancel is not used. Read before the
+            # dialog is closed: its close event emits canceled()
+            cancelled = finished_task is not None and finished_task.is_cancelled()
+            progress.canceled.disconnect(on_cancel)
+            progress.close()
+            if finished_task is not None and finished_task in self._active_tasks:
+                self._active_tasks.remove(finished_task)
+            self._on_relink_check_ended(
+                evidence, image_path, None if cancelled else state["result"], state["error"]
+            )
+
+        progress.canceled.connect(on_cancel)
+        task.signals.progress.connect(on_progress)
+        task.signals.result.connect(on_result)
+        task.signals.error.connect(on_error)
+        task.signals.finished.connect(on_finished)
+        # Referenced until it ends, or its handlers may never run
+        self._active_tasks.append(task)
+        self.logger.info("Relink Image: checking %s for evidence id=%s", image_path, evidence_id)
+        self.thread_pool.start(task)
+        progress.show()
+
+    def _on_relink_check_ended(
+        self,
+        evidence: Dict[str, Any],
+        image_path: Path,
+        check: Optional[object],
+        error: Optional[str],
+    ) -> None:
+        """Store the new path after a check that passed, else say why not."""
+        if error is not None:
+            self._refuse_relink(evidence, image_path, f"The selected image could not be checked: {error}")
+            return
+        if not isinstance(check, RelinkCheck):
+            self._refuse_relink(evidence, image_path, "The check was cancelled.")
+            return
+        if not check.passed:
+            self._refuse_relink(evidence, image_path, check.refusal_reason(), check)
+            return
+        self._apply_relink(evidence, image_path, check)
+
+    def _apply_relink(self, evidence: Dict[str, Any], image_path: Path, check: RelinkCheck) -> None:
+        """Store the new path and the image record, log it and update the evidence tab."""
+        evidence_id = int(evidence["id"])
+        label = evidence.get("label") or f"Evidence {evidence_id:d}"
+        old_path = evidence.get("source_path") or ""
+        # A run may have started while the image was read
+        if self.case_data is None or self.conn is None:
+            self._refuse_relink(evidence, image_path, "The case was closed during the check.", check)
+            return
+        if self.case_data.stats_cache.writes_open(evidence_id):
+            self._refuse_relink(
+                evidence, image_path,
+                "An extraction or ingestion of the evidence was started during the check. "
+                "Relink the image again when it has ended.",
+                check,
+            )
+            return
+        try:
+            relink_evidence_source(
+                self.conn,
+                evidence_id,
+                old_source_path=old_path,
+                new_source_path=str(image_path),
+                ewf_info_json=identity_json(check.identity),
+            )
+        except Exception as exc:
+            self.logger.exception("Relink Image: the new path of evidence id=%s was not stored", evidence_id)
+            self._refuse_relink(evidence, image_path, f"The new path could not be stored: {exc}", check)
+            return
+
+        self.logger.info("Relink Image: evidence id=%s now uses %s (was %s)", evidence_id, image_path, old_path)
+        self._log_relink_outcome(evidence, image_path, None, check)
+        self._refresh_evidence_source(evidence_id)
+        QMessageBox.information(
+            self,
+            "Image Relinked",
+            plain_text(
+                f"Evidence '{label}' now uses\n{image_path}\n(was {old_path}).\n\n"
+                f"{relink_result_text(check)}"
+            ),
+        )
+
+    def _refuse_relink(
+        self,
+        evidence: Dict[str, Any],
+        image_path: Path,
+        reason: str,
+        check: Optional[RelinkCheck] = None,
+    ) -> None:
+        """Say why the path was not changed, and log it."""
+        evidence_id = int(evidence["id"])
+        label = evidence.get("label") or f"Evidence {evidence_id:d}"
+        old_path = evidence.get("source_path") or ""
+        self.logger.info("Relink Image: evidence id=%s not relinked to %s: %s", evidence_id, image_path, reason)
+        self._log_relink_outcome(evidence, image_path, reason, check)
+        text = f"Evidence '{label}' still uses\n{old_path}\n\n{reason}"
+        if check is not None:
+            text += f"\n\n{relink_result_text(check)}"
+        _show_plain_warning(self, "Image Not Relinked", text)
+
+    def _log_relink_outcome(
+        self,
+        evidence: Dict[str, Any],
+        image_path: Path,
+        refused_reason: Optional[str],
+        check: Optional[RelinkCheck],
+    ) -> None:
+        """
+        Write a relink (``refused_reason`` None) or a refused relink to the
+        case audit log and the evidence log. The audit entry of a relink
+        keeps the image record the evidence had before.
+        """
+        evidence_id = int(evidence["id"])
+        label = evidence.get("label") or f"Evidence {evidence_id:d}"
+        old_path = evidence.get("source_path") or ""
+        summary = check.summary() if check is not None else ""
+        details = check.details() if check is not None else None
+        case_logger = self.audit_logger.case_logger
+        if case_logger:
+            try:
+                if refused_reason is None:
+                    case_logger.log_evidence_relinked(
+                        evidence_id, label, old_path, str(image_path), summary,
+                        {**(details or {}), "old_ewf_info_json": evidence.get("ewf_info_json")},
+                    )
+                else:
+                    case_logger.log_evidence_relink_refused(
+                        evidence_id, label, old_path, str(image_path), refused_reason, summary, details
+                    )
+            except Exception as exc:
+                self.logger.warning("Could not write the relink to the case audit log: %s", exc)
+        evidence_logger = self._relink_evidence_logger(evidence_id, label)
+        if evidence_logger is not None:
+            try:
+                if refused_reason is None:
+                    evidence_logger.log_image_relinked(old_path, str(image_path), summary)
+                else:
+                    evidence_logger.log_image_relink_refused(old_path, str(image_path), refused_reason, summary)
+            except Exception as exc:
+                self.logger.warning("Could not write the relink to the log of evidence id=%s: %s", evidence_id, exc)
+
+    def _relink_evidence_logger(self, evidence_id: int, label: str):
+        """The log of the evidence, or None if it cannot be opened."""
+        if not self.db_manager:
+            return None
+        try:
+            evidence_db_path = self.db_manager.evidence_db_path(evidence_id, label, create_dirs=False)
+        except ValueError:
+            evidence_db_path = None  # no folder name, no database
+        try:
+            return self.audit_logger.get_evidence_logger(evidence_id, evidence_db_path)
+        except Exception as exc:
+            self.logger.warning("Could not open the log of evidence id=%s: %s", evidence_id, exc)
+            return None
+
+    def _refresh_evidence_source(self, evidence_id: int) -> None:
+        """Show the new path in the Case tab, let the File List check the
+        source again, and give the Extractors tab of the evidence its row
+        with the new path.
+
+        A file system it opened on the old path is dropped; the next run
+        opens the new image.
+        """
+        if self.case_data is None:
+            return
+        # The evidence list of the Case tab names the image
+        self.case_info_tab.load_evidences(self.case_data.list_evidences())
+        tab_index = self._evidence_tabs.get(evidence_id)
+        if tab_index is None:
+            return
+        evidence_tab_widget = self.main_tabs.widget(tab_index)
+        # The File List shows its export from the evidence once it finds the image
+        file_list_tab = evidence_tab_widget.property("file_list_tab") if evidence_tab_widget else None
+        if file_list_tab is not None and hasattr(file_list_tab, "evidence_source_changed"):
+            file_list_tab.evidence_source_changed()
+        extraction_tab = evidence_tab_widget.property("extraction_tab") if evidence_tab_widget else None
+        if extraction_tab is None or not hasattr(extraction_tab, "set_current_case"):
+            return
+        evidence = self.case_data.get_evidence(evidence_id)
+        if not evidence:
+            return
+        extraction_tab.set_current_case(
+            case=extraction_tab.current_case,
+            evidence=evidence,
+            evidence_fs=None,
+            db_manager=self.db_manager,
+            audit_logger=self.audit_logger,
+        )
 
     def _remove_evidence_dialog(self) -> None:
         """

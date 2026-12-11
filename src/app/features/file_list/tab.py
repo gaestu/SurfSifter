@@ -1228,6 +1228,11 @@ class FileListTab(QWidget):
     # Evidence file export
     # ------------------------------------------------------------------
 
+    def evidence_source_changed(self) -> None:
+        """The source of the evidence was changed (Relink Image, #41): it is
+        checked again when the context menu is opened next."""
+        self._evidence_has_source = None
+
     def _check_evidence_source(self) -> None:
         """Resolve whether the evidence has an accessible source on disk.
 

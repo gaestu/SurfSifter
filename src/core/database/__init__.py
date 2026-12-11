@@ -122,6 +122,12 @@ from .evidence_names import (
     insert_evidence,
 )
 
+# The image of an evidence: Relink Image (issue #41)
+from .evidence_source import (
+    EvidenceSourceChanged,
+    relink_evidence_source,
+)
+
 # Generic CRUD helpers
 from .helpers import (
     insert_row,
@@ -646,6 +652,8 @@ __all__ = [
     "evidence_with_same_slug",
     "free_evidence_label",
     "insert_evidence",
+    "EvidenceSourceChanged",
+    "relink_evidence_source",
     # Generic CRUD helpers
     "insert_row",
     "insert_rows",

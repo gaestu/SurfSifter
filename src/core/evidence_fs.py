@@ -9,7 +9,7 @@ import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from .logging import get_logger
 
@@ -230,6 +230,22 @@ _SIGNATURE_PARTITION_TEXT = {
     "luks": "The partition has a LUKS signature. "
             "SurfSifter cannot decrypt LUKS volumes.",
 }
+
+
+def open_ewf_handle(ewf_paths: Sequence[Path]) -> Any:
+    """
+    Open an EWF image read-only with pyewf and return the handle.
+
+    For reading the image as a whole (its stored hashes, header values and
+    media data, ``core.ewf_identity``); the caller closes the handle.
+    """
+    try:
+        import pyewf  # type: ignore
+    except ModuleNotFoundError as exc:  # pragma: no cover - dependency guard
+        raise RuntimeError("Reading an EWF image requires pyewf.") from exc
+    handle = pyewf.handle()
+    handle.open([str(path) for path in ewf_paths])
+    return handle
 
 
 def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:

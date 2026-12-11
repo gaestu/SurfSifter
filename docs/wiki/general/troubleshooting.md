@@ -77,6 +77,11 @@
 - Re-check that the image is not corrupted and all segments are present.
 - Confirm libewf/libtsk are installed correctly on Linux.
 
+**Symptom:** An extraction reports `Evidence source not found`, or the validation check **Evidence Files** reports an inaccessible evidence file.
+- The image is no longer at the path it had when it was added: it was moved, its disk is mounted elsewhere, or the case was opened on another workstation or imported.
+- If the disk or share is only not mounted, mount it at the same path again.
+- Otherwise use **Relink Image** (beside **Remove Evidence**) to point the evidence at the image in its new place. The image is checked first; see [[general/evidence-and-cases|Evidence and Cases]] → Moving an image. Do not remove the evidence and add the image again: that deletes its results.
+
 **Symptom:** "Evidence Tab Failed" after adding an image or a folder.
 - The image or folder was added to the case, but its tab could not be set up. The message names the step that failed and the error.
 - Close and open the case again: the evidence then has its tab. Do not add the image a second time: that makes a second evidence of the same image (versions after 0.5.0-beta ask for another name for it; versions up to 0.5.0-beta gave it the evidence folder of the first).

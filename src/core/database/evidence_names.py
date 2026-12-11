@@ -121,6 +121,7 @@ def insert_evidence(
     added_at_utc: str,
     partition_index: Optional[int] = None,
     partition_info: Optional[str] = None,
+    ewf_info_json: Optional[str] = None,
 ) -> int:
     """
     Write the row of a new evidence to the case database.
@@ -139,6 +140,9 @@ def insert_evidence(
         added_at_utc: ISO 8601 UTC time (set by the caller)
         partition_index: Partition the evidence is limited to
         partition_info: Partitions of the image as JSON
+        ewf_info_json: Identity record of an EWF image
+            (``core.ewf_identity``); None for a folder or when it could
+            not be read
 
     Returns:
         The id of the new evidence.
@@ -165,10 +169,11 @@ def insert_evidence(
         cursor = conn.execute(
             """
             INSERT INTO evidences(case_id, label, source_path, size, added_at_utc, read_only,
-                                  partition_index, partition_info)
-            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                                  partition_index, partition_info, ewf_info_json)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
             """,
-            (case_id, label, source_path, size, added_at_utc, partition_index, partition_info),
+            (case_id, label, source_path, size, added_at_utc, partition_index, partition_info,
+             ewf_info_json),
         )
         if own_transaction:
             conn.commit()

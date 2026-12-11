@@ -356,6 +356,70 @@ class CaseLogger:
         self._write_to_db("INFO", "evidence", "added", "evidence", evidence_id,
                           {"label": label, "source_path": source_path, "size_bytes": size_bytes})
 
+    def log_evidence_relinked(
+        self,
+        evidence_id: int,
+        label: str,
+        old_source_path: str,
+        new_source_path: str,
+        summary: str,
+        details: Dict[str, Any],
+    ):
+        """
+        Log that an evidence was pointed at its moved image (Relink Image, #41).
+
+        Args:
+            evidence_id: Id of the evidence
+            label: Its name
+            old_source_path: The path it had
+            new_source_path: The path of the selected image
+            summary: What was compared, on one line
+                (``core.ewf_identity.RelinkCheck.summary``)
+            details: The comparisons (``RelinkCheck.details``)
+        """
+        msg = (
+            f"Evidence image relinked: {label} (id={evidence_id}, "
+            f"from {old_source_path} to {new_source_path}); {summary}"
+        )
+        self._logger.info(msg)
+        self._write_to_db("INFO", "evidence", "relinked", "evidence", evidence_id,
+                          {"label": label, "old_source_path": old_source_path,
+                           "new_source_path": new_source_path, **details})
+
+    def log_evidence_relink_refused(
+        self,
+        evidence_id: int,
+        label: str,
+        source_path: str,
+        selected_path: str,
+        reason: str,
+        summary: str = "",
+        details: Optional[Dict[str, Any]] = None,
+    ):
+        """
+        Log that Relink Image did not change the path of an evidence (#41).
+
+        Args:
+            evidence_id: Id of the evidence
+            label: Its name
+            source_path: The path it keeps
+            selected_path: The image that was selected
+            reason: Why the path was not changed
+            summary: What was compared, on one line; empty if the check did
+                not get that far
+            details: The comparisons, if there are any
+        """
+        msg = (
+            f"Evidence image not relinked: {label} (id={evidence_id}, path {source_path}, "
+            f"selected {selected_path}): {reason}"
+        )
+        if summary:
+            msg += f"; {summary}"
+        self._logger.warning(msg)
+        self._write_to_db("WARNING", "evidence", "relink_refused", "evidence", evidence_id,
+                          {"label": label, "source_path": source_path,
+                           "selected_path": selected_path, "reason": reason, **(details or {})})
+
     def log_folder_evidence_options(
         self,
         evidence_id: int,
@@ -915,6 +979,20 @@ class EvidenceLogger:
         extra = {"extractor": "downloads"}
         hash_str = f", sha256={sha256[:16]}..." if sha256 else ""
         self._logger.info(f"Download acquired: {url} -> {local_path}{hash_str}", extra=extra)
+
+    def log_image_relinked(self, old_source_path: str, new_source_path: str, summary: str):
+        """Log that this evidence was pointed at its moved image (Relink Image, #41)."""
+        self._logger.info(
+            f"Evidence image relinked from {old_source_path} to {new_source_path}; {summary}",
+            extra={"extractor": "relink"},
+        )
+
+    def log_image_relink_refused(self, source_path: str, selected_path: str, reason: str, summary: str = ""):
+        """Log that Relink Image did not change the path of this evidence (#41)."""
+        msg = f"Evidence image not relinked (path {source_path}, selected {selected_path}): {reason}"
+        if summary:
+            msg += f"; {summary}"
+        self._logger.warning(msg, extra={"extractor": "relink"})
 
     def log_evidence_removed(
         self, label: str, source_path: Optional[str], evidence_folder: Optional[str], folder_deleted: bool

@@ -297,7 +297,10 @@ class EvidenceFilesCheck(ValidationCheck):
                     check_name="Evidence Files",
                     status=ValidationStatus.ERROR,
                     message=f"{len(missing_files)} evidence file(s) inaccessible.",
-                    remediation="Ensure E01 files and all segments are present at their original paths.",
+                    remediation=(
+                        "Ensure E01 files and all segments are present at their original paths. "
+                        "An image that was moved can be relinked with Relink Image."
+                    ),
                     details={"missing_files": missing_files},
                 )
 

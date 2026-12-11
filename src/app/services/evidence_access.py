@@ -6,6 +6,7 @@ ExtractionTab.mount_evidence_filesystem() and CaseWideExtractionTask._mount_evid
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -117,3 +118,29 @@ def evidence_has_source(evidence: Optional[Dict[str, Any]]) -> bool:
         return Path(source_path_str).exists()
     except OSError:
         return False
+
+
+_EWF_SEGMENT = re.compile(r"\.e\d\d$", re.IGNORECASE)
+
+
+def is_image_evidence(evidence: Dict[str, Any]) -> bool:
+    """True for an evidence whose source is an EWF image (not a folder).
+
+    Decided by the extension of the stored path (``.E00`` to ``.E99``, any
+    case), since the path itself may be gone (Relink Image, #41). A folder
+    that still exists under such a name is a folder. This is wider than
+    what ``open_evidence_fs`` mounts (``.e01`` to ``.e03``): it only decides
+    which evidences Relink Image lists.
+    """
+    source = evidence.get("source_path") or ""
+    if not _EWF_SEGMENT.search(source):
+        return False
+    try:
+        return not Path(source).is_dir()
+    except OSError:
+        return True
+
+
+def is_first_segment(path: Path) -> bool:
+    """True if ``path`` names the first segment of an EWF image (``.E01``)."""
+    return path.suffix.lower() == ".e01"

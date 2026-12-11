@@ -383,6 +383,17 @@ def _remove_evidence():
     return dialog
 
 
+def _relink_image():
+    from app.common.dialogs.relink_image import RelinkImageDialog
+
+    evidences = [{"id": index, "label": f"ev{index}", "source_path": f"/path/ev{index}.E01"} for index in range(30)]
+    evidences.append({"id": 99, "label": "folder", "source_path": "/path/folder"})
+    dialog = RelinkImageDialog(evidences)
+    dialog.radio_buttons[0].click()
+    dialog.set_image_path(Path("/new/place/ev0.E01"))
+    return dialog
+
+
 def _deduplicate():
     from app.common.dialogs.deduplicate_urls import DeduplicateUrlsDialog
 
@@ -497,6 +508,7 @@ DIALOGS: Dict[str, Callable[[], QDialog]] = {
     "PurgeDataDialog": _purge,
     "ReferenceListSelectorDialog": _reference_list,
     "RelatedUrlsEmailsDialog": _related,
+    "RelinkImageDialog": _relink_image,
     "RemoveEvidenceDialog": _remove_evidence,
     "RenameTagDialog": lambda: _tag_dialog("RenameTagDialog"),
     "SandboxBrowserDialog": _sandbox,
