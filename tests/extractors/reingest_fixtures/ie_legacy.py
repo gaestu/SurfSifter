@@ -170,7 +170,7 @@ class _Key:
         self.timestamp = None
         self._values = values
 
-    def iter_values(self):
+    def iter_values(self, **kwargs):
         return iter(self._values)
 
 

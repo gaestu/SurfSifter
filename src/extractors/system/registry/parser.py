@@ -13,7 +13,7 @@ import struct
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Any, Optional, Union
+from typing import Callable, Dict, List, Any, Optional, Tuple, Union
 
 from core.logging import get_logger
 from .names import iter_named_values, key_name
@@ -430,6 +430,17 @@ def process_hive_file(
     return findings
 
 
+# Registry types whose data an ``extract_all_values`` key stores as hex
+# (regipy 5.2.0 hands the data of each of these over as it does for
+# REG_BINARY)
+_BINARY_VALUE_TYPES = frozenset({
+    "REG_BINARY",
+    "REG_NONE",
+    "REG_RESOURCE_LIST",
+    "REG_RESOURCE_REQUIREMENTS_LIST",
+})
+
+
 def _process_registry_key(
     key,
     key_def: Dict[str, Any],
@@ -468,10 +479,20 @@ def _process_registry_key(
     # Check if we need to extract all values (e.g. Run keys)
     if key_def.get("extract_all_values"):
         try:
-            for val, val_name in iter_named_values(key):
+            # trim_values=False: regipy hands binary data over as bytes and a
+            # text whole; by default it cuts binary data after 128 bytes (as
+            # hex text) and a text after 256 characters (#219)
+            for val, val_name in iter_named_values(key, trim_values=False):
                 val_content = val.value
 
-                if isinstance(val_content, bytes):
+                if isinstance(val_content, bytes) and str(
+                    getattr(val, "value_type", "")
+                ) in _BINARY_VALUE_TYPES:
+                    # Binary data is stored as hex, whole: what the row held
+                    # before #219 for data of at most 128 bytes
+                    display_content = val_content.hex()
+                    raw_for_json = display_content
+                elif isinstance(val_content, bytes):
                     decoded = coerce_reg_string(val_content)
                     display_content = decoded if decoded is not None else val_content.hex()
                     raw_for_json = val_content.hex()
@@ -813,7 +834,9 @@ def _process_typed_urls(
     # Read URL values
     url_values: Dict[str, str] = {}
     try:
-        for val, val_name in iter_named_values(key):
+        # trim_values=False: by default regipy cuts a text after 256
+        # characters (#219)
+        for val, val_name in iter_named_values(key, trim_values=False):
             if val_name and val_name.lower() != "(default)":
                 url_values[val_name] = str(val.value)
     except Exception as e:
@@ -830,7 +853,9 @@ def _process_typed_urls(
         # We need to get the hive object — reconstruct from hive_path
         hive = RegistryHive(hive_path)
         time_key = _get_key_robust(hive, time_key_path)
-        for val, val_name in iter_named_values(time_key):
+        # trim_values=False: the FILETIME arrives as 8 bytes, not as hex text
+        # (#219)
+        for val, val_name in iter_named_values(time_key, trim_values=False):
             if val_name and isinstance(val.value, bytes) and len(val.value) == 8:
                 timestamps[val_name] = filetime_to_datetime(val.value)
     except Exception as e:
@@ -880,7 +905,9 @@ def _process_recent_docs_extension(
     extension = name_of_key if name_of_key.startswith(".") else ""
 
     try:
-        for val, val_name in iter_named_values(key):
+        # trim_values=False: the data arrives as bytes, not as hex text cut
+        # after 128 bytes (#219)
+        for val, val_name in iter_named_values(key, trim_values=False):
             # Skip MRUListEx (the ordering value) and (Default)
             if val_name and val_name.lower() in ("(default)", "mrulistex"):
                 continue
@@ -889,9 +916,10 @@ def _process_recent_docs_extension(
                 continue
 
             # Extract filename: UTF-16LE null-terminated string at start of binary data
-            filename = _extract_utf16le_filename(val.value)
-            if not filename:
+            name_bytes = _utf16le_name_bytes(val.value)
+            if name_bytes is None:
                 continue
+            filename, valid = _decode_utf16le(name_bytes)
 
             extra_data = {
                 "type": key_def.get("indicator", "recent_documents:image"),
@@ -900,6 +928,11 @@ def _process_recent_docs_extension(
                 "MRU_position": val_name,
                 "key_last_modified": str(key.header.last_modified),
             }
+            if not valid:
+                # Kept with U+FFFD in place of what cannot be decoded, and
+                # the stored bytes (#219)
+                extra_data["text_not_valid_utf16"] = True
+                extra_data["filename_hex"] = name_bytes.hex()
 
             findings.append(RegistryFinding(
                 detector_id=target.get("name"),
@@ -915,6 +948,31 @@ def _process_recent_docs_extension(
         LOGGER.debug("Failed to process RecentDocs extension key %s: %s", key_path_str, e)
 
 
+def _decode_utf16le(raw: bytes) -> Tuple[str, bool]:
+    """
+    ``raw`` decoded as UTF-16LE, and whether it is valid UTF-16. Windows
+    does not check the UTF-16 of value data: what cannot be decoded (a lone
+    surrogate, an odd last byte) becomes U+FFFD and the second item is
+    False, so that the text is kept and marked rather than left out (#219).
+    """
+    try:
+        return raw.decode("utf-16-le"), True
+    except UnicodeDecodeError:
+        return raw.decode("utf-16-le", errors="replace"), False
+
+
+def _utf16le_name_bytes(data: bytes) -> Optional[bytes]:
+    """
+    The bytes of the UTF-16LE null-terminated name at the start of ``data``,
+    without the terminator (0x00 0x00 on a 2-byte boundary); None when the
+    name is empty or has no terminator.
+    """
+    for i in range(0, len(data) - 1, 2):
+        if data[i] == 0 and data[i + 1] == 0:
+            return data[:i] if i else None
+    return None
+
+
 def _extract_utf16le_filename(data: bytes) -> Optional[str]:
     """
     Extract a UTF-16LE null-terminated filename from binary data.
@@ -926,18 +984,14 @@ def _extract_utf16le_filename(data: bytes) -> Optional[str]:
         data: Raw binary value data
 
     Returns:
-        Decoded filename string, or None if extraction fails
+        Decoded filename string (U+FFFD for what is not valid UTF-16), or
+        None if the name is empty or has no terminator
     """
     try:
-        # Find the null terminator (0x0000) on a 2-byte boundary
-        for i in range(0, len(data) - 1, 2):
-            if data[i] == 0 and data[i + 1] == 0:
-                if i == 0:
-                    return None
-                return data[:i].decode("utf-16-le")
-        # No null terminator found - try decoding what we have
-        # (unlikely for valid data, but be defensive)
-        return None
+        name_bytes = _utf16le_name_bytes(data)
+        if name_bytes is None:
+            return None
+        return _decode_utf16le(name_bytes)[0]
     except (UnicodeDecodeError, IndexError):
         return None
 
@@ -958,22 +1012,29 @@ def _process_word_wheel_query(
     with a null terminator.
     """
     try:
-        for val, val_name in iter_named_values(key):
+        # trim_values=False: the data arrives as bytes, not as hex text cut
+        # after 128 bytes, which was stored as the search term (#219)
+        for val, val_name in iter_named_values(key, trim_values=False):
             # Skip MRUListEx and (Default)
             if val_name and val_name.lower() in ("(default)", "mrulistex"):
                 continue
 
             search_term = None
+            term_bytes: Optional[bytes] = None
+            term_valid = True
             if isinstance(val.value, bytes):
-                # UTF-16LE encoded with null terminator
-                try:
-                    # Strip trailing null bytes and decode
-                    raw = val.value.rstrip(b'\x00')
-                    if len(raw) % 2 == 1:
-                        raw = raw + b'\x00'  # Pad for UTF-16LE alignment
-                    search_term = raw.decode("utf-16-le")
-                except UnicodeDecodeError:
-                    continue
+                # UTF-16LE encoded with null terminator: strip the trailing
+                # null characters (2 bytes each) and decode. Data of an odd
+                # length is not valid UTF-16: its last byte is left out and
+                # the term is marked (#219)
+                term_bytes = val.value
+                odd = len(term_bytes) % 2 == 1
+                end = len(term_bytes) - 1 if odd else len(term_bytes)
+                while end >= 2 and term_bytes[end - 2:end] == b'\x00\x00':
+                    end -= 2
+                search_term, term_valid = _decode_utf16le(term_bytes[:end])
+                if odd:
+                    term_valid = False
             elif isinstance(val.value, str):
                 search_term = val.value
             else:
@@ -988,6 +1049,11 @@ def _process_word_wheel_query(
                 "MRU_position": val_name,
                 "key_last_modified": str(key.header.last_modified),
             }
+            if not term_valid and term_bytes is not None:
+                # Kept with U+FFFD in place of what cannot be decoded, and
+                # the value's data as stored (#219)
+                extra_data["text_not_valid_utf16"] = True
+                extra_data["search_term_hex"] = term_bytes.hex()
 
             findings.append(RegistryFinding(
                 detector_id=target.get("name"),
@@ -1032,7 +1098,8 @@ def _process_user_assist(
     - Version 3 (XP, 16 bytes): session/run_count/last_run
     """
     try:
-        for val, val_name in iter_named_values(key):
+        # trim_values=False: the data arrives as bytes (#219)
+        for val, val_name in iter_named_values(key, trim_values=False):
             # Skip default and version markers
             # Note: value names are ROT13-encoded; UEME_ encodes as HRZR_
             if not val_name or val_name.lower() == "(default)" or val_name.startswith("HRZR_"):
@@ -1041,7 +1108,8 @@ def _process_user_assist(
             # Decode ROT13 path (only A-Z and a-z are rotated)
             decoded_path = codecs.decode(val_name, "rot_13")
 
-            # Parse binary data — regipy may return bytes or hex-encoded string
+            # Parse binary data — bytes; a hex string from a key object that
+            # hands binary data over so is still read
             data = val.value
             if isinstance(data, str):
                 try:

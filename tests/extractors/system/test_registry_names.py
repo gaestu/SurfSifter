@@ -13,7 +13,6 @@ hive cannot be decoded (``make_fixture.py`` puts a lone surrogate into them).
 from __future__ import annotations
 
 import dataclasses
-import functools
 import io
 import json
 import shutil
@@ -447,23 +446,13 @@ class TestSoftwareRules:
         assert not [p for p, f in rows.items() if "\ufffd" in p or "\ufffd" in f.value]
 
 
-def key_handing_over_bytes(path: str):
-    """The key at ``path`` of the hive, whose ``iter_values`` hands binary data
-    over as bytes. The handlers of RecentDocs and WordWheelQuery call
-    ``iter_values()`` without ``trim_values=False``, and regipy then hands
-    binary data over as a hex string, which RecentDocs leaves out and
-    WordWheelQuery stores as hex; the key's own method is bound here so that
-    their rows can be made from the hive."""
-    hive = RegistryHive(str(NAMES_HIVE))
-    key = _get_key_robust(hive, path)
-    key.iter_values = functools.partial(NKRecord.iter_values, key, trim_values=False)
-    return key
-
-
 def run_handler(handler, path: str) -> list:
+    """The rows of ``handler`` for the key at ``path`` of the hive, as regipy
+    reads it (the handlers read with ``trim_values=False`` since #219)."""
     findings: list = []
     handler(
-        key_handing_over_bytes(path), {"indicator": "test:made_up"}, {"name": "made_up"},
+        _get_key_robust(RegistryHive(str(NAMES_HIVE)), path),
+        {"indicator": "test:made_up"}, {"name": "made_up"},
         {"provenance": "registry_test"}, str(NAMES_HIVE), findings, path,
     )
     return findings

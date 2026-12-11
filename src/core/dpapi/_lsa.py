@@ -96,7 +96,9 @@ def _extract_lsa_key(security_hive_bytes: bytes, boot_key: bytes) -> bytes:
             encrypted_data = pol_key.get_value("(default)")
             if encrypted_data is None:
                 # Try unnamed value
-                for val in pol_key.iter_values():
+                # trim_values=False: the data whole, as bytes; by default
+                # regipy cuts it after 128 bytes, as hex text (#219)
+                for val in pol_key.iter_values(trim_values=False):
                     if val.name in ("(default)", "", "(Default)"):
                         encrypted_data = val.value
                         break
@@ -190,7 +192,8 @@ def extract_dpapi_system_keys(
             )
             encrypted_secret = secret_key.get_value("(default)")
             if encrypted_secret is None:
-                for val in secret_key.iter_values():
+                # trim_values=False: as above (#219)
+                for val in secret_key.iter_values(trim_values=False):
                     if val.name in ("(default)", "", "(Default)"):
                         encrypted_secret = val.value
                         break

@@ -76,9 +76,10 @@ Source: `src/extractors/browser/ie_legacy/`
 ### IETypedURLsExtractor
 - Purpose: Extract manually typed URLs from NTUSER.DAT registry hives.
 - Extraction (source): NTUSER.DAT files in user profiles; copied per partition/user to ie_typed_urls output.
-- Ingestion (transform + store): regipy reads TypedURLs and TypedURLsTime keys; correlates urlN with per-URL FILETIME when present; inserts urls with notes.
+- Ingestion (transform + store): regipy reads the keys `Software\Microsoft\Internet Explorer\TypedURLs` and `TypedURLsTime` of the hive, each value whole; a URL `urlN` gets the FILETIME of the `TypedURLsTime` value of the same name (`urlN`; a name `urlNTime` is read too) as its first and last seen time; inserts urls with notes.
 - Outputs: Copied NTUSER.DAT, manifest.json, extracted_files audit; urls rows.
-- Special behavior: Falls back to TypedURLs key last-write time when per-URL time missing.
+- Special behavior: A hive without the TypedURLs key gives no row and no error. A URL without a `TypedURLsTime` value is stored without a time: the fallback to the key's last-write time does not find that time in what regipy hands over.
+- Before #219, the keys were looked up with a path that regipy reads without its first part (`Software`), so in an NTUSER.DAT no TypedURLs key was found: no typed URL was stored, and the run log had an error for every hive. A time was also only taken from values named `urlNTime`, which Windows does not use, and a URL longer than 256 characters would have been cut. A case ingested before gets the typed URLs when the results of IE Typed URLs are ingested again (**Ingest Results**, or a **Run All** that reuses the output); the ingestion reads the copies of NTUSER.DAT in the output folder.
 - Notes: Requires regipy; registers browser_inventory and updates ingestion status.
 
 ### IETabRecoveryExtractor

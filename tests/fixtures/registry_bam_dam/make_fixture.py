@@ -3,7 +3,10 @@
 - ``bam_dam_SYSTEM.hive``, the SYSTEM hive of the BAM/DAM tests (#19),
   filled by ``fill_hive.pl``;
 - ``registry_names.hive``, the hive of the tests of names with letters above
-  U+007F (#213), filled by ``fill_names_hive.pl``.
+  U+007F (#213), filled by ``fill_names_hive.pl``;
+- ``registry_values.hive``, the hive of the tests of values that regipy cuts
+  unless it is called with ``trim_values=False`` (#219), filled by
+  ``fill_values_hive.pl``.
 
 The tests read the committed hives with regipy and need nothing of this. Only
 making the hives again needs Perl with ``Win::Hivex`` (the Perl binding of
@@ -35,6 +38,8 @@ HIVE = HERE / "bam_dam_SYSTEM.hive"
 FILL = HERE / "fill_hive.pl"
 NAMES_HIVE = HERE / "registry_names.hive"
 NAMES_FILL = HERE / "fill_names_hive.pl"
+VALUES_HIVE = HERE / "registry_values.hive"
+VALUES_FILL = HERE / "fill_values_hive.pl"
 
 # Written as UTF-16 by fill_names_hive.pl; the 2 bytes of the middle
 # character become a lone high surrogate
@@ -131,6 +136,10 @@ def main() -> int:
     subprocess.run(["perl", str(NAMES_FILL), str(NAMES_HIVE)], check=True)
     break_names(NAMES_HIVE)
     print(f"{NAMES_HIVE}: {NAMES_HIVE.stat().st_size} bytes")
+
+    VALUES_HIVE.write_bytes(empty_hive("VALUES"))
+    subprocess.run(["perl", str(VALUES_FILL), str(VALUES_HIVE)], check=True)
+    print(f"{VALUES_HIVE}: {VALUES_HIVE.stat().st_size} bytes")
     return 0
 
 

@@ -66,8 +66,22 @@ LOGGER = get_logger("extractors.browser.ie_legacy.typed_urls")
 
 
 # TypedURLs registry key paths
+# Paths below the root of NTUSER.DAT. regipy's get_key drops the first part
+# of a path without a leading backslash, so the lookups put one in front
+# (_get_key) (#219)
 TYPED_URLS_KEY = "Software\\Microsoft\\Internet Explorer\\TypedURLs"
 TYPED_URLS_TIME_KEY = "Software\\Microsoft\\Internet Explorer\\TypedURLsTime"
+
+
+def _get_key(hive, path: str):
+    """The key at ``path`` below the root of ``hive``, or None when the hive
+    has no such key. Any other error while reading is raised."""
+    from regipy.exceptions import RegistryKeyNotFoundException
+
+    try:
+        return hive.get_key("\\" + path)
+    except RegistryKeyNotFoundException:
+        return None
 
 
 def _check_regipy_available() -> tuple[bool, Optional[str]]:
@@ -618,7 +632,7 @@ class IETypedURLsExtractor(BaseExtractor):
 
         try:
             # Navigate to TypedURLs key
-            key = hive.get_key(TYPED_URLS_KEY)
+            key = _get_key(hive, TYPED_URLS_KEY)
             if key is None:
                 LOGGER.info("TypedURLs key not found in %s", hive_path)
                 return urls
@@ -640,7 +654,9 @@ class IETypedURLsExtractor(BaseExtractor):
             url_timestamps = self._parse_typed_urls_time(hive)
 
             # Extract url1, url2, etc.
-            for value in key.iter_values():
+            # trim_values=False: by default regipy cuts a text after 256
+            # characters (#219)
+            for value in key.iter_values(trim_values=False):
                 value_name = value.name.lower()
 
                 # TypedURLs are stored as url1, url2, url3, ...
@@ -675,8 +691,9 @@ class IETypedURLsExtractor(BaseExtractor):
         IE stores URL typing timestamps in:
             HKCU\Software\Microsoft\Internet Explorer\TypedURLsTime
 
-        Values are named url1Time, url2Time, etc. and contain FILETIME values
-        (64-bit little-endian integers).
+        Values are named url1, url2, etc., as the values of TypedURLs they
+        belong to, and contain FILETIME values (64-bit little-endian
+        integers); a name in the form url1Time is read too (#219).
 
         Returns:
             Dict mapping URL index (1, 2, 3, ...) to ISO timestamp string
@@ -684,18 +701,24 @@ class IETypedURLsExtractor(BaseExtractor):
         url_timestamps: Dict[int, str] = {}
 
         try:
-            time_key = hive.get_key(TYPED_URLS_TIME_KEY)
+            time_key = _get_key(hive, TYPED_URLS_TIME_KEY)
             if time_key is None:
                 LOGGER.debug("TypedURLsTime key not found (may not exist on older IE)")
                 return url_timestamps
 
-            for value in time_key.iter_values():
+            # trim_values=False: the FILETIME arrives as 8 bytes, not as hex
+            # text (#219)
+            for value in time_key.iter_values(trim_values=False):
                 value_name = value.name.lower()
 
-                # TypedURLsTime values are named url1Time, url2Time, etc.
-                if value_name.startswith("url") and value_name.endswith("time"):
-                    # Extract index from "url1time" -> 1
-                    index_str = value_name[3:-4]  # Remove "url" prefix and "time" suffix
+                # TypedURLsTime values are named url1, url2, etc., the names of
+                # the TypedURLs values they belong to (#219); url1Time is read
+                # too
+                if value_name.startswith("url"):
+                    # Extract index from "url1" or "url1time" -> 1
+                    index_str = value_name[3:]  # Remove "url" prefix
+                    if index_str.endswith("time"):
+                        index_str = index_str[:-4]
                     if index_str.isdigit():
                         url_index = int(index_str)
 
