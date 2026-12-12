@@ -31,6 +31,7 @@ from core.evidence_fs import MountedFS
 from core.statistics_collector import StatisticsCollector
 from extractors.browser.chromium.extensions import ChromiumExtensionsExtractor
 from extractors.browser.chromium.extensions import _scripts as scripts_module
+from tests.fixtures.browser_search_limit import search_only
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     FileListFailure,
@@ -122,16 +123,18 @@ def _list(conn, evidence_id, path, partition_index, deleted=False):
 def _run(fs, tmp_path, conn, case_context, callbacks=None):
     output_dir = tmp_path / "output"
     callbacks = callbacks or mock_callbacks()
-    ChromiumExtensionsExtractor().run_extraction(
-        fs, output_dir,
-        {
-            "evidence_id": case_context.evidence_id,
-            "evidence_label": case_context.evidence_label,
-            "evidence_conn": conn,
-            "browsers": ["chrome"],
-        },
-        callbacks,
-    )
+    with pytest.MonkeyPatch.context() as mp:
+        # The extension is Chrome's; the subject is the scripts, not the browser coverage
+        search_only(mp, "chromium_extensions", ("chrome",))
+        ChromiumExtensionsExtractor().run_extraction(
+            fs, output_dir,
+            {
+                "evidence_id": case_context.evidence_id,
+                "evidence_label": case_context.evidence_label,
+                "evidence_conn": conn,
+            },
+            callbacks,
+        )
     return output_dir, callbacks, json.loads((output_dir / "manifest.json").read_text())
 
 

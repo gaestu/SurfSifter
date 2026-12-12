@@ -363,7 +363,8 @@ class TestNoFileFoundTwice:
         from extractors.browser.chromium._patterns import get_all_browsers
         from extractors.browser.chromium.cache._discovery import discover_cache_directories
         from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
-        from tests.fixtures.file_list_discovery import PartitionFS, mock_callbacks
+        from tests.fixtures.file_list_discovery import mock_callbacks
+        from tests.fixtures.tsk_stand_in import tsk_fs
 
         evidence_id = case_context.evidence_id
         layouts = ["Default", "Profile 1", ""]
@@ -388,16 +389,18 @@ class TestNoFileFoundTwice:
         callbacks = mock_callbacks()
         roots = []
         partitions = CacheSimpleExtractor()._discover_cache_partitions(
-            evidence_db, evidence_id, get_all_browsers(), include_disk_cache=True, embedded_roots_found=roots
+            evidence_db, evidence_id, get_all_browsers(), embedded_roots_found=roots
         )
         assert partitions == [1]
         assert roots == []
         # The folders are scanned with the two Opera keys only: the patterns of
         # another key cannot match below their roots (no root lies in the root
         # of another key, test_chromium_fork_roots.py), and a scan of the
-        # folder with the patterns of all keys takes minutes
+        # folder with the patterns of all keys takes minutes. The search of
+        # PyEwfTskFS (by folder levels) is used: a folder search walks the
+        # whole tree once per pattern (#162 added the CacheStorage patterns)
         dirs = discover_cache_directories(
-            PartitionFS(tmp_path / "p1", 1), sorted(OPERA_ROOTS), callbacks,
+            tsk_fs(tmp_path / "p1"), sorted(OPERA_ROOTS), callbacks,
             embedded_roots=get_embedded_root_paths(roots, partition_index=1),
         )
         reported = {}

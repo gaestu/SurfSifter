@@ -63,7 +63,6 @@ from .._embedded_discovery import (
     discover_embedded_roots,
     EmbeddedRootPathIndex,
 )
-from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -129,11 +128,8 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
@@ -178,7 +174,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
+        browsers_to_search = self.SUPPORTED_BROWSERS
         evidence_conn = config.get("evidence_conn")
 
         favicon_db_count = 0
@@ -576,7 +572,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         # Lowest partition first: the order of the manifest and of ingestion
         # does not depend on the order of the file list query (#112)
         for partition_index, matches in sorted(result.matches_by_partition.items()):
-            # The databases to copy: no journal files, selected browsers only
+            # The databases to copy: no journal files, browsers of the family only
             embedded_paths = root_paths.for_partition(partition_index)
             databases: List[tuple] = []
             for match in matches:

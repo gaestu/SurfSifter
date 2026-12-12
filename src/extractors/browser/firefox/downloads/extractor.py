@@ -37,7 +37,6 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
-from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
@@ -90,7 +89,6 @@ class FirefoxDownloadsExtractor(BaseExtractor):
     - PRTime timestamp conversion to ISO 8601
     - StatisticsCollector integration for run tracking
     - WAL/journal file copying for SQLite recovery
-    - Browser selection config widget
     - Multi-partition extraction support
     - Schema warning support for unknown tables/values
 
@@ -136,15 +134,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget filtered to Firefox browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -215,8 +206,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Find the downloads files (places.sqlite) through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox downloads databases")
@@ -601,13 +592,15 @@ class FirefoxDownloadsExtractor(BaseExtractor):
 
         require_file_list(evidence_conn, evidence_id)
 
-        # Path patterns from the profile roots of the selected browsers
-        # (#136). A places.sqlite outside every profile root (a copy in a
-        # folder named "Firefox backup", a profile folder set in profiles.ini)
-        # is not searched, as in the other Firefox extractors.
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family (#136, #162). A places.sqlite outside
+        # every profile root (a copy in a folder named "Firefox backup", a
+        # profile folder set in profiles.ini) is not searched, as in the
+        # other Firefox extractors.
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list for places.sqlite files

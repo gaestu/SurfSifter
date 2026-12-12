@@ -81,6 +81,8 @@ class SwiftbeaverExtractor(BaseExtractor):
         - output_reuse_policy: "reuse" | "overwrite"
     """
 
+    has_configuration = True
+
     # Tables the ingestion can write; its earlier rows there are replaced
     # (#155). ``extracted_files``: the list of the carved pictures is written
     # by the ingestion, so it is replaced too.

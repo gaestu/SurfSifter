@@ -330,7 +330,7 @@ def test_firefox_extraction_copies_indexeddb_files(
 ):
     profile = "Users/A/AppData/Roaming/Mozilla/Firefox/Profiles/abc.default-release"
     manifest = run_extractor(
-        "firefox_browser_storage", ["firefox"], extractor_registry, case_context, evidence_db,
+        "firefox_browser_storage", extractor_registry, case_context, evidence_db,
         tmp_path, monkeypatch, [f"{profile}/storage/default/https+++a.example+8443/idb/123abc.sqlite"],
     )
     [location] = manifest["storage_locations"]

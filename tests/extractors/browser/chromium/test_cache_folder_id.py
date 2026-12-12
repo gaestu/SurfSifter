@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from core.evidence_fs import MountedFS
+from tests.fixtures.browser_search_limit import search_only
 from extractors.browser.chromium.cache import extractor as cache_module
 from extractors.browser.chromium.cache._manifest import (
     find_incomplete_extraction,
@@ -96,9 +97,6 @@ def _config(conn, evidence_id: int, **extra) -> dict:
     return {
         "evidence_conn": conn,
         "evidence_id": evidence_id,
-        "browsers": ["chrome"],
-        "worker_count": 2,
-        "resume_enabled": False,
         **extra,
     }
 
@@ -114,7 +112,12 @@ def _folders_by_application(output_dir: Path, manifest: dict) -> dict[int, set[P
 
 @pytest.fixture(params=["image", "folder"])
 def evidence(request, tmp_path, monkeypatch):
-    """(filesystem, root of the files, partition of the file list rows) for an image and for a folder."""
+    """(filesystem, root of the files, partition of the file list rows) for an image and for a folder.
+
+    The caches are below embedded roots and the subject is their folder id,
+    not the browser coverage: the runs search Chrome only besides them.
+    """
+    search_only(monkeypatch, "cache_simple", ("chrome",))
     if request.param == "image":
         # The files are on partition 2; worker threads copy them
         roots = make_partition_roots(tmp_path)
@@ -264,7 +267,7 @@ def _resume(
     callbacks = mock_callbacks()
 
     ok = CacheSimpleExtractor().run_extraction(
-        fs, output_dir, _config(evidence_db, case_context.evidence_id, resume_enabled=True, **config),
+        fs, output_dir, _config(evidence_db, case_context.evidence_id, **config),
         callbacks,
     )
 

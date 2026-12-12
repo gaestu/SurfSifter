@@ -9,7 +9,6 @@ Features:
 - Download state and danger type mapping
 - URL chain extraction (redirect history)
 - StatisticsCollector integration for run tracking
-- Browser selection config widget (Chromium browsers only)
 
 Download Schema:
 - target_path, received_bytes, total_bytes
@@ -37,7 +36,6 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.extraction_warnings import (
@@ -110,7 +108,6 @@ class ChromiumDownloadsExtractor(BaseExtractor):
     - Multi-partition extraction support
     - Schema warning support for unknown tables/values
     - StatisticsCollector integration for run tracking
-    - Browser selection config widget
 
     Added multi-partition extraction support
     Added schema warning support, removed URL deduplication
@@ -150,15 +147,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Chromium browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -233,8 +223,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Find the History files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium History databases")

@@ -327,7 +327,7 @@ class TestExtraction:
         output_dir = tmp_path / "output"
         output_dir.mkdir()
 
-        config = run_config(evidence_db, case_context, browsers=["chrome"])
+        config = run_config(evidence_db, case_context)
 
         ext.run_extraction(
             evidence_fs=fs,
@@ -398,7 +398,7 @@ class TestErrorHandling:
             evidence_fs=fs,
             output_dir=output_dir,
             callbacks=callbacks,
-            config=run_config(evidence_db, case_context, browsers=["chrome"]),
+            config=run_config(evidence_db, case_context),
         )
 
         # Should have created manifest even if cancelled
@@ -407,7 +407,7 @@ class TestErrorHandling:
         assert manifest["files"] == []
 
     def test_handles_empty_config(self, tmp_path, partition, evidence_db, case_context):
-        """A config without a browser selection uses the default browsers."""
+        """A config with the run context only: every browser is searched (#162)."""
         ext = ChromiumBookmarksExtractor()
 
         for path in (CHROME_FILE, EDGE_FILE):
@@ -417,7 +417,7 @@ class TestErrorHandling:
         output_dir = tmp_path / "output"
         output_dir.mkdir()
 
-        # No "browsers" in the config: defaults to all browsers
+        # A run has no browser selection: it searches all browsers
         ext.run_extraction(
             evidence_fs=fs,
             output_dir=output_dir,

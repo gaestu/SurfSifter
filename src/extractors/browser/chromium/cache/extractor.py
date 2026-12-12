@@ -31,7 +31,7 @@ Features:
 - HTTP header parsing from stream 0
 - Body decompression (gzip, brotli, zstd, deflate)
 - Image carving from body stream with pHash computation
-- Concurrent extraction with per-worker E01 handles (4-8 workers)
+- Concurrent extraction with per-worker E01 handles (DEFAULT_WORKERS)
 - Streaming copy with inline MD5+SHA-256 hashing (1MB chunks)
 - Resume capability from partial extractions
 """
@@ -51,11 +51,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Dict, Any, Optional, List, Tuple
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
-    QSpinBox, QComboBox, QCheckBox, QMessageBox,
-)
-from extractors._shared.gui_text import PlainLabel, PlainMessageBox
+from PySide6.QtWidgets import QWidget, QMessageBox
+from extractors._shared.gui_text import PlainMessageBox
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
@@ -67,7 +64,6 @@ from ...._shared.extracted_paths import (
 )
 from ...._shared.file_list_discovery import (
     FileListError,
-    discover_from_file_list,
     file_list_error_message,
     file_list_error_title,
     get_ewf_paths_from_evidence_fs,
@@ -76,18 +72,15 @@ from ...._shared.file_list_discovery import (
     is_on_open_filesystem,
     open_listed_partition,
     PartitionUnavailable,
+    record_discovery_notes,
     record_failed_copies,
     record_skipped_partition,
     require_file_list,
 )
-from ....browser_patterns import get_browser_paths
 from .._patterns import (
     CHROMIUM_BROWSERS,
-    get_patterns,
     get_artifact_patterns,
     get_all_browsers,
-    get_browser_display_name,
-    get_stable_browsers,
 )
 from .._embedded_discovery import (
     EmbeddedRoot,
@@ -95,7 +88,6 @@ from .._embedded_discovery import (
     discover_embedded_roots,
     get_embedded_root_paths,
 )
-from ....widgets import BrowserConfigWidget
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
 )
@@ -150,9 +142,6 @@ from ._workers import (
 from ._discovery import (
     CACHE_STORAGE_FILE_LIST_NAMES,
     discover_cache_directories,
-    scan_cache_pattern,
-    discover_cache_storage_directories,
-    extract_profile_from_path,
 )
 from ._manifest import (
     write_partial_manifest,
@@ -166,6 +155,7 @@ from ._ingestion import (
     register_inventory_entry,
     parse_and_ingest_cache_file,
     build_index_lookup,
+    IndexLookup,
 )
 from ._blockfile_ingestion import (
     find_blockfile_directories,
@@ -198,25 +188,26 @@ WORK_QUEUE_SIZE = 512  # Bounded queue to control memory
 FLUSH_INTERVAL_FILES = 500  # Write partial manifest every N files
 FLUSH_INTERVAL_BYTES = 50 * 1024 * 1024  # Or every 50 MB
 PROGRESS_LOG_INTERVAL = 500  # Log progress every N files
+# A run has no options (#162): every browser of CHROMIUM_BROWSERS, the disk
+# cache and Service Worker CacheStorage, an interrupted run can be resumed,
+# this many workers, and the hashes are computed at extraction. A resumed run
+# keeps the hash mode of the run it resumes, and the ingestion reads it from
+# the manifest of the run, so an output of an earlier version with
+# "ingestion" still gets its hashes.
 DEFAULT_WORKERS = min(4, os.cpu_count() or 4)
-MAX_WORKERS = 8
+HASH_MODE = "extraction"
+# The hash modes a run can continue with; a resumed run of an earlier
+# version with another mode ("disabled") continues with "ingestion"
+RESUMABLE_HASH_MODES = ("extraction", "ingestion")
+# The sources a run searches, recorded in the manifest config; each file
+# entry names its source as "cache_type" (#162)
+CACHE_SOURCES = ("disk_cache", "cache_storage")
 
-# Channels that the default selection searches besides the stable channels
-# (#13): before they had keys of their own, a cache folder of theirs that lay
-# in a profile folder with other profile files was found as an embedded
-# Chromium root, which is searched whatever the selection; one in their cache
-# folders (AppData/Local, Library/Caches, .cache) was not found before.
-DEFAULT_EXTRA_BROWSERS = ("vivaldi_snapshot", "opera_beta", "opera_developer")
 
+def manifest_config(browsers: List[str]) -> Dict[str, Any]:
+    """The ``config`` of a Chromium Cache manifest: the browsers and the sources searched."""
+    return {"browsers": list(browsers), "cache_sources": list(CACHE_SOURCES)}
 
-def get_default_browsers() -> List[str]:
-    """Browsers of the default selection: the stable channels and DEFAULT_EXTRA_BROWSERS.
-
-    In the order of CHROMIUM_BROWSERS, the order in which the dialog returns
-    its checked browsers.
-    """
-    default = set(get_stable_browsers()) | set(DEFAULT_EXTRA_BROWSERS)
-    return [browser for browser in get_all_browsers() if browser in default]
 
 # Legacy constant for backward compatibility
 SIMPLE_CACHE_MAGIC = SIMPLE_INITIAL_MAGIC
@@ -310,224 +301,8 @@ class CacheSimpleExtractor(BaseExtractor):
         return True, ""
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget with browser selection and extraction options."""
-        widget = QWidget(parent)
-        layout = QVBoxLayout(widget)
-
-        # Browser selection
-        browser_group = QGroupBox("Browser Selection")
-        browser_layout = QVBoxLayout(browser_group)
-        default_browsers = get_default_browsers()
-        self._browser_widget = BrowserConfigWidget(
-            None,
-            default_browsers=default_browsers,
-            supported_browsers=get_all_browsers(),
-        )
-        browser_layout.addWidget(self._browser_widget)
-        layout.addWidget(browser_group)
-
-        # Cache sources group
-        sources_group = QGroupBox("Cache Sources")
-        sources_layout = QVBoxLayout(sources_group)
-
-        self._disk_cache_checkbox = QCheckBox("Disk Cache (Cache_Data)")
-        self._disk_cache_checkbox.setChecked(True)
-        self._disk_cache_checkbox.setToolTip("Standard browser HTTP cache (images, scripts, etc.)")
-        sources_layout.addWidget(self._disk_cache_checkbox)
-
-        self._cache_storage_checkbox = QCheckBox("Service Worker CacheStorage")
-        self._cache_storage_checkbox.setChecked(False)
-        self._cache_storage_checkbox.setToolTip(
-            "Service Worker CacheStorage used by Progressive Web Apps.\n"
-            "May contain offline copies of web assets and API responses."
-        )
-        sources_layout.addWidget(self._cache_storage_checkbox)
-
-        layout.addWidget(sources_group)
-
-        # Performance options group
-        perf_group = QGroupBox("Performance Options")
-        perf_layout = QVBoxLayout(perf_group)
-
-        # Worker count
-        worker_row = QHBoxLayout()
-        worker_label = PlainLabel("Worker Threads:")
-        worker_label.setToolTip(
-            "Number of parallel extraction threads. Each worker opens its own E01 handle.\n"
-            "More workers = faster extraction but higher memory usage (~50MB per worker)."
-        )
-        self._worker_spinbox = QSpinBox()
-        self._worker_spinbox.setRange(1, MAX_WORKERS)
-        self._worker_spinbox.setValue(DEFAULT_WORKERS)
-        self._worker_spinbox.setToolTip("Recommended: 4 for HDD, 4-8 for SSD")
-        worker_row.addWidget(worker_label)
-        worker_row.addWidget(self._worker_spinbox)
-        worker_row.addStretch()
-        perf_layout.addLayout(worker_row)
-
-        # Hash mode
-        hash_row = QHBoxLayout()
-        hash_label = PlainLabel("Hash Mode:")
-        hash_label.setToolTip(
-            "When to compute MD5+SHA-256 hashes:\n"
-            "• During Extraction: Forensically preferred, hash computed inline\n"
-            "• During Ingestion: Faster extraction, hash from local files\n"
-            "• Disabled: For testing only, no chain of custody"
-        )
-        self._hash_combo = QComboBox()
-        self._hash_combo.addItems([
-            "During Extraction (Recommended)",
-            "During Ingestion",
-            "Disabled (Testing Only)",
-        ])
-        self._hash_combo.setCurrentIndex(0)
-        hash_row.addWidget(hash_label)
-        hash_row.addWidget(self._hash_combo)
-        hash_row.addStretch()
-        perf_layout.addLayout(hash_row)
-
-        layout.addWidget(perf_group)
-
-        # Resume options group
-        resume_group = QGroupBox("Resume Options")
-        resume_layout = QVBoxLayout(resume_group)
-
-        self._resume_checkbox = QCheckBox("Resume from partial extraction if available")
-        self._resume_checkbox.setChecked(True)
-        self._resume_checkbox.setToolTip(
-            "If a previous extraction was interrupted, skip already-copied files.\n"
-            "Saves time when restarting after crashes or cancellations."
-        )
-        resume_layout.addWidget(self._resume_checkbox)
-
-        layout.addWidget(resume_group)
-        layout.addStretch()
-
-        return widget
-
-    def _get_config_from_widget(self) -> Dict[str, Any]:
-        """Extract configuration values from widget controls."""
-        config = {
-            # The default of the dialog: stable channels (#142) and the
-            # channels of DEFAULT_EXTRA_BROWSERS (#13)
-            "browsers": get_default_browsers(),
-            "worker_count": DEFAULT_WORKERS,
-            "hash_mode": "extraction",
-            "resume_enabled": True,
-            "include_disk_cache": True,
-            "include_cache_storage": False,
-        }
-
-        if hasattr(self, "_browser_widget"):
-            config["browsers"] = self._browser_widget.get_selected_browsers()
-
-        if hasattr(self, "_worker_spinbox"):
-            config["worker_count"] = self._worker_spinbox.value()
-
-        if hasattr(self, "_hash_combo"):
-            idx = self._hash_combo.currentIndex()
-            config["hash_mode"] = ["extraction", "ingestion", "disabled"][idx]
-
-        if hasattr(self, "_resume_checkbox"):
-            config["resume_enabled"] = self._resume_checkbox.isChecked()
-
-        if hasattr(self, "_disk_cache_checkbox"):
-            config["include_disk_cache"] = self._disk_cache_checkbox.isChecked()
-
-        if hasattr(self, "_cache_storage_checkbox"):
-            config["include_cache_storage"] = self._cache_storage_checkbox.isChecked()
-
-        return config
-
-    # -------------------------------------------------------------------------
-    # Discovery method wrappers (delegate to module functions)
-    # These enable patching in tests while keeping logic in separate modules.
-    # -------------------------------------------------------------------------
-
-    def _discover_cache_directories(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: "ExtractorCallbacks",
-        include_cache_storage: bool = False,
-        include_disk_cache: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """
-        Scan evidence for Chromium browser cache directories.
-
-        This implementation delegates to self._scan_cache_pattern and
-        self._discover_cache_storage_directories to enable test patching.
-        """
-        cache_directories = []
-
-        for browser in browsers:
-            if browser not in CHROMIUM_BROWSERS:
-                callbacks.on_log(f"Unknown browser: {browser}", "warning")
-                continue
-
-            display_name = get_browser_display_name(browser)
-            callbacks.on_log(f"Scanning for {display_name} cache directories")
-
-            # Scan disk cache patterns (only if enabled)
-            if include_disk_cache:
-                cache_patterns = get_patterns(browser, "cache")
-                for pattern in cache_patterns:
-                    dirs = self._scan_cache_pattern(
-                        evidence_fs, pattern, browser, "disk_cache", callbacks
-                    )
-                    cache_directories.extend(dirs)
-
-            # Scan CacheStorage if enabled
-            if include_cache_storage:
-                try:
-                    from extractors.browser_patterns import get_browser_paths
-                    cache_storage_patterns = get_browser_paths(browser, 'cache_storage')
-                    if cache_storage_patterns:
-                        callbacks.on_log(f"Scanning {display_name} Service Worker CacheStorage")
-                        dirs = self._discover_cache_storage_directories(
-                            evidence_fs, browser, cache_storage_patterns, callbacks
-                        )
-                        cache_directories.extend(dirs)
-                except Exception as e:
-                    LOGGER.debug("CacheStorage discovery failed for %s: %s", browser, e)
-
-        return cache_directories
-
-    def _scan_cache_pattern(
-        self,
-        evidence_fs,
-        pattern: str,
-        browser: str,
-        cache_type: str,
-        callbacks: "ExtractorCallbacks",
-    ) -> List[Dict[str, Any]]:
-        """Wrapper for scan_cache_pattern module function."""
-        return scan_cache_pattern(
-            evidence_fs=evidence_fs,
-            pattern=pattern,
-            browser=browser,
-            cache_type=cache_type,
-            callbacks=callbacks,
-        )
-
-    def _discover_cache_storage_directories(
-        self,
-        evidence_fs,
-        browser: str,
-        patterns: List[str],
-        callbacks: "ExtractorCallbacks",
-    ) -> List[Dict[str, Any]]:
-        """Wrapper for discover_cache_storage_directories module function."""
-        return discover_cache_storage_directories(
-            evidence_fs=evidence_fs,
-            browser=browser,
-            patterns=patterns,
-            callbacks=callbacks,
-        )
-
-    def _extract_profile_from_path(self, file_path: str, browser: str) -> str:
-        """Wrapper for extract_profile_from_path module function."""
-        return extract_profile_from_path(file_path, browser)
+        """No options: every browser, the disk cache and CacheStorage (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -547,23 +322,16 @@ class CacheSimpleExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Chromium cache extraction")
 
-        # Get configuration from widget or use provided config
-        widget_config = self._get_config_from_widget()
-        merged_config = {**widget_config, **config}
-
-        # Default selection (get_default_browsers) if not specified
-        browsers = merged_config.get("browsers") or merged_config.get("selected_browsers", get_default_browsers())
-        evidence_id = merged_config.get("evidence_id", 0)
-        evidence_label = merged_config.get("evidence_label", "")
-        worker_count = merged_config.get("worker_count", DEFAULT_WORKERS)
-        hash_mode = merged_config.get("hash_mode", "extraction")
-        resume_enabled = merged_config.get("resume_enabled", True)
-        include_cache_storage = merged_config.get("include_cache_storage", False)
-        include_disk_cache = merged_config.get("include_disk_cache", True)
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
+        evidence_id = config.get("evidence_id", 0)
+        evidence_label = config.get("evidence_label", "")
+        worker_count = DEFAULT_WORKERS
+        hash_mode = HASH_MODE
 
         # Check for incomplete extraction
         incomplete = None
-        if resume_enabled and output_dir.exists():
+        if output_dir.exists():
             incomplete = self._find_incomplete_extraction(output_dir)
 
         if incomplete:
@@ -598,7 +366,21 @@ class CacheSimpleExtractor(BaseExtractor):
             # Files that failed before are not in the partial manifest and
             # are tried again; this run counts and records its own failures
             extraction_stats["cache_files_failed"] = 0
-            hash_mode = incomplete.get("hash_mode", hash_mode)
+            resumed_hash_mode = incomplete.get("hash_mode", hash_mode)
+            if resumed_hash_mode in RESUMABLE_HASH_MODES:
+                hash_mode = resumed_hash_mode
+            else:
+                # An earlier version could copy without hashes ("disabled"):
+                # the ingestion then computes the hashes of every file of the
+                # run from the copies (#162)
+                hash_mode = "ingestion"
+                hash_note = (
+                    f"The resumed run had the hash mode '{resumed_hash_mode}' of an earlier "
+                    "version; this run continues with 'ingestion', so the ingestion computes "
+                    "the hashes of every file of the run from the copies"
+                )
+                resume_notes.append(hash_note)
+                callbacks.on_log(log_safe(hash_note, EVIDENCE_TEXT_LIMIT), "warning")
             LOGGER.info(
                 "Resuming extraction %s as run_id=%s, %d files already copied",
                 incomplete["run_id"], run_id, len(already_copied),
@@ -637,7 +419,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
         # Scan for cache directories using partition-aware discovery.
         callbacks.on_step("Scanning for cache directories")
-        evidence_conn = merged_config.get("evidence_conn")
+        evidence_conn = config.get("evidence_conn")
 
         # The file list is the only source for the partitions to search (#91):
         # without a file list the run ends with an error, and a partition
@@ -652,8 +434,6 @@ class CacheSimpleExtractor(BaseExtractor):
                 evidence_conn=evidence_conn,
                 evidence_id=evidence_id,
                 browsers=browsers,
-                include_disk_cache=include_disk_cache,
-                include_cache_storage=include_cache_storage,
                 paths_by_partition=paths_by_partition,
                 embedded_roots_found=discovered_embedded_roots,
                 callbacks=callbacks,
@@ -677,7 +457,7 @@ class CacheSimpleExtractor(BaseExtractor):
                     status="error", notes=[error_msg],
                     extraction_tool=self._get_extraction_tool_version(),
                     e01_context=self._get_e01_context(evidence_fs),
-                    config={"browsers": browsers},
+                    config=manifest_config(browsers),
                 )
             return False
 
@@ -733,13 +513,19 @@ class CacheSimpleExtractor(BaseExtractor):
                             partition_index=effective_partition,
                         )
 
+                    # A CacheStorage search that failed is a warning of
+                    # the run and makes it partial (#162)
+                    storage_failures: List[str] = []
                     dirs = discover_cache_directories(
                         partition_fs,
                         browsers,
                         callbacks,
-                        include_cache_storage=include_cache_storage,
-                        include_disk_cache=include_disk_cache,
                         embedded_roots=embedded_roots,
+                        discovery_notes=storage_failures,
+                    )
+                    record_discovery_notes(
+                        run_record, callbacks,
+                        [f"{note} (partition {effective_partition})" for note in storage_failures],
                     )
 
                     dedup_seen: set[tuple] = set()
@@ -793,7 +579,7 @@ class CacheSimpleExtractor(BaseExtractor):
                 status=status, notes=run_record["notes"] + ["No cache directories found"],
                 extraction_tool=self._get_extraction_tool_version(),
                 e01_context=self._get_e01_context(evidence_fs),
-                config={"browsers": browsers},
+                config=manifest_config(browsers),
                 skipped_files=run_record["skipped_files"],
                 failed_files=run_record.get("failed_files"),
             )
@@ -842,7 +628,7 @@ class CacheSimpleExtractor(BaseExtractor):
                 status=status, notes=list(run_record["notes"]),
                 extraction_tool=self._get_extraction_tool_version(),
                 e01_context=self._get_e01_context(evidence_fs),
-                config={"browsers": browsers},
+                config=manifest_config(browsers),
                 skipped_files=run_record["skipped_files"],
                 failed_files=run_record.get("failed_files"),
             )
@@ -937,7 +723,7 @@ class CacheSimpleExtractor(BaseExtractor):
             status=status, notes=notes,
             extraction_tool=self._get_extraction_tool_version(),
             e01_context=self._get_e01_context(evidence_fs),
-            config={"browsers": browsers},
+            config=manifest_config(browsers),
             skipped_files=run_record["skipped_files"],
             failed_files=run_record.get("failed_files"),
         )
@@ -981,17 +767,15 @@ class CacheSimpleExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        include_disk_cache: bool,
-        include_cache_storage: bool = False,
         paths_by_partition: Optional[Dict[Optional[int], List[str]]] = None,
         embedded_roots_found: Optional[List[EmbeddedRoot]] = None,
         callbacks: Optional[ExtractorCallbacks] = None,
     ) -> List[Optional[int]]:
         """Discover partitions that likely contain Chromium cache artifacts.
 
-        Searches the file list for the disk cache (with embedded Chromium
-        roots) if ``include_disk_cache`` and for Service Worker CacheStorage
-        if ``include_cache_storage``, and returns the partitions of both.
+        Searches the file list for the disk cache and for Service Worker
+        CacheStorage of the browsers, both also below the embedded Chromium
+        roots, and returns the partitions of both (#162).
 
         The file list is the only source. Without a match the list is empty,
         and no partition is searched.
@@ -1025,50 +809,51 @@ class CacheSimpleExtractor(BaseExtractor):
                     match.file_path for match in matches
                 )
 
-        if include_disk_cache:
-            path_patterns = set()
-            for browser in chromium_browsers:
-                for pattern in get_artifact_patterns(browser, "cache"):
-                    path_patterns.add(glob_to_sql_like(pattern))
+        path_patterns = set()
+        for browser in chromium_browsers:
+            for pattern in get_artifact_patterns(browser, "cache"):
+                path_patterns.add(glob_to_sql_like(pattern))
 
-            if path_patterns:
-                result, embedded_roots = discover_artifacts_with_embedded_roots(
-                    evidence_conn,
-                    evidence_id,
-                    artifact="cache",
-                    filename_patterns=["index", "the-real-index", "f_*", "data_*"],
-                    path_patterns=sorted(path_patterns),
-                    embedded_roots=embedded_roots,
-                )
+        if path_patterns:
+            result, embedded_roots = discover_artifacts_with_embedded_roots(
+                evidence_conn,
+                evidence_id,
+                artifact="cache",
+                filename_patterns=["index", "the-real-index", "f_*", "data_*"],
+                path_patterns=sorted(path_patterns),
+                embedded_roots=embedded_roots,
+            )
 
-                partitions.update(result.matches_by_partition.keys())
-                # The partition of every embedded root is searched, and the
-                # root on it. A root that this search left out (result.notes,
-                # path too long for a query) is therefore not missed, and the
-                # run is not partial for it (#109).
-                partitions.update(
-                    root.partition_index for root in embedded_roots if root.partition_index is not None
-                )
-                add_paths(result)
+            partitions.update(result.matches_by_partition.keys())
+            # The partition of every embedded root is searched, and the
+            # root on it. A root that this search left out (result.notes,
+            # path too long for a query) is therefore not missed, and the
+            # run is not partial for it (#109).
+            partitions.update(
+                root.partition_index for root in embedded_roots if root.partition_index is not None
+            )
+            add_paths(result)
 
-        if include_cache_storage:
-            # Same paths and files as the CacheStorage scan in discover_cache_directories()
-            storage_patterns = set()
-            for browser in chromium_browsers:
-                for pattern in get_browser_paths(browser, "cache_storage"):
-                    storage_patterns.add(glob_to_sql_like(pattern))
+        # Service Worker CacheStorage: the same browsers, folders and files as
+        # the CacheStorage search in discover_cache_directories(), also below
+        # the embedded roots (#162)
+        storage_patterns = set()
+        for browser in chromium_browsers:
+            for pattern in get_artifact_patterns(browser, "cache_storage"):
+                storage_patterns.add(glob_to_sql_like(pattern))
 
-            if storage_patterns:
-                result = discover_from_file_list(
-                    evidence_conn,
-                    evidence_id,
-                    filename_patterns=CACHE_STORAGE_FILE_LIST_NAMES,
-                    path_patterns=sorted(storage_patterns),
-                    exclude_deleted=True,
-                )
+        if storage_patterns:
+            result, _ = discover_artifacts_with_embedded_roots(
+                evidence_conn,
+                evidence_id,
+                artifact="cache_storage",
+                filename_patterns=CACHE_STORAGE_FILE_LIST_NAMES,
+                path_patterns=sorted(storage_patterns),
+                embedded_roots=embedded_roots,
+            )
 
-                partitions.update(result.matches_by_partition.keys())
-                add_paths(result)
+            partitions.update(result.matches_by_partition.keys())
+            add_paths(result)
 
         return sorted(partitions)
 
@@ -1283,6 +1068,8 @@ class CacheSimpleExtractor(BaseExtractor):
                         "artifact_type": "cache_simple",
                         "file_type": result.file_type,
                         "entry_hash": result.entry_hash,
+                        # disk_cache or cache_storage (#162)
+                        "cache_type": result.cache_type,
                     }
                     manifest_files.append(manifest_entry)
                     stats["cache_files_copied"] += 1
@@ -1436,6 +1223,8 @@ class CacheSimpleExtractor(BaseExtractor):
                     "artifact_type": "cache_simple",
                     "file_type": file_type,
                     "entry_hash": entry_hash,
+                    # disk_cache or cache_storage (#162)
+                    "cache_type": cache_dir_info.get("cache_type"),
                 }
                 manifest_files.append(manifest_entry)
                 stats["cache_files_copied"] += 1
@@ -1705,10 +1494,13 @@ class CacheSimpleExtractor(BaseExtractor):
         # Phase 1: Parse index files
         callbacks.on_progress(0, len(files), "Parsing index files")
         index_lookup = self._build_index_lookup(files, output_dir, callbacks)
-        stats["index_entries"] = len(index_lookup)
+        stats["index_entries"] = sum(len(entries) for entries in index_lookup.values())
 
-        if index_lookup:
-            callbacks.on_log(f"Loaded {len(index_lookup)} entries from cache index files")
+        if stats["index_entries"]:
+            callbacks.on_log(
+                f"Loaded {stats['index_entries']:d} entries from the index files of "
+                f"{len(index_lookup):d} cache(s)"
+            )
 
         # Phase 2: Parse cache entry files
         callbacks.on_progress(0, len(files), "Parsing cache files")
@@ -1863,7 +1655,7 @@ class CacheSimpleExtractor(BaseExtractor):
         file_entry: Dict[str, Any],
         extraction_dir: Path,
         callbacks: ExtractorCallbacks,
-        index_lookup: Optional[Dict[int, IndexEntry]] = None,
+        index_lookup: Optional[IndexLookup] = None,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
         run_folder: Optional[str] = None,
@@ -1887,8 +1679,8 @@ class CacheSimpleExtractor(BaseExtractor):
         files: List[Dict[str, Any]],
         output_dir: Path,
         callbacks: ExtractorCallbacks,
-    ) -> Dict[int, IndexEntry]:
-        """Build a lookup table from cache index files."""
+    ) -> IndexLookup:
+        """Build the lookup table of the cache index files, per cache."""
         return build_index_lookup(files, output_dir, callbacks)
 
     # -------------------------------------------------------------------------

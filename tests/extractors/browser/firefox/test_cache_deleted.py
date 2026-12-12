@@ -775,8 +775,6 @@ def run(evidence_fs, output_dir, case_context, evidence_conn, callbacks=None):
         "case_root": case_context.case_dir,
         "case_db_path": case_context.case_db_path,
         "run_id": RUN_ID,
-        "hash_mode": "extraction",
-        "worker_count": 2,
         "evidence_conn": evidence_conn,
     }
     callbacks = callbacks or mock_callbacks()

@@ -490,7 +490,6 @@ class TestChromiumAutofillStatistics:
             config = {
                 "evidence_id": case_context.evidence_id,
                 "evidence_conn": evidence_db,
-                "selected_browsers": ["chrome"],
             }
 
             # Run extraction (will find nothing but should still track)

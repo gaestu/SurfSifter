@@ -101,9 +101,7 @@ class TestEmbeddedRootWithProfile:
         fs = make_fs(kind, tmp_path, PROFILE_FILES + CACHE_FILES)
 
         dirs = discover_cache_directories(
-            fs, ["chrome"], mock_callbacks(),
-            include_disk_cache=True, include_cache_storage=False,
-            embedded_roots=[ROOT],
+            fs, ["chrome"], mock_callbacks(), embedded_roots=[ROOT],
         )
 
         assert found_files(dirs) == set(CACHE_FILES)

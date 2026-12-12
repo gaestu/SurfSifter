@@ -2,7 +2,8 @@
 
 The partitions to open come from the file list. Before #88, only the disk
 cache was looked up there, so with only Service Worker CacheStorage selected
-the extractor searched the open partition only.
+the extractor searched the open partition only. Since #162 every run searches
+both, for every browser.
 
 The file list is the only source (#91): without a match no partition is
 opened or searched, and without a file list the lookup raises.
@@ -19,6 +20,7 @@ import pytest
 
 from core.statistics_collector import StatisticsCollector
 from extractors._shared.file_list_discovery import FileListMissingError, FileListQueryError
+from extractors.browser.chromium import _embedded_discovery as embedded_discovery
 from extractors.browser.chromium._patterns import get_all_browsers
 from extractors.browser.chromium.cache import extractor as cache_module
 from extractors.browser.chromium.cache._discovery import (
@@ -26,6 +28,7 @@ from extractors.browser.chromium.cache._discovery import (
     CACHE_STORAGE_FILE_PATTERNS,
 )
 from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
+from tests.fixtures.browser_search_limit import search_only
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -49,8 +52,13 @@ def callbacks():
 
 
 @pytest.fixture
-def roots(tmp_path):
-    """Directories of partitions 1 and 2."""
+def roots(tmp_path, monkeypatch):
+    """Directories of partitions 1 and 2.
+
+    The files are Chrome's and the subject is the partitions, not the browser
+    coverage: the runs search Chrome only (and the embedded roots).
+    """
+    search_only(monkeypatch, "cache_simple", ("chrome",))
     return make_partition_roots(tmp_path)
 
 
@@ -67,24 +75,37 @@ def add_files(conn, evidence_id, root, directory, names, partition_index):
         add_to_file_list(conn, evidence_id, f"/{directory}/{name}", partition_index)
 
 
-def discover(conn, evidence_id, *, disk, storage, browsers=("chrome",)):
+def discover(conn, evidence_id):
+    """The search of a run: every browser (#162)."""
     return CacheSimpleExtractor()._discover_cache_partitions(
         evidence_conn=conn,
         evidence_id=evidence_id,
-        browsers=list(browsers),
-        include_disk_cache=disk,
-        include_cache_storage=storage,
+        browsers=get_all_browsers(),
     )
 
 
+def fail_cache_storage_query(monkeypatch, error):
+    """Make the file list query for CacheStorage files raise ``error``; the
+    other queries (disk cache, embedded roots) run as before. The query is
+    made by discover_artifacts_with_embedded_roots (#162)."""
+    real = embedded_discovery.discover_from_file_list
+
+    def query(*args, **kwargs):
+        if kwargs.get("filename_patterns") == CACHE_STORAGE_FILE_LIST_NAMES:
+            raise error
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(embedded_discovery, "discover_from_file_list", query)
+
+
 class TestDiscoverCachePartitions:
-    """_discover_cache_partitions() with the disk cache, CacheStorage or both."""
+    """_discover_cache_partitions() searches the disk cache and CacheStorage (#162)."""
 
     def test_cache_storage_only_on_second_partition(self, evidence_db, case_context):
         """The case of #88: before, [None] (the open partition)."""
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
 
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == [2]
+        assert discover(evidence_db, case_context.evidence_id) == [2]
 
     @pytest.mark.parametrize(
         "name", ["f_000001", "data_1", "0123456789abcdef_0", "0123456789abcdef_1", "0123456789abcdef_s"]
@@ -92,90 +113,38 @@ class TestDiscoverCachePartitions:
     def test_cache_storage_files_without_index_are_found(self, name, evidence_db, case_context):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/{name}", 2)
 
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == [2]
+        assert discover(evidence_db, case_context.evidence_id) == [2]
 
-    @pytest.mark.parametrize("path", [
-        "0a1b2c3d4e5f/index.txt",
-        "0a1b2c3d4e5f/7f6e5d4c-cache/index-dir/the-real-index",
-    ])
-    def test_files_the_scan_does_not_extract_do_not_count(self, path, evidence_db, case_context):
-        add_to_file_list(
-            evidence_db, case_context.evidence_id, f"/{CHROME}/Service Worker/CacheStorage/{path}", 2
-        )
-
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == []
+    # index-dir/the-real-index counts, CacheStorage/<origin>/index.txt does not:
+    # test_cache_storage_every_browser.py::TestFileListSearch (#162)
 
     def test_both_kinds_give_both_partitions(self, evidence_db, case_context):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{DISK_CACHE_DIR}/index", 1)
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
 
-        assert discover(evidence_db, case_context.evidence_id, disk=True, storage=True) == [1, 2]
+        assert discover(evidence_db, case_context.evidence_id) == [1, 2]
 
-    def test_disk_cache_only_ignores_cache_storage(self, evidence_db, case_context, monkeypatch):
-        """Unchanged: without CacheStorage selected its files do not select a partition."""
-        add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
-
-        def no_query(*args, **kwargs):
-            raise AssertionError("no CacheStorage query expected")
-
-        monkeypatch.setattr(cache_module, "discover_from_file_list", no_query)
-
-        assert discover(evidence_db, case_context.evidence_id, disk=True, storage=False) == []
-
-    def test_disk_cache_only_is_unchanged(self, evidence_db, case_context):
-        add_to_file_list(evidence_db, case_context.evidence_id, f"/{DISK_CACHE_DIR}/index", 2)
-        add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 1)
-
-        assert discover(evidence_db, case_context.evidence_id, disk=True, storage=False) == [2]
-
-    def test_cache_storage_only_does_not_search_disk_cache(self, evidence_db, case_context):
-        add_to_file_list(evidence_db, case_context.evidence_id, f"/{DISK_CACHE_DIR}/index", 2)
-
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == []
-
-    def test_default_argument_does_not_search_cache_storage(self, evidence_db, case_context):
-        """Callers that do not pass include_cache_storage keep the old behaviour."""
-        add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
-
-        partitions = CacheSimpleExtractor()._discover_cache_partitions(
-            evidence_conn=evidence_db,
-            evidence_id=case_context.evidence_id,
-            browsers=["chrome"],
-            include_disk_cache=True,
-        )
-
-        assert partitions == []
-
-    def test_cache_storage_with_all_browsers(self, evidence_db, case_context):
+    def test_cache_storage_of_another_browser(self, evidence_db, case_context):
         opera = "Users/alice/AppData/Roaming/Opera Software/Opera Stable/Service Worker/CacheStorage/ab/cd"
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{opera}/index", 2)
 
-        partitions = discover(
-            evidence_db, case_context.evidence_id, disk=False, storage=True, browsers=get_all_browsers()
-        )
+        partitions = discover(evidence_db, case_context.evidence_id)
 
         assert partitions == [2]
 
-    def test_cache_storage_with_all_browsers_and_no_match(self, evidence_db, case_context):
+    def test_no_cache_file_gives_no_partition(self, evidence_db, case_context):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{CHROME}/History", 2)
 
-        partitions = discover(
-            evidence_db, case_context.evidence_id, disk=False, storage=True, browsers=get_all_browsers()
-        )
+        partitions = discover(evidence_db, case_context.evidence_id)
 
         assert partitions == []
-
-    def test_unselected_browser_is_not_searched(self, evidence_db, case_context):
-        add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
-
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True, browsers=["edge"]) == []
 
     def test_deleted_files_are_ignored(self, evidence_db, case_context):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
         evidence_db.execute("UPDATE file_list SET deleted = 1")
         evidence_db.commit()
 
-        assert discover(evidence_db, case_context.evidence_id, disk=False, storage=True) == []
+        assert discover(evidence_db, case_context.evidence_id) == []
 
     @pytest.mark.parametrize("with_connection", [True, False], ids=["empty-file-list", "no-connection"])
     def test_without_file_list_raises(self, with_connection, evidence_db, case_context):
@@ -183,17 +152,14 @@ class TestDiscoverCachePartitions:
         conn = evidence_db if with_connection else None
 
         with pytest.raises(FileListMissingError):
-            discover(conn, case_context.evidence_id, disk=True, storage=True)
+            discover(conn, case_context.evidence_id)
 
     def test_failed_cache_storage_query_raises(self, evidence_db, case_context, monkeypatch):
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{STORAGE_CACHE_DIR}/index", 2)
-        monkeypatch.setattr(
-            cache_module, "discover_from_file_list",
-            Mock(side_effect=FileListQueryError("database is locked")),
-        )
+        fail_cache_storage_query(monkeypatch, FileListQueryError("database is locked"))
 
         with pytest.raises(FileListQueryError, match="database is locked"):
-            discover(evidence_db, case_context.evidence_id, disk=True, storage=True)
+            discover(evidence_db, case_context.evidence_id)
 
 
 class TestFileListNamesMatchTheScan:
@@ -210,16 +176,12 @@ class TestFileListNamesMatchTheScan:
 
 
 class TestCacheStorageRun:
-    """run_extraction() with only Service Worker CacheStorage selected."""
+    """run_extraction() searches Service Worker CacheStorage in every run (#162)."""
 
-    def config(self, evidence_db, case_context, **extra):
+    def config(self, evidence_db, case_context):
         return {
             "evidence_conn": evidence_db,
             "evidence_id": case_context.evidence_id,
-            "browsers": ["chrome"],
-            "include_disk_cache": False,
-            "include_cache_storage": True,
-            **extra,
         }
 
     def test_cache_storage_on_second_partition_is_extracted(
@@ -262,7 +224,7 @@ class TestCacheStorageRun:
 
         ok = CacheSimpleExtractor().run_extraction(
             PartitionFS(roots[1], 1, EWF_PATHS), tmp_path / "output",
-            self.config(evidence_db, case_context, include_disk_cache=True), callbacks,
+            self.config(evidence_db, case_context), callbacks,
         )
 
         assert ok is True
@@ -275,10 +237,7 @@ class TestCacheStorageRun:
     ):
         # CacheStorage is on the open partition: a search would find it.
         add_files(evidence_db, case_context.evidence_id, roots[1], STORAGE_CACHE_DIR, STORAGE_FILES, 1)
-        monkeypatch.setattr(
-            cache_module, "discover_from_file_list",
-            Mock(side_effect=FileListQueryError("database is locked")),
-        )
+        fail_cache_storage_query(monkeypatch, FileListQueryError("database is locked"))
         fs = PartitionFS(roots[1], 1, EWF_PATHS)
         output_dir = tmp_path / "output"
 
@@ -323,9 +282,6 @@ class TestFilesNotCopied:
         return {
             "evidence_conn": evidence_db,
             "evidence_id": case_context.evidence_id,
-            "browsers": ["chrome"],
-            "worker_count": 2,
-            "resume_enabled": False,
         }
 
     def run(self, fs, tmp_path, evidence_db, case_context, callbacks):
@@ -440,10 +396,9 @@ class TestFilesNotCopied:
             CacheSimpleExtractor, "_prompt_resume_action",
             lambda self, info: cache_module.ResumeAction.CONTINUE,
         )
-        config = {**self.config(evidence_db, case_context), "resume_enabled": True}
-
         ok = CacheSimpleExtractor().run_extraction(
-            PartitionFS(roots[1], 1, EWF_PATHS), tmp_path / "output", config, callbacks
+            PartitionFS(roots[1], 1, EWF_PATHS), tmp_path / "output",
+            self.config(evidence_db, case_context), callbacks,
         )
 
         manifest = json.loads((run_dir / "manifest.json").read_text())
@@ -493,9 +448,6 @@ class TestEmbeddedRootRun:
             {
                 "evidence_conn": conn,
                 "evidence_id": evidence_id,
-                "browsers": ["chrome"],
-                "worker_count": 2,
-                "resume_enabled": False,
             },
             callbacks,
         )

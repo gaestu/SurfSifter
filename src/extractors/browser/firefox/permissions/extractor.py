@@ -41,7 +41,6 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
-from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
@@ -136,11 +135,8 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -176,12 +172,10 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         if stats:
             stats.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        # Get browser selection from config
-        browsers = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        if isinstance(browsers, str):
-            browsers = [browsers]
+        # Every browser of the family: a run has no options (#162)
+        browsers = list(self.SUPPORTED_BROWSERS)
 
-        callbacks.on_log(f"Selected browsers: {browsers}", "info")
+        callbacks.on_log(f"Browsers searched: {browsers}", "info")
 
         # Ensure output directory exists
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -621,10 +615,12 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         # Build filename patterns for permissions files
         filename_patterns = ["permissions.sqlite", "content-prefs.sqlite"]
 
-        # Path patterns from the profile roots of the selected browsers (#136)
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list table

@@ -1,4 +1,4 @@
-"""File list discovery with all Chromium browsers selected.
+"""File list discovery with all Chromium browsers (every run searches all, #162).
 
 With many browsers the path patterns of one artifact exceed what SQLite accepts
 in one query (sessions: 3,120 patterns, cache: 3,408). The file list query must
@@ -24,7 +24,6 @@ from extractors.browser.chromium._patterns import (
     CHROMIUM_ARTIFACTS,
     get_all_browsers,
     get_artifact_patterns,
-    get_stable_browsers,
 )
 from extractors.browser.chromium.cache import extractor as cache_module
 from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
@@ -143,17 +142,15 @@ class TestSameResultInOneOrSeveralQueries:
 
 
 class TestNumberOfQueries:
-    """Selections of up to 850 patterns run one query, larger ones are split.
+    """Up to 850 patterns run one query, more are split.
 
-    Since #210 (both layouts of Opera and Opera GX) the stable channels have
-    1,512 sessions and 1,600 cache patterns, all browsers 3,120 and 3,408.
+    Since #210 (both layouts of Opera and Opera GX) all browsers have 3,120
+    sessions and 3,408 cache patterns.
     """
 
     @pytest.mark.parametrize(
         "artifact, browsers, names, queries",
         [
-            ("sessions", get_stable_browsers(), ["Current Session", "Session_*"], 2),
-            ("cache", get_stable_browsers(), ["index", "f_*"], 2),
             ("sessions", get_all_browsers(), ["Current Session", "Session_*"], 4),
             ("cache", get_all_browsers(), ["index", "f_*"], 5),
         ],
@@ -174,7 +171,7 @@ class TestNumberOfQueries:
 
 
 class TestSessionsAllBrowsers:
-    """Chromium Session Restore with its default selection of all browsers."""
+    """Chromium Session Restore, which searches all browsers."""
 
     def test_session_file_on_second_partition_is_extracted(
         self, roots, tmp_path, callbacks, evidence_db, case_context, opened_partitions
@@ -360,7 +357,7 @@ class TestSessionsAllBrowsers:
 
         ok = ChromiumSessionsExtractor().run_extraction(
             fs, output_dir,
-            {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id, "browsers": ["chrome"]},
+            {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id},
             callbacks,
         )
 
@@ -384,7 +381,6 @@ class TestCacheAllBrowsers:
             evidence_conn=evidence_db,
             evidence_id=case_context.evidence_id,
             browsers=get_all_browsers(),
-            include_disk_cache=True,
         )
 
         assert partitions == [2]
@@ -408,7 +404,7 @@ class TestCacheAllBrowsers:
 
         ok = CacheSimpleExtractor().run_extraction(
             fs, tmp_path / "output",
-            {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id, "browsers": get_all_browsers()},
+            {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id},
             callbacks,
         )
 
@@ -435,7 +431,6 @@ class TestCacheAllBrowsers:
             {
                 "evidence_conn": QueryRecorder(evidence_db, fail_on_query=1),
                 "evidence_id": case_context.evidence_id,
-                "browsers": ["chrome"],
             },
             callbacks,
         )
@@ -466,7 +461,6 @@ class TestCacheAllBrowsers:
                 evidence_conn=evidence_db,
                 evidence_id=case_context.evidence_id,
                 browsers=["chrome"],
-                include_disk_cache=True,
             )
 
     def test_failed_query_ends_the_run_with_error_and_scans_nothing(
@@ -481,7 +475,7 @@ class TestCacheAllBrowsers:
 
         ok = CacheSimpleExtractor().run_extraction(
             fs, output_dir,
-            {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id, "browsers": ["chrome"]},
+            {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id},
             callbacks,
         )
 

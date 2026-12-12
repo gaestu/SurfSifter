@@ -72,7 +72,6 @@ def run(extractor_registry, case_context, evidence_conn, tmp_path, monkeypatch):
             "evidence_id": case_context.evidence_id,
             "evidence_label": case_context.evidence_label,
             "evidence_conn": evidence_conn,
-            "browsers": ["chrome"],
         }
         extractor_registry.get(name).run_extraction(
             PartitionFS(roots[1], 1, EWF_PATHS), output_dir, config, mock_callbacks()

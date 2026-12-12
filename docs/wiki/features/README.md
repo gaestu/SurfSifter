@@ -5,7 +5,7 @@ This section documents the UI tabs and subtabs in SurfSifter.
 Each evidence item in a case has its own set of tabs for extraction, analysis, and reporting. The main tabs are:
 
 - **Case** — case metadata and batch evidence operations
-- **Extraction** — configure and run extractors
+- **Extraction** — run extractors and ingest their results
 - **File List** — file system enumeration viewer
 - **Browser Inventory** — organized subtabs for parsed browser artifacts
 - **URLs** — extracted URL browser with matching and tagging

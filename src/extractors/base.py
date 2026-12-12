@@ -43,14 +43,16 @@ class BaseExtractor(ABC):
 
     Each module is responsible for:
     1. Declaring capabilities and requirements (metadata)
-    2. Providing configuration UI (get_config_widget)
+    2. Providing configuration UI (get_config_widget), only an extractor
+       with options (has_configuration)
     3. Running extraction phase - write files (run_extraction)
     4. Running ingestion phase - load database (run_ingestion)
     5. Optionally a status row on its card (get_status_widget, default: none)
 
     Lifecycle:
         1. Registry discovers module
-        2. UI builds the extractor's card (configuration widget, state of the last run)
+        2. UI builds the extractor's card (Configure button if has_configuration,
+           state of the last run)
         3. User clicks "Run Extraction" → run_extraction() → write files
         4. User clicks "Ingest Results" → run_ingestion() → load database
 
@@ -84,6 +86,14 @@ class BaseExtractor(ABC):
                 # ...
                 return {"artifacts": 123}
     """
+
+    # True for an extractor whose get_config_widget() returns a widget with
+    # get_config(): the Extraction tab shows Configure only for such an
+    # extractor, so that no widget is built just to find out whether there
+    # is one. An extractor without options (the browser extractors, #162)
+    # leaves it False and returns None from get_config_widget(); a run of it
+    # always extracts the maximum.
+    has_configuration: bool = False
 
     # ---------------------------------------------------------------------
     # Ingestion frame (issue #155)
@@ -210,6 +220,9 @@ class BaseExtractor(ABC):
         """
         Return configuration widget or None if no config needed.
 
+        None for an extractor without options; a widget only for an
+        extractor with ``has_configuration`` True (the two must agree).
+
         Widget should:
         - Allow user to configure extractor settings
         - Emit configChanged signal when settings change
@@ -314,7 +327,8 @@ class BaseExtractor(ABC):
         Args:
             evidence_fs: Evidence filesystem (pytsk3 FS or mounted path)
             output_dir: Where to write output files (already created)
-            config: Configuration dict from get_config_widget()
+            config: The run context (evidence id, label and connection, run
+                id) and, with has_configuration, the get_config() of the widget
             callbacks: Progress/log/error callbacks
 
         Returns:

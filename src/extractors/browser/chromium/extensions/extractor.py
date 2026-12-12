@@ -72,7 +72,6 @@ from .._embedded_discovery import (
     get_embedded_root_paths,
     skipped_root_note,
 )
-from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 
@@ -199,11 +198,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
@@ -260,7 +256,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
+        browsers_to_search = self.SUPPORTED_BROWSERS
         evidence_conn = config.get("evidence_conn")
         ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 

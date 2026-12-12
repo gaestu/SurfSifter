@@ -8,7 +8,7 @@ Features:
 - IndexedDB (SQLite files per origin with proper metadata parsing)
 - Multi-partition discovery via file_list SQL queries (fast!)
 - Schema warnings for unknown tables/columns/enums
-- Configurable value excerpt size
+- Value excerpts of a fixed size (EXCERPT_SIZE)
 - StatisticsCollector integration for run tracking
 - Deep value analysis (URLs, tokens, emails, identifiers)
 
@@ -22,7 +22,6 @@ Architecture:
 - _discovery.py: Multi-partition discovery using file_list
 - _parsers.py: SQLite parsing with schema warnings
 - _schemas.py: Known tables, columns, and enums
-- widget.py: Configuration UI widget
 - analyzer.py: Deep value analysis for forensic artifacts
 
 Complete refactor - split into modules, multi-partition discovery,
@@ -56,8 +55,8 @@ from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
 )
 from .._patterns import FIREFOX_BROWSERS
-from .widget import FirefoxStorageWidget
 from ._discovery import (
+    STORAGE_TYPES,
     discover_storage_multi_partition,
     extract_storage_file,
 )
@@ -71,12 +70,23 @@ from ._parsers import (
 from core.logging import get_logger
 from core.output_paths import OutputNames
 from core.statistics_collector import StatisticsCollector
+from ...._shared.recorded_options import log_recorded_options
 from ...._shared.run_id import run_id_for
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.browser.firefox.storage")
+
+# A run has no options (#162): both storage types (STORAGE_TYPES), value
+# excerpts of this size, and the analysis of the values with all its parts.
+# The manifest records the storage types and the excerpt size of the run.
+EXCERPT_SIZE = 4096
+ANALYZE_VALUES = True
+EXTRACT_URLS = True
+EXTRACT_EMAILS = True
+DETECT_TOKENS = True
+EXTRACT_IDENTIFIERS = True
 
 
 class FirefoxStorageExtractor(BaseExtractor):
@@ -137,8 +147,8 @@ class FirefoxStorageExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget."""
-        return FirefoxStorageWidget(parent, supported_browsers=self.SUPPORTED_BROWSERS)
+        """No options: a run searches every supported browser and storage type (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
@@ -180,9 +190,8 @@ class FirefoxStorageExtractor(BaseExtractor):
             "storage_locations": [],
             "partitions_scanned": [],
             "config": {
-                "local_storage": config.get("local_storage", True),
-                "indexeddb": config.get("indexeddb", True),
-                "excerpt_size": config.get("excerpt_size", 4096),
+                **{storage_type: True for storage_type in STORAGE_TYPES},
+                "excerpt_size": EXCERPT_SIZE,
             },
             "status": "ok",
             "notes": [],
@@ -190,8 +199,7 @@ class FirefoxStorageExtractor(BaseExtractor):
 
         callbacks.on_step("Discovering Firefox storage (multi-partition)")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # Multi-partition discovery using file_list SQL queries
         try:
@@ -199,7 +207,6 @@ class FirefoxStorageExtractor(BaseExtractor):
                 evidence_conn=evidence_conn,
                 evidence_id=evidence_id,
                 browsers=browsers_to_search,
-                config=config,
                 callbacks=callbacks,
             )
         except Exception as exc:
@@ -350,7 +357,6 @@ class FirefoxStorageExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
         storage_locations = manifest_data.get("storage_locations", [])
-        manifest_config = manifest_data.get("config", {})
 
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
@@ -396,23 +402,20 @@ class FirefoxStorageExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, "success")
             return {"local_storage": 0, "indexeddb": 0}
 
-        excerpt_size = manifest_config.get("excerpt_size", 4096)
-
-        # Get analysis config options
-        analyze_values = config.get("analyze_values", True)
-        extract_urls = config.get("extract_urls", True)
-        extract_emails = config.get("extract_emails", True)
-        detect_tokens = config.get("detect_tokens", True)
-        extract_identifiers = config.get("extract_identifiers", True)
+        # The fixed options (#162); a manifest of an earlier version may
+        # record another excerpt size, the ingestion takes EXCERPT_SIZE and
+        # says so
+        excerpt_size = EXCERPT_SIZE
+        log_recorded_options(callbacks, manifest_data, {"excerpt_size": excerpt_size})
 
         # Create analyzer if analysis enabled
         analyzer = None
-        if analyze_values:
+        if ANALYZE_VALUES:
             analyzer = StorageValueAnalyzer(
-                extract_urls=extract_urls,
-                extract_emails=extract_emails,
-                detect_tokens=detect_tokens,
-                extract_identifiers=extract_identifiers,
+                extract_urls=EXTRACT_URLS,
+                extract_emails=EXTRACT_EMAILS,
+                detect_tokens=DETECT_TOKENS,
+                extract_identifiers=EXTRACT_IDENTIFIERS,
             )
 
         local_count = 0

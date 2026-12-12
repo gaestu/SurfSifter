@@ -5,12 +5,13 @@
 ## Purpose
 
 - Modular extractor architecture with registry-based UI generation.
-- Each extractor is a self-contained module with its own configuration UI, execution logic and ingestion logic. The state of its last run is shown on its card.
+- Each extractor is a self-contained module with its own execution logic and ingestion logic. The state of its last run is shown on its card.
+- The browser extractors have no settings: a run always extracts everything (every supported browser, every kind of data the extractor knows). Five extractors have settings that are changed in special cases, and only they have **Configure**: Filesystem Images, Browser Carver, bulk_extractor, SwiftBeaver and DPAPI Decrypt.
 - Documentation of each extractor you find in the section extractors.
 
 ## When to use
 
-- When configuring and running extractors on an evidence item.
+- When running extractors on an evidence item.
 - When re-ingesting existing extractor outputs or purging ingested data.
 
 ## Data sources
@@ -21,7 +22,7 @@
 ## Key controls
 
 - Run All (batch extract + ingest) and Purge Data.
-- Per-extractor Configure, Run Extraction, and Ingest Results actions.
+- Per-extractor Run Extraction and Ingest Results actions. **Configure** is on the card of an extractor with settings only (see Purpose); its settings are kept when the dialog is closed with **OK** and are used by the next run of that extractor, also by **Run All**.
 - On every card, the state of the extractor's last run. **File List** also has a status row with the state of the file list; no other extractor has one. The results of every run are in **Audit → Statistics**.
 
 ## When output is reused

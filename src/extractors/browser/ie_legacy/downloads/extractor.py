@@ -129,9 +129,8 @@ class IEDownloadsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return ESE status widget for configuration display."""
-        from ....widgets import ESEStatusWidget
-        return ESEStatusWidget(parent, show_install_hint=True)
+        """No configuration options; a missing ESE library is reported by can_run_ingestion()."""
+        return None
 
     def get_output_dir(
         self,

@@ -14,13 +14,11 @@ Initial implementation
 """
 
 from .extractor import ChromiumStorageExtractor
-from .widget import ChromiumStorageWidget
 
 # Alias for backward compatibility
 ChromiumBrowserStorageExtractor = ChromiumStorageExtractor
 
 __all__ = [
     "ChromiumStorageExtractor",
-    "ChromiumStorageWidget",
     "ChromiumBrowserStorageExtractor",
 ]

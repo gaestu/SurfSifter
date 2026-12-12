@@ -31,7 +31,6 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
-from ....widgets import BrowserConfigWidget
 from .._patterns import FIREFOX_BROWSERS, detect_browser_from_path, extract_profile_from_path, get_artifact_patterns
 from ._parser import parse_firefox_pref_file
 from core.database import (
@@ -84,10 +83,8 @@ class FirefoxConfigExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -132,8 +129,7 @@ class FirefoxConfigExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [browser for browser in browsers_to_search if browser in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # The file list is the only source for discovery (all partitions)
         callbacks.on_step("Scanning for Firefox config files")

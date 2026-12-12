@@ -2,7 +2,7 @@
 Modular extractor system for forensic analysis.
 
 Each extractor is a self-contained module with:
-- Configuration UI
+- Configuration UI, for the few extractors with options (has_configuration)
 - Extraction logic (write files)
 - Ingestion logic (load database)
 - Status reporting
@@ -32,7 +32,6 @@ from .browser_patterns import (
     get_legacy_browser_patterns,
     get_cache_patterns,
 )
-from .widgets import BrowserSelectionWidget
 
 _LAZY_SUBMODULES = {"system", "media", "carvers", "browser"}
 
@@ -68,8 +67,6 @@ __all__ = [
     'get_browser_engine',
     'get_legacy_browser_patterns',
     'get_cache_patterns',
-    # Widgets
-    'BrowserSelectionWidget',
     # New folder structure
     'system',
     'media',

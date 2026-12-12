@@ -165,7 +165,6 @@ def run(partition, output_dir, case_context, callbacks=None):
         "case_root": case_context.case_dir,
         "case_db_path": case_context.case_db_path,
         "run_id": RUN_ID,
-        "hash_mode": "extraction",
     }
     callbacks = callbacks or mock_callbacks()
     ok = CacheFirefoxExtractor().run_extraction(partition, output_dir, config, callbacks)
@@ -762,7 +761,6 @@ class TestWithoutIcat:
             "case_root": case_context.case_dir,
             "case_db_path": case_context.case_db_path,
             "run_id": RUN_ID,
-            "hash_mode": "extraction",
         }
 
         ok = CacheFirefoxExtractor().run_extraction(partition, output_dir, config, callbacks)

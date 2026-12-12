@@ -36,6 +36,7 @@ from typing import List, Optional
 import pytest
 
 from core.evidence_fs import MountedFS
+from tests.fixtures.browser_search_limit import LIMITABLE, search_only
 from extractors._shared.file_list_discovery import NO_EWF_PATHS_REASON, discover_from_file_list
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
@@ -63,7 +64,6 @@ class Case:
 
     name: str
     paths: List[str]
-    browsers: Optional[List[str]] = None
     # On an EWF image the extractor opens the partition the file list gives.
     # False for Firefox Cache without icat (#92).
     opens_other_ewf_partition: bool = True
@@ -71,54 +71,54 @@ class Case:
 
 
 CASES = [
-    Case("chromium_autofill", [f"{CHROME}/Web Data"], ["chrome"]),
-    Case("chromium_bookmarks", [f"{CHROME}/Bookmarks"], ["chrome"]),
+    Case("chromium_autofill", [f"{CHROME}/Web Data"]),
+    Case("chromium_bookmarks", [f"{CHROME}/Bookmarks"]),
     Case("chromium_browser_storage", [
         f"{CHROME}/Local Storage/leveldb/000003.log",
         f"{CHROME}/Local Storage/leveldb/CURRENT",
-    ], ["chrome"]),
-    Case("chromium_config", [f"{CHROME}/Preferences"], ["chrome"]),
+    ]),
+    Case("chromium_config", [f"{CHROME}/Preferences"]),
     # Chromium Cache (#101): it stopped with "'MountedFS' object is not
     # subscriptable" on directory evidence as soon as it found a cache folder
     Case("cache_simple", [
         f"{CHROME}/Cache/Cache_Data/index",
         f"{CHROME}/Cache/Cache_Data/f_000001",
-    ], ["chrome"]),
-    Case("chromium_cookies", [f"{CHROME}/Network/Cookies"], ["chrome"]),
-    Case("chromium_downloads", [f"{CHROME}/History"], ["chrome"]),
+    ]),
+    Case("chromium_cookies", [f"{CHROME}/Network/Cookies"]),
+    Case("chromium_downloads", [f"{CHROME}/History"]),
     Case("chromium_embedded_artifacts", [
         "ProgramData/MyApp/cache/Cookies",
         "ProgramData/MyApp/cache/History",
         "ProgramData/MyApp/cache/debug.log",
-    ], ["chrome"]),
+    ]),
     Case("chromium_extensions", [
         f"{CHROME}/Preferences",
         f"{CHROME}/Extensions/aaaabbbbccccddddeeeeffffgggghhhh/1.0_0/manifest.json",
-    ], ["chrome"]),
-    Case("chromium_favicons", [f"{CHROME}/Favicons"], ["chrome"]),
-    Case("chromium_history", [f"{CHROME}/History"], ["chrome"]),
-    Case("chromium_permissions", [f"{CHROME}/Preferences"], ["chrome"]),
-    Case("chromium_sessions", [f"{CHROME}/Sessions/Session_13300000000000000"], ["chrome"]),
-    Case("chromium_site_engagement", [f"{CHROME}/Preferences"], ["chrome"]),
-    Case("chromium_sync_data", [f"{CHROME}/Preferences"], ["chrome"]),
-    Case("chromium_transport_security", [f"{CHROME}/TransportSecurity"], ["chrome"]),
-    Case("media_history", [f"{CHROME}/Media History"], ["chrome"]),
-    Case("firefox_autofill", [f"{FIREFOX}/formhistory.sqlite"], ["firefox"]),
-    Case("firefox_bookmarks", [f"{FIREFOX}/places.sqlite"], ["firefox"]),
-    Case("firefox_browser_storage", [f"{FIREFOX}/webappsstore.sqlite"], ["firefox"]),
-    Case("firefox_config", [f"{FIREFOX}/prefs.js"], ["firefox"]),
-    Case("firefox_cookies", [f"{FIREFOX}/cookies.sqlite"], ["firefox"]),
-    Case("firefox_downloads", [f"{FIREFOX}/places.sqlite"], ["firefox"]),
-    Case("firefox_extensions", [f"{FIREFOX}/extensions.json"], ["firefox"]),
-    Case("firefox_favicons", [f"{FIREFOX}/favicons.sqlite"], ["firefox"]),
-    Case("firefox_history", [f"{FIREFOX}/places.sqlite"], ["firefox"]),
-    Case("firefox_permissions", [f"{FIREFOX}/permissions.sqlite"], ["firefox"]),
-    Case("firefox_sessions", [f"{FIREFOX}/sessionstore.jsonlz4"], ["firefox"]),
-    Case("firefox_sync_data", [f"{FIREFOX}/signedInUser.json"], ["firefox"]),
+    ]),
+    Case("chromium_favicons", [f"{CHROME}/Favicons"]),
+    Case("chromium_history", [f"{CHROME}/History"]),
+    Case("chromium_permissions", [f"{CHROME}/Preferences"]),
+    Case("chromium_sessions", [f"{CHROME}/Sessions/Session_13300000000000000"]),
+    Case("chromium_site_engagement", [f"{CHROME}/Preferences"]),
+    Case("chromium_sync_data", [f"{CHROME}/Preferences"]),
+    Case("chromium_transport_security", [f"{CHROME}/TransportSecurity"]),
+    Case("media_history", [f"{CHROME}/Media History"]),
+    Case("firefox_autofill", [f"{FIREFOX}/formhistory.sqlite"]),
+    Case("firefox_bookmarks", [f"{FIREFOX}/places.sqlite"]),
+    Case("firefox_browser_storage", [f"{FIREFOX}/webappsstore.sqlite"]),
+    Case("firefox_config", [f"{FIREFOX}/prefs.js"]),
+    Case("firefox_cookies", [f"{FIREFOX}/cookies.sqlite"]),
+    Case("firefox_downloads", [f"{FIREFOX}/places.sqlite"]),
+    Case("firefox_extensions", [f"{FIREFOX}/extensions.json"]),
+    Case("firefox_favicons", [f"{FIREFOX}/favicons.sqlite"]),
+    Case("firefox_history", [f"{FIREFOX}/places.sqlite"]),
+    Case("firefox_permissions", [f"{FIREFOX}/permissions.sqlite"]),
+    Case("firefox_sessions", [f"{FIREFOX}/sessionstore.jsonlz4"]),
+    Case("firefox_sync_data", [f"{FIREFOX}/signedInUser.json"]),
     Case("cache_firefox", [
         f"{FIREFOX_LOCAL}/cache2/entries/0123456789ABCDEF0123456789ABCDEF01234567",
-    ], ["firefox"], opens_other_ewf_partition=False),
-    Case("tor_state", ["Users/alice/Desktop/Tor Browser/Browser/TorBrowser/Data/Tor/torrc"], ["tor"]),
+    ], opens_other_ewf_partition=False),
+    Case("tor_state", ["Users/alice/Desktop/Tor Browser/Browser/TorBrowser/Data/Tor/torrc"]),
     Case("safari_bookmarks", [f"{SAFARI}/Bookmarks.plist"]),
     Case("safari_cache", ["Users/alice/Library/Caches/com.apple.Safari/Cache.db"]),
     Case("safari_cookies", ["Users/alice/Library/Cookies/Cookies.binarycookies"]),
@@ -257,10 +257,17 @@ def evidence_conn(case_context):
 
 
 @pytest.fixture
-def run_extractor(extractor_registry, case_context, evidence_conn, tmp_path):
-    """Run one extractor and return its result with the manifest it wrote."""
+def run_extractor(extractor_registry, case_context, evidence_conn, tmp_path, monkeypatch):
+    """Run one extractor and return its result with the manifest it wrote.
+
+    The subject here is the file list and its partitions, not the browser
+    coverage: the Chromium runs search Chrome only (see
+    tests/fixtures/browser_search_limit.py).
+    """
 
     def _run(case: Case, evidence_fs) -> Run:
+        if case.name in LIMITABLE:
+            search_only(monkeypatch, case.name, ("chrome",))
         config = {
             "evidence_id": case_context.evidence_id,
             "evidence_label": case_context.evidence_label,
@@ -270,8 +277,6 @@ def run_extractor(extractor_registry, case_context, evidence_conn, tmp_path):
             "case_db_path": case_context.case_db_path,
             **case.extra,
         }
-        if case.browsers:
-            config["browsers"] = case.browsers
 
         output_dir = tmp_path / "output" / case.name
         callbacks = RecordingCallbacks()
@@ -532,7 +537,7 @@ EMBEDDED_EXTENSION_FILES = [
 def test_chromium_cache_below_an_embedded_root_of_a_walked_folder(
     case_context, evidence_conn, directory, walk_folder, run_extractor
 ):
-    case = Case("cache_simple", EMBEDDED_APP_FILES + EMBEDDED_CACHE_FILES, ["chrome"])
+    case = Case("cache_simple", EMBEDDED_APP_FILES + EMBEDDED_CACHE_FILES)
     write_case_files(directory.root, case, "the directory")
     walk_folder(directory)
 
@@ -548,7 +553,7 @@ def test_chromium_cache_below_an_embedded_root_of_a_walked_folder(
 def test_chromium_extensions_below_an_embedded_root_of_a_walked_folder(
     case_context, evidence_conn, directory, walk_folder, run_extractor
 ):
-    case = Case("chromium_extensions", EMBEDDED_APP_FILES + EMBEDDED_EXTENSION_FILES, ["chrome"])
+    case = Case("chromium_extensions", EMBEDDED_APP_FILES + EMBEDDED_EXTENSION_FILES)
     write_case_files(directory.root, case, "the directory")
     # A manifest.json further down in the extension is not an extension
     nested = f"{Path(EMBEDDED_EXTENSION_FILES[1]).parent}/node_modules/part/manifest.json"
@@ -652,7 +657,7 @@ def test_chromium_extensions_note_the_search_of_the_folder_after_a_skip(
     extensions = f"{CHROME}/Extensions"
     listed_without_number = f"{extensions}/aaaabbbbccccddddeeeeffffgggghhhh/1.0_0/manifest.json"
     listed_for_partition_2 = f"{extensions}/bbbbccccddddeeeeffffgggghhhhiiii/2.0_0/manifest.json"
-    case = Case("chromium_extensions", [listed_without_number, listed_for_partition_2], ["chrome"])
+    case = Case("chromium_extensions", [listed_without_number, listed_for_partition_2])
     write_case_files(directory.root, case, "the directory")
     add_to_file_list(evidence_conn, case_context.evidence_id, listed_without_number, None)
     add_to_file_list(evidence_conn, case_context.evidence_id, listed_for_partition_2, 2)
@@ -730,7 +735,7 @@ def test_chromium_cache_searches_embedded_roots_listed_with_minus_1(
         f"{embedded}/Cache/Cache_Data/index",
         f"{embedded}/Cache/Cache_Data/f_000002",
     ]
-    case = Case("cache_simple", chrome_case.paths + embedded_paths, ["chrome"])
+    case = Case("cache_simple", chrome_case.paths + embedded_paths)
     write_case_files(directory.root, case, "the directory")
     list_case_files(evidence_conn, case_context.evidence_id, chrome_case, None)
     for path in embedded_paths:

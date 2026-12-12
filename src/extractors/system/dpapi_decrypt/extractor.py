@@ -39,6 +39,8 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
         - Unwraps Chromium AES keys and decrypts v10-encrypted blobs.
     """
 
+    has_configuration = True
+
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = (
         "chromium_app_keys",

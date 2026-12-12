@@ -55,7 +55,6 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -155,11 +154,8 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -208,8 +204,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for Chromium Preferences files")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # Find the Preferences files through the file list, the only source (#91)
         discovery_notes: List[str] = []
@@ -406,8 +401,6 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         if not files:
             callbacks.on_log("No files to ingest", "warning")
 
-        include_raw = config.get("include_raw", False)
-
         # Create warning collector for schema warnings
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -504,7 +497,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "last_sync_time": account.get("last_sync_time"),
                         "sync_enabled": 1 if account.get("sync_enabled") else 0,
                         "synced_types": json.dumps(account.get("synced_types", [])),
-                        "raw_data": json.dumps(account.get("raw_data", {})) if include_raw else None,
+                        "raw_data": None,  # the raw JSON is not stored (#162)
                         "source_path": source_path,
                         "partition_index": partition_index,
                         "run_id": run_id,
@@ -522,7 +515,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "chrome_version": device.get("chrome_version", ""),
                         "last_updated": device.get("last_updated"),
                         "sync_account_id": device.get("sync_account_id", ""),
-                        "raw_data": json.dumps(device.get("raw_data", {})) if include_raw else None,
+                        "raw_data": None,  # the raw JSON is not stored (#162)
                         "source_path": source_path,
                         "partition_index": partition_index,
                         "run_id": run_id,

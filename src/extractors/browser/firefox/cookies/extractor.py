@@ -42,7 +42,6 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
-from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
@@ -108,7 +107,6 @@ class FirefoxCookiesExtractor(BaseExtractor):
     - Schema warning support
     - StatisticsCollector integration for run tracking
     - WAL/journal file copying for SQLite recovery
-    - Browser selection config widget
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
@@ -145,15 +143,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget filtered to Firefox browsers only.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -218,8 +209,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Find the cookies files through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox cookies databases")
@@ -571,9 +562,12 @@ class FirefoxCookiesExtractor(BaseExtractor):
         Returns:
             Dict mapping partition_index -> list of file info dicts
         """
-        # Path patterns from the profile roots of the selected browsers (#136)
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list

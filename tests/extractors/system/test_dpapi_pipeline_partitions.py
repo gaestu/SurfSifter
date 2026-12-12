@@ -1835,7 +1835,6 @@ class TestRowsOfTheBrowserExtractors:
             "evidence_id": evidence_id,
             "evidence_label": case_context.evidence_label,
             "evidence_conn": evidence_db,
-            "browsers": ["chrome"],
         }
 
         for name in ("chromium_cookies", "chromium_autofill", "system_dpapi_decrypt"):

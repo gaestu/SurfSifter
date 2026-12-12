@@ -22,15 +22,15 @@ from pathlib import Path
 import pytest
 
 from core.evidence_fs import MountedFS
-from extractors.browser.chromium._patterns import get_patterns_for_root
+from extractors.browser.chromium._patterns import get_patterns, get_patterns_for_root
 from extractors.browser.chromium.cache._discovery import (
+    cache_storage_origin_patterns,
     discover_cache_directories,
     discover_cache_storage_directories,
     scan_cache_pattern,
 )
 from extractors.browser.chromium.extensions._discovery import discover_extensions
 from extractors.browser.chromium.extensions._preferences import parse_browser_preferences
-from extractors.browser_patterns import get_browser_paths
 from tests.fixtures.file_list_discovery import PartitionFS, EWF_PATHS, mock_callbacks, write_file
 from tests.fixtures.tsk_stand_in import tsk_fs
 
@@ -240,7 +240,8 @@ class TestFolderFoundByAPattern:
         fs = make_fs(kind, base)
 
         dirs = discover_cache_storage_directories(
-            fs, "chrome", get_browser_paths("chrome", "cache_storage"), mock_callbacks(),
+            fs, "chrome", cache_storage_origin_patterns(get_patterns("chrome", "cache_storage")),
+            mock_callbacks(),
         )
 
         paths = [f["path"] for d in dirs for f in d["files"]]

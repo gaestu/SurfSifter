@@ -128,7 +128,6 @@ class TestPatternsAndDiscovery:
             {
                 "evidence_conn": evidence_db,
                 "evidence_id": case_context.evidence_id,
-                "selected_browsers": ["chrome"],
             },
             mock_callbacks,
         ) is True

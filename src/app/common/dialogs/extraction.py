@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPushButton,
     QRadioButton,
     QSplitter,
@@ -287,9 +286,15 @@ class CaseWideExtractIngestDialog(QDialog):
         btn_row.addWidget(select_all)
         btn_row.addWidget(select_none)
 
-        configure_btn = QPushButton("Configure Selected…")
-        configure_btn.clicked.connect(self._configure_selected_extractor)
-        btn_row.addWidget(configure_btn)
+        # Enabled only while the current entry is an extractor with a
+        # configuration (#162)
+        self.configure_btn = QPushButton("Configure Selected…")
+        self.configure_btn.setToolTip(
+            "Settings of the selected extractor. The browser extractors have "
+            "none: they always extract everything."
+        )
+        self.configure_btn.clicked.connect(self._configure_selected_extractor)
+        btn_row.addWidget(self.configure_btn)
         btn_row.addStretch()
         ext_layout.addLayout(btn_row)
 
@@ -335,6 +340,8 @@ class CaseWideExtractIngestDialog(QDialog):
 
         # Connect extractor selection to enable/disable run button
         self.extractor_list.itemChanged.connect(self._update_run_button)
+        self.extractor_list.currentItemChanged.connect(self._update_configure_button)
+        self._update_configure_button()
 
     def _populate_extractors_from_registry(self):
         """Populate extractor list dynamically from ExtractorRegistry using shared sections."""
@@ -412,24 +419,29 @@ class CaseWideExtractIngestDialog(QDialog):
         )
         self.run_btn.setEnabled(has_selection)
 
-    def _configure_selected_extractor(self):
-        """Open config dialog for the currently selected extractor."""
+    def _current_configurable_extractor(self):
+        """The extractor of the current list entry if it has a configuration, else None."""
         item = self.extractor_list.currentItem()
         if not item or not (item.flags() & Qt.ItemIsUserCheckable):
-            return
+            return None
+        extractor = self._extractor_by_name.get(item.data(Qt.UserRole))
+        if extractor is None or not extractor.has_configuration:
+            return None
+        return extractor
 
-        name = item.data(Qt.UserRole)
-        extractor = self._extractor_by_name.get(name)
-        if not extractor:
+    def _update_configure_button(self, *_args):
+        """Enable Configure Selected only for an extractor with a configuration."""
+        self.configure_btn.setEnabled(self._current_configurable_extractor() is not None)
+
+    def _configure_selected_extractor(self):
+        """Open the config dialog of the current extractor, if it has a configuration."""
+        extractor = self._current_configurable_extractor()
+        if extractor is None:
             return
+        name = extractor.metadata.name
 
         config_widget = extractor.get_config_widget(self)
-        if not config_widget:
-            QMessageBox.information(
-                self,
-                "Configuration",
-                plain_text(f"{extractor.metadata.display_name} has no configuration options.")
-            )
+        if config_widget is None:
             return
 
         dialog = QDialog(self)
@@ -443,7 +455,7 @@ class CaseWideExtractIngestDialog(QDialog):
         dialog.setLayout(dlg_layout)
         limit_to_screen(dialog, 600, 400)
 
-        if dialog.exec() == QDialog.Accepted and hasattr(config_widget, 'get_config'):
+        if dialog.exec() == QDialog.Accepted:
             config = config_widget.get_config()
             extractor._config = config  # Store on instance for reuse
             self.extractor_configs[name] = config

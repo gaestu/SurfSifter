@@ -432,9 +432,11 @@ class ExtractionTab(QWidget):
         layout.addLayout(title_row)
 
         info = RichLabel(markup(
-            "Each extractor is independent with its own configuration and execution. "
-            "Click <b>⚙️ Configure</b> to set options, <b>▶️ Run Extraction</b> to extract from evidence, "
+            "Each extractor runs on its own. "
+            "Click <b>▶️ Run Extraction</b> to extract from evidence, "
             "or <b>📥 Ingest Results</b> to load existing output files into the database. "
+            "An extractor with settings has <b>⚙️ Configure</b>; the browser extractors have none "
+            "and always extract everything. "
             "Use <b>▶️ Run All</b> on section headers to batch extract and ingest all extractors in a section."
         ))
         info.setWordWrap(True)
@@ -556,10 +558,15 @@ class ExtractionTab(QWidget):
         msg.setWindowTitle(f"Run All: {icon} {section_name}")
         msg.setIcon(QMessageBox.Question)
         msg.setText(f"Extract and ingest all extractors in {section_name}?")
+        # Only an extractor with a configuration has settings to name (#162)
+        settings_line = (
+            "Using the current settings of the extractors with a configuration.\n"
+            if any(e.has_configuration for e in runnable) else ""
+        )
         msg.setInformativeText(
             f"This will run:\n{names_text}\n\n"
-            f"Using current extractor configurations.\n"
-            f"Total: {len(runnable)} extractor(s)"
+            f"{settings_line}"
+            f"Total: {len(runnable):d} extractor(s)"
         )
         msg.setStandardButtons(QMessageBox.Cancel | QMessageBox.Ok)
         msg.button(QMessageBox.Ok).setText("Run All")
@@ -959,11 +966,13 @@ class ExtractionTab(QWidget):
         # Buttons
         btn_layout = QHBoxLayout()
 
-        # Configure button (always present)
-        config_btn = QPushButton("⚙️ Configure")
-        config_btn.setMaximumWidth(140)
-        config_btn.clicked.connect(lambda: self._show_config_dialog(extractor))
-        btn_layout.addWidget(config_btn)
+        # Configure button, only for an extractor with a configuration (#162)
+        if extractor.has_configuration:
+            config_btn = QPushButton("⚙️ Configure")
+            config_btn.setObjectName(f"configure_{meta.name}")
+            config_btn.setMaximumWidth(140)
+            config_btn.clicked.connect(lambda: self._show_config_dialog(extractor))
+            btn_layout.addWidget(config_btn)
 
         # Import button (for extractors that import external data)
         if meta.name == "bulk_extractor":
@@ -1065,14 +1074,15 @@ class ExtractionTab(QWidget):
         return widget
 
     def _show_config_dialog(self, extractor: BaseExtractor):
-        """Show configuration dialog for extractor."""
+        """
+        Show the configuration dialog of an extractor with a configuration.
+
+        The card has the Configure button only for such an extractor
+        (``has_configuration``); the settings are kept on OK and dropped on
+        Cancel.
+        """
         config_widget = extractor.get_config_widget(self)
-        if not config_widget:
-            QMessageBox.information(
-                self,
-                "Configuration",
-                plain_text(f"{extractor.metadata.display_name} has no configuration options.")
-            )
+        if config_widget is None:
             return
 
         dialog = QDialog(self)
@@ -1103,15 +1113,9 @@ class ExtractionTab(QWidget):
         limit_to_screen(dialog, 600, 400)
 
         if dialog.exec() == QDialog.Accepted:
-            # Save config to extractor instance
-            if hasattr(config_widget, 'get_config'):
-                config = config_widget.get_config()
-                # Store config in extractor (add _config attribute)
-                extractor._config = config
-
-            # Also call save_config if widget has it
-            if hasattr(config_widget, 'save_config'):
-                config_widget.save_config()
+            # The settings of the run: read from the widget on OK and kept on
+            # the extractor instance
+            extractor._config = config_widget.get_config()
 
             self.log_message.emit(self.evidence_id, f"Configuration updated for {extractor.metadata.display_name}")
 

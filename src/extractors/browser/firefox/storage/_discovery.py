@@ -37,6 +37,9 @@ if TYPE_CHECKING:
 
 LOGGER = get_logger(__name__)
 
+# The storage types a run searches: always both, a run has no options (#162)
+STORAGE_TYPES = ("local_storage", "indexeddb")
+
 
 def extract_profile_from_path(path: str) -> str:
     """
@@ -60,7 +63,6 @@ def discover_storage_multi_partition(
     evidence_conn,
     evidence_id: int,
     browsers: List[str],
-    config: Dict[str, Any],
     callbacks: "ExtractorCallbacks",
 ) -> Dict[int, List[Dict]]:
     """
@@ -73,7 +75,6 @@ def discover_storage_multi_partition(
         evidence_conn: Evidence database connection, or None
         evidence_id: Evidence ID
         browsers: List of browser keys to search
-        config: Extraction config
         callbacks: Extractor callbacks
 
     Returns:
@@ -93,14 +94,7 @@ def discover_storage_multi_partition(
 
     files_by_partition: Dict[int, List[Dict]] = {}
 
-    # Storage types to search for
-    storage_configs = []
-    if config.get("local_storage", True):
-        storage_configs.append("local_storage")
-    if config.get("indexeddb", True):
-        storage_configs.append("indexeddb")
-
-    for storage_type in storage_configs:
+    for storage_type in STORAGE_TYPES:
         # Build patterns using _patterns.py
         combined_patterns = _build_storage_path_patterns(browsers, storage_type)
 

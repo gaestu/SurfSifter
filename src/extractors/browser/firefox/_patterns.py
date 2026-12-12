@@ -17,8 +17,8 @@ It has no roots of its own: the search for it uses the roots of 'firefox'
 path:
 - Profile names ending with ".default-esr"
 - Installation paths containing "Firefox ESR" (enterprise deployments)
-The Configure dialog has no checkbox for it: the Firefox checkbox selects
-'firefox' and 'firefox_esr' together (LABEL_ONLY_BROWSERS; #142).
+A run of a Firefox extractor searches 'firefox' and 'firefox_esr' together
+(LABEL_ONLY_BROWSERS; #142, #162).
 
 Future Consideration (Firefox Forks):
 Other Gecko-based browsers could be added if forensic need arises:
@@ -320,9 +320,7 @@ CACHE_ARTIFACTS = {"cache", "cache_index", "cache_journal", "cache_doomed", "cac
 # Label-only entries -> the browser they belong to. Firefox ESR has the
 # profile folders of Firefox; its files are told apart afterwards, by
 # detect_browser_from_path(), and the label is a best guess from the profile
-# name. A search for a label-only entry uses the roots of that browser (#136),
-# and the browser selection of the Configure dialog has no checkbox for it:
-# the checkbox of that browser selects it too (#142).
+# name. A search for a label-only entry uses the roots of that browser (#136).
 LABEL_ONLY_BROWSERS: Dict[str, str] = {"firefox_esr": "firefox"}
 _ROOTS_OF: Dict[str, str] = LABEL_ONLY_BROWSERS
 
@@ -362,7 +360,7 @@ def root_to_like(root: str) -> str:
 
 def get_profile_root_like_patterns(browsers: Iterable[str]) -> List[str]:
     """
-    SQL ``LIKE`` path patterns for the profile roots of the selected browsers.
+    SQL ``LIKE`` path patterns for the profile roots of the given browsers.
 
     The file list search of the Firefox extractors uses these patterns, so
     that every extractor finds the profiles in every root (#136). One
@@ -375,12 +373,12 @@ def get_profile_root_like_patterns(browsers: Iterable[str]) -> List[str]:
     ``discover_from_file_list()``.
 
     Args:
-        browsers: Selected browser keys. ``firefox_esr`` gives the roots of
+        browsers: Browser keys. ``firefox_esr`` gives the roots of
             ``firefox``; unknown keys are ignored.
 
     Returns:
         The patterns in root order, without duplicates. Empty if no browser
-        of the Firefox family is selected: the caller must then not query the
+        of the Firefox family is given: the caller must then not query the
         file list, because an empty list of path patterns means no path
         filter at all.
     """

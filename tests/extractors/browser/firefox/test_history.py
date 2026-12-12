@@ -599,7 +599,6 @@ class TestFirefoxHistoryExtractor:
                 {
                     "evidence_id": case_context.evidence_id,
                     "evidence_conn": evidence_db,
-                    "browsers": ["firefox"],
                 },
                 callbacks
             )

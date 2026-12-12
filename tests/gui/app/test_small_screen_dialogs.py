@@ -576,7 +576,6 @@ def shown_dialogs(monkeypatch):
         return QDialog.Rejected
 
     monkeypatch.setattr(QDialog, "exec", fake_exec)
-    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args: None))  # no options
     return checked
 
 
@@ -586,7 +585,8 @@ def test_configuration_dialogs_from_the_extractors_tab(qtbot, shown_dialogs):
     extractors = ExtractorRegistry().get_all()
     for extractor in extractors:
         tab._show_config_dialog(extractor)
-    assert len(shown_dialogs) >= 40
+    # Only the extractors with a configuration have a dialog (#162)
+    assert len(shown_dialogs) == len([e for e in extractors if e.has_configuration]) == 5
     assert len(set(shown_dialogs)) == len(shown_dialogs)
 
 
@@ -596,7 +596,7 @@ def test_configuration_dialogs_from_the_case_wide_dialog(qtbot, shown_dialogs):
     for row in range(dialog.extractor_list.count()):
         dialog.extractor_list.setCurrentRow(row)
         dialog._configure_selected_extractor()
-    assert len(shown_dialogs) >= 35  # only extractors that can extract
+    assert len(shown_dialogs) == 5  # the extractors with a configuration (#162)
 
 
 def test_configuration_is_read_after_ok(qtbot, monkeypatch):
@@ -730,7 +730,6 @@ def test_configuration_dialogs_open_without_scrolling(qtbot, large_screen, monke
         return QDialog.Rejected
 
     monkeypatch.setattr(QDialog, "exec", fake_exec)
-    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args: None))  # no options
     tab = ExtractionTab(1)
     qtbot.addWidget(tab)
     for extractor in ExtractorRegistry().get_all():
@@ -1089,7 +1088,7 @@ def test_wheel_does_not_change_extractor_configuration(qtbot, monkeypatch):
         return QDialog.Rejected
 
     monkeypatch.setattr(QDialog, "exec", fake_exec)
-    # File List is not in the list: it has no configuration since #103
-    for name in ("filesystem_images", "swiftbeaver", "cache_simple", "browser_carver"):
+    # File List has no configuration since #103, Chromium Cache since #162
+    for name in ("filesystem_images", "swiftbeaver", "bulk_extractor", "browser_carver"):
         tab._show_config_dialog(ExtractorRegistry().get(name))
     assert len(wheeled) == 4 and all(wheeled)

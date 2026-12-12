@@ -28,7 +28,6 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
 from ...._shared.timestamps import webkit_to_iso
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.extracted_paths import (
@@ -118,7 +117,6 @@ class ChromiumHistoryExtractor(BaseExtractor):
     - StatisticsCollector integration for run tracking
     - WAL/journal file copying for SQLite recovery
     - Schema warning support for unknown tables/columns/transitions
-    - Browser selection config widget
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
@@ -161,15 +159,8 @@ class ChromiumHistoryExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Chromium browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -240,8 +231,8 @@ class ChromiumHistoryExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Find the history files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium history databases")

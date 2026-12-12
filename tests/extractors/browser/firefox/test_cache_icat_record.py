@@ -23,7 +23,7 @@ import sqlite3
 import subprocess
 import threading
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -136,13 +136,13 @@ def run(evidence_fs, output_dir, case_context, *, evidence_conn=None, callbacks=
         "case_root": case_context.case_dir,
         "case_db_path": case_context.case_db_path,
         "run_id": RUN_ID,
-        "hash_mode": "extraction",
-        "worker_count": worker_count,
     }
     if evidence_conn is not None:
         config["evidence_conn"] = evidence_conn
     callbacks = callbacks or mock_callbacks()
-    ok = CacheFirefoxExtractor().run_extraction(evidence_fs, output_dir, config, callbacks)
+    # The worker count is a constant of the extractor, no option (#162)
+    with patch.object(cache_extractor, "DEFAULT_WORKERS", worker_count):
+        ok = CacheFirefoxExtractor().run_extraction(evidence_fs, output_dir, config, callbacks)
     return ok, callbacks
 
 

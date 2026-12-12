@@ -5,7 +5,8 @@ differed from the roots in ``firefox/_patterns.py``: a Firefox profile on
 macOS and a Tor Browser bundle in a folder named ``TorBrowser`` were not
 found by some of them, and broad patterns such as ``%Firefox%`` found files
 outside every profile folder. With only Firefox ESR selected, four
-extractors found nothing.
+extractors found nothing. Since #162 a run searches every browser of the
+family; the profiles must still get the label of their path.
 """
 from __future__ import annotations
 
@@ -15,7 +16,9 @@ import pytest
 
 from extractors._shared.file_list_discovery import _build_discovery_query, discover_from_file_list
 from extractors.browser.firefox._patterns import (
+    _ROOTS_OF,
     FIREFOX_BROWSERS,
+    LABEL_ONLY_BROWSERS,
     detect_browser_from_path,
     get_patterns,
     get_profile_root_like_patterns,
@@ -23,19 +26,6 @@ from extractors.browser.firefox._patterns import (
 )
 from tests.fixtures.file_list_discovery import add_to_file_list
 from tests.fixtures.firefox_extractor_runs import EXTRACTOR_FILES, found_profiles, run_extractor
-
-# Extractors whose file list search uses get_profile_root_like_patterns()
-ROOT_PATTERN_EXTRACTORS = [
-    "firefox_autofill",
-    "firefox_bookmarks",
-    "firefox_cookies",
-    "firefox_downloads",
-    "firefox_extensions",
-    "firefox_favicons",
-    "firefox_history",
-    "firefox_permissions",
-    "firefox_sessions",
-]
 
 PROFILE_NAME = {"firefox": "abcd1234.default-release", "tor": "profile.default"}
 
@@ -92,6 +82,12 @@ def test_firefox_esr_gets_the_roots_of_firefox() -> None:
     assert FIREFOX_BROWSERS["firefox_esr"]["profile_roots"] == []
     assert get_profile_root_like_patterns(["firefox_esr"]) == get_profile_root_like_patterns(["firefox"])
     assert get_patterns("firefox_esr", "sessions") == get_patterns("firefox", "sessions")
+
+
+def test_label_only_browsers_use_the_roots_of_their_browser() -> None:
+    """One table for the search (#136) and for the label of a profile (#142)."""
+    assert LABEL_ONLY_BROWSERS == {"firefox_esr": "firefox"}
+    assert _ROOTS_OF is LABEL_ONLY_BROWSERS
 
 
 @pytest.mark.parametrize("browsers", [[], ["chrome"], ["edge", "safari"]])
@@ -167,7 +163,7 @@ def test_every_extractor_finds_every_root(
     """Generated from FIREFOX_BROWSERS: a root added later is searched by every extractor."""
     folder = f"{_example(root)}/{PROFILE_NAME[browser]}"
     manifest = run_extractor(
-        name, [browser], extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
+        name, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
         [f"{folder}/{EXTRACTOR_FILES[name]}"],
     )
     assert manifest["status"] == "ok"
@@ -197,31 +193,19 @@ def test_esr_profiles_are_labelled_in_every_root_but_the_known_ones() -> None:
 
 @pytest.mark.parametrize("root", ESR_ROOTS)
 @pytest.mark.parametrize("name", sorted(EXTRACTOR_FILES))
-def test_firefox_esr_alone_finds_esr_profiles(
+def test_esr_profiles_are_found_and_labelled_firefox_esr(
     name, root, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
 ) -> None:
     """Session Restore, Browser Storage, Favicons and Sync Data found nothing
-    with only Firefox ESR selected."""
+    with only Firefox ESR selected (#136); every run searches all browsers
+    since #162, and an ESR profile keeps its label."""
     folder = _esr_folder(root)
     manifest = run_extractor(
-        name, ["firefox_esr"], extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
+        name, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
         [f"{folder}/{EXTRACTOR_FILES[name]}"],
     )
     assert manifest["status"] == "ok"
     assert [(label, path) for label, _, path in found_profiles(manifest)] == [("firefox_esr", folder)]
-
-
-@pytest.mark.parametrize("name", ROOT_PATTERN_EXTRACTORS)
-def test_no_firefox_family_browser_finds_nothing(
-    name, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
-) -> None:
-    """No path patterns must not become a search without a path filter."""
-    folder = "Users/alice/AppData/Roaming/Mozilla/Firefox/Profiles/abcd1234.default-release"
-    manifest = run_extractor(
-        name, ["chrome"], extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
-        [f"{folder}/{EXTRACTOR_FILES[name]}"],
-    )
-    assert found_profiles(manifest) == []
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +297,7 @@ def test_every_extractor_finds_the_profile_locations(
     """Every location found by one of the extractors before #136 is found by
     all of them; folders that are no profile location are not searched."""
     manifest = run_extractor(
-        name, ["firefox", "firefox_esr", "tor"], extractor_registry, case_context, evidence_db, tmp_path,
+        name, extractor_registry, case_context, evidence_db, tmp_path,
         monkeypatch, [f"{folder}/{EXTRACTOR_FILES[name]}" for folder, _ in LOCATIONS],
     )
     assert manifest["status"] == "ok"

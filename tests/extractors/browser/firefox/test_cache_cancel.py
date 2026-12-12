@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -153,14 +153,14 @@ def run(evidence_fs, output_dir, case_context, cancel: threading.Event, worker_c
         "case_root": case_context.case_dir,
         "case_db_path": case_context.case_db_path,
         "run_id": RUN_ID,
-        "hash_mode": "extraction",
-        "worker_count": worker_count,
     }
     callbacks = Mock()
     callbacks.is_cancelled = Mock(side_effect=cancel.is_set)
-    ok = run_with_timeout(
-        lambda: CacheFirefoxExtractor().run_extraction(evidence_fs, output_dir, config, callbacks)
-    )
+    # The worker count is a constant of the extractor, no option (#162)
+    with patch.object(cache_extractor, "DEFAULT_WORKERS", worker_count):
+        ok = run_with_timeout(
+            lambda: CacheFirefoxExtractor().run_extraction(evidence_fs, output_dir, config, callbacks)
+        )
     return ok, callbacks
 
 

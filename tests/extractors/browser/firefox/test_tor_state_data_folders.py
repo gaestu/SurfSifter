@@ -55,7 +55,7 @@ def _run(
 ) -> dict:
     """Write ``files`` (relative path -> content) to partition 1, list them in
     the file list (with or without a leading ``/``) and run each extractor
-    of ``runs`` (name -> browsers). Returns name -> manifest."""
+    named in ``runs``. Returns name -> manifest."""
     root = tmp_path / "partition1"
     root.mkdir()
     patch_open_ewf_partition(monkeypatch, {1: root})
@@ -63,13 +63,12 @@ def _run(
         write_file(root, path, content)
         add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}" if leading_slash else path, 1)
     manifests = {}
-    for name, browsers in runs.items():
+    for name in runs:
         output_dir = tmp_path / f"output_{name}"
         config = {
             "evidence_conn": evidence_db,
             "evidence_id": case_context.evidence_id,
             "evidence_label": case_context.evidence_label,
-            "browsers": list(browsers),
         }
         extractor_registry.get(name).run_extraction(
             PartitionFS(root, 1, EWF_PATHS), output_dir, config, mock_callbacks()
@@ -147,7 +146,7 @@ def test_tor_state_finds_the_bundle_of_every_tor_profile_root(
     data = _example(tor_data_root_of(profile_root))
     tor_files = [f"{data}/state", f"{data}/torrc", f"{data}/keys/secret_id_key"]
     manifests = _run(
-        {"firefox_history": ["tor"], "tor_state": ["tor"]},
+        ("firefox_history", "tor_state"),
         {path: b"x" * 64 for path in [profile, *tor_files]},
         extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
     )
@@ -217,7 +216,7 @@ def test_tor_state_and_firefox_agree_on_every_bundle(
     cases = _bundle_files()
     files = {path: b"x" * 64 for _, profile, tor, _ in cases for path in (profile, tor)}
     manifests = _run(
-        {"firefox_history": ["tor"], "tor_state": ["tor"]},
+        ("firefox_history", "tor_state"),
         files, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
     )
     firefox_found = _found(manifests["firefox_history"])
@@ -238,7 +237,7 @@ def test_tor_state_finds_the_bundles_without_a_leading_slash(
     both forms."""
     cases = _bundle_files()
     manifests = _run(
-        {"tor_state": ["tor"]},
+        ("tor_state",),
         {tor: b"x" * 64 for _, _, tor, _ in cases},
         extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
         leading_slash=False,
@@ -315,7 +314,7 @@ def test_tor_state_leaves_out_what_is_not_tor_data(
         "home/alice/Data/Tor/torrc",
     ]
     manifests = _run(
-        {"tor_state": ["tor"]},
+        ("tor_state",),
         {path: b"x" * 64 for path in found + not_found},
         extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
     )
@@ -331,7 +330,7 @@ def test_two_bundles_on_one_partition_are_copied_apart(
         "Users/alice/Desktop/Tor Browser/Data/Tor/state": b"third bundle",
     }
     manifests = _run(
-        {"tor_state": ["tor"]},
+        ("tor_state",),
         files, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
     )
     entries = manifests["tor_state"]["files"]
@@ -389,7 +388,7 @@ def test_tails_profile_gives_no_tor_state_files(
     there and ends without an error."""
     folder = "home/amnesia/.tor-browser/profile.default"
     manifests = _run(
-        {"tor_state": ["tor"]},
+        ("tor_state",),
         {f"{folder}/{name}": b"x" * 64 for name in ("places.sqlite", "prefs.js", "state", "torrc")},
         extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
     )

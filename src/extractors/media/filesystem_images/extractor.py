@@ -118,6 +118,8 @@ class FilesystemImagesExtractor(BaseExtractor):
     - Discovery manifest for debugging
     """
 
+    has_configuration = True
+
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = ("image_discoveries",)
 

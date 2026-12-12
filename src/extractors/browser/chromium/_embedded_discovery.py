@@ -83,6 +83,7 @@ _DIRECTORY_ARTIFACTS = frozenset({
     "session_storage",
     "indexeddb",
     "cache",
+    "cache_storage",  # CacheStorage/<origin>/<cache>/ holds the cache files
     "extensions",  # Extensions/ directory contains extension subdirectories
     "sync_data",   # Sync Data/ directory contains LevelDB subdirectory
 })

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
+from typing import Dict, List, Optional, Set, TYPE_CHECKING
 
 from .._patterns import CHROMIUM_BROWSERS, get_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
@@ -29,12 +29,15 @@ if TYPE_CHECKING:
 
 LOGGER = get_logger(__name__)
 
+# The storage types a run searches: always all of them, a run has no
+# options (#162)
+STORAGE_TYPES = ("local_storage", "session_storage", "indexeddb")
+
 
 def discover_storage_multi_partition(
     evidence_conn,
     evidence_id: int,
     browsers: List[str],
-    config: Dict[str, Any],
     callbacks: "ExtractorCallbacks",
     discovery_notes: Optional[List[str]] = None,
 ) -> Dict[int, List[Dict]]:
@@ -48,7 +51,6 @@ def discover_storage_multi_partition(
         evidence_conn: Evidence database connection, or None
         evidence_id: Evidence ID
         browsers: List of browser keys to search
-        config: Extraction config
         callbacks: Extractor callbacks
         discovery_notes: If given, the notes of the search (embedded roots
             it left out, #109) are added to it, for record_discovery_notes
@@ -66,25 +68,12 @@ def discover_storage_multi_partition(
 
     files_by_partition: Dict[int, List[Dict]] = {}
 
-    # Storage types to search for
-    storage_configs = []
-    if config.get("local_storage", True):
-        storage_configs.append("local_storage")
-    if config.get("session_storage", True):
-        storage_configs.append("session_storage")
-    if config.get("indexeddb", True):
-        storage_configs.append("indexeddb")
-
     # Discovered once for all storage types (#100)
-    embedded_roots = (
-        discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
-        if storage_configs
-        else []
-    )
+    embedded_roots = discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
     # Root paths per partition, normalised once (#130)
     root_paths = EmbeddedRootPathIndex(embedded_roots)
 
-    for storage_type in storage_configs:
+    for storage_type in STORAGE_TYPES:
         # Build patterns using _patterns.py
         combined_patterns = _build_storage_path_patterns(browsers, storage_type)
 

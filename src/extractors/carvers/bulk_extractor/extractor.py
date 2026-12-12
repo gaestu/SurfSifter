@@ -66,6 +66,8 @@ class BulkExtractorExtractor(BaseExtractor):
         - output_reuse_policy: "overwrite" | "reuse" | "skip"
     """
 
+    has_configuration = True
+
     # Tables the ingestion can write; its earlier rows there are replaced
     # (#155). ``extracted_files``: the list of the carved pictures is written
     # by the ingestion (with a new run id each time), so it is replaced too.

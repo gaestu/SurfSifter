@@ -35,7 +35,6 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
@@ -99,7 +98,6 @@ class FirefoxHistoryExtractor(BaseExtractor):
     - Schema warning support for unknown tables/columns
     - StatisticsCollector integration for run tracking
     - WAL/journal file copying for SQLite recovery
-    - Browser selection config widget
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
@@ -142,15 +140,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Firefox browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -221,8 +212,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Find the history files through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox history databases")
@@ -603,10 +594,11 @@ class FirefoxHistoryExtractor(BaseExtractor):
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
         # Firefox stores history in places.sqlite, below the profile roots
-        # of the selected browsers (#136)
+        # of the browsers searched, every browser of the family (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list

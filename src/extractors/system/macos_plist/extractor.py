@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtWidgets import QWidget
-from extractors._shared.gui_text import PlainLabel
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
@@ -183,8 +182,9 @@ class SystemMacosPlistExtractor(BaseExtractor):
     # UI widgets
     # ------------------------------------------------------------------
 
-    def get_config_widget(self, parent: QWidget) -> QWidget:
-        return PlainLabel("No configuration required — all known plist paths will be scanned.", parent)
+    def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
+        """No options: every known plist path is searched."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         return case_root / "evidences" / evidence_label / "macos_plist"

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
 from core.evidence_fs import escape_glob
 from core.logging import get_logger
@@ -38,6 +38,7 @@ CACHE_STORAGE_FILE_PATTERNS = [
     "[0-9a-f]*_s",  # Sparse entry files
     "f_*",           # External data files (both formats)
     "index",         # Index file (both formats)
+    "the-real-index",  # Simple cache index in index-dir/ (#162)
     "data_*",        # Legacy blockfile data files
 ]
 
@@ -61,22 +62,26 @@ def discover_cache_directories(
     evidence_fs,
     browsers: List[str],
     callbacks: "ExtractorCallbacks",
-    include_cache_storage: bool = False,
-    include_disk_cache: bool = True,
     embedded_roots: Optional[List[str]] = None,
+    discovery_notes: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Scan evidence for Chromium browser cache directories.
 
     Uses chromium/_patterns for comprehensive browser coverage including
-    beta/dev/canary channels and open-source Chromium.
+    beta/dev/canary channels and open-source Chromium. Both the disk cache
+    and Service Worker CacheStorage are searched, for every browser and
+    below every embedded root (#162).
 
     Args:
         evidence_fs: Evidence filesystem
         browsers: List of browser keys to scan (from CHROMIUM_BROWSERS)
         callbacks: Progress callbacks
-        include_cache_storage: If True, also scan Service Worker CacheStorage directories
-        include_disk_cache: If True, scan standard disk cache (default)
+        embedded_roots: Embedded Chromium roots on this filesystem; their
+            files get the browser ``chromium_embedded``
+        discovery_notes: If given, a CacheStorage search that failed adds
+            its note here, for ``record_discovery_notes`` (the run becomes
+            partial); without it the note goes to the run log as a warning
 
     Returns:
         List of dicts: [
@@ -105,55 +110,104 @@ def discover_cache_directories(
         display_name = get_browser_display_name(browser)
         callbacks.on_log(f"Scanning for {display_name} cache directories")
 
-        # Scan disk cache patterns (only if enabled)
-        if include_disk_cache:
-            # Get cache patterns from chromium/_patterns module
-            cache_patterns = get_patterns(browser, "cache")
-            for pattern in cache_patterns:
+        # Get cache patterns from chromium/_patterns module
+        cache_patterns = get_patterns(browser, "cache")
+        for pattern in cache_patterns:
+            dirs = scan_cache_pattern(
+                evidence_fs, pattern, browser, "disk_cache", callbacks
+            )
+            cache_directories.extend(dirs)
+
+        # Service Worker CacheStorage below the profile roots, both layouts
+        # where the browser has both (#162)
+        callbacks.on_log(f"Scanning {display_name} Service Worker CacheStorage")
+        cache_directories.extend(discover_cache_storage_directories(
+            evidence_fs,
+            browser,
+            cache_storage_origin_patterns(get_patterns(browser, "cache_storage")),
+            callbacks,
+            failures=discovery_notes,
+        ))
+
+    if embedded_roots:
+        for root in embedded_roots:
+            for pattern in get_patterns_for_root(root, "cache", flat_profile=False):
                 dirs = scan_cache_pattern(
-                    evidence_fs, pattern, browser, "disk_cache", callbacks
+                    evidence_fs, pattern, "chromium_embedded", "disk_cache", callbacks
+                )
+                cache_directories.extend(dirs)
+            for pattern in get_patterns_for_root(root, "cache", flat_profile=True):
+                dirs = scan_cache_pattern(
+                    evidence_fs, pattern, "chromium_embedded", "disk_cache", callbacks
                 )
                 cache_directories.extend(dirs)
 
-        if include_disk_cache and embedded_roots:
-            for root in embedded_roots:
-                for pattern in get_patterns_for_root(root, "cache", flat_profile=False):
-                    dirs = scan_cache_pattern(
-                        evidence_fs, pattern, "chromium_embedded", "disk_cache", callbacks
-                    )
-                    cache_directories.extend(dirs)
-                for pattern in get_patterns_for_root(root, "cache", flat_profile=True):
-                    dirs = scan_cache_pattern(
-                        evidence_fs, pattern, "chromium_embedded", "disk_cache", callbacks
-                    )
-                    cache_directories.extend(dirs)
+            # CefSharp/CEF flat layouts: the cache data (index,
+            # data_0 … data_3, f_*) may reside directly inside the
+            # embedded root itself rather than in a Cache/ subdir. Only
+            # the cache files of the root are taken, not the rest of the
+            # profile below it (#129).
+            dirs = scan_flat_cache_root(
+                evidence_fs, root, "chromium_embedded", callbacks
+            )
+            cache_directories.extend(dirs)
 
-                # CefSharp/CEF flat layouts: the cache data (index,
-                # data_0 … data_3, f_*) may reside directly inside the
-                # embedded root itself rather than in a Cache/ subdir. Only
-                # the cache files of the root are taken, not the rest of the
-                # profile below it (#129).
-                dirs = scan_flat_cache_root(
-                    evidence_fs, root, "chromium_embedded", callbacks
-                )
-                cache_directories.extend(dirs)
-
-        # Scan CacheStorage if enabled - use legacy browser_patterns for now
-        # TODO: Add cache_storage to chromium/_patterns.CHROMIUM_ARTIFACTS
-        if include_cache_storage:
-            try:
-                from extractors.browser_patterns import get_browser_paths
-                cache_storage_patterns = get_browser_paths(browser, 'cache_storage')
-                if cache_storage_patterns:
-                    callbacks.on_log(f"Scanning {display_name} Service Worker CacheStorage")
-                    dirs = discover_cache_storage_directories(
-                        evidence_fs, browser, cache_storage_patterns, callbacks
-                    )
-                    cache_directories.extend(dirs)
-            except Exception as e:
-                LOGGER.debug("CacheStorage discovery failed for %s: %s", browser, e)
+            # Service Worker CacheStorage below the root, in both layouts
+            # (WebView2 .../EBWebView/Default/..., CEF .../cache/...; #162)
+            storage_patterns = [
+                pattern
+                for flat_profile in (False, True)
+                for pattern in get_patterns_for_root(root, "cache_storage", flat_profile=flat_profile)
+            ]
+            cache_directories.extend(discover_cache_storage_directories(
+                evidence_fs,
+                "chromium_embedded",
+                cache_storage_origin_patterns(storage_patterns),
+                callbacks,
+                failures=discovery_notes,
+            ))
 
     return cache_directories
+
+
+def cache_storage_origin_patterns(folder_patterns: List[str]) -> List[str]:
+    """
+    Patterns of the origin folders of the CacheStorage folders
+    (``.../Service Worker/CacheStorage/*``), as
+    ``discover_cache_storage_directories`` takes them.
+
+    Args:
+        folder_patterns: Patterns of the CacheStorage folders (artifact
+            ``cache_storage`` of chromium/_patterns)
+    """
+    return list(dict.fromkeys(f"{pattern}/*" for pattern in folder_patterns))
+
+
+def _cache_storage_failure(
+    failures: Optional[List[str]],
+    callbacks: "ExtractorCallbacks",
+    what: str,
+    error: object,
+    exc_info: object = True,
+) -> None:
+    """
+    Record a CacheStorage search that failed (#162).
+
+    The note goes to ``failures`` if given, which the run records as a
+    warning that makes it partial and that the manifest keeps; otherwise it
+    goes to the run log as a warning. The application log gets the warning
+    with the traceback (``exc_info``: True inside the ``except``, or the
+    exception).
+    """
+    note = f"Service Worker CacheStorage: {what} could not be searched: {error}"
+    LOGGER.warning(
+        "Service Worker CacheStorage: %s could not be searched: %s",
+        log_safe(what), log_safe(error), exc_info=exc_info,
+    )
+    if failures is not None:
+        failures.append(note)
+    else:
+        callbacks.on_log(log_safe(note), "warning")
 
 
 def scan_cache_pattern(
@@ -344,6 +398,7 @@ def discover_cache_storage_directories(
     browser: str,
     patterns: List[str],
     callbacks: "ExtractorCallbacks",
+    failures: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Two-step CacheStorage discovery: find origin dirs, then scan for cache files.
@@ -355,115 +410,135 @@ def discover_cache_storage_directories(
             - [0-9a-f]*_0, [0-9a-f]*_1, [0-9a-f]*_s (entry files)
             - f_* (external data files)
 
-    Step 1: Glob CacheStorage/* to find origin directories
-    Step 2: For each origin, glob for actual cache files
+    Step 1: Glob CacheStorage/* to find origin directories, over all
+    patterns; an origin found by two patterns (the relative and the
+    absolute form of a root) is searched once
+    Step 2: For each origin, in sorted order, glob for actual cache files
 
     Args:
         evidence_fs: Evidence filesystem
         browser: Browser name
         patterns: CacheStorage patterns (e.g., "Users/*/AppData/.../CacheStorage/*")
         callbacks: Progress callbacks
+        failures: If given, the note of a search that failed is added here:
+            one per pattern of step 1, one per origin folder of step 2 (its
+            other searches go on); see ``_cache_storage_failure``
 
     Returns:
         List of cache directory info dicts with files
     """
-    cache_directories = []
-
-    # Cache file patterns to look for inside each origin/cache directory
-    cache_file_patterns = CACHE_STORAGE_FILE_PATTERNS
-
+    # Step 1: Find origin directories (CacheStorage/* matches)
+    origin_dirs: Set[str] = set()
     for pattern in patterns:
         try:
-            # Step 1: Find origin directories (CacheStorage/* matches)
             origin_matches = list(evidence_fs.iter_paths(pattern))
-
-            if not origin_matches:
-                continue
-
-            # Identify unique origin directories
-            # Find the LAST occurrence of CacheStorage in path to handle nested layouts
-            # (e.g., macOS variants or nested partition roots)
-            origin_dirs = set()
-            for match in origin_matches:
-                path_obj = Path(match)
-                parts = list(path_obj.parts)
-
-                # Find last occurrence of CacheStorage (handles nested paths)
-                cs_indices = [i for i, p in enumerate(parts) if p == "CacheStorage"]
-                if not cs_indices:
-                    continue
-
-                cs_idx = cs_indices[-1]  # Use last occurrence
-                if len(parts) > cs_idx + 1:
-                    # Build path to origin directory (up to CacheStorage/{origin_hash})
-                    origin_path = "/".join(parts[:cs_idx + 2])
-                    origin_dirs.add(origin_path)
-
-            callbacks.on_log(f"Found {len(origin_dirs)} CacheStorage origins for {browser}")
-
-            # Step 2: For each origin, scan for cache directories with actual files
-            # CacheStorage structure: {origin}/{cache_id}/{cache_files}
-            # Files are at fixed depth - no need for recursive ** patterns
-            for origin_dir in origin_dirs:
-                # Scan for cache files inside this origin
-                dirs_map = {}
-                # The origin folder is a path found in the evidence, not a
-                # pattern: only what follows it holds wildcards
-                origin_pattern = escape_glob(origin_dir)
-
-                for file_pattern in cache_file_patterns:
-                    # Fixed depth: {origin}/*/{file_pattern} covers {origin}/{cache_id}/{file}
-                    # Also check {origin}/*/*/{file_pattern} for index-dir/the-real-index
-                    search_patterns = [
-                        f"{origin_pattern}/*/{file_pattern}",
-                        f"{origin_pattern}/*/*/{file_pattern}",
-                    ]
-
-                    for search_pattern in search_patterns:
-                        try:
-                            matches = list(evidence_fs.iter_paths(search_pattern))
-                            for file_path in matches:
-                                path_obj = Path(file_path)
-                                cache_dir = str(path_obj.parent)
-
-                                if cache_dir not in dirs_map:
-                                    # Extract profile from path
-                                    profile = extract_profile_from_path(
-                                        file_path, browser
-                                    )
-                                    dirs_map[cache_dir] = {
-                                        "path": cache_dir,
-                                        "browser": browser,
-                                        "profile": profile,
-                                        "cache_type": "cache_storage",
-                                        "files": [],
-                                    }
-
-                                # Avoid duplicate files
-                                existing_paths = {f["path"] for f in dirs_map[cache_dir]["files"]}
-                                if file_path not in existing_paths:
-                                    dirs_map[cache_dir]["files"].append({
-                                        "path": file_path,
-                                        "filename": path_obj.name,
-                                    })
-                        except Exception as e:
-                            LOGGER.debug("Error searching %s: %s", search_pattern, e)
-
-                # Add discovered directories with files
-                for cache_dir_info in dirs_map.values():
-                    if cache_dir_info["files"]:  # Only add if has files
-                        callbacks.on_log(
-                            f"Found {browser} CacheStorage: {cache_dir_info['profile']} "
-                            f"({len(cache_dir_info['files'])} files)"
-                        )
-                        cache_directories.append(cache_dir_info)
-
         except Exception as e:
-            error_msg = f"Error discovering CacheStorage for pattern '{pattern}': {e}"
-            LOGGER.warning(error_msg, exc_info=True)
-            callbacks.on_log(error_msg)
+            _cache_storage_failure(failures, callbacks, f"the pattern '{pattern}'", e)
+            continue
+        for match in origin_matches:
+            origin_path = _cache_storage_origin(match)
+            if origin_path:
+                origin_dirs.add(origin_path)
+
+    if not origin_dirs:
+        return []
+
+    callbacks.on_log(f"Found {len(origin_dirs):d} CacheStorage origins for {browser}")
+
+    cache_directories: List[Dict[str, Any]] = []
+    # Step 2: For each origin, scan for cache directories with actual files
+    # CacheStorage structure: {origin}/{cache_id}/{cache_files}
+    # Files are at fixed depth - no need for recursive ** patterns. Sorted:
+    # the order of the manifest does not depend on the order of a set (#162)
+    for origin_dir in sorted(origin_dirs):
+        # Scan for cache files inside this origin
+        dirs_map: Dict[str, Dict[str, Any]] = {}
+        # The origin folder is a path found in the evidence, not a
+        # pattern: only what follows it holds wildcards
+        origin_pattern = escape_glob(origin_dir)
+        # A search that fails does not stop the other searches of the
+        # origin; the origin gets one note, and the run is partial (#162)
+        origin_errors: List[Exception] = []
+
+        for file_pattern in CACHE_STORAGE_FILE_PATTERNS:
+            # Fixed depth: {origin}/*/{file_pattern} covers {origin}/{cache_id}/{file}
+            # Also check {origin}/*/*/{file_pattern} for index-dir/the-real-index
+            search_patterns = [
+                f"{origin_pattern}/*/{file_pattern}",
+                f"{origin_pattern}/*/*/{file_pattern}",
+            ]
+
+            for search_pattern in search_patterns:
+                try:
+                    matches = list(evidence_fs.iter_paths(search_pattern))
+                except Exception as e:
+                    origin_errors.append(e)
+                    LOGGER.debug(
+                        "CacheStorage search %s failed: %s",
+                        log_safe(search_pattern), log_safe(e), exc_info=True,
+                    )
+                    continue
+                for file_path in matches:
+                    path_obj = Path(file_path)
+                    cache_dir = str(path_obj.parent)
+
+                    if cache_dir not in dirs_map:
+                        # Extract profile from path
+                        profile = extract_profile_from_path(
+                            file_path, browser
+                        )
+                        dirs_map[cache_dir] = {
+                            "path": cache_dir,
+                            "browser": browser,
+                            "profile": profile,
+                            "cache_type": "cache_storage",
+                            "files": [],
+                        }
+
+                    # Avoid duplicate files
+                    existing_paths = {f["path"] for f in dirs_map[cache_dir]["files"]}
+                    if file_path not in existing_paths:
+                        dirs_map[cache_dir]["files"].append({
+                            "path": file_path,
+                            "filename": path_obj.name,
+                        })
+
+        if origin_errors:
+            error = origin_errors[0]
+            if len(origin_errors) > 1:
+                error = f"{error} (and {len(origin_errors) - 1:d} more failed searches)"
+            _cache_storage_failure(
+                failures, callbacks, f"the origin folder '{origin_dir}'", error,
+                exc_info=origin_errors[0],
+            )
+
+        # Add discovered directories with files
+        for cache_dir_info in dirs_map.values():
+            if cache_dir_info["files"]:  # Only add if has files
+                callbacks.on_log(
+                    f"Found {browser} CacheStorage: {cache_dir_info['profile']} "
+                    f"({len(cache_dir_info['files'])} files)"
+                )
+                cache_directories.append(cache_dir_info)
 
     return cache_directories
+
+
+def _cache_storage_origin(match: str) -> Optional[str]:
+    """
+    The origin folder (``.../CacheStorage/<origin>``) of a path found below
+    a CacheStorage folder, in the form the path has; None if there is none.
+
+    The LAST ``CacheStorage`` of the path counts (nested layouts).
+    """
+    parts = str(match).split("/")
+    cs_indices = [i for i, part in enumerate(parts) if part == "CacheStorage"]
+    if not cs_indices:
+        return None
+    cs_idx = cs_indices[-1]
+    if len(parts) <= cs_idx + 1 or not parts[cs_idx + 1]:
+        return None
+    return "/".join(parts[:cs_idx + 2])
 
 
 def extract_profile_from_path(file_path: str, browser: str) -> str:

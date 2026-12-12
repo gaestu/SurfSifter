@@ -8,7 +8,7 @@ Features:
 - Session Storage (LevelDB-based)
 - IndexedDB (LevelDB with blob storage)
 - IndexedDB blob image extraction
-- Configurable value excerpt size
+- Value excerpts of a fixed size (EXCERPT_SIZE)
 - Deleted record recovery via LevelDB
 - StatisticsCollector integration for run tracking
 - Multi-partition support via file_list discovery
@@ -59,8 +59,8 @@ from ...._shared.file_list_discovery import (
 )
 from extractors._shared.file_unit import file_unit
 from .._patterns import CHROMIUM_BROWSERS
-from .widget import ChromiumStorageWidget
 from ._discovery import (
+    STORAGE_TYPES,
     discover_storage_multi_partition,
     extract_storage_directory,
     extract_profile_from_path,
@@ -73,12 +73,20 @@ from ._parsers import (
 from core.logging import get_logger
 from core.output_paths import OutputNames
 from core.statistics_collector import StatisticsCollector
+from ...._shared.recorded_options import log_recorded_options
 from ...._shared.run_id import is_run_id, run_id_for
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.browser.chromium.storage")
+
+# A run has no options (#162): every storage type (STORAGE_TYPES), value
+# excerpts of this size, deleted records and the images of IndexedDB blobs.
+# The manifest records the values of the run.
+EXCERPT_SIZE = 4096
+INCLUDE_DELETED = True
+EXTRACT_IMAGES = True
 
 
 class ChromiumStorageExtractor(BaseExtractor):
@@ -135,8 +143,8 @@ class ChromiumStorageExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget."""
-        return ChromiumStorageWidget(parent, supported_browsers=self.SUPPORTED_BROWSERS)
+        """No options: a run searches every supported browser and storage type (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
@@ -177,12 +185,10 @@ class ChromiumStorageExtractor(BaseExtractor):
             "storage_locations": [],
             "partitions_scanned": [],
             "config": {
-                "local_storage": config.get("local_storage", True),
-                "session_storage": config.get("session_storage", True),
-                "indexeddb": config.get("indexeddb", True),
-                "excerpt_size": config.get("excerpt_size", 4096),
-                "include_deleted": config.get("include_deleted", True),
-                "extract_images": config.get("extract_images", True),
+                **{storage_type: True for storage_type in STORAGE_TYPES},
+                "excerpt_size": EXCERPT_SIZE,
+                "include_deleted": INCLUDE_DELETED,
+                "extract_images": EXTRACT_IMAGES,
             },
             "status": "ok",
             "notes": [],
@@ -190,8 +196,7 @@ class ChromiumStorageExtractor(BaseExtractor):
 
         callbacks.on_step("Discovering Chromium storage (multi-partition)")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # Find the storage folders through the file list, the only source (#91)
         discovery_notes: List[str] = []
@@ -200,7 +205,6 @@ class ChromiumStorageExtractor(BaseExtractor):
                 evidence_conn,
                 evidence_id,
                 browsers_to_search,
-                config,
                 callbacks,
                 discovery_notes=discovery_notes,
             )
@@ -392,7 +396,6 @@ class ChromiumStorageExtractor(BaseExtractor):
             callbacks.on_error("The manifest has no valid run id", str(manifest_path))
             return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
         storage_locations = manifest_data.get("storage_locations", [])
-        manifest_config = manifest_data.get("config", {})
 
         # A folder the manifest names and that is not there stops the run
         # before anything is deleted (#174)
@@ -458,9 +461,16 @@ class ChromiumStorageExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
 
-        excerpt_size = manifest_config.get("excerpt_size", 4096)
-        include_deleted = manifest_config.get("include_deleted", True)
-        extract_images = manifest_config.get("extract_images", True)
+        # The fixed options (#162); a manifest of an earlier version may
+        # record other values, the ingestion takes these and says so
+        excerpt_size = EXCERPT_SIZE
+        include_deleted = INCLUDE_DELETED
+        extract_images = EXTRACT_IMAGES
+        log_recorded_options(callbacks, manifest_data, {
+            "excerpt_size": excerpt_size,
+            "include_deleted": include_deleted,
+            "extract_images": extract_images,
+        })
 
         # Setup image output directory
         images_dir = output_dir / run_id / "indexeddb_images"

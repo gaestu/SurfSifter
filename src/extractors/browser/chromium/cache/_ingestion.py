@@ -12,7 +12,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 from urllib.parse import urlparse
 
 from core.logging import get_logger
@@ -40,6 +40,39 @@ if TYPE_CHECKING:
     from ...._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.cache_simple.ingestion")
+
+# The cache an index file or an entry file belongs to: the partition and the
+# folder of the evidence that holds the entry files (#162)
+IndexScope = Tuple[Any, str]
+# Index entries by cache, then by entry hash
+IndexLookup = Dict[IndexScope, Dict[int, IndexEntry]]
+
+# The simple cache index lies one folder below the entry files
+_REAL_INDEX_FOLDER = "index-dir"
+
+
+def index_scope(file_entry: Dict[str, Any]) -> Optional[IndexScope]:
+    """
+    The cache a manifest file entry belongs to, for the index lookup.
+
+    The partition and the folder of the evidence that holds the entry files:
+    the folder of the file, and for ``<cache>/index-dir/the-real-index`` the
+    folder ``<cache>``. Two caches of one run (the disk cache and a
+    CacheStorage cache, two profiles, two origins) can hold an entry with
+    the same hash; each entry file gets the time of the index of its own
+    cache (#162). An entry without a source path has no cache: None.
+
+    The manifests of every version have ``source_path`` and
+    ``partition_index`` in their file entries.
+    """
+    source = file_entry.get("source_path") or file_entry.get("logical_path")
+    if not source:
+        return None
+    parts = str(source).replace("\\", "/").rstrip("/").split("/")
+    folder = parts[:-1]
+    if parts[-1] == "the-real-index" and folder and folder[-1] == _REAL_INDEX_FOLDER:
+        folder = folder[:-1]
+    return (file_entry.get("partition_index"), "/".join(folder))
 
 
 def entry_inventory_path(file_entry: Dict[str, Any], output_dir: Path) -> str:
@@ -157,7 +190,7 @@ def parse_and_ingest_cache_file(
     extraction_dir: Path,
     callbacks: "ExtractorCallbacks",
     extractor_version: str,
-    index_lookup: Optional[Dict[int, IndexEntry]] = None,
+    index_lookup: Optional[IndexLookup] = None,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     run_folder: Optional[str] = None,
@@ -173,7 +206,8 @@ def parse_and_ingest_cache_file(
         extraction_dir: Base extraction directory
         callbacks: Progress callbacks
         extractor_version: Version string for discovered_by
-        index_lookup: Optional index entry lookup table
+        index_lookup: Optional index entries by cache (see
+            ``build_index_lookup``); the entry is looked up in its own cache
         warning_collector: Optional warning collector
 
     Returns:
@@ -228,7 +262,9 @@ def parse_and_ingest_cache_file(
         if index_lookup and entry_hash_str:
             try:
                 entry_hash_int = int(entry_hash_str, 16)
-                index_entry = index_lookup.get(entry_hash_int)
+                # Only the index of the entry's own cache (#162)
+                cache_entries = index_lookup.get(index_scope(file_entry), {})
+                index_entry = cache_entries.get(entry_hash_int)
                 if index_entry:
                     last_used_time = index_entry.last_used_time
                     index_entry_size = index_entry.entry_size
@@ -394,12 +430,14 @@ def build_index_lookup(
     files: List[Dict[str, Any]],
     output_dir: Path,
     callbacks: "ExtractorCallbacks",
-) -> Dict[int, IndexEntry]:
+) -> IndexLookup:
     """
     Build a lookup table from cache index files.
 
-    Parses all index files and builds a hash->entry lookup table
-    for timestamp correlation.
+    Parses all index files and builds, per cache (``index_scope``), a
+    hash->entry lookup table for timestamp correlation. An entry file is
+    looked up in the table of its own cache only: the same hash in another
+    cache of the run (#162) does not give it a time.
 
     Args:
         files: List of file entries from manifest
@@ -407,9 +445,10 @@ def build_index_lookup(
         callbacks: Progress callbacks
 
     Returns:
-        Dict mapping entry_hash (int) to IndexEntry
+        Dict mapping the cache (``index_scope``) to a dict mapping
+        entry_hash (int) to IndexEntry
     """
-    index_lookup: Dict[int, IndexEntry] = {}
+    index_lookup: IndexLookup = {}
 
     index_files = [
         f for f in files
@@ -418,6 +457,11 @@ def build_index_lookup(
     ]
 
     for file_entry in index_files:
+        scope = index_scope(file_entry)
+        if scope is None:
+            LOGGER.debug("Index file without a source path: %s", file_entry.get("extracted_path"))
+            continue
+        cache_entries = index_lookup.setdefault(scope, {})
         # Relative to the output folder; an absolute path of an earlier
         # version is mapped to it (#174)
         index_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
@@ -439,9 +483,9 @@ def build_index_lookup(
                 )
 
             for entry in entries:
-                existing = index_lookup.get(entry.entry_hash)
+                existing = cache_entries.get(entry.entry_hash)
                 if existing is None or entry.last_used_time > existing.last_used_time:
-                    index_lookup[entry.entry_hash] = entry
+                    cache_entries[entry.entry_hash] = entry
 
         except Exception as e:
             LOGGER.warning("Failed to parse index file %s: %s", index_path, e)

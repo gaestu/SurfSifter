@@ -10,7 +10,6 @@ Features:
 - SameSite attribute parsing with raw value preservation
 - Schema warning support for unknown columns and enum values
 - StatisticsCollector integration for run tracking
-- Browser selection config widget (Chromium browsers only)
 
 Cookie Schema:
 - host_key, name, value, path
@@ -40,7 +39,6 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.extracted_paths import (
@@ -107,7 +105,6 @@ class ChromiumCookiesExtractor(BaseExtractor):
     - WebKit timestamp conversion to ISO 8601
     - Schema warning support for unknown columns
     - StatisticsCollector integration for run tracking
-    - Browser selection config widget
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
@@ -144,15 +141,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Chromium browsers only.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -214,8 +204,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         evidence_conn = config.get("evidence_conn")
 

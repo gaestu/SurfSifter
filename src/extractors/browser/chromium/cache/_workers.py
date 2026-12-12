@@ -47,6 +47,7 @@ class ExtractionResult:
     file_type: str = "unknown"  # entry, sparse, index, block, unknown
     entry_hash: Optional[str] = None  # 16-char hex hash from filename
     error: Optional[str] = None
+    cache_type: Optional[str] = None  # disk_cache or cache_storage (#162)
 
 
 def get_cache_file_type(filename: str) -> str:
@@ -283,6 +284,7 @@ def extraction_worker(
                     success=True,
                     file_type=file_type,
                     entry_hash=entry_hash,
+                    cache_type=cache_dir_info.get("cache_type"),
                 )
 
             except Exception as e:

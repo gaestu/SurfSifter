@@ -10,7 +10,6 @@ Features:
 - Folder hierarchy path reconstruction
 - Schema warning support for unknown JSON keys/types
 - StatisticsCollector integration for run tracking
-- Browser selection config widget (Chromium browsers only)
 
 Bookmark Schema:
 - id, name, url (None for folders)
@@ -37,7 +36,6 @@ from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
 from ...._shared.extracted_paths import (
     missing_files,
     report_missing_files,
@@ -98,7 +96,6 @@ class ChromiumBookmarksExtractor(BaseExtractor):
     - Folder path reconstruction
     - WebKit timestamp conversion to ISO 8601
     - StatisticsCollector integration for run tracking
-    - Browser selection config widget
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
@@ -135,15 +132,8 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Chromium browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -204,8 +194,8 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
         evidence_conn = config.get("evidence_conn")
 
         # Find the bookmark files through the file list, the only source (#91)

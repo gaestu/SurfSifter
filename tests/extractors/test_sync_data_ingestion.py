@@ -122,7 +122,6 @@ def extract(case, contents: Dict[str, bytes], tmp_path, evidence_db, case_contex
             "evidence_conn": evidence_db,
             "evidence_id": case_context.evidence_id,
             "evidence_label": case_context.evidence_label,
-            "browsers": [case.browser],
         },
         mock_callbacks(),
     )

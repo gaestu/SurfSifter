@@ -1,7 +1,7 @@
 """Run the Firefox profile extractors on a file list of profile files.
 
 Shared by the tests of the Tor Browser paths (#98) and of the profile roots
-(#136): each extractor is run on one partition (a directory) whose file list
+(#136), and usable for the Chromium extractors too: each extractor is run on one partition (a directory) whose file list
 holds the given files, and the files it found are read from its manifest.
 """
 from __future__ import annotations
@@ -43,7 +43,6 @@ EXTRACTOR_FILES = {
 
 def run_extractor(
     name: str,
-    browsers: Sequence[str],
     extractor_registry,
     case_context,
     evidence_db,
@@ -53,8 +52,11 @@ def run_extractor(
     extra_config: Optional[dict] = None,
 ) -> dict:
     """Run one extractor on partition 1 holding ``paths`` (relative, listed
-    with a leading ``/``) and return its manifest. ``extra_config`` (such as
-    the result of the Configure dialog) is added to the run's config."""
+    with a leading ``/``) and return its manifest.
+
+    A run searches every browser of the family (#162); the config holds the
+    run context only. ``extra_config`` is added to it: only a test that
+    proves that a key is ignored passes one."""
     root = tmp_path / "partition1"
     root.mkdir()
     patch_open_ewf_partition(monkeypatch, {1: root})
@@ -67,7 +69,6 @@ def run_extractor(
         "evidence_conn": evidence_db,
         "evidence_id": case_context.evidence_id,
         "evidence_label": case_context.evidence_label,
-        "browsers": list(browsers),
     }
     extractor_registry.get(name).run_extraction(
         PartitionFS(root, 1, EWF_PATHS), output_dir, config, mock_callbacks()

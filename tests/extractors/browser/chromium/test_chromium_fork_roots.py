@@ -22,7 +22,6 @@ from extractors.browser.chromium._patterns import (
     EmbeddedRootPaths,
     get_browser_display_name,
     get_patterns,
-    get_stable_browsers,
     is_flat_profile_browser,
 )
 
@@ -108,9 +107,7 @@ NEW_BROWSERS = {
     ),
 }
 
-NEW_STABLE = ["vivaldi", "yandex", "naver_whale", "comodo_dragon", "comet"]
 OPERA_CHANNELS = ["opera_beta", "opera_developer"]
-NEW_CHANNELS = ["vivaldi_snapshot", "opera_beta", "opera_developer"]
 
 # What detect_browser_from_path gave for "<root>/Default/History" of each root
 # of the browsers that were there before #13. Not every root gives its own key
@@ -213,15 +210,6 @@ class TestTable:
         assert get_patterns(key, "local_state") == [
             f"{root}/Local State" for root in _with_absolute(profile_roots)
         ]
-
-    def test_stable_browsers(self):
-        stable = get_stable_browsers()
-        assert stable[:6] == ["chrome", "chromium", "edge", "brave", "opera", "opera_gx"]
-        for key in NEW_STABLE:
-            assert key in stable
-        for key in NEW_CHANNELS:
-            assert key not in stable
-        assert set(stable) <= set(CHROMIUM_BROWSERS)
 
     def test_no_two_browsers_share_a_root(self):
         """No root, profile root or cache root, is owned by two keys, and no root
@@ -522,12 +510,14 @@ class TestHistoryDiscovery:
 # History, a Cookies and a cache folder in each of the three layouts (Default,
 # Profile 1, files directly in the root), every profile root and every cache
 # root was found by History, Cookies and Chromium Cache (all browsers and the
-# default selection), as an embedded Chromium root or named Opera; for
+# default selection of the dialog then), as an embedded Chromium root or named Opera; for
 # Vivaldi and Vivaldi Snapshot only by Chromium Cache, because History and
 # Cookies dropped the files that they named Vivaldi.
 LAYOUTS = ["Default", "Profile 1", ""]
-ARTIFACTS = ("history", "cookies", "cache_all", "cache_default")
-CACHE = ("cache_all", "cache_default")
+# Chromium Cache searches every browser since #162; the default selection of
+# the dialog (stable channels) that was compared here too is gone
+ARTIFACTS = ("history", "cookies", "cache")
+CACHE = ("cache",)
 PROFILE_FILES = ("history", "cookies")
 FOUND_AT_HEAD = {
     "opera_beta": ARTIFACTS,
@@ -635,7 +625,7 @@ class TestNothingFoundAtHeadIsLost:
         from extractors.browser.chromium._embedded_discovery import get_embedded_root_paths
         from extractors.browser.chromium._patterns import get_all_browsers
         from extractors.browser.chromium.cache._discovery import discover_cache_directories
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor, get_default_browsers
+        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
         from extractors.browser.chromium.cookies.extractor import ChromiumCookiesExtractor
         from extractors.browser.chromium.history.extractor import ChromiumHistoryExtractor
         from tests.fixtures.file_list_discovery import mock_callbacks
@@ -667,27 +657,24 @@ class TestNothingFoundAtHeadIsLost:
             for path, browser in items:
                 if path == cases[partition][3] + "/Cookies":
                     found[partition]["cookies"] = (browser, extract_profile_from_path(path))
-        for label, browsers in (("cache_all", get_all_browsers()), ("cache_default", get_default_browsers())):
-            roots = []
-            partitions = CacheSimpleExtractor()._discover_cache_partitions(
-                evidence_db, evidence_id, browsers, include_disk_cache=True, embedded_roots_found=roots
+        roots = []
+        partitions = CacheSimpleExtractor()._discover_cache_partitions(
+            evidence_db, evidence_id, get_all_browsers(), embedded_roots_found=roots
+        )
+        for partition in partitions:
+            # The scan of a partition with only the browser of the case, which
+            # also scans the embedded roots: the patterns of the others cannot
+            # match below the root of the case (no two browsers share a root;
+            # TestDuplicates scans with all of them), and a scan with all of
+            # them on each partition takes ten times longer
+            key = cases[partition][0]
+            dirs = discover_cache_directories(
+                _listed_partition_fs(tmp_path / f"p{partition}", partition), [key], callbacks,
+                embedded_roots=get_embedded_root_paths(roots, partition_index=partition),
             )
-            for partition in partitions:
-                # The scan of a partition with only the browser of the case if
-                # it is selected, else with another selected browser, which
-                # also scans the embedded roots: the patterns of the others
-                # cannot match below the root of the case (no two browsers
-                # share a root; TestDuplicates scans with all of them), and a
-                # scan with all of them on each partition takes ten times longer
-                key = cases[partition][0]
-                scan = [key] if key in browsers else [browsers[0]]
-                dirs = discover_cache_directories(
-                    _listed_partition_fs(tmp_path / f"p{partition}", partition), scan, callbacks,
-                    embedded_roots=get_embedded_root_paths(roots, partition_index=partition),
-                )
-                for item in dirs:
-                    if item["path"].lstrip("/") == (cases[partition][3] + "/Cache/Cache_Data").lstrip("/"):
-                        found[partition][label] = (item["browser"], item["profile"])
+            for item in dirs:
+                if item["path"].lstrip("/") == (cases[partition][3] + "/Cache/Cache_Data").lstrip("/"):
+                    found[partition]["cache"] = (item["browser"], item["profile"])
 
         lost = set()
         for partition, (key, root, layout, folder) in cases.items():
@@ -743,7 +730,7 @@ class TestDuplicates:
                 reported.setdefault((partition, path), set()).add(browser)
         roots = []
         partitions = CacheSimpleExtractor()._discover_cache_partitions(
-            evidence_db, evidence_id, browsers, include_disk_cache=True, embedded_roots_found=roots
+            evidence_db, evidence_id, browsers, embedded_roots_found=roots
         )
         assert sorted(partitions) == [1, 2, 3]
         for partition in partitions:

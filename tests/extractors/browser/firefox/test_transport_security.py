@@ -375,9 +375,11 @@ class TestExtractionPerPartition:
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
         assert [row["partition_index"] for row in rows] == [1]
 
-    def test_browser_comes_from_the_path_and_selection_filters(
+    def test_browser_comes_from_the_path(
         self, extractor, roots, output_dir, callbacks, evidence_db, case_context
     ):
+        """Every browser of the family is searched (#162); each file gets the
+        browser of its path."""
         for path in (HSTS_PATH, ESR_PATH, TOR_PATH):
             write_file(roots[1], path, CONTENT_P1)
             add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", 1)
@@ -391,12 +393,6 @@ class TestExtractionPerPartition:
             f"/{ESR_PATH}": ("firefox_esr", "alice", "xyz789.default-esr"),
             f"/{TOR_PATH}": ("tor", "alice", "profile.default"),
         }
-
-        _, manifest = run_extraction(
-            extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id,
-            browsers=["tor"],
-        )
-        assert [e["logical_path"] for e in manifest["files"]] == [f"/{TOR_PATH}"]
 
 
 class TestPartitionCannotBeOpened:

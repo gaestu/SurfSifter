@@ -593,7 +593,6 @@ class TestChromiumFaviconsSamePathOnTwoPartitions:
             "evidence_id": case_context.evidence_id,
             "evidence_label": case_context.evidence_label,
             "evidence_conn": evidence_db,
-            "browsers": ["chrome"],
         }
         ChromiumFaviconsExtractor().run_extraction(
             PartitionFS(roots[1], 1, EWF_PATHS), output_dir, config, callbacks

@@ -2,9 +2,8 @@
 
 Ported from ``tests/gui/extractors/cache/test_cache_firefox_extractor.py``
 (issue #80), which tested the extractor before it was split into
-``manifest.py``, ``strategies/`` and ``ingestion.py``. The tests that need Qt
-(the config widget) are in
-``tests/gui/extractors/cache/test_cache_firefox_config_widget.py``.
+``manifest.py``, ``strategies/`` and ``ingestion.py``. The extractor has no
+config widget since #162: a run always hashes at extraction.
 
 What is tested elsewhere and not repeated here:
 
@@ -682,7 +681,6 @@ class TestRunExtraction:
             "case_root": case_context.case_dir,
             "case_db_path": case_context.case_db_path,
             "run_id": RUN_ID,
-            "hash_mode": "extraction",
         }
         extractor = CacheFirefoxExtractor()
 
@@ -704,6 +702,44 @@ class TestRunExtraction:
         assert (run_dir / entry["extracted_path"]).read_bytes() == b"cache entry A"
         # The part files were merged and removed
         assert list(run_dir.glob("manifest.part-*")) == []
+
+    @pytest.mark.parametrize("options", [
+        {"hash_mode": "ingestion", "worker_count": 1},
+        {"hash_mode": "disabled", "worker_count": 16},
+    ], ids=["ingestion", "disabled"])
+    def test_hash_is_computed_at_extraction_whatever_the_config_says(
+        self, options, tmp_path, case_context, evidence_db, collector, monkeypatch,
+    ):
+        """No option switches the hash off or defers it (#162). The keys of
+        the removed Configure dialog are passed to prove that they are
+        ignored."""
+        monkeypatch.setattr(
+            CacheFirefoxExtractor, "_select_strategy",
+            lambda self, evidence_fs, files, worker_count: SequentialExtractionStrategy(),
+        )
+        root = tmp_path / "partition1"
+        write_file(root, ENTRY_A.lstrip("/"), b"cache entry A")
+        add_to_file_list(evidence_db, case_context.evidence_id, ENTRY_A, 1, inode="101")
+        output_dir = tmp_path / "cache_firefox"
+        config = {
+            "evidence_id": case_context.evidence_id,
+            "evidence_label": case_context.evidence_label,
+            "case_root": case_context.case_dir,
+            "case_db_path": case_context.case_db_path,
+            "run_id": RUN_ID,
+            **options,
+        }
+
+        ok = CacheFirefoxExtractor().run_extraction(
+            PartitionFS(root, 1, EWF_PATHS), output_dir, config, mock_callbacks()
+        )
+
+        assert ok is True
+        manifest = json.loads((output_dir / RUN_ID / "manifest.json").read_text())
+        assert manifest["hash_mode"] == "extraction"
+        [entry] = manifest["files"]
+        assert entry["md5"] == hashlib.md5(b"cache entry A").hexdigest()
+        assert entry["sha256"] == hashlib.sha256(b"cache entry A").hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -772,6 +808,33 @@ class TestIngestionSkipsSupportingFiles:
         assert stats["doomed_entries"] == 1
         assert stats["trash_entries"] == 1
         assert stats["errors"] == []
+
+
+class TestIngestionOfDeferredHashes:
+    def test_run_of_an_earlier_version_with_hash_mode_ingestion_gets_its_hashes(
+        self, tmp_path, case_context, evidence_db, collector,
+    ):
+        """An output of a version that had "During Ingestion" (before #162):
+        the ingestion computes the hashes and writes them to the manifest."""
+        content = b"supporting file of an earlier run"
+        entry = {
+            "source_path": f"{CACHE2.lstrip('/')}/doomed/DOOMED1",
+            "extracted_path": "DOOMED1",
+            "success": True,
+            "artifact_type": "cache_doomed",
+        }
+        write_run(tmp_path, {"status": "ok", "run_id": "run1", "hash_mode": "ingestion", "files": [entry]})
+        (tmp_path / "run1" / "DOOMED1").write_bytes(content)
+
+        CacheFirefoxExtractor().run_ingestion(
+            tmp_path, evidence_db, case_context.evidence_id, {}, mock_callbacks(),
+        )
+
+        manifest = json.loads((tmp_path / "run1" / "manifest.json").read_text())
+        assert manifest["hash_mode"] == "extraction"
+        [hashed] = manifest["files"]
+        assert hashed["md5"] == hashlib.md5(content).hexdigest()
+        assert hashed["sha256"] == hashlib.sha256(content).hexdigest()
 
 
 # ---------------------------------------------------------------------------

@@ -236,6 +236,8 @@ class BrowserCarverExtractor(BaseExtractor):
     and parses browser-related files.
     """
 
+    has_configuration = True
+
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = (
         "browser_history",

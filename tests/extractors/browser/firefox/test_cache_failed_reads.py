@@ -343,7 +343,6 @@ def run_extraction(evidence_fs, output_dir, case_context):
         "case_root": case_context.case_dir,
         "case_db_path": case_context.case_db_path,
         "run_id": RUN_ID,
-        "hash_mode": "extraction",
     }
     callbacks = mock_callbacks()
     ok = CacheFirefoxExtractor().run_extraction(evidence_fs, output_dir, config, callbacks)

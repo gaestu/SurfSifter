@@ -17,6 +17,7 @@ from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.timestamps import webkit_to_iso
 from extractors.browser.chromium.extensions import ChromiumExtensionsExtractor
 from extractors.browser.chromium.extensions._output_names import claim_name, safe_version
+from tests.fixtures.browser_search_limit import search_only
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -85,17 +86,19 @@ def _config(evidence_db, case_context):
         "evidence_id": case_context.evidence_id,
         "evidence_label": case_context.evidence_label,
         "evidence_conn": evidence_db,
-        "browsers": ["chrome"],
     }
 
 
 def _extract(tmp_path, roots, evidence_db, case_context):
     output_dir = tmp_path / "output"
     callbacks = mock_callbacks()
-    ChromiumExtensionsExtractor().run_extraction(
-        PartitionFS(roots[1], 1, EWF_PATHS), output_dir,
-        _config(evidence_db, case_context), callbacks,
-    )
+    with pytest.MonkeyPatch.context() as mp:
+        # The files are Chrome's; the subject is partitions, not the browser coverage
+        search_only(mp, "chromium_extensions", ("chrome",))
+        ChromiumExtensionsExtractor().run_extraction(
+            PartitionFS(roots[1], 1, EWF_PATHS), output_dir,
+            _config(evidence_db, case_context), callbacks,
+        )
     manifest = json.loads((output_dir / "manifest.json").read_text())
     return output_dir, callbacks, manifest
 

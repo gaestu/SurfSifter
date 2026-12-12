@@ -20,7 +20,6 @@ from extractors.browser.chromium._patterns import (
     get_browser_display_name,
     get_all_browsers,
     get_artifact_patterns,
-    get_stable_browsers,
     is_flat_profile_browser,
     get_patterns_for_root,
 )
@@ -310,18 +309,6 @@ class TestHelperFunctions:
         browsers = get_all_browsers()
         # Should include all 14 browsers
         assert len(browsers) >= 14
-
-    def test_get_stable_browsers(self):
-        """get_stable_browsers returns only stable channels."""
-        stable = get_stable_browsers()
-
-        assert "chrome" in stable
-        assert "chromium" in stable
-        assert "opera" in stable
-
-        # Should NOT include beta/dev/canary
-        assert "chrome_beta" not in stable
-        assert "chrome_canary" not in stable
 
     def test_is_flat_profile_browser_opera(self):
         """Opera and Opera GX have both layouts since #210: not flat only."""

@@ -563,6 +563,12 @@ CHROMIUM_ARTIFACTS: Dict[str, List[str]] = {
         "Application Cache/Cache",
         "Application Cache/Index",
     ],
+    # Service Worker CacheStorage: the folder of the caches of every origin
+    # (CacheStorage/<origin>/<cache>/{index, *_0, ...}). It lies in the
+    # profile folder, so it is searched below profile_roots only (#162)
+    "cache_storage": [
+        "Service Worker/CacheStorage",
+    ],
 }
 
 
@@ -798,21 +804,6 @@ def get_artifact_patterns(browser: str, artifact: str) -> List[str]:
         List of glob patterns for the browser/artifact combination
     """
     return get_patterns(browser, artifact)
-
-
-def get_stable_browsers() -> List[str]:
-    """
-    Get list of stable channel browser keys only.
-
-    Useful when you want to avoid scanning beta/dev/canary channels.
-
-    Returns:
-        List of browser keys for stable releases only
-    """
-    return [
-        "chrome", "chromium", "edge", "brave", "opera", "opera_gx",
-        "vivaldi", "yandex", "naver_whale", "comodo_dragon", "comet",
-    ]
 
 
 def is_flat_profile_browser(browser: str) -> bool:

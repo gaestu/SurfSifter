@@ -125,7 +125,6 @@ class WalCase:
         database: Evidence path of the database
         build: Writes a complete database (target, scratch folder)
         table: Evidence table that gets rows from the database
-        browsers: The ``browsers`` of the run config
         more_files: Writes other evidence files the run needs (root, scratch)
         folder_copy: Why the manifest names the folder of the database and
             not its files (then the manifest and failed-copy checks of the
@@ -136,7 +135,6 @@ class WalCase:
     database: str
     build: Callable[[Path, Path], None]
     table: str
-    browsers: Optional[List[str]] = None
     more_files: Optional[Callable[[Path, Path], None]] = None
     folder_copy: str = ""
     extra_config: Dict[str, object] = field(default_factory=dict)
@@ -145,39 +143,39 @@ class WalCase:
 CASES = [
     # Chromium
     WalCase("chromium_autofill", f"{CHROME}/Web Data", from_fixture("chromium_autofill", "Web Data"),
-            "autofill", ["chrome"]),
+            "autofill"),
     WalCase("chromium_cookies", f"{CHROME}/Network/Cookies", from_fixture("chromium_cookies", "Cookies"),
-            "cookies", ["chrome"]),
+            "cookies"),
     WalCase("chromium_downloads", f"{CHROME}/History", from_fixture("chromium_downloads", "History_dl"),
-            "browser_downloads", ["chrome"]),
+            "browser_downloads"),
     WalCase("chromium_favicons", f"{CHROME}/Favicons", from_fixture("chromium_favicons", "Favicons"),
-            "favicons", ["chrome"]),
+            "favicons"),
     WalCase("chromium_history", f"{CHROME}/History", from_fixture("chromium_history", "History"),
-            "browser_history", ["chrome"]),
+            "browser_history"),
     WalCase("media_history", f"{CHROME}/Media History", from_fixture("media_history", "Media History"),
-            "media_playback", ["chrome"]),
+            "media_playback"),
     WalCase("chromium_browser_storage", f"{CHROME}/Local Storage/https_example.com_0.localstorage",
-            chromium_localstorage, "local_storage", ["chrome"],
+            chromium_localstorage, "local_storage",
             folder_copy="copies the Local Storage folder as a whole, with the names of its files; "
                         "a file of the folder that cannot be copied makes the run partial with a "
                         "note that names the folder"),
     # Firefox
     WalCase("firefox_autofill", f"{FIREFOX}/formhistory.sqlite",
-            from_fixture("firefox_autofill", "formhistory.sqlite"), "autofill", ["firefox"]),
+            from_fixture("firefox_autofill", "formhistory.sqlite"), "autofill"),
     WalCase("firefox_bookmarks", f"{FIREFOX}/places.sqlite",
-            from_fixture("firefox_bookmarks", "places.sqlite"), "bookmarks", ["firefox"]),
+            from_fixture("firefox_bookmarks", "places.sqlite"), "bookmarks"),
     WalCase("firefox_browser_storage", f"{FIREFOX}/webappsstore.sqlite",
-            from_fixture("firefox_browser_storage", "webappsstore.sqlite"), "local_storage", ["firefox"]),
+            from_fixture("firefox_browser_storage", "webappsstore.sqlite"), "local_storage"),
     WalCase("firefox_cookies", f"{FIREFOX}/cookies.sqlite",
-            from_fixture("firefox_cookies", "cookies.sqlite"), "cookies", ["firefox"]),
+            from_fixture("firefox_cookies", "cookies.sqlite"), "cookies"),
     WalCase("firefox_downloads", f"{FIREFOX}/places.sqlite",
-            from_fixture("firefox_downloads", "places.sqlite"), "browser_downloads", ["firefox"]),
+            from_fixture("firefox_downloads", "places.sqlite"), "browser_downloads"),
     WalCase("firefox_favicons", f"{FIREFOX}/favicons.sqlite",
-            from_fixture("firefox_favicons", "favicons.sqlite"), "favicons", ["firefox"]),
+            from_fixture("firefox_favicons", "favicons.sqlite"), "favicons"),
     WalCase("firefox_history", f"{FIREFOX}/places.sqlite",
-            from_fixture("firefox_history", "places.sqlite"), "browser_history", ["firefox"]),
+            from_fixture("firefox_history", "places.sqlite"), "browser_history"),
     WalCase("firefox_permissions", f"{FIREFOX}/permissions.sqlite",
-            from_fixture("firefox_permissions", "permissions.sqlite"), "site_permissions", ["firefox"]),
+            from_fixture("firefox_permissions", "permissions.sqlite"), "site_permissions"),
     # Safari
     WalCase("safari_history", f"{SAFARI}/History.db", from_fixture("safari_history", "History.db"),
             "browser_history"),
@@ -355,8 +353,6 @@ def _extract(case: WalCase, evidence: Evidence, case_context, evidence_conn) -> 
         "case_db_path": case_context.case_db_path,
         **case.extra_config,
     }
-    if case.browsers:
-        config["browsers"] = case.browsers
     callbacks = Callbacks()
     extractor = type(registry().get(case.name))()
     extractor.run_extraction(MountedFS(evidence.root), evidence.output_dir, config, callbacks)

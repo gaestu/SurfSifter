@@ -31,7 +31,7 @@ FIREFOX = "Users/alice/AppData/Roaming/Mozilla/Firefox/Profiles/abc123.default-r
 
 # Extractors that copy files and have no case in the partition test
 EXTRA_CASES = [
-    Case("firefox_transport_security", [f"{FIREFOX}/SiteSecurityServiceState.txt"], ["firefox"]),
+    Case("firefox_transport_security", [f"{FIREFOX}/SiteSecurityServiceState.txt"]),
 ]
 
 ALL_CASES = CASES + [JUMP_LISTS] + EXTRA_CASES
