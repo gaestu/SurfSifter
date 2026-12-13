@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## v0.5.1-beta - 2026-12-13
+
 - **Chromium Extensions reads the state of an extension from `Secure Preferences`** (#160). The state (enabled or disabled and why, install time, install location) is in the entry `extensions.settings`. Chrome and Edge on Windows and macOS keep it in `Secure Preferences`, but the extractor read only `Preferences`. On the Windows images checked, `Preferences` never held it, so the extractor had no state data, and every extension found by its manifest was shown as enabled, also a disabled one. Now:
   - both files are read; where both hold an entry, the one of `Secure Preferences` is taken, and a difference in the state is an extraction warning. The file the state came from is shown as **State Source** in the details of an extension (new column `state_source_path`, evidence migration);
   - an extension without state data is shown as **Unknown**, not as enabled. Safari extensions whose state is not known were stored as disabled; they are shown as **Unknown** too;
