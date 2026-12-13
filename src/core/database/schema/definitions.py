@@ -147,7 +147,11 @@ def _hsts_pre_insert(record: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _extensions_pre_insert(record: Dict[str, Any]) -> Dict[str, Any]:
-    return _coerce_truthy(record, ["enabled"])
+    # enabled None is a state that is not known (#160): it stays NULL
+    updated = dict(record)
+    enabled = updated.get("enabled")
+    updated["enabled"] = None if enabled is None else (1 if enabled else 0)
+    return updated
 
 
 def _sync_pre_insert(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -1523,6 +1527,9 @@ BROWSER_EXTENSIONS_SCHEMA = TableSchema(
         # The extractor that wrote the row (migration 0016, #155); the
         # ingestion frame fills it where the insert leaves it open
         Column("discovered_by", "TEXT"),
+        # The Secure Preferences or Preferences file the state came from
+        # (migration 0022, #160)
+        Column("state_source_path", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["risk_score", "name"],

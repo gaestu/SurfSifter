@@ -586,6 +586,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_download_tls_verified_columns(conn)
         # Foreground time and page end reason of a Chromium visit (issue #9)
         _ensure_browser_history_context_annotation_columns(conn)
+        # The file the state of a Chromium extension came from (issue #160)
+        _ensure_browser_extensions_state_source_column(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -1231,6 +1233,26 @@ def _ensure_download_tls_verified_columns(conn: sqlite3.Connection) -> None:
             needs_commit = True
 
     if needs_commit:
+        conn.commit()
+
+
+def _ensure_browser_extensions_state_source_column(conn: sqlite3.Connection) -> None:
+    """
+    Ensure browser_extensions has ``state_source_path`` (marker migration
+    0022, issue #160): the evidence path of the Secure Preferences or
+    Preferences file the state of a Chromium extension came from. Rows
+    written before the migration keep NULL.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "browser_extensions" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(browser_extensions)")}
+    if "state_source_path" not in existing:
+        conn.execute("ALTER TABLE browser_extensions ADD COLUMN state_source_path TEXT DEFAULT NULL")
+        LOGGER.info("Added state_source_path column to browser_extensions")
         conn.commit()
 
 

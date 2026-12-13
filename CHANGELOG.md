@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **Chromium Extensions reads the state of an extension from `Secure Preferences`** (#160). The state (enabled or disabled and why, install time, install location) is in the entry `extensions.settings`. Chrome and Edge on Windows and macOS keep it in `Secure Preferences`, but the extractor read only `Preferences`. On the Windows images checked, `Preferences` never held it, so the extractor had no state data, and every extension found by its manifest was shown as enabled, also a disabled one. Now:
+  - both files are read; where both hold an entry, the one of `Secure Preferences` is taken, and a difference in the state is an extraction warning. The file the state came from is shown as **State Source** in the details of an extension (new column `state_source_path`, evidence migration);
+  - an extension without state data is shown as **Unknown**, not as enabled. Safari extensions whose state is not known were stored as disabled; they are shown as **Unknown** too;
+  - newer Chrome and Edge versions are read: `disable_reasons` as a list, an entry without `state`, `first_install_time` and `last_update_time`. The update time fills **Update Time** in the details, and the timeline gets "Extension updated" events;
+  - the names of the disable reasons follow Chromium: from bit 64 on they were wrong. For example, 8192 (an external extension the user has not accepted) was shown as `custodian_approval_required`;
+  - a `Secure Preferences` or `Preferences` file that cannot be read or parsed ends the run `partial` with the file named, as a script that cannot be read does. Before, it wrote only a debug line, and the run stayed `ok`;
+  - both files are copied to the output folder and listed in `manifest.json` with size and hashes.
+
+  Run **Chromium Extensions** again to get the state of the extensions of an earlier run.
 - **The browser extractors have no Configure dialog; a run always extracts everything** (#162). The dialog was hardly used, and a setting in it could narrow a run without a sign in the results. It was also faulty: the settings of Chromium Cache and Firefox Cache were read from the dialog that was opened last, so a change was applied after **Cancel** and was gone when the dialog was opened again. What a run does now:
   - every Chromium and Firefox extractor searches every browser of its family (22 Chromium browsers and channels; Firefox, Firefox ESR and Tor Browser). **Chromium Cache** searched 14 of the 22 unless the others were checked;
   - **Chromium Cache** also copies Service Worker CacheStorage, which was off unless it was checked. It is searched for every browser and below embedded Chromium roots (for example the WebView2 folder of an application); before, it was searched for Chrome, Edge, Opera and Brave without their channels. `index-dir/the-real-index` of a CacheStorage cache is copied now. A CacheStorage search that fails is a warning of the run and a note in `manifest.json`, and the run ends `partial`;

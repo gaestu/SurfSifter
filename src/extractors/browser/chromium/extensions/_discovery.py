@@ -234,7 +234,9 @@ def _parse_extension_manifest(
         "logical_path": path_str,
         "profile_dir": profile_dir,
         "partition_index": partition_index,
-        "enabled": 1,
+        # Unknown until an entry of Secure Preferences or Preferences gives
+        # the state (#160)
+        "enabled": None,
     }
 
     # Manifest V2 uses "permissions" for hosts too - separate them

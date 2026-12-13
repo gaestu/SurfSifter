@@ -70,6 +70,13 @@ class ExtensionDetailsDialog(QDialog):
         form.addRow("From Web Store:", PlainLabel(webstore_str))
 
         form.addRow("Install Time:", PlainLabel(self.row_data.get("install_time") or "N/A"))
+        form.addRow("Update Time:", PlainLabel(self.row_data.get("update_time") or "N/A"))
+        # The Secure Preferences or Preferences file the state came from (#160)
+        state_source = self.row_data.get("state_source_path") or ""
+        state_source_label = PlainLabel(state_source or "N/A")
+        state_source_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        state_source_label.setWordWrap(True)
+        form.addRow("State Source:", state_source_label)
         form.addRow("", PlainLabel(""))
 
         # Risk info

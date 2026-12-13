@@ -1,0 +1,21 @@
+-- The file the state of a Chromium extension came from (issue #160).
+--
+-- The state of an extension (enabled or disabled, disable reasons, install
+-- and update time, install location) is in the entry extensions.settings of
+-- a profile, in Secure Preferences (Chrome and Edge on Windows and macOS) or
+-- in Preferences (Chromium on Linux). Where both files hold an entry, that of
+-- Secure Preferences is taken as a whole. The column names the file:
+--
+--   browser_extensions.state_source_path   evidence path of the file
+--
+-- NULL where no file gave the state: browser_extensions.enabled is then NULL
+-- too (unknown). Rows of other browsers and rows written before this
+-- migration keep NULL.
+--
+-- Marker migration: SQLite has no ADD COLUMN IF NOT EXISTS. The column is
+-- added by core.database.manager._ensure_browser_extensions_state_source_column,
+-- which runs after the migrations whenever an evidence database is opened.
+--
+-- Migration 0022: extensions_state_source
+
+SELECT 1;

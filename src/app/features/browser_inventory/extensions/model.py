@@ -241,6 +241,9 @@ class ExtensionsTableModel(QAbstractTableModel):
 
             # Format specific columns
             if col == self.COL_ENABLED:
+                # NULL: no state file gave the state (#160)
+                if value is None:
+                    return "Unknown"
                 return "Yes" if value else "No"
             elif col == self.COL_WEB_STORE:
                 if value is None:

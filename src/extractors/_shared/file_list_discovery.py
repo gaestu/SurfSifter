@@ -1220,9 +1220,14 @@ def record_failed_copy(
     path: str,
     partition_index: Optional[int],
     error: Any,
+    *,
+    message: str = "Failed to copy",
 ) -> str:
     """
     Record that a file found through the file list could not be copied.
+
+    ``message`` starts the note and the log line, before the path; a caller
+    for a file that was read but could not be used gives its own words.
 
     Writes a warning to the run log, adds a note to the manifest and sets the
     status to ``partial``, if it was ``ok``. A run with files that were not
@@ -1233,10 +1238,10 @@ def record_failed_copy(
     Returns:
         The note
     """
-    note = f"Failed to copy {path} (partition {partition_index}): {error}"
+    note = f"{message} {path} (partition {partition_index}): {error}"
     # Path and error text come from the evidence (#111)
     log_line = (
-        f"Failed to copy {log_safe(path, EVIDENCE_TEXT_LIMIT)} (partition {partition_index}): "
+        f"{message} {log_safe(path, EVIDENCE_TEXT_LIMIT)} (partition {partition_index}): "
         f"{log_safe(error, EVIDENCE_TEXT_LIMIT)}"
     )
     callbacks.on_log(log_line, "warning")

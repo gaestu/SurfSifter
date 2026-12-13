@@ -523,6 +523,13 @@ CHROMIUM_ARTIFACTS: Dict[str, List[str]] = {
         "Extensions",
         "Secure Preferences",
     ],
+    # The files that hold extensions.settings, the state of the extensions:
+    # Secure Preferences (Chrome and Edge on Windows and macOS) and
+    # Preferences (Chromium on Linux) (#160)
+    "extension_state": [
+        "Secure Preferences",
+        "Preferences",
+    ],
     "local_storage": [
         "Local Storage/leveldb",
         # Old-format .localstorage SQLite files (pre-LevelDB CefSharp/CEF)

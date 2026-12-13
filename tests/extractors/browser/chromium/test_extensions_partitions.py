@@ -232,7 +232,8 @@ def test_preferences_of_another_partition_are_not_merged(tmp_path, roots, eviden
     _, _, manifest = _extract(tmp_path, roots, evidence_db, case_context)
 
     first, second = _by_partition(manifest["extensions"])
-    assert first["enabled"] == 1
+    # No state data on its partition: the state is unknown (#160)
+    assert first["enabled"] is None
     assert "preferences_path" not in first
     assert "install_time_utc" not in first
     assert second["enabled"] == 0
