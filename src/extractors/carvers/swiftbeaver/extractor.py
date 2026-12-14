@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, List
 from urllib.parse import urlparse
 import os
+import re
 
 from PySide6.QtWidgets import QWidget
 
@@ -41,6 +42,47 @@ METADATA_DIR = "metadata"
 CARVED_DIR = "carved"
 CARVED_FILES_JSONL = "carved_files.jsonl"
 STRING_ARTEFACTS_JSONL = "string_artefacts.jsonl"
+
+# A progress message of SwiftBeaver, written every --progress-interval-secs:
+# "progress 12.3% scanned=.../... hits=... files=... rate=...MiB/s eta=..."
+_PROGRESS_RE = re.compile(r"^progress (\d+(?:\.\d+)?)%")
+
+# The levels of SwiftBeaver's log (tracing) as the callbacks name them
+_LOG_LEVELS = {
+    "trace": "debug",
+    "debug": "debug",
+    "info": "info",
+    "warn": "warning",
+    "warning": "warning",
+    "error": "error",
+}
+
+
+def parse_log_line(line: str) -> Optional[tuple[str, str]]:
+    """Level and message of one line SwiftBeaver writes with
+    ``--log-format json``; None for an empty line.
+
+    A record is ``{"timestamp": ..., "level": "INFO", "fields": {"message":
+    ...}, "target": ...}``. A line that is no such record is returned as it
+    is, at the level debug.
+    """
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        entry = json.loads(line)
+    except json.JSONDecodeError:
+        return "debug", line
+    if not isinstance(entry, dict):
+        return "debug", line
+    fields = entry.get("fields")
+    message = fields.get("message") if isinstance(fields, dict) else None
+    if not isinstance(message, str):
+        message = entry.get("message")
+    if not isinstance(message, str):
+        return "debug", line
+    level = entry.get("level")
+    return _LOG_LEVELS.get(level.lower() if isinstance(level, str) else "", "info"), message
 
 
 def find_latest_run_dir(output_dir: Path) -> Optional[Path]:
@@ -339,25 +381,25 @@ class SwiftbeaverExtractor(BaseExtractor):
             })
             return made
 
+        # The whole percent of the progress message logged last
+        logged_percent: List[int] = []
+
         def on_line(line: str) -> None:
-            line = line.strip()
-            if not line:
+            parsed = parse_log_line(line)
+            if parsed is None:
                 return
-            try:
-                log_entry = json.loads(line)
-                if "progress_percent" in log_entry:
-                    try:
-                        percent = float(log_entry["progress_percent"])
-                        callbacks.on_progress(int(percent), 100, f"Processing... {percent:.1f}%")
-                    except (TypeError, ValueError):
-                        pass
-                if "message" in log_entry:
-                    callbacks.on_log(
-                        log_entry["message"],
-                        log_entry.get("level", "info").lower()
-                    )
-            except json.JSONDecodeError:
-                callbacks.on_log(line, "debug")
+            level, message = parsed
+            progress = _PROGRESS_RE.match(message)
+            if progress:
+                # Over 100 at the end: the overlap of the chunks is counted
+                percent = min(float(progress.group(1)), 100.0)
+                callbacks.on_progress(int(percent), 100, f"Processing... {percent:.1f}%")
+                # SwiftBeaver reports every 2 seconds; the log gets one
+                # line per whole percent
+                if logged_percent == [int(percent)]:
+                    return
+                logged_percent[:] = [int(percent)]
+            callbacks.on_log(message, level)
 
         try:
             try:

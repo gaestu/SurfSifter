@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **SwiftBeaver shows its progress and its log lines while it runs.** The extraction read the output of SwiftBeaver for a line format the program does not write (a `progress_percent` value and a `message` at the top of each JSON line; SwiftBeaver puts the message under `fields`, and its progress is a message, `progress 12.3% scanned=… files=… rate=… eta=…`). So no line of the program reached the run log or the evidence log, and the progress bar did not move until the program ended. Now every message of SwiftBeaver is logged at its level, the progress bar follows its progress messages (every 2 seconds), and the log gets one progress line per whole percent. The carving itself and its results are unchanged.
+
 ## v0.5.1-beta - 2026-12-13
 
 - **Filesystem Images opens an image by the metadata address of its file list row** (#224). It opened every image by its path, and to resolve a path The Sleuth Kit reads every folder on it in full. An image below a folder with tens of thousands of entries, in practice everything below `Windows/WinSxS`, took seconds to open: on one image the run copied 83% of 21,314 images in under 10 minutes and then fell to about 0.2 images per second. The fault is as old as the extractor. Measured on a synthetic NTFS image with 30,000 files in one folder, with 14 workers: 5.7 images per second by path, 2,000 by metadata address, with the same hashes.

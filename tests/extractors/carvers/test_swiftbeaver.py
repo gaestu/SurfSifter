@@ -14,6 +14,7 @@ from extractors.carvers.swiftbeaver.extractor import (
     CARVED_DIR,
     CARVED_FILES_JSONL,
     STRING_ARTEFACTS_JSONL,
+    parse_log_line,
 )
 
 
@@ -53,6 +54,33 @@ def run_dir(tmp_path):
     metadata.mkdir(parents=True)
     carved.mkdir(parents=True)
     return rd
+
+
+def _log_line(message: str, level: str = "INFO") -> str:
+    """A line as SwiftBeaver writes it with --log-format json."""
+    return json.dumps({
+        "timestamp": "2026-12-14T11:56:09.219082Z",
+        "level": level,
+        "fields": {"message": message},
+        "target": "swiftbeaver",
+    }) + "\n"
+
+
+def _run_with_output(extractor, callbacks, tmp_path, lines):
+    """Run the extraction with ``lines`` as the output of SwiftBeaver."""
+    evidence = tmp_path / "evidence.E01"
+    evidence.touch()
+    config = {"num_workers": 2, "output_reuse_policy": "overwrite", "evidence_id": 1}
+    with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
+         patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
+        mock_stats.instance.return_value = None
+        mock_process = Mock()
+        mock_process.stdout = iter(lines)
+        mock_process.stderr = Mock()
+        mock_process.stderr.read.return_value = ""
+        mock_process.wait.return_value = 0
+        mock_popen.return_value = mock_process
+        assert extractor.run_extraction(evidence, tmp_path / "output", config, callbacks) is True
 
 
 def _write_jsonl(path: Path, entries: list[dict]):
@@ -193,6 +221,39 @@ class TestFindLatestRunDir:
 # ---------------------------------------------------------------------------
 
 
+class TestParseLogLine:
+    def test_message_and_level_of_a_record(self):
+        assert parse_log_line(_log_line("EWF reader handles: 4")) == ("info", "EWF reader handles: 4")
+        assert parse_log_line(_log_line("slow", level="WARN")) == ("warning", "slow")
+        assert parse_log_line(_log_line("failed", level="ERROR")) == ("error", "failed")
+        assert parse_log_line(_log_line("detail", level="TRACE")) == ("debug", "detail")
+
+    def test_unknown_or_missing_level_is_info(self):
+        assert parse_log_line(json.dumps({"fields": {"message": "m"}})) == ("info", "m")
+        assert parse_log_line(json.dumps({"level": 3, "fields": {"message": "m"}})) == ("info", "m")
+        assert parse_log_line(json.dumps({"level": "exception", "fields": {"message": "m"}})) == ("info", "m")
+
+    def test_message_at_the_top_of_a_record(self):
+        assert parse_log_line(json.dumps({"level": "INFO", "message": "m"})) == ("info", "m")
+
+    @pytest.mark.parametrize("line", [
+        "plain text",
+        "12345",
+        '"a string"',
+        "[1, 2]",
+        "null",
+        '{"level": "INFO"}',
+        '{"level": "INFO", "fields": {"message": 5}}',
+        '{"level": "INFO", "fields": "text"}',
+    ])
+    def test_a_line_that_is_no_record_is_kept_at_debug(self, line):
+        assert parse_log_line(line + "\n") == ("debug", line)
+
+    @pytest.mark.parametrize("line", ["", "\n", "   \n"])
+    def test_an_empty_line_is_dropped(self, line):
+        assert parse_log_line(line) is None
+
+
 class TestGetOutputDir:
     def test_output_dir_path(self, extractor, tmp_path):
         result = extractor.get_output_dir(tmp_path, "my_evidence")
@@ -226,8 +287,8 @@ class TestRunExtraction:
             mock_process = Mock()
             # Simulate progress output
             progress_lines = [
-                json.dumps({"progress_percent": 50.0, "message": "Processing..."}) + "\n",
-                json.dumps({"progress_percent": 100.0, "message": "Done"}) + "\n",
+                _log_line("progress 50.0% scanned=50/100 hits=1 files=1 rate=1.00MiB/s eta=1s errs=[carve:0 meta:0 sql:0]"),
+                _log_line("SwiftBeaver run finished"),
             ]
             mock_process.stdout = iter(progress_lines)
             mock_process.stderr = Mock()
@@ -245,6 +306,43 @@ class TestRunExtraction:
             assert "jpeg,png" in cmd
             assert "--scan-strings" in cmd
             assert "--scan-urls" in cmd
+
+    def test_log_and_progress_of_the_run_are_reported(self, extractor, mock_tools, mock_callbacks, tmp_path):
+        """The lines are those of SwiftBeaver 0.6.7 with --log-format json:
+        the message is under ``fields``, the progress is a message."""
+        progress = "progress {}% scanned=1/2 hits=766 files=48 rate=98.77MiB/s eta={} errs=[carve:0 meta:0 sql:0]"
+        lines = [
+            _log_line("starting run_id=20261214T115609Z_0d0d5aff input=test.raw"),
+            _log_line(progress.format("0.4", "950s")),
+            _log_line(progress.format("0.9", "940s")),
+            _log_line(progress.format("1.3", "930s")),
+            _log_line("carve failed at offset 4096", level="WARN"),
+            _log_line(progress.format("101.4", "N/A")),
+            "not a record\n",
+            "\n",
+            "12345\n",
+        ]
+
+        _run_with_output(extractor, mock_callbacks, tmp_path, lines)
+
+        assert [call.args for call in mock_callbacks.on_progress.call_args_list] == [
+            (0, 100, "Processing... 0.4%"),
+            (0, 100, "Processing... 0.9%"),
+            (1, 100, "Processing... 1.3%"),
+            (100, 100, "Processing... 100.0%"),
+        ]
+        logged = [call.args for call in mock_callbacks.on_log.call_args_list]
+        from_the_tool = logged[logged.index(("starting run_id=20261214T115609Z_0d0d5aff input=test.raw", "info")):]
+        # One log line per whole percent: 0.9% is not logged after 0.4%
+        assert from_the_tool[:7] == [
+            ("starting run_id=20261214T115609Z_0d0d5aff input=test.raw", "info"),
+            (progress.format("0.4", "950s"), "info"),
+            (progress.format("1.3", "930s"), "info"),
+            ("carve failed at offset 4096", "warning"),
+            (progress.format("101.4", "N/A"), "info"),
+            ("not a record", "debug"),
+            ("12345", "debug"),
+        ]
 
     def test_extraction_without_urls(self, extractor, mock_tools, mock_callbacks, tmp_path):
         output_dir = tmp_path / "output"
