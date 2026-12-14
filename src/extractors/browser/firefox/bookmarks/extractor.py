@@ -27,16 +27,23 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
@@ -44,8 +51,7 @@ from ...._shared.file_list_discovery import (
     record_failed_copy,
     record_skipped_partition,
     require_file_list,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -69,6 +75,7 @@ from .._patterns import (
     extract_profile_from_path,
     detect_browser_from_path,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     parse_bookmarks,
     get_bookmark_stats,
@@ -77,17 +84,15 @@ from .._parsers import (
     extract_backup_timestamp,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_bookmark_row,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
-    delete_bookmarks_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.firefox.bookmarks")
@@ -109,7 +114,6 @@ class FirefoxBookmarksExtractor(BaseExtractor):
     - PRTime timestamp conversion to ISO 8601
     - StatisticsCollector integration for run tracking
     - WAL/journal file copying for SQLite recovery
-    - Browser selection config widget
     - Source tracking: "live" (places.sqlite) vs "backup" (jsonlz4)
     - Multi-partition discovery via file_list table
     - Schema warning support for unknown tables/keys
@@ -124,6 +128,14 @@ class FirefoxBookmarksExtractor(BaseExtractor):
     - Delete-by-run support for clean re-ingestion
     - lz4 dependency now raises error instead of warning
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "bookmarks",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     # Known tables in places.sqlite for schema warning discovery
     KNOWN_PLACES_TABLES = {
@@ -221,33 +233,8 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget filtered to Firefox browsers only.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Firefox Bookmarks\nFiles: {file_count}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Firefox Bookmarks\nNo extraction yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -278,7 +265,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         callbacks.on_step("Initializing Firefox bookmarks extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Firefox bookmarks extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -310,8 +297,8 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Discover bookmarks files across all partitions
         callbacks.on_step("Discovering Firefox bookmarks files")
@@ -319,8 +306,8 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_fs, evidence_conn, evidence_id, browsers, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "bookmark files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -348,6 +335,8 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
@@ -373,7 +362,11 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
                             try:
                                 extracted_file = self._extract_file(
-                                    fs, file_info, output_dir, callbacks
+                                    fs, file_info, output_dir, callbacks,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -441,13 +434,12 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         Workflow:
             1. Read manifest.json
             2. Create warning collector for schema discovery
-            3. Clear previous run data
-            4. Register files in browser_cache_inventory
-            5. For each bookmarks database:
+            3. Register files in browser_cache_inventory
+            4. For each bookmarks database:
                - Parse SQLite moz_bookmarks + moz_places
                - Insert into bookmarks table
-            6. Flush warnings and update inventory status
-            7. Return counts
+            5. Flush warnings and update inventory status
+            6. Return counts
         """
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -460,6 +452,23 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"bookmarks": 0, "records": 0}
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
@@ -479,9 +488,6 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 stats.report_ingested(evidence_id, self.metadata.name, records=0, bookmarks=0)
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"bookmarks": 0, "records": 0}
-
-        # Clear previous run data before ingestion
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
 
         total_records = 0
         failed_files = 0
@@ -505,7 +511,12 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('browser', 'unknown')} bookmarks ({source_type})"
             )
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                file_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 # Register in inventory
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
@@ -513,7 +524,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "unknown"),
                     artifact_type=artifact_type,
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    extracted_path=inventory_path(file_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry.get("logical_path", ""),
@@ -527,20 +538,17 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                # Parse and insert records
-                file_path = Path(file_entry["extracted_path"])
-                if not file_path.is_absolute():
-                    file_path = output_dir / file_path
-
-                records = self._parse_and_insert(
-                    file_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # Parse and insert records; an error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    records = self._parse_and_insert(
+                        file_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        unit_conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
 
                 # Update inventory
                 update_inventory_ingestion_status(
@@ -559,7 +567,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
 
-                if "inventory_id" in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -587,22 +595,6 @@ class FirefoxBookmarksExtractor(BaseExtractor):
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear bookmark data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d bookmark records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _discover_backup_json_keys(
         self,
@@ -773,10 +765,12 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Path patterns from the profile roots of the selected browsers (#136)
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list for bookmarks-related files
@@ -887,7 +881,12 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with collision-safe naming.
@@ -896,6 +895,9 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         This prevents collisions when:
         - Same browser/profile exists on multiple partitions (dual-boot)
         - Profile name sanitization produces duplicates
+
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
         """
         try:
             source_path = file_info["logical_path"]
@@ -917,7 +919,9 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             else:
                 filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_places.sqlite"
 
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -936,7 +940,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "logical_path": source_path,
@@ -950,21 +954,13 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 result["backup_date"] = file_info.get("backup_date")
                 result["original_filename"] = Path(source_path).name
             else:
-                # Copy companion files (WAL, journal, shm) for SQLite databases
-                companion_files = []
-                for suffix in ["-wal", "-shm"]:
-                    companion_path = source_path + suffix
-                    try:
-                        companion_content = evidence_fs.read_file(companion_path)
-                        companion_dest = Path(str(dest_path) + suffix)
-                        companion_dest.write_bytes(companion_content)
-                        companion_files.append({
-                            "suffix": suffix,
-                            "size_bytes": len(companion_content),
-                        })
-                        callbacks.on_log(f"Copied companion: {companion_path}", "info")
-                    except Exception:
-                        pass  # Companion doesn't exist
+                # The journal files of the database, beside its copy (#151)
+                companion_files = copy_sqlite_companions(
+                    evidence_fs, source_path, dest_path, output_dir,
+                    output_names=output_names, partition_index=partition_index,
+                    manifest_data=manifest_data, callbacks=callbacks,
+                    evidence_conn=evidence_conn, evidence_id=evidence_id,
+                )
 
                 result["companion_files"] = companion_files
 
@@ -1054,7 +1050,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                             source_file=source_path,
                             item_name="lz4_dependency",
                             item_value=str(e),
-                            context_json={"file_path": str(file_path)},
+                            context_json={"file_path": file_entry.get("extracted_path")},
                         )
                     raise ImportError(error_msg) from e
 
@@ -1070,7 +1066,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 # Discover unknown tables for schema warnings
                 if warning_collector:
                     try:
-                        db_conn = sqlite3.connect(f"file:{file_path}?mode=ro", uri=True)
+                        db_conn = open_copy_readonly(file_path, callbacks=callbacks)
                         unknown_tables = discover_unknown_tables(
                             db_conn,
                             self.KNOWN_PLACES_TABLES,
@@ -1128,21 +1124,17 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
             # Cross-post URLs to unified urls table for analysis
             if url_records:
-                try:
-                    insert_urls(evidence_conn, evidence_id, url_records)
-                    LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
-                except Exception as e:
-                    LOGGER.debug("Failed to cross-post bookmark URLs: %s", e)
+                insert_urls(evidence_conn, evidence_id, url_records)
+                LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
 
         except ImportError:
             # lz4 module not available - already handled above with error
             return 0
 
         except ValueError as e:
-            # JSON parse error or decompression error from parse_bookmark_backup
-            error_msg = f"Failed to parse bookmark backup: {e}"
-            LOGGER.error(error_msg)
-            callbacks.on_error(error_msg, str(file_path))
+            # JSON parse error or decompression error from parse_bookmark_backup;
+            # the caller reports the file and takes back its rows
+            LOGGER.error("Failed to parse bookmark backup %s: %s", file_path, e)
 
             if warning_collector:
                 warning_collector.add_warning(
@@ -1154,12 +1146,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                     item_name="parse_error",
                     item_value=str(e),
                 )
-            return 0
-
-        except Exception as e:
-            LOGGER.error("Failed to parse bookmarks file %s: %s", file_path, e)
-            callbacks.on_error(f"Failed to parse bookmarks: {e}", str(file_path))
-            return 0
+            raise RuntimeError(f"Failed to parse bookmark backup: {e}") from e
 
         if count:
             source_label = f"backup ({backup_date})" if source_type == "backup" else "live"

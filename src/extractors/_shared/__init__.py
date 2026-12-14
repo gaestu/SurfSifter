@@ -26,6 +26,8 @@ from .timestamps import (
 
 from .sqlite_helpers import (
     safe_sqlite_connect,
+    open_copy_readonly,
+    RolledBackCopyConnection,
     safe_execute,
     copy_sqlite_for_reading,
     SQLiteReadError,
@@ -74,6 +76,8 @@ __all__ = [
     "COCOA_EPOCH_DIFF",
     # SQLite helpers
     "safe_sqlite_connect",
+    "open_copy_readonly",
+    "RolledBackCopyConnection",
     "safe_execute",
     "copy_sqlite_for_reading",
     "SQLiteReadError",

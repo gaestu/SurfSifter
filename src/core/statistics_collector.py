@@ -408,10 +408,93 @@ class StatisticsCollector(QObject):
             stats.duration_seconds = (stats.finished_at - stats.started_at).total_seconds()
 
         self._persist(stats)
-        self._sync_process_log(stats)  # Sync counts to process_log
         self.run_finished.emit(evidence_id, extractor_name)
         LOGGER.debug("Finished run: evidence=%d, extractor=%s, status=%s, duration=%.1fs",
                      evidence_id, extractor_name, stats.status, stats.duration_seconds or 0)
+
+    def cancel_extraction(self, evidence_id: int, extractor_name: str) -> Optional[str]:
+        """
+        Record the extraction of a run as ``cancelled`` (issue #177).
+
+        Also for an extraction whose extractor had finished its statistics
+        run itself with another status (it did not see the cancel):
+        ``extraction_status`` and ``status`` become ``cancelled``; the time
+        it finished is kept. A run still ``running`` is finished as by
+        ``finish_run(..., "cancelled")``.
+
+        Returns the status the run had, or None when nothing was changed: a
+        run the statistics do not know, a run an ingestion continued, or one
+        that says ``cancelled`` already.
+        """
+        stats = self._cache.get(self._cache_key(evidence_id, extractor_name))
+        if stats is None or stats.ingestion_status is not None or stats.status == "cancelled":
+            return None
+        if stats.status == "running":
+            self.finish_run(evidence_id, extractor_name, "cancelled")
+            return "running"
+
+        previous = stats.status
+        stats.extraction_status = "cancelled"
+        stats.status = "cancelled"
+        self._persist(stats)
+        self.run_finished.emit(evidence_id, extractor_name)
+        LOGGER.info(
+            "Extraction of %s (evidence %d) was cancelled after its statistics run "
+            "had ended with %s; status set to cancelled",
+            extractor_name, evidence_id, previous,
+        )
+        return previous
+
+    def end_ingestion(
+        self,
+        evidence_id: int,
+        extractor_name: str,
+        status: str,
+        *,
+        rolled_back: bool,
+    ) -> None:
+        """
+        Record the outcome the ingestion frame found (issue #155).
+
+        The frame calls this after it committed or rolled back the
+        transaction of an ingestion, so what is written here stays.
+
+        - ``rolled_back``: the ingestion changed nothing (``failed`` or
+          ``cancelled``). Its counts are taken back: ``ingested`` is
+          cleared, ``failed`` and ``skipped`` are those of the extraction.
+          The rows of an earlier ingestion that stay in the tables are not
+          counted here.
+        - otherwise the ingestion was kept. An extractor that finished the
+          run itself keeps its status, unless it said ``success`` and the
+          frame found ``partial``; a run still ``running`` is finished with
+          the frame's status.
+
+        Nothing happens for a run the statistics do not know, or one that no
+        ingestion continued (an extractor that does not report statistics).
+        """
+        key = self._cache_key(evidence_id, extractor_name)
+        stats = self._cache.get(key)
+        if stats is None or stats.ingestion_status is None:
+            return
+
+        if rolled_back:
+            self._reset_counts_for_ingestion(stats)
+        elif stats.ingestion_status != "running" and not (
+            status == "partial" and stats.ingestion_status in SUCCESS_STATUSES
+        ):
+            # Kept as the extractor finished it; what it wrote inside the
+            # transaction is in the database
+            return
+
+        stats.finished_at = datetime.now()
+        stats.ingestion_status = status
+        stats.status = combine_run_status(stats.extraction_status, status)
+        if stats.started_at:
+            stats.duration_seconds = (stats.finished_at - stats.started_at).total_seconds()
+        self._persist(stats)
+        self.run_finished.emit(evidence_id, extractor_name)
+        LOGGER.debug("Ingestion ended: evidence=%d, extractor=%s, status=%s",
+                     evidence_id, extractor_name, stats.status)
 
     def complete_run(
         self,
@@ -522,6 +605,28 @@ class StatisticsCollector(QObject):
         """Get statistics for a specific extractor run."""
         return self._cache.get(self._cache_key(evidence_id, extractor_name))
 
+    def discovered_total(
+        self,
+        evidence_id: int,
+        extractor_name: str,
+        run_id: str,
+    ) -> Optional[int]:
+        """
+        What the run ``run_id`` of an extractor found: the total of the
+        ``discovered`` counts it reported (``records`` or ``files`` if it
+        reported one of them, else the sum of all), for the
+        ``records_extracted`` of its process_log row (issue #168).
+
+        None when the statistics hold no run with this id for the
+        extractor, or the run reported no discovered count.
+        """
+        from .database.helpers.statistics import _compute_json_total
+
+        stats = self._cache.get(self._cache_key(evidence_id, extractor_name))
+        if stats is None or stats.run_id != run_id or not stats.discovered:
+            return None
+        return _compute_json_total(stats.discovered)
+
     def get_all_stats_for_evidence(
         self,
         evidence_id: int
@@ -581,32 +686,6 @@ class StatisticsCollector(QObject):
             upsert_extractor_statistics(self._db_manager, stats)
         except Exception as exc:
             LOGGER.warning("Failed to persist statistics: %s", exc)
-
-    def _sync_process_log(self, stats: ExtractorRunStats) -> None:
-        """
-        Sync extractor statistics to process_log for audit trail consistency.
-
-        This ensures the process_log records_extracted and records_ingested
-        columns reflect the accurate counts from extractor_statistics.
-
-        Added for Option B audit sync.
-        """
-        if not self._db_manager:
-            return
-
-        if not stats.evidence_label:
-            return
-
-        from .database import sync_process_log_from_statistics
-        try:
-            sync_process_log_from_statistics(
-                self._db_manager,
-                stats.evidence_id,
-                stats.evidence_label,
-                stats.extractor_name,
-            )
-        except Exception as exc:
-            LOGGER.debug("Failed to sync process_log from statistics: %s", exc)
 
     def clear_evidence_stats(self, evidence_id: int, evidence_label: str) -> None:
         """Clear all statistics for an evidence (e.g., on purge)."""

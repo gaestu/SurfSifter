@@ -11,7 +11,6 @@ Supports three types of reference lists:
 """
 from __future__ import annotations
 
-import logging
 import hashlib
 import os
 import re
@@ -24,6 +23,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Dict, IO, List, Optional, Set, Tuple
 
+from core.app_paths import app_root
+from core.logging import get_logger
+
 __all__ = [
     "ReferenceListManager",
     "ConflictPolicy",
@@ -33,7 +35,7 @@ __all__ = [
     "MAX_URLLIST_SIZE",
 ]
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Maximum file size for hash list import (100 MB)
 MAX_HASHLIST_SIZE = 100 * 1024 * 1024
@@ -998,13 +1000,7 @@ def install_predefined_lists(dest_base_path: Optional[Path] = None) -> List[str]
         List of installed list names
     """
     # Determine source directory (repository reference_lists/)
-    import sys
-    if getattr(sys, "frozen", False):
-        repo_root = Path(getattr(sys, "_MEIPASS", "."))
-    else:
-        # src/core/matching/manager.py -> 4 parents -> repo root
-        repo_root = Path(__file__).resolve().parent.parent.parent.parent
-    source_dir = repo_root / "reference_lists"
+    source_dir = app_root() / "reference_lists"
 
     if not source_dir.exists():
         logger.warning(f"Predefined reference lists directory not found: {source_dir}")

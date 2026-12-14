@@ -7,10 +7,10 @@ from typing import List, Optional, Dict, Callable, Any
 
 from .logging import get_logger
 from .database import slugify_label
-from .database.helpers.statistics import sync_process_log_counters
 
 from extractors import ExtractorRegistry
 from extractors.callbacks import ExtractorCallbacks
+from extractors._shared.run_check import check_failed_reason
 
 LOGGER = get_logger("core.extraction_orchestrator")
 
@@ -114,6 +114,36 @@ class PipelineSummary:
     skipped_extractors: List[str]
 
 
+def _raise_if_not_kept(result) -> None:
+    """
+    Raise for an ingestion that was not kept.
+
+    ``run_ingestion`` does not raise for a failed or cancelled ingestion
+    (#155): it returns a result whose ``ok`` is false (status ``error`` or
+    ``cancelled``; the database was not changed). Here that is a failure of
+    the extractor, as an exception was before.
+    """
+    if result is False or getattr(result, "ok", True) is False:
+        status = getattr(result, "status", "error")
+        reason = getattr(result, "reason", "") or ""
+        raise RuntimeError(f"ingestion ended {status}" + (f": {reason}" if reason else ""))
+
+
+def _checked(check: Callable[[Any], Any], argument: Any, name: str) -> tuple:
+    """
+    ``check(argument)``, the ``can_run_extraction`` or ``can_run_ingestion``
+    of the extractor ``name``.
+
+    A check that raises is answered as "cannot run", with the error as the
+    reason (issue #220); the traceback goes to the log.
+    """
+    try:
+        return check(argument)
+    except Exception as exc:
+        LOGGER.warning("The check of %s failed", name, exc_info=True)
+        return False, check_failed_reason(exc)
+
+
 def run_extraction_pipeline(
     fs: Any,
     *,
@@ -125,7 +155,6 @@ def run_extraction_pipeline(
     bulk_extractor_scanners: Optional[List[str]] = None,
     bulk_extractor_threads: Optional[int] = None,
     bulk_extractor_existing_policy: str = "overwrite",
-    bulk_extractor_delete_existing: bool = False,
     evidence_db_path: Optional[Path] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     process_cb: Optional[Callable[[Any], None]] = None,
@@ -194,10 +223,6 @@ def run_extraction_pipeline(
             config["scanners"] = bulk_extractor_scanners
             config["num_threads"] = bulk_extractor_threads
             config["output_reuse_policy"] = bulk_extractor_existing_policy
-            if bulk_extractor_delete_existing:
-                config["overwrite_mode"] = "overwrite"
-            else:
-                config["overwrite_mode"] = "append"
 
             # Default to ingesting all supported artifact types
             # This ensures backward compatibility with legacy worker which ingested everything found
@@ -218,7 +243,7 @@ def run_extraction_pipeline(
                 # source_path-based extractor
                 source_path = getattr(fs, "source_path", None)
                 if source_path:
-                    can_run, reason = extractor.can_run_extraction(source_path)
+                    can_run, reason = _checked(extractor.can_run_extraction, source_path, name)
                     if can_run:
                         try:
                             extraction_succeeded = extractor.run_extraction(
@@ -237,7 +262,7 @@ def run_extraction_pipeline(
                     skipped_extractors.append(f"{name} extraction: missing source_path")
             else:
                 # Others use fs
-                can_run, reason = extractor.can_run_extraction(fs)
+                can_run, reason = _checked(extractor.can_run_extraction, fs, name)
                 if can_run:
                     try:
                         extraction_succeeded = extractor.run_extraction(
@@ -267,17 +292,14 @@ def run_extraction_pipeline(
                     # Use parent extractor's output dir — downstream ingesters
                     # read manifest.json from the parent's output
                     ingest_dir = output_dir
-                    can_ingest, reason = ds_ext.can_run_ingestion(ingest_dir)
+                    can_ingest, reason = _checked(ds_ext.can_run_ingestion, ingest_dir, ds_name)
                     if can_ingest:
                         try:
                             LOGGER.info("Auto-triggering downstream ingestion: %s", ds_name)
                             callbacks.on_log(f"Auto-triggering {ds_name} ingestion")
-                            ds_ext.run_ingestion(ingest_dir, evidence_conn, evidence_id, config, callbacks)
-                            # Sync process_log counters for downstream extractor
-                            try:
-                                sync_process_log_counters(evidence_conn, evidence_id, ds_name)
-                            except Exception as sync_err:
-                                LOGGER.debug("process_log sync for %s: %s", ds_name, sync_err)
+                            _raise_if_not_kept(
+                                ds_ext.run_ingestion(ingest_dir, evidence_conn, evidence_id, config, callbacks)
+                            )
                         except Exception as e:
                             LOGGER.error("Downstream %s ingestion failed: %s", ds_name, e)
                             failed_extractors.append(
@@ -291,15 +313,12 @@ def run_extraction_pipeline(
              if callbacks.is_cancelled():
                  break
 
-             can_run, reason = extractor.can_run_ingestion(output_dir)
+             can_run, reason = _checked(extractor.can_run_ingestion, output_dir, name)
              if can_run:
                  try:
-                     extractor.run_ingestion(output_dir, evidence_conn, evidence_id, config, callbacks)
-                     # Sync process_log counters from extractor_statistics
-                     try:
-                         sync_process_log_counters(evidence_conn, evidence_id, name)
-                     except Exception as sync_err:
-                         LOGGER.debug("process_log sync for %s: %s", name, sync_err)
+                     _raise_if_not_kept(
+                         extractor.run_ingestion(output_dir, evidence_conn, evidence_id, config, callbacks)
+                     )
                  except Exception as e:
                      LOGGER.error(f"Extractor {name} failed ingestion: {e}")
                      failed_extractors.append(

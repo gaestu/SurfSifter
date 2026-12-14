@@ -4,22 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from core.database import (
-    delete_extensions_by_run,
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     insert_extensions,
     update_inventory_ingestion_status,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, OutputPathError, safe_name
+from extractors._shared.output_reuse import run_manifests_by_time
 from extractors._shared.extracted_files_audit import record_browser_files
 from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
@@ -29,9 +27,15 @@ from extractors._shared.extraction_warnings import (
     CATEGORY_PLIST,
     CATEGORY_JSON,
 )
+from extractors._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from extractors._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     record_skipped_partition,
     open_listed_partition,
     PartitionUnavailable,
@@ -52,12 +56,20 @@ from .._parsers import (
 )
 from .._patterns import extract_user_from_path
 from ._discovery import discover_app_extensions
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.safari.extensions")
 
 
 class SafariExtensionsExtractor(BaseExtractor):
     """Extract Safari extension artifacts across all 3 eras."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_extensions",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -84,6 +96,10 @@ class SafariExtensionsExtractor(BaseExtractor):
             manifest = json.loads(manifest_path.read_text())
         except Exception as exc:
             return False, f"Failed to read manifest: {exc}"
+        if not isinstance(manifest, dict):
+            # JSON, but not an object (#214)
+            name = manifest_path.relative_to(output_dir).as_posix()
+            return False, f"Manifest {name} is not a JSON object - re-run extraction"
         status = manifest.get("status", "ok")
         # A partial run (#79: files of a partition that cannot be opened were
         # skipped) still has the files that were copied
@@ -97,30 +113,6 @@ class SafariExtensionsExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """No configuration options."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest_path = self._find_latest_manifest(output_dir)
-        if not manifest_path:
-            return QLabel("Safari Extensions\nNo extraction run yet", parent)
-        try:
-            manifest = json.loads(manifest_path.read_text())
-            file_count = len(manifest.get("files", []))
-            parsed = manifest.get("parsed_counts", {})
-            text = (
-                "Safari Extensions\n"
-                f"Run ID: {manifest.get('run_id', 'N/A')}\n"
-                f"Extension Files: {file_count}\n"
-                f"Extensions Parsed: {parsed.get('total_count', 0)}"
-            )
-        except Exception:
-            text = "Safari Extensions\nFailed to read manifest"
-        return QLabel(text, parent)
 
     def get_output_dir(
         self,
@@ -143,7 +135,7 @@ class SafariExtensionsExtractor(BaseExtractor):
     ) -> bool:
         from core.statistics_collector import StatisticsCollector
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         callbacks.on_step("Initializing Safari extensions extraction")
@@ -180,8 +172,8 @@ class SafariExtensionsExtractor(BaseExtractor):
                 artifact_names=["extensions"],
                 callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Safari extension artifacts", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -193,8 +185,8 @@ class SafariExtensionsExtractor(BaseExtractor):
             appex_by_partition: Dict[int, List[Dict[str, Any]]] = discover_app_extensions(
                 evidence_conn, evidence_id, callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Safari app extensions", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -224,6 +216,9 @@ class SafariExtensionsExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #111).
 
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(run_dir, own_names=["manifest.json"])
+
             # --- Copy legacy extension files ---
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
@@ -244,6 +239,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                                 fs_to_use, source_path, partition_idx, run_dir, output_dir,
                                 manifest_data, callbacks, collector, evidence_id,
                                 multi=multi, artifact_type=artifact_type,
+                                output_names=output_names,
                             )
                             if file_info:
                                 if file_data.get("inode"):
@@ -281,6 +277,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                                     fs_to_use, path, partition_idx, run_dir, output_dir,
                                     manifest_data, callbacks, collector, evidence_id,
                                     multi=multi, artifact_type=artifact_type,
+                                    output_names=output_names,
                                 )
                                 if file_info:
                                     file_info["bundle_path"] = bundle["bundle_path"]
@@ -347,6 +344,19 @@ class SafariExtensionsExtractor(BaseExtractor):
             callbacks.on_error("Manifest missing run_id", str(manifest_path))
             return counts
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (f.get("local_path") for f in manifest.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return counts
+
         evidence_label = config.get("evidence_label", "")
         collector = StatisticsCollector.get_instance()
         if collector:
@@ -360,9 +370,6 @@ class SafariExtensionsExtractor(BaseExtractor):
             return counts
 
         callbacks.on_step("Initializing Safari extensions ingestion")
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_extensions_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -371,6 +378,7 @@ class SafariExtensionsExtractor(BaseExtractor):
         )
 
         known_data = load_known_extensions()
+        failed_files = 0
         all_extensions: List[SafariExtension] = []
         extension_records: List[Dict[str, Any]] = []
 
@@ -387,17 +395,21 @@ class SafariExtensionsExtractor(BaseExtractor):
 
         # --- Process legacy Extensions.plist files ---
         for file_info in files:
+            if callbacks.is_cancelled():
+                return counts
             if file_info.get("artifact_type") != "extensions_plist":
                 continue
             local_path = file_info.get("local_path")
             if not local_path:
                 continue
-            local_path_obj = Path(local_path)
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            local_path_obj = resolve_stored_path(local_path, output_dir)
             if not local_path_obj.exists():
                 continue
 
             profile = file_info.get("profile") or file_info.get("user") or "Default"
-            source_path = file_info.get("source_path") or str(local_path_obj)
+            source_path = file_info.get("source_path") or inventory_path(local_path_obj, output_dir)
 
             inventory_id = insert_browser_inventory(
                 evidence_conn,
@@ -405,7 +417,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                 browser="safari",
                 artifact_type="extensions",
                 run_id=run_id,
-                extracted_path=str(local_path_obj),
+                extracted_path=inventory_path(local_path_obj, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
                 logical_path=source_path,
@@ -422,7 +434,9 @@ class SafariExtensionsExtractor(BaseExtractor):
             try:
                 callbacks.on_step(f"Parsing {local_path_obj.name}")
                 extensions = parse_extensions_plist(local_path_obj)
-                all_extensions.extend(extensions)
+                # The records of this file join the others only when all of
+                # it was read
+                file_records: List[Dict[str, Any]] = []
 
                 for ext in extensions:
                     # Report unknown plist keys as warnings
@@ -441,7 +455,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                         file_info.get("fs_type"),
                         known_data,
                     )
-                    extension_records.append(record)
+                    file_records.append(record)
 
                 update_inventory_ingestion_status(
                     evidence_conn,
@@ -449,8 +463,12 @@ class SafariExtensionsExtractor(BaseExtractor):
                     status="ok",
                     records_parsed=len(extensions),
                 )
+                all_extensions.extend(extensions)
+                extension_records.extend(file_records)
             except Exception as exc:
                 LOGGER.error("Failed to parse %s: %s", local_path_obj, exc, exc_info=True)
+                callbacks.on_error(f"Failed to parse {local_path_obj.name}", str(exc))
+                failed_files += 1
                 warning_collector.add_warning(
                     WARNING_TYPE_PLIST_PARSE_ERROR,
                     local_path_obj.name,
@@ -468,17 +486,21 @@ class SafariExtensionsExtractor(BaseExtractor):
 
         # --- Process legacy .safariextz bundles ---
         for file_info in files:
+            if callbacks.is_cancelled():
+                return counts
             if file_info.get("artifact_type") != "safariextz":
                 continue
             local_path = file_info.get("local_path")
             if not local_path:
                 continue
-            local_path_obj = Path(local_path)
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            local_path_obj = resolve_stored_path(local_path, output_dir)
             if not local_path_obj.exists():
                 continue
 
             profile = file_info.get("profile") or file_info.get("user") or "Default"
-            source_path = file_info.get("source_path") or str(local_path_obj)
+            source_path = file_info.get("source_path") or inventory_path(local_path_obj, output_dir)
 
             inventory_id = insert_browser_inventory(
                 evidence_conn,
@@ -486,7 +508,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                 browser="safari",
                 artifact_type="extensions",
                 run_id=run_id,
-                extracted_path=str(local_path_obj),
+                extracted_path=inventory_path(local_path_obj, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
                 logical_path=source_path,
@@ -513,8 +535,6 @@ class SafariExtensionsExtractor(BaseExtractor):
                     )
                     continue
 
-                all_extensions.append(ext)
-
                 for key in ext.unknown_keys:
                     warning_collector.add_warning(
                         WARNING_TYPE_PLIST_UNKNOWN_KEY,
@@ -530,7 +550,6 @@ class SafariExtensionsExtractor(BaseExtractor):
                     file_info.get("fs_type"),
                     known_data,
                 )
-                extension_records.append(record)
 
                 update_inventory_ingestion_status(
                     evidence_conn,
@@ -538,8 +557,13 @@ class SafariExtensionsExtractor(BaseExtractor):
                     status="ok",
                     records_parsed=1,
                 )
+                # The record joins the others only when the file went through
+                all_extensions.append(ext)
+                extension_records.append(record)
             except Exception as exc:
                 LOGGER.error("Failed to parse %s: %s", local_path_obj, exc, exc_info=True)
+                callbacks.on_error(f"Failed to parse {local_path_obj.name}", str(exc))
+                failed_files += 1
                 warning_collector.add_warning(
                     WARNING_TYPE_PLIST_PARSE_ERROR,
                     local_path_obj.name,
@@ -558,6 +582,8 @@ class SafariExtensionsExtractor(BaseExtractor):
         # --- Process App Extension .appex bundles ---
         processed_bundles: set = set()
         for bundle_path, info_file in appex_info_by_bundle.items():
+            if callbacks.is_cancelled():
+                return counts
             if bundle_path in processed_bundles:
                 continue
             processed_bundles.add(bundle_path)
@@ -565,12 +591,14 @@ class SafariExtensionsExtractor(BaseExtractor):
             local_path = info_file.get("local_path")
             if not local_path:
                 continue
-            local_path_obj = Path(local_path)
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            local_path_obj = resolve_stored_path(local_path, output_dir)
             if not local_path_obj.exists():
                 continue
 
             profile = info_file.get("profile") or info_file.get("user") or "Default"
-            source_path = info_file.get("source_path") or str(local_path_obj)
+            source_path = info_file.get("source_path") or inventory_path(local_path_obj, output_dir)
 
             inventory_id = insert_browser_inventory(
                 evidence_conn,
@@ -578,7 +606,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                 browser="safari",
                 artifact_type="extensions",
                 run_id=run_id,
-                extracted_path=str(local_path_obj),
+                extracted_path=inventory_path(local_path_obj, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
                 logical_path=source_path,
@@ -621,9 +649,10 @@ class SafariExtensionsExtractor(BaseExtractor):
                 manifest_file = appex_manifest_by_bundle.get(bundle_path)
                 if manifest_file:
                     mj_local = manifest_file.get("local_path")
-                    if mj_local and Path(mj_local).exists():
+                    mj_path = resolve_stored_path(mj_local, output_dir) if mj_local else None
+                    if mj_path is not None and mj_path.exists():
                         web_ext = parse_webextension_manifest(
-                            Path(mj_local), bundle_info=ext,
+                            mj_path, bundle_info=ext,
                         )
                         if web_ext:
                             # Report unknown manifest.json keys
@@ -637,14 +666,12 @@ class SafariExtensionsExtractor(BaseExtractor):
                                 )
                             ext = web_ext
 
-                all_extensions.append(ext)
                 record = self._build_extension_record(
                     ext, run_id, source_path, profile,
                     info_file.get("partition_index"),
                     info_file.get("fs_type"),
                     known_data,
                 )
-                extension_records.append(record)
 
                 update_inventory_ingestion_status(
                     evidence_conn,
@@ -652,8 +679,13 @@ class SafariExtensionsExtractor(BaseExtractor):
                     status="ok",
                     records_parsed=1,
                 )
+                # The record joins the others only when the bundle went through
+                all_extensions.append(ext)
+                extension_records.append(record)
             except Exception as exc:
                 LOGGER.error("Failed to parse %s: %s", bundle_path, exc, exc_info=True)
+                callbacks.on_error(f"Failed to parse {Path(bundle_path).name}", str(exc))
+                failed_files += 1
                 warning_collector.add_warning(
                     WARNING_TYPE_PLIST_PARSE_ERROR,
                     Path(bundle_path).name,
@@ -669,7 +701,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                     notes=str(exc),
                 )
 
-        # --- Batch insert ---
+        # --- Batch insert (a write error ends the ingestion: it is rolled back) ---
         if extension_records:
             counts["extensions"] = insert_extensions(evidence_conn, evidence_id, extension_records)
 
@@ -693,6 +725,7 @@ class SafariExtensionsExtractor(BaseExtractor):
             status = "success" if counts["extensions"] > 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
+        counts["failed_files"] = failed_files
         return counts
 
     # ------------------------------------------------------------------ #
@@ -802,6 +835,7 @@ class SafariExtensionsExtractor(BaseExtractor):
         *,
         multi: bool,
         artifact_type: str,
+        output_names: Optional[OutputNames] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Copy one file that the file list gives on ``partition_idx``.
@@ -814,6 +848,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                 fs_to_use, source_path, run_dir, output_dir,
                 partition_index=partition_idx if multi else None,
                 artifact_type=artifact_type,
+                output_names=output_names,
             )
         except Exception as exc:
             record_failed_copy(manifest_data, callbacks, source_path, partition_idx, exc)
@@ -831,6 +866,7 @@ class SafariExtensionsExtractor(BaseExtractor):
         output_dir: Path,
         partition_index: Optional[int] = None,
         artifact_type: str = "extensions_unknown",
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
         content = evidence_fs.read_file(source_path)
 
@@ -845,17 +881,26 @@ class SafariExtensionsExtractor(BaseExtractor):
         else:
             base_name = f"safari_{slug}_{filename}"
 
-        dest_path = run_dir / base_name
-        if dest_path.exists():
+        # A name given in this run (``output_names``, compared without case)
+        # gets a hash of the path; a second source with that name too gets a
+        # numbered copy
+        if output_names is None:
+            output_names = OutputNames(run_dir, own_names=["manifest.json"])
+        try:
+            dest_path = output_names.claim(safe_name(base_name, 200), source_path)
+        except OutputPathError:
             suffix = hashlib.sha1(source_path.encode("utf-8", errors="ignore")).hexdigest()[:8]
-            stem = dest_path.stem
-            dest_path = run_dir / f"{stem}_{suffix}{dest_path.suffix}"
+            base_path = Path(base_name)
+            dest_path = output_names.unique(
+                safe_name(f"{base_path.stem}_{suffix}{base_path.suffix}", 200), source_path,
+            )
 
         dest_path.write_bytes(content)
 
-        extracted_path = str(dest_path.relative_to(output_dir.parent))
+        # Relative to the output folder (#174)
+        extracted_path = stored_path(dest_path, output_dir)
         return {
-            "local_path": str(dest_path),
+            "local_path": extracted_path,
             "extracted_path": extracted_path,
             "source_path": source_path,
             "artifact_type": artifact_type,
@@ -888,18 +933,13 @@ class SafariExtensionsExtractor(BaseExtractor):
 
     @staticmethod
     def _find_latest_manifest(output_dir: Path) -> Optional[Path]:
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if manifests:
             return manifests[-1]
         fallback = output_dir / "manifest.json"
         if fallback.exists():
             return fallback
         return None
-
-    @staticmethod
-    def _generate_run_id() -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        return f"{timestamp}_{str(uuid.uuid4())[:8]}"
 
     @staticmethod
     def _get_e01_context(evidence_fs) -> Dict[str, Any]:

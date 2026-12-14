@@ -31,7 +31,7 @@ Features:
 - HTTP header parsing from stream 0
 - Body decompression (gzip, brotli, zstd, deflate)
 - Image carving from body stream with pHash computation
-- Concurrent extraction with per-worker E01 handles (4-8 workers)
+- Concurrent extraction with per-worker E01 handles (DEFAULT_WORKERS)
 - Streaming copy with inline MD5+SHA-256 hashing (1MB chunks)
 - Resume capability from partial extractions
 """
@@ -45,25 +45,25 @@ import queue
 import re
 import threading
 import time
-import uuid
 from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Dict, Any, Optional, List, Tuple
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import (
-    QWidget, QLabel, QVBoxLayout, QHBoxLayout, QGroupBox,
-    QSpinBox, QComboBox, QCheckBox, QMessageBox,
-)
+from PySide6.QtWidgets import QWidget, QMessageBox
+from extractors._shared.gui_text import PlainMessageBox
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     FileListError,
-    discover_from_file_list,
     file_list_error_message,
     file_list_error_title,
     get_ewf_paths_from_evidence_fs,
@@ -72,18 +72,15 @@ from ...._shared.file_list_discovery import (
     is_on_open_filesystem,
     open_listed_partition,
     PartitionUnavailable,
+    record_discovery_notes,
     record_failed_copies,
     record_skipped_partition,
     require_file_list,
 )
-from ....browser_patterns import get_browser_paths
 from .._patterns import (
     CHROMIUM_BROWSERS,
-    get_patterns,
     get_artifact_patterns,
     get_all_browsers,
-    get_browser_display_name,
-    get_stable_browsers,
 )
 from .._embedded_discovery import (
     EmbeddedRoot,
@@ -91,21 +88,19 @@ from .._embedded_discovery import (
     discover_embedded_roots,
     get_embedded_root_paths,
 )
-from ....widgets import BrowserConfigWidget
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
 )
 from core.logging import get_logger
 from core.database import (
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
     insert_image_with_discovery,
     insert_urls,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
 from core.statistics_collector import StatisticsCollector
+
+from extractors._shared.file_unit import file_unit
 
 # Import from refactored modules
 from ._schemas import (
@@ -139,14 +134,14 @@ from ._workers import (
     stream_copy_hash as _stream_copy_hash,
     extraction_worker as _extraction_worker,
     cache_dir_id as _cache_dir_id,
+    resumed_run_has_short_cache_dir_ids as _resumed_run_has_short_cache_dir_ids,
+    CACHE_DIR_ID_LENGTH,
+    SHORT_CACHE_DIR_ID_LENGTH,
     CHUNK_SIZE,
 )
 from ._discovery import (
     CACHE_STORAGE_FILE_LIST_NAMES,
     discover_cache_directories,
-    scan_cache_pattern,
-    discover_cache_storage_directories,
-    extract_profile_from_path,
 )
 from ._manifest import (
     write_partial_manifest,
@@ -160,6 +155,7 @@ from ._ingestion import (
     register_inventory_entry,
     parse_and_ingest_cache_file,
     build_index_lookup,
+    IndexLookup,
 )
 from ._blockfile_ingestion import (
     find_blockfile_directories,
@@ -177,6 +173,8 @@ from .blockfile import (
     read_stream_data,
     BlockfileCacheEntry,
 )
+from ...._shared.output_reuse import run_manifests_by_time
+from ...._shared.run_id import run_id_for
 
 if TYPE_CHECKING:
     pass  # Future type imports if needed
@@ -190,8 +188,26 @@ WORK_QUEUE_SIZE = 512  # Bounded queue to control memory
 FLUSH_INTERVAL_FILES = 500  # Write partial manifest every N files
 FLUSH_INTERVAL_BYTES = 50 * 1024 * 1024  # Or every 50 MB
 PROGRESS_LOG_INTERVAL = 500  # Log progress every N files
+# A run has no options (#162): every browser of CHROMIUM_BROWSERS, the disk
+# cache and Service Worker CacheStorage, an interrupted run can be resumed,
+# this many workers, and the hashes are computed at extraction. A resumed run
+# keeps the hash mode of the run it resumes, and the ingestion reads it from
+# the manifest of the run, so an output of an earlier version with
+# "ingestion" still gets its hashes.
 DEFAULT_WORKERS = min(4, os.cpu_count() or 4)
-MAX_WORKERS = 8
+HASH_MODE = "extraction"
+# The hash modes a run can continue with; a resumed run of an earlier
+# version with another mode ("disabled") continues with "ingestion"
+RESUMABLE_HASH_MODES = ("extraction", "ingestion")
+# The sources a run searches, recorded in the manifest config; each file
+# entry names its source as "cache_type" (#162)
+CACHE_SOURCES = ("disk_cache", "cache_storage")
+
+
+def manifest_config(browsers: List[str]) -> Dict[str, Any]:
+    """The ``config`` of a Chromium Cache manifest: the browsers and the sources searched."""
+    return {"browsers": list(browsers), "cache_sources": list(CACHE_SOURCES)}
+
 
 # Legacy constant for backward compatibility
 SIMPLE_CACHE_MAGIC = SIMPLE_INITIAL_MAGIC
@@ -231,6 +247,20 @@ class CacheSimpleExtractor(BaseExtractor):
     - Support for Chrome, Edge, Opera, Brave browsers
     """
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "urls",
+        "image_discoveries",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
+    # The names it writes into discovered_by
+    ingestion_discovered_by = ("cache_simple", "cache_blockfile", "cache_blockfile_orphan", "cache_appcache")
+    # A cache entry without a time in the index gets the time of the
+    # ingestion as first and last seen: not compared when a tag looks for
+    # the equal new row
+    ingestion_not_compared = {"urls": ("first_seen_utc", "last_seen_utc")}
+
     @property
     def metadata(self) -> ExtractorMetadata:
         """Return extractor metadata for registry and UI."""
@@ -256,12 +286,14 @@ class CacheSimpleExtractor(BaseExtractor):
 
     def can_run_ingestion(self, output_dir: Path) -> tuple[bool, str]:
         """Check if ingestion can run (latest manifest, from a run without an error)."""
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if not manifests:
             return False, "No manifest.json found - run extraction first"
         try:
             manifest_data = json.loads(manifests[-1].read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            # The ingestion then ends with the error of the read (#214:
+            # also RecursionError, a manifest nested too deeply to be parsed)
             return True, ""
         if isinstance(manifest_data, dict) and manifest_data.get("status") == "error":
             reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"
@@ -269,250 +301,8 @@ class CacheSimpleExtractor(BaseExtractor):
         return True, ""
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget with browser selection and extraction options."""
-        widget = QWidget(parent)
-        layout = QVBoxLayout(widget)
-
-        # Browser selection
-        browser_group = QGroupBox("Browser Selection")
-        browser_layout = QVBoxLayout(browser_group)
-        default_browsers = get_stable_browsers()
-        self._browser_widget = BrowserConfigWidget(
-            None,
-            default_browsers=default_browsers,
-            supported_browsers=get_all_browsers(),
-        )
-        browser_layout.addWidget(self._browser_widget)
-        layout.addWidget(browser_group)
-
-        # Cache sources group
-        sources_group = QGroupBox("Cache Sources")
-        sources_layout = QVBoxLayout(sources_group)
-
-        self._disk_cache_checkbox = QCheckBox("Disk Cache (Cache_Data)")
-        self._disk_cache_checkbox.setChecked(True)
-        self._disk_cache_checkbox.setToolTip("Standard browser HTTP cache (images, scripts, etc.)")
-        sources_layout.addWidget(self._disk_cache_checkbox)
-
-        self._cache_storage_checkbox = QCheckBox("Service Worker CacheStorage")
-        self._cache_storage_checkbox.setChecked(False)
-        self._cache_storage_checkbox.setToolTip(
-            "Service Worker CacheStorage used by Progressive Web Apps.\n"
-            "May contain offline copies of web assets and API responses."
-        )
-        sources_layout.addWidget(self._cache_storage_checkbox)
-
-        layout.addWidget(sources_group)
-
-        # Performance options group
-        perf_group = QGroupBox("Performance Options")
-        perf_layout = QVBoxLayout(perf_group)
-
-        # Worker count
-        worker_row = QHBoxLayout()
-        worker_label = QLabel("Worker Threads:")
-        worker_label.setToolTip(
-            "Number of parallel extraction threads. Each worker opens its own E01 handle.\n"
-            "More workers = faster extraction but higher memory usage (~50MB per worker)."
-        )
-        self._worker_spinbox = QSpinBox()
-        self._worker_spinbox.setRange(1, MAX_WORKERS)
-        self._worker_spinbox.setValue(DEFAULT_WORKERS)
-        self._worker_spinbox.setToolTip("Recommended: 4 for HDD, 4-8 for SSD")
-        worker_row.addWidget(worker_label)
-        worker_row.addWidget(self._worker_spinbox)
-        worker_row.addStretch()
-        perf_layout.addLayout(worker_row)
-
-        # Hash mode
-        hash_row = QHBoxLayout()
-        hash_label = QLabel("Hash Mode:")
-        hash_label.setToolTip(
-            "When to compute MD5+SHA-256 hashes:\n"
-            "• During Extraction: Forensically preferred, hash computed inline\n"
-            "• During Ingestion: Faster extraction, hash from local files\n"
-            "• Disabled: For testing only, no chain of custody"
-        )
-        self._hash_combo = QComboBox()
-        self._hash_combo.addItems([
-            "During Extraction (Recommended)",
-            "During Ingestion",
-            "Disabled (Testing Only)",
-        ])
-        self._hash_combo.setCurrentIndex(0)
-        hash_row.addWidget(hash_label)
-        hash_row.addWidget(self._hash_combo)
-        hash_row.addStretch()
-        perf_layout.addLayout(hash_row)
-
-        layout.addWidget(perf_group)
-
-        # Resume options group
-        resume_group = QGroupBox("Resume Options")
-        resume_layout = QVBoxLayout(resume_group)
-
-        self._resume_checkbox = QCheckBox("Resume from partial extraction if available")
-        self._resume_checkbox.setChecked(True)
-        self._resume_checkbox.setToolTip(
-            "If a previous extraction was interrupted, skip already-copied files.\n"
-            "Saves time when restarting after crashes or cancellations."
-        )
-        resume_layout.addWidget(self._resume_checkbox)
-
-        layout.addWidget(resume_group)
-        layout.addStretch()
-
-        return widget
-
-    def _get_config_from_widget(self) -> Dict[str, Any]:
-        """Extract configuration values from widget controls."""
-        config = {
-            # The default of the dialog: stable channels (#142)
-            "browsers": get_stable_browsers(),
-            "worker_count": DEFAULT_WORKERS,
-            "hash_mode": "extraction",
-            "resume_enabled": True,
-            "include_disk_cache": True,
-            "include_cache_storage": False,
-        }
-
-        if hasattr(self, "_browser_widget"):
-            config["browsers"] = self._browser_widget.get_selected_browsers()
-
-        if hasattr(self, "_worker_spinbox"):
-            config["worker_count"] = self._worker_spinbox.value()
-
-        if hasattr(self, "_hash_combo"):
-            idx = self._hash_combo.currentIndex()
-            config["hash_mode"] = ["extraction", "ingestion", "disabled"][idx]
-
-        if hasattr(self, "_resume_checkbox"):
-            config["resume_enabled"] = self._resume_checkbox.isChecked()
-
-        if hasattr(self, "_disk_cache_checkbox"):
-            config["include_disk_cache"] = self._disk_cache_checkbox.isChecked()
-
-        if hasattr(self, "_cache_storage_checkbox"):
-            config["include_cache_storage"] = self._cache_storage_checkbox.isChecked()
-
-        return config
-
-    # -------------------------------------------------------------------------
-    # Discovery method wrappers (delegate to module functions)
-    # These enable patching in tests while keeping logic in separate modules.
-    # -------------------------------------------------------------------------
-
-    def _discover_cache_directories(
-        self,
-        evidence_fs,
-        browsers: List[str],
-        callbacks: "ExtractorCallbacks",
-        include_cache_storage: bool = False,
-        include_disk_cache: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """
-        Scan evidence for Chromium browser cache directories.
-
-        This implementation delegates to self._scan_cache_pattern and
-        self._discover_cache_storage_directories to enable test patching.
-        """
-        cache_directories = []
-
-        for browser in browsers:
-            if browser not in CHROMIUM_BROWSERS:
-                callbacks.on_log(f"Unknown browser: {browser}", "warning")
-                continue
-
-            display_name = get_browser_display_name(browser)
-            callbacks.on_log(f"Scanning for {display_name} cache directories")
-
-            # Scan disk cache patterns (only if enabled)
-            if include_disk_cache:
-                cache_patterns = get_patterns(browser, "cache")
-                for pattern in cache_patterns:
-                    dirs = self._scan_cache_pattern(
-                        evidence_fs, pattern, browser, "disk_cache", callbacks
-                    )
-                    cache_directories.extend(dirs)
-
-            # Scan CacheStorage if enabled
-            if include_cache_storage:
-                try:
-                    from extractors.browser_patterns import get_browser_paths
-                    cache_storage_patterns = get_browser_paths(browser, 'cache_storage')
-                    if cache_storage_patterns:
-                        callbacks.on_log(f"Scanning {display_name} Service Worker CacheStorage")
-                        dirs = self._discover_cache_storage_directories(
-                            evidence_fs, browser, cache_storage_patterns, callbacks
-                        )
-                        cache_directories.extend(dirs)
-                except Exception as e:
-                    LOGGER.debug("CacheStorage discovery failed for %s: %s", browser, e)
-
-        return cache_directories
-
-    def _scan_cache_pattern(
-        self,
-        evidence_fs,
-        pattern: str,
-        browser: str,
-        cache_type: str,
-        callbacks: "ExtractorCallbacks",
-    ) -> List[Dict[str, Any]]:
-        """Wrapper for scan_cache_pattern module function."""
-        return scan_cache_pattern(
-            evidence_fs=evidence_fs,
-            pattern=pattern,
-            browser=browser,
-            cache_type=cache_type,
-            callbacks=callbacks,
-        )
-
-    def _discover_cache_storage_directories(
-        self,
-        evidence_fs,
-        browser: str,
-        patterns: List[str],
-        callbacks: "ExtractorCallbacks",
-    ) -> List[Dict[str, Any]]:
-        """Wrapper for discover_cache_storage_directories module function."""
-        return discover_cache_storage_directories(
-            evidence_fs=evidence_fs,
-            browser=browser,
-            patterns=patterns,
-            callbacks=callbacks,
-        )
-
-    def _extract_profile_from_path(self, file_path: str, browser: str) -> str:
-        """Wrapper for extract_profile_from_path module function."""
-        return extract_profile_from_path(file_path, browser)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifests = sorted(output_dir.glob("*/manifest.json"))
-        if manifests:
-            manifest = manifests[-1]
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status = data.get("status", "ok")
-            hash_mode = data.get("hash_mode", "extraction")
-            status_text = (
-                f"Chrome Cache\n"
-                f"Files extracted: {file_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}\n"
-                f"Status: {status}\n"
-                f"Hash Mode: {hash_mode}"
-            )
-        else:
-            status_text = "Chrome Cache\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: every browser, the disk cache and CacheStorage (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -532,23 +322,16 @@ class CacheSimpleExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Chromium cache extraction")
 
-        # Get configuration from widget or use provided config
-        widget_config = self._get_config_from_widget()
-        merged_config = {**widget_config, **config}
-
-        # Default to stable browsers if not specified
-        browsers = merged_config.get("browsers") or merged_config.get("selected_browsers", get_stable_browsers())
-        evidence_id = merged_config.get("evidence_id", 0)
-        evidence_label = merged_config.get("evidence_label", "")
-        worker_count = merged_config.get("worker_count", DEFAULT_WORKERS)
-        hash_mode = merged_config.get("hash_mode", "extraction")
-        resume_enabled = merged_config.get("resume_enabled", True)
-        include_cache_storage = merged_config.get("include_cache_storage", False)
-        include_disk_cache = merged_config.get("include_disk_cache", True)
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
+        evidence_id = config.get("evidence_id", 0)
+        evidence_label = config.get("evidence_label", "")
+        worker_count = DEFAULT_WORKERS
+        hash_mode = HASH_MODE
 
         # Check for incomplete extraction
         incomplete = None
-        if resume_enabled and output_dir.exists():
+        if output_dir.exists():
             incomplete = self._find_incomplete_extraction(output_dir)
 
         if incomplete:
@@ -562,10 +345,17 @@ class CacheSimpleExtractor(BaseExtractor):
                     partial_path.unlink()
                 incomplete = None
 
-        # Determine run_id and output directory
+        # Determine run_id and output directory. A resumed run has the id of
+        # this run (#168) and writes into the folder of the run it resumes,
+        # which keeps its name; a note in the manifest names that run.
+        run_id = run_id_for(config)
+        resume_notes: List[str] = []
         if incomplete:
-            run_id = incomplete["run_id"]
             run_output = incomplete["run_dir"]
+            resume_notes.append(
+                f"This run resumed the run {incomplete['run_id'] or run_output.name}; "
+                f"its files are in the folder {run_output.name}"
+            )
             already_copied = {
                 (f.get("partition_index"), f.get("source_path"))
                 for f in incomplete["files"]
@@ -576,15 +366,42 @@ class CacheSimpleExtractor(BaseExtractor):
             # Files that failed before are not in the partial manifest and
             # are tried again; this run counts and records its own failures
             extraction_stats["cache_files_failed"] = 0
-            hash_mode = incomplete.get("hash_mode", hash_mode)
-            LOGGER.info("Resuming extraction run_id=%s, %d files already copied", run_id, len(already_copied))
+            resumed_hash_mode = incomplete.get("hash_mode", hash_mode)
+            if resumed_hash_mode in RESUMABLE_HASH_MODES:
+                hash_mode = resumed_hash_mode
+            else:
+                # An earlier version could copy without hashes ("disabled"):
+                # the ingestion then computes the hashes of every file of the
+                # run from the copies (#162)
+                hash_mode = "ingestion"
+                hash_note = (
+                    f"The resumed run had the hash mode '{resumed_hash_mode}' of an earlier "
+                    "version; this run continues with 'ingestion', so the ingestion computes "
+                    "the hashes of every file of the run from the copies"
+                )
+                resume_notes.append(hash_note)
+                callbacks.on_log(log_safe(hash_note, EVIDENCE_TEXT_LIMIT), "warning")
+            LOGGER.info(
+                "Resuming extraction %s as run_id=%s, %d files already copied",
+                incomplete["run_id"], run_id, len(already_copied),
+            )
             callbacks.on_log(f"Resuming extraction: {len(already_copied)} files already copied")
+            # The files of one cache folder stay in one output folder
+            short_dir_ids = _resumed_run_has_short_cache_dir_ids(
+                incomplete.get("cache_dir_id_length"), manifest_files
+            )
+            if short_dir_ids:
+                callbacks.on_log(
+                    "This run was started by an earlier version: it keeps the short "
+                    "names of its cache folders",
+                    "info",
+                )
         else:
-            run_id = self._generate_run_id()
             run_output = output_dir / run_id
             run_output.mkdir(parents=True, exist_ok=True)
             already_copied = set()
             manifest_files = []
+            short_dir_ids = False
             extraction_stats = {
                 "cache_files_discovered": 0,
                 "cache_files_copied": 0,
@@ -602,7 +419,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
         # Scan for cache directories using partition-aware discovery.
         callbacks.on_step("Scanning for cache directories")
-        evidence_conn = merged_config.get("evidence_conn")
+        evidence_conn = config.get("evidence_conn")
 
         # The file list is the only source for the partitions to search (#91):
         # without a file list the run ends with an error, and a partition
@@ -617,8 +434,6 @@ class CacheSimpleExtractor(BaseExtractor):
                 evidence_conn=evidence_conn,
                 evidence_id=evidence_id,
                 browsers=browsers,
-                include_disk_cache=include_disk_cache,
-                include_cache_storage=include_cache_storage,
                 paths_by_partition=paths_by_partition,
                 embedded_roots_found=discovered_embedded_roots,
                 callbacks=callbacks,
@@ -642,13 +457,13 @@ class CacheSimpleExtractor(BaseExtractor):
                     status="error", notes=[error_msg],
                     extraction_tool=self._get_extraction_tool_version(),
                     e01_context=self._get_e01_context(evidence_fs),
-                    config={"browsers": browsers},
+                    config=manifest_config(browsers),
                 )
             return False
 
         # Partitions that cannot be read and file list files that are not
         # found are recorded here, and reach the final manifest (#90, #111)
-        run_record: Dict[str, Any] = {"status": "ok", "notes": [], "skipped_files": []}
+        run_record: Dict[str, Any] = {"status": "ok", "notes": list(resume_notes), "skipped_files": []}
 
         def listed_paths(partition_index: Optional[int]) -> List[str]:
             """File list paths of a partition; its embedded roots if it has none."""
@@ -698,13 +513,19 @@ class CacheSimpleExtractor(BaseExtractor):
                             partition_index=effective_partition,
                         )
 
+                    # A CacheStorage search that failed is a warning of
+                    # the run and makes it partial (#162)
+                    storage_failures: List[str] = []
                     dirs = discover_cache_directories(
                         partition_fs,
                         browsers,
                         callbacks,
-                        include_cache_storage=include_cache_storage,
-                        include_disk_cache=include_disk_cache,
                         embedded_roots=embedded_roots,
+                        discovery_notes=storage_failures,
+                    )
+                    record_discovery_notes(
+                        run_record, callbacks,
+                        [f"{note} (partition {effective_partition})" for note in storage_failures],
                     )
 
                     dedup_seen: set[tuple] = set()
@@ -758,11 +579,14 @@ class CacheSimpleExtractor(BaseExtractor):
                 status=status, notes=run_record["notes"] + ["No cache directories found"],
                 extraction_tool=self._get_extraction_tool_version(),
                 e01_context=self._get_e01_context(evidence_fs),
-                config={"browsers": browsers},
+                config=manifest_config(browsers),
                 skipped_files=run_record["skipped_files"],
                 failed_files=run_record.get("failed_files"),
             )
             return True
+
+        # Recorded in the partial manifest, for a later resume of this run
+        cache_dir_id_length = SHORT_CACHE_DIR_ID_LENGTH if short_dir_ids else CACHE_DIR_ID_LENGTH
 
         # Build extraction work grouped by partition.
         all_files_by_partition: Dict[Optional[int], List[Tuple[Dict, Dict]]] = {}
@@ -770,6 +594,10 @@ class CacheSimpleExtractor(BaseExtractor):
         for partition_index, cache_dirs in discovered_by_partition.items():
             partition_files: List[Tuple[Dict, Dict]] = []
             for cache_dir_info in cache_dirs:
+                # The name of its output folder, the same for every worker
+                cache_dir_info["output_dir_id"] = _cache_dir_id(
+                    cache_dir_info.get("path", ""), short=short_dir_ids
+                )
                 for file_info in cache_dir_info["files"]:
                     key = (partition_index, file_info["path"])
                     if key in already_copied or (None, file_info["path"]) in already_copied:
@@ -800,7 +628,7 @@ class CacheSimpleExtractor(BaseExtractor):
                 status=status, notes=list(run_record["notes"]),
                 extraction_tool=self._get_extraction_tool_version(),
                 e01_context=self._get_e01_context(evidence_fs),
-                config={"browsers": browsers},
+                config=manifest_config(browsers),
                 skipped_files=run_record["skipped_files"],
                 failed_files=run_record.get("failed_files"),
             )
@@ -836,6 +664,8 @@ class CacheSimpleExtractor(BaseExtractor):
                     extraction_stats,
                     callbacks,
                     failed_copies=failed_copies,
+                    cache_dir_id_length=cache_dir_id_length,
+                    run_folder=run_output.name,
                 )
                 if unavailable:
                     # No worker could open the partition: the files that
@@ -863,6 +693,7 @@ class CacheSimpleExtractor(BaseExtractor):
                             extraction_stats,
                             callbacks,
                             failed_copies=failed_copies,
+                            cache_dir_id_length=cache_dir_id_length,
                         )
                 except PartitionUnavailable as exc:
                     record_skipped_partition(
@@ -892,7 +723,7 @@ class CacheSimpleExtractor(BaseExtractor):
             status=status, notes=notes,
             extraction_tool=self._get_extraction_tool_version(),
             e01_context=self._get_e01_context(evidence_fs),
-            config={"browsers": browsers},
+            config=manifest_config(browsers),
             skipped_files=run_record["skipped_files"],
             failed_files=run_record.get("failed_files"),
         )
@@ -936,17 +767,15 @@ class CacheSimpleExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        include_disk_cache: bool,
-        include_cache_storage: bool = False,
         paths_by_partition: Optional[Dict[Optional[int], List[str]]] = None,
         embedded_roots_found: Optional[List[EmbeddedRoot]] = None,
         callbacks: Optional[ExtractorCallbacks] = None,
     ) -> List[Optional[int]]:
         """Discover partitions that likely contain Chromium cache artifacts.
 
-        Searches the file list for the disk cache (with embedded Chromium
-        roots) if ``include_disk_cache`` and for Service Worker CacheStorage
-        if ``include_cache_storage``, and returns the partitions of both.
+        Searches the file list for the disk cache and for Service Worker
+        CacheStorage of the browsers, both also below the embedded Chromium
+        roots, and returns the partitions of both (#162).
 
         The file list is the only source. Without a match the list is empty,
         and no partition is searched.
@@ -980,50 +809,51 @@ class CacheSimpleExtractor(BaseExtractor):
                     match.file_path for match in matches
                 )
 
-        if include_disk_cache:
-            path_patterns = set()
-            for browser in chromium_browsers:
-                for pattern in get_artifact_patterns(browser, "cache"):
-                    path_patterns.add(glob_to_sql_like(pattern))
+        path_patterns = set()
+        for browser in chromium_browsers:
+            for pattern in get_artifact_patterns(browser, "cache"):
+                path_patterns.add(glob_to_sql_like(pattern))
 
-            if path_patterns:
-                result, embedded_roots = discover_artifacts_with_embedded_roots(
-                    evidence_conn,
-                    evidence_id,
-                    artifact="cache",
-                    filename_patterns=["index", "the-real-index", "f_*", "data_*"],
-                    path_patterns=sorted(path_patterns),
-                    embedded_roots=embedded_roots,
-                )
+        if path_patterns:
+            result, embedded_roots = discover_artifacts_with_embedded_roots(
+                evidence_conn,
+                evidence_id,
+                artifact="cache",
+                filename_patterns=["index", "the-real-index", "f_*", "data_*"],
+                path_patterns=sorted(path_patterns),
+                embedded_roots=embedded_roots,
+            )
 
-                partitions.update(result.matches_by_partition.keys())
-                # The partition of every embedded root is searched, and the
-                # root on it. A root that this search left out (result.notes,
-                # path too long for a query) is therefore not missed, and the
-                # run is not partial for it (#109).
-                partitions.update(
-                    root.partition_index for root in embedded_roots if root.partition_index is not None
-                )
-                add_paths(result)
+            partitions.update(result.matches_by_partition.keys())
+            # The partition of every embedded root is searched, and the
+            # root on it. A root that this search left out (result.notes,
+            # path too long for a query) is therefore not missed, and the
+            # run is not partial for it (#109).
+            partitions.update(
+                root.partition_index for root in embedded_roots if root.partition_index is not None
+            )
+            add_paths(result)
 
-        if include_cache_storage:
-            # Same paths and files as the CacheStorage scan in discover_cache_directories()
-            storage_patterns = set()
-            for browser in chromium_browsers:
-                for pattern in get_browser_paths(browser, "cache_storage"):
-                    storage_patterns.add(glob_to_sql_like(pattern))
+        # Service Worker CacheStorage: the same browsers, folders and files as
+        # the CacheStorage search in discover_cache_directories(), also below
+        # the embedded roots (#162)
+        storage_patterns = set()
+        for browser in chromium_browsers:
+            for pattern in get_artifact_patterns(browser, "cache_storage"):
+                storage_patterns.add(glob_to_sql_like(pattern))
 
-            if storage_patterns:
-                result = discover_from_file_list(
-                    evidence_conn,
-                    evidence_id,
-                    filename_patterns=CACHE_STORAGE_FILE_LIST_NAMES,
-                    path_patterns=sorted(storage_patterns),
-                    exclude_deleted=True,
-                )
+        if storage_patterns:
+            result, _ = discover_artifacts_with_embedded_roots(
+                evidence_conn,
+                evidence_id,
+                artifact="cache_storage",
+                filename_patterns=CACHE_STORAGE_FILE_LIST_NAMES,
+                path_patterns=sorted(storage_patterns),
+                embedded_roots=embedded_roots,
+            )
 
-                partitions.update(result.matches_by_partition.keys())
-                add_paths(result)
+            partitions.update(result.matches_by_partition.keys())
+            add_paths(result)
 
         return sorted(partitions)
 
@@ -1040,7 +870,7 @@ class CacheSimpleExtractor(BaseExtractor):
         run_id = incomplete_info["run_id"]
         file_count = len(incomplete_info["files"])
 
-        msg = QMessageBox()
+        msg = PlainMessageBox()
         msg.setIcon(QMessageBox.Question)
         msg.setWindowTitle("Incomplete Extraction Found")
         msg.setText(
@@ -1073,9 +903,13 @@ class CacheSimpleExtractor(BaseExtractor):
         manifest_files: List[Dict],
         stats: Dict[str, Any],
         hash_mode: str,
+        cache_dir_id_length: int = CACHE_DIR_ID_LENGTH,
     ) -> None:
         """Write incremental partial manifest for crash recovery."""
-        write_partial_manifest(run_dir, run_id, evidence_id, manifest_files, stats, hash_mode)
+        write_partial_manifest(
+            run_dir, run_id, evidence_id, manifest_files, stats, hash_mode,
+            cache_dir_id_length=cache_dir_id_length,
+        )
 
     @staticmethod
     def _record_failed_cache_copies(
@@ -1115,12 +949,18 @@ class CacheSimpleExtractor(BaseExtractor):
         stats: Dict[str, Any],
         callbacks: ExtractorCallbacks,
         failed_copies: Optional[List[Tuple[str, str]]] = None,
+        cache_dir_id_length: int = CACHE_DIR_ID_LENGTH,
+        run_folder: Optional[str] = None,
     ) -> Optional[Tuple[str, List[str]]]:
         """
         Run concurrent extraction with worker threads.
 
         Files that could not be copied are added to ``failed_copies`` as
         (path, error) and counted in ``cache_files_failed``.
+
+        ``run_folder``: the name of the folder of the run in ``output_dir``;
+        ``run_id`` when not given. A resumed run writes into the folder of
+        the run it resumes (#168).
 
         Returns:
             (reason, paths) if no worker could open the partition: the paths
@@ -1132,7 +972,8 @@ class CacheSimpleExtractor(BaseExtractor):
         compute_hash = hash_mode == "extraction"
         ewf_paths = evidence_fs.ewf_paths
         partition_index = evidence_fs.partition_index
-        run_output = output_dir / run_id
+        run_folder = run_folder or run_id
+        run_output = output_dir / run_folder
 
         work_queue = queue.Queue(maxsize=WORK_QUEUE_SIZE)
         result_queue = queue.Queue()
@@ -1144,7 +985,7 @@ class CacheSimpleExtractor(BaseExtractor):
                 target=_extraction_worker,
                 args=(
                     ewf_paths, partition_index, work_queue, result_queue,
-                    output_dir, run_id, compute_hash, stop_event, i
+                    output_dir, run_folder, compute_hash, stop_event, i
                 ),
                 daemon=True,
             )
@@ -1227,6 +1068,8 @@ class CacheSimpleExtractor(BaseExtractor):
                         "artifact_type": "cache_simple",
                         "file_type": result.file_type,
                         "entry_hash": result.entry_hash,
+                        # disk_cache or cache_storage (#162)
+                        "cache_type": result.cache_type,
                     }
                     manifest_files.append(manifest_entry)
                     stats["cache_files_copied"] += 1
@@ -1253,7 +1096,8 @@ class CacheSimpleExtractor(BaseExtractor):
 
                 if files_since_flush >= FLUSH_INTERVAL_FILES or bytes_since_flush >= FLUSH_INTERVAL_BYTES:
                     self._write_partial_manifest(
-                        run_output, run_id, evidence_id, manifest_files, stats, hash_mode
+                        run_output, run_id, evidence_id, manifest_files, stats, hash_mode,
+                        cache_dir_id_length=cache_dir_id_length,
                     )
                     files_since_flush = 0
                     bytes_since_flush = 0
@@ -1315,6 +1159,7 @@ class CacheSimpleExtractor(BaseExtractor):
         stats: Dict[str, Any],
         callbacks: ExtractorCallbacks,
         failed_copies: Optional[List[Tuple[str, str]]] = None,
+        cache_dir_id_length: int = CACHE_DIR_ID_LENGTH,
     ) -> None:
         """
         Run sequential extraction for non-E01 evidence (MountedFS).
@@ -1348,7 +1193,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
             try:
                 source_cache_path = cache_dir_info.get("path", "")
-                subdir_id = _cache_dir_id(source_cache_path)
+                subdir_id = cache_dir_info.get("output_dir_id") or _cache_dir_id(source_cache_path)
                 profile_dir = run_output / f"p{partition_index}_{browser}_{profile}" / subdir_id
                 profile_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1368,7 +1213,8 @@ class CacheSimpleExtractor(BaseExtractor):
                     "forensic_path": forensic_path,
                     "partition_index": partition_index,
                     "fs_type": e01_context.get("fs_type", "unknown"),
-                    "extracted_path": str(dest_path.relative_to(run_output.parent)),
+                    # Relative to the output folder, the folder of the runs (#174)
+                    "extracted_path": stored_path(dest_path, run_output.parent),
                     "size_bytes": size_bytes,
                     "md5": md5,
                     "sha256": sha256,
@@ -1377,6 +1223,8 @@ class CacheSimpleExtractor(BaseExtractor):
                     "artifact_type": "cache_simple",
                     "file_type": file_type,
                     "entry_hash": entry_hash,
+                    # disk_cache or cache_storage (#162)
+                    "cache_type": cache_dir_info.get("cache_type"),
                 }
                 manifest_files.append(manifest_entry)
                 stats["cache_files_copied"] += 1
@@ -1410,7 +1258,8 @@ class CacheSimpleExtractor(BaseExtractor):
 
             if files_since_flush >= FLUSH_INTERVAL_FILES or bytes_since_flush >= FLUSH_INTERVAL_BYTES:
                 self._write_partial_manifest(
-                    run_output, run_id, evidence_id, manifest_files, stats, hash_mode
+                    run_output, run_id, evidence_id, manifest_files, stats, hash_mode,
+                    cache_dir_id_length=cache_dir_id_length,
                 )
                 files_since_flush = 0
                 bytes_since_flush = 0
@@ -1452,20 +1301,33 @@ class CacheSimpleExtractor(BaseExtractor):
 
         evidence_label = config.get("evidence_label", "")
 
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if not manifests:
             LOGGER.warning("No manifests found in %s", output_dir)
             callbacks.on_error("No manifest found - run extraction first", str(output_dir))
             return {"urls": 0, "images": 0, "records": 0}
 
+        # The last run by its time (#168)
         manifest_path = manifests[-1]
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its URLs (Simple, Blockfile and
-        # AppCache) and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
+        # The folder of the run: a resumed run keeps the folder of the run
+        # it resumed and has an id of its own (#168); carved images go there
+        run_folder = manifest_path.parent.name
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174). Paths are relative to the
+        # output folder (the run folder is part of them).
+        missing = missing_files(
+            (fe.get("extracted_path") for fe in manifest_data.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"urls": 0, "images": 0, "records": 0}
 
         if manifest_data.get("status") == "error":
             # Nothing was extracted; keep the run's error status and reason
@@ -1501,6 +1363,8 @@ class CacheSimpleExtractor(BaseExtractor):
         }
 
         files = manifest_data.get("files", [])
+        # Cache directories and files that could not be read or written
+        failed_files = 0
 
         # Phase 0: Detect and process blockfile cache directories
         blockfile_dirs = self._find_blockfile_directories(files, output_dir)
@@ -1509,6 +1373,8 @@ class CacheSimpleExtractor(BaseExtractor):
         if blockfile_dirs:
             callbacks.on_step(f"Processing {len(blockfile_dirs)} blockfile cache directories")
             for cache_dir_info in blockfile_dirs:
+                if callbacks.is_cancelled():
+                    return stats
                 cache_dir = cache_dir_info["path"]
                 browser = cache_dir_info.get("browser", "chrome")
                 profile = cache_dir_info.get("profile", "Default")
@@ -1519,19 +1385,27 @@ class CacheSimpleExtractor(BaseExtractor):
                 ]
 
                 try:
-                    blockfile_result = self._ingest_blockfile_directory(
-                        evidence_conn=evidence_conn,
-                        evidence_id=evidence_id,
-                        run_id=run_id,
-                        cache_dir=cache_dir,
-                        browser=browser,
-                        profile=profile,
-                        extraction_dir=output_dir,
-                        callbacks=callbacks,
-                        warning_collector=warning_collector,
-                        manifest_data=manifest_data,
-                        file_entries=blockfile_file_entries,
-                    )
+                    # The directory's rows are one unit: all or none
+                    with file_unit(evidence_conn) as conn:
+                        blockfile_result = self._ingest_blockfile_directory(
+                            evidence_conn=conn,
+                            evidence_id=evidence_id,
+                            run_id=run_id,
+                            cache_dir=cache_dir,
+                            browser=browser,
+                            profile=profile,
+                            extraction_dir=output_dir,
+                            callbacks=callbacks,
+                            warning_collector=warning_collector,
+                            run_folder=run_folder,
+                            manifest_data=manifest_data,
+                            file_entries=blockfile_file_entries,
+                        )
+                    if blockfile_result.get("error"):
+                        failed_files += 1
+                        callbacks.on_error(
+                            f"Blockfile cache not read: {blockfile_result['error']}", str(cache_dir)
+                        )
                     stats["urls"] += blockfile_result["urls"]
                     stats["images"] += blockfile_result["images"]
                     stats["records"] += blockfile_result["records"]
@@ -1548,6 +1422,7 @@ class CacheSimpleExtractor(BaseExtractor):
 
                 except Exception as e:
                     LOGGER.error("Failed to process blockfile cache %s: %s", cache_dir, e, exc_info=True)
+                    failed_files += 1
                     callbacks.on_error(f"Blockfile cache error: {e}", str(cache_dir))
 
         # Phase 0b: Detect and process Application Cache directories
@@ -1557,6 +1432,8 @@ class CacheSimpleExtractor(BaseExtractor):
         if appcache_dirs:
             callbacks.on_step(f"Processing {len(appcache_dirs)} Application Cache directories")
             for appcache_info in appcache_dirs:
+                if callbacks.is_cancelled():
+                    return stats
                 cache_dir = appcache_info["path"]
                 browser = appcache_info.get("browser", "chrome")
                 profile = appcache_info.get("profile", "Default")
@@ -1568,20 +1445,28 @@ class CacheSimpleExtractor(BaseExtractor):
                 ]
 
                 try:
-                    appcache_result = self._ingest_appcache_directory(
-                        evidence_conn=evidence_conn,
-                        evidence_id=evidence_id,
-                        run_id=run_id,
-                        cache_dir=cache_dir,
-                        index_path=index_path,
-                        browser=browser,
-                        profile=profile,
-                        extraction_dir=output_dir,
-                        callbacks=callbacks,
-                        warning_collector=warning_collector,
-                        manifest_data=manifest_data,
-                        file_entries=appcache_file_entries,
-                    )
+                    # The directory's rows are one unit: all or none
+                    with file_unit(evidence_conn) as conn:
+                        appcache_result = self._ingest_appcache_directory(
+                            evidence_conn=conn,
+                            evidence_id=evidence_id,
+                            run_id=run_id,
+                            cache_dir=cache_dir,
+                            index_path=index_path,
+                            browser=browser,
+                            profile=profile,
+                            extraction_dir=output_dir,
+                            callbacks=callbacks,
+                            warning_collector=warning_collector,
+                            run_folder=run_folder,
+                            manifest_data=manifest_data,
+                            file_entries=appcache_file_entries,
+                        )
+                    if appcache_result.get("error"):
+                        failed_files += 1
+                        callbacks.on_error(
+                            f"Application Cache not read: {appcache_result['error']}", str(cache_dir)
+                        )
                     stats["urls"] += appcache_result["urls"]
                     stats["images"] += appcache_result["images"]
                     stats["records"] += appcache_result["records"]
@@ -1603,26 +1488,33 @@ class CacheSimpleExtractor(BaseExtractor):
                         "Failed to process Application Cache %s: %s",
                         cache_dir, e, exc_info=True,
                     )
+                    failed_files += 1
                     callbacks.on_error(f"Application Cache error: {e}", str(cache_dir))
 
         # Phase 1: Parse index files
         callbacks.on_progress(0, len(files), "Parsing index files")
         index_lookup = self._build_index_lookup(files, output_dir, callbacks)
-        stats["index_entries"] = len(index_lookup)
+        stats["index_entries"] = sum(len(entries) for entries in index_lookup.values())
 
-        if index_lookup:
-            callbacks.on_log(f"Loaded {len(index_lookup)} entries from cache index files")
+        if stats["index_entries"]:
+            callbacks.on_log(
+                f"Loaded {stats['index_entries']:d} entries from the index files of "
+                f"{len(index_lookup):d} cache(s)"
+            )
 
         # Phase 2: Parse cache entry files
         callbacks.on_progress(0, len(files), "Parsing cache files")
 
         for i, file_entry in enumerate(files):
+            if callbacks.is_cancelled():
+                return stats
             extracted_path = file_entry.get("extracted_path", "")
 
             if extracted_path in blockfile_processed_files:
                 callbacks.on_progress(i + 1, len(files), "Parsing cache files")
                 continue
 
+            inventory_id = None
             try:
                 inventory_id = self._register_inventory_entry(
                     evidence_conn,
@@ -1630,38 +1522,44 @@ class CacheSimpleExtractor(BaseExtractor):
                     run_id,
                     manifest_data,
                     file_entry,
+                    output_dir,
                 )
                 stats["inventory_entries"] += 1
 
-                parse_result = self._parse_and_ingest_cache_file(
-                    evidence_conn,
-                    evidence_id,
-                    run_id,
-                    file_entry,
-                    output_dir,
-                    callbacks,
-                    index_lookup=index_lookup,
-                    warning_collector=warning_collector,
-                )
+                # The file's rows are one unit: all or none
+                with file_unit(evidence_conn) as conn:
+                    parse_result = self._parse_and_ingest_cache_file(
+                        conn,
+                        evidence_id,
+                        run_id,
+                        file_entry,
+                        output_dir,
+                        callbacks,
+                        index_lookup=index_lookup,
+                        warning_collector=warning_collector,
+                        run_folder=run_folder,
+                    )
+
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id,
+                        status="ok",
+                        urls_parsed=parse_result["urls"],
+                        records_parsed=parse_result["records"],
+                        notes=parse_result.get("notes"),
+                    )
 
                 stats["urls"] += parse_result["urls"]
                 stats["images"] += parse_result["images"]
                 stats["records"] += parse_result["records"]
 
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id,
-                    status="ok",
-                    urls_parsed=parse_result["urls"],
-                    records_parsed=parse_result["records"],
-                    notes=parse_result.get("notes"),
-                )
-
             except Exception as e:
                 error_msg = f"Failed to ingest {file_entry.get('extracted_path')}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
+                failed_files += 1
+                callbacks.on_error("Cache file not ingested", error_msg)
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id,
@@ -1679,7 +1577,14 @@ class CacheSimpleExtractor(BaseExtractor):
             stats["blockfile_entries"],
         )
 
-        warning_count = warning_collector.flush_to_database(evidence_conn)
+        try:
+            with file_unit(evidence_conn) as conn:
+                warning_count = warning_collector.flush_to_database(conn)
+        except Exception as e:
+            LOGGER.error("Failed to write the extraction warnings: %s", e)
+            callbacks.on_error("Extraction warnings not written", str(e))
+            failed_files += 1
+            warning_count = 0
         if warning_count > 0:
             LOGGER.info("Recorded %d extraction warnings for cache_simple", warning_count)
             callbacks.on_log(f"Recorded {warning_count} extraction warnings (unknown formats/values)")
@@ -1692,19 +1597,17 @@ class CacheSimpleExtractor(BaseExtractor):
                 images=stats["images"],
                 entries=stats["inventory_entries"],
             )
-            collector.finish_run(evidence_id, self.metadata.name, status="success")
+            collector.finish_run(
+                evidence_id, self.metadata.name,
+                status="partial" if failed_files else "success",
+            )
 
+        stats["failed_files"] = failed_files
         return stats
 
     # -------------------------------------------------------------------------
     # Helper Methods
     # -------------------------------------------------------------------------
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
@@ -1737,10 +1640,11 @@ class CacheSimpleExtractor(BaseExtractor):
         run_id: str,
         manifest: Dict[str, Any],
         file_entry: Dict[str, Any],
+        output_dir: Path,
     ) -> int:
         """Insert row into browser_cache_inventory table."""
         return register_inventory_entry(
-            evidence_conn, evidence_id, run_id, manifest, file_entry
+            evidence_conn, evidence_id, run_id, manifest, file_entry, output_dir
         )
 
     def _parse_and_ingest_cache_file(
@@ -1751,9 +1655,10 @@ class CacheSimpleExtractor(BaseExtractor):
         file_entry: Dict[str, Any],
         extraction_dir: Path,
         callbacks: ExtractorCallbacks,
-        index_lookup: Optional[Dict[int, IndexEntry]] = None,
+        index_lookup: Optional[IndexLookup] = None,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        run_folder: Optional[str] = None,
     ) -> Dict[str, int]:
         """Parse cache file and insert into database."""
         return parse_and_ingest_cache_file(
@@ -1766,6 +1671,7 @@ class CacheSimpleExtractor(BaseExtractor):
             extractor_version=self.metadata.version,
             index_lookup=index_lookup,
             warning_collector=warning_collector,
+            run_folder=run_folder,
         )
 
     def _build_index_lookup(
@@ -1773,8 +1679,8 @@ class CacheSimpleExtractor(BaseExtractor):
         files: List[Dict[str, Any]],
         output_dir: Path,
         callbacks: ExtractorCallbacks,
-    ) -> Dict[int, IndexEntry]:
-        """Build a lookup table from cache index files."""
+    ) -> IndexLookup:
+        """Build the lookup table of the cache index files, per cache."""
         return build_index_lookup(files, output_dir, callbacks)
 
     # -------------------------------------------------------------------------
@@ -1803,6 +1709,7 @@ class CacheSimpleExtractor(BaseExtractor):
         warning_collector: Optional[ExtractionWarningCollector] = None,
         manifest_data: Optional[Dict[str, Any]] = None,
         file_entries: Optional[List[Dict[str, Any]]] = None,
+        run_folder: Optional[str] = None,
     ) -> Dict[str, int]:
         """Parse and ingest a blockfile cache directory."""
         return ingest_blockfile_directory(
@@ -1818,6 +1725,7 @@ class CacheSimpleExtractor(BaseExtractor):
             warning_collector=warning_collector,
             manifest_data=manifest_data,
             file_entries=file_entries,
+            run_folder=run_folder,
         )
 
     # -------------------------------------------------------------------------
@@ -1847,6 +1755,7 @@ class CacheSimpleExtractor(BaseExtractor):
         warning_collector: Optional[ExtractionWarningCollector] = None,
         manifest_data: Optional[Dict[str, Any]] = None,
         file_entries: Optional[List[Dict[str, Any]]] = None,
+        run_folder: Optional[str] = None,
     ) -> Dict[str, int]:
         """Parse and ingest an Application Cache directory."""
         return ingest_appcache_directory(
@@ -1863,4 +1772,5 @@ class CacheSimpleExtractor(BaseExtractor):
             warning_collector=warning_collector,
             manifest_data=manifest_data,
             file_entries=file_entries,
+            run_folder=run_folder,
         )

@@ -138,13 +138,13 @@ SYSTEM_INFO_SOFTWARE = RegistryTarget(
                             name="DateLastConnected",
                             indicator="network:profile_last_connected",
                             type="systemtime_bytes",
-                            note="Last connection time (SYSTEMTIME structure)",
+                            note="Last connection time (SYSTEMTIME, local time of the system; UTC worked out at ingestion, #187)",
                         ),
                         RegistryValue(
                             name="DateCreated",
                             indicator="network:profile_created",
                             type="systemtime_bytes",
-                            note="Profile creation time (SYSTEMTIME structure)",
+                            note="Profile creation time (SYSTEMTIME, local time of the system; UTC worked out at ingestion, #187)",
                         ),
                         RegistryValue(
                             name="NameType",
@@ -308,6 +308,62 @@ SYSTEM_INFO_SYSTEM = RegistryTarget(
                     values=[
                         RegistryValue(name="fDenyTSConnections", indicator="system:rdp_status"),
                     ],
+                ),
+            ],
+        ),
+    ],
+)
+
+
+# =============================================================================
+# Background / Desktop Activity Moderator - SYSTEM Hive
+# =============================================================================
+
+# The first part "*" reaches every key below the root of the hive; the handler
+# reads only those named like a control set (ControlSet001, ControlSet002, ...),
+# each on its own. Format and sources: parser._process_bam_dam.
+ACTIVITY_MODERATOR = RegistryTarget(
+    name="activity_moderator",
+    os="windows",
+    description="BAM and DAM entries (System hive)",
+    paths=[
+        "**/Windows/System32/config/SYSTEM",
+        "**/WINDOWS/system32/config/SYSTEM",
+    ],
+    actions=[
+        RegistryAction(
+            type="registry_reader",
+            hive="SYSTEM",
+            provenance="registry_activity_moderator",
+            index_as="os_indicators",
+            keys=[
+                RegistryKey(
+                    path="*\\Services\\bam\\State\\UserSettings\\*",
+                    custom_handler="bam_dam",
+                    indicator="execution:bam",
+                    confidence=0.90,
+                    note="BAM entries per SID, in every control set",
+                ),
+                RegistryKey(
+                    path="*\\Services\\bam\\UserSettings\\*",
+                    custom_handler="bam_dam",
+                    indicator="execution:bam",
+                    confidence=0.90,
+                    note="BAM entries per SID, layout without State",
+                ),
+                RegistryKey(
+                    path="*\\Services\\dam\\State\\UserSettings\\*",
+                    custom_handler="bam_dam",
+                    indicator="execution:dam",
+                    confidence=0.90,
+                    note="DAM entries per SID, in every control set",
+                ),
+                RegistryKey(
+                    path="*\\Services\\dam\\UserSettings\\*",
+                    custom_handler="bam_dam",
+                    indicator="execution:dam",
+                    confidence=0.90,
+                    note="DAM entries per SID, layout without State",
                 ),
             ],
         ),
@@ -655,6 +711,7 @@ SAM_USER_ACCOUNTS = RegistryTarget(
 REGISTRY_TARGETS: List[RegistryTarget] = [
     SYSTEM_INFO_SOFTWARE,
     SYSTEM_INFO_SYSTEM,
+    ACTIVITY_MODERATOR,
     SYSTEM_INFO_NTUSER,
     USER_ACTIVITY,
     NETWORK_CONFIG,

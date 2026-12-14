@@ -29,15 +29,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import sqlite3
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from .._patterns import (
@@ -46,14 +45,20 @@ from .._patterns import (
     get_all_browsers,
     get_browser_display_name,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     extract_profile_from_path,
     detect_browser_from_path,
 )
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     require_file_list,
     glob_to_sql_like,
@@ -67,6 +72,7 @@ from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     EmbeddedRootPathIndex,
 )
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
     discover_unknown_tables,
@@ -78,20 +84,17 @@ from ._schemas import (
     KNOWN_COLUMNS_BY_TABLE,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_media_playbacks,
     insert_media_sessions,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_media_by_run,
     insert_urls,
     insert_image_with_discovery,
-    delete_discoveries_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
 )
 from core.statistics_collector import StatisticsCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.media_history")
 
@@ -113,6 +116,17 @@ class MediaHistoryExtractor(BaseExtractor):
 
     Note: Firefox stores media state in session storage, not a dedicated DB.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "media_origins",
+        "media_playback",
+        "media_sessions",
+        "urls",
+        "image_discoveries",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     # All Chromium browsers support Media History database
     SUPPORTED_BROWSERS = get_all_browsers()
@@ -148,29 +162,8 @@ class MediaHistoryExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Media History\nFiles extracted: {file_count}\nRun ID: {data.get('run_id', 'N/A')}"
-        else:
-            status_text = "Media History\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -188,7 +181,7 @@ class MediaHistoryExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing media history extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
 
@@ -223,7 +216,7 @@ class MediaHistoryExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for media history files")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
+        browsers_to_search = self.SUPPORTED_BROWSERS
 
         # Find the files through the file list, the only source (#91)
         discovery_notes: List[str] = []
@@ -232,8 +225,8 @@ class MediaHistoryExtractor(BaseExtractor):
                 evidence_conn, evidence_id, browsers_to_search, callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "media history databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -266,6 +259,9 @@ class MediaHistoryExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_media_files), "Copying media history files")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one.
+            # Ingestion writes the album art into the folder album_art.
+            output_names = OutputNames(output_dir, own_names=["manifest.json", "album_art"])
 
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
@@ -292,6 +288,10 @@ class MediaHistoryExtractor(BaseExtractor):
                                     output_dir,
                                     partition_index,
                                     callbacks,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 file_index += 1
@@ -369,16 +369,15 @@ class MediaHistoryExtractor(BaseExtractor):
         Workflow:
             1. Load manifest.json
             2. Clean up previous album art directory (unconditional)
-            3. Delete previous run data (if re-running)
-            4. Create schema warning collector
-            5. For each extracted file:
+            3. Create schema warning collector
+            4. For each extracted file:
                - Parse SQLite database (playback, session tables)
                - Detect unknown tables and columns
                - Parse mediaImage table (extract album art)
                - Parse origin table
                - Cross-post URLs to unified urls table
-            6. Flush schema warnings
-            7. Return summary statistics
+            5. Flush schema warnings
+            6. Return summary statistics
         """
         callbacks.on_step("Reading manifest")
 
@@ -393,16 +392,32 @@ class MediaHistoryExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"playback": 0, "sessions": 0, "origins": 0, "images": 0}
+
         # Continue statistics tracking (same run_id from manifest)
         stats = StatisticsCollector.instance()
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        # Always clean up previous album art directory for fresh extraction
-        album_art_dir = output_dir / "album_art"
-        if album_art_dir.exists():
-            shutil.rmtree(album_art_dir)
-            callbacks.on_log("Cleaned previous album art directory", "info")
+        # The album art folder of an earlier ingestion is left as it is: its
+        # files are named by their SHA-256, so an ingestion writes the same
+        # file again, and the pictures of an earlier ingestion must still be
+        # there when this one is cancelled or fails and its rows stay (#155)
 
         if not files:
             callbacks.on_log("No files to ingest", "warning")
@@ -427,15 +442,6 @@ class MediaHistoryExtractor(BaseExtractor):
         total_origins = 0
         total_images = 0
 
-        # Clear previous data for this run
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
-        # Also clear previous image discoveries from this run
-        try:
-            delete_discoveries_by_run(evidence_conn, evidence_id, run_id)
-        except Exception as e:
-            LOGGER.debug("No previous image discoveries to delete: %s", e)
-
         callbacks.on_progress(0, len(files), "Parsing media history files")
 
         for i, file_entry in enumerate(files):
@@ -448,14 +454,19 @@ class MediaHistoryExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} media history")
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type="media_history",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -469,120 +480,30 @@ class MediaHistoryExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    # Try local_filename first (new format), then extracted_path
-                    local_filename = file_entry.get("local_filename")
-                    if local_filename:
-                        db_path = output_dir / local_filename
-                    else:
-                        db_path = output_dir / db_path.name
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as unit_conn:
+                    counts = self._ingest_media_history_file(
+                        db_path, file_entry, run_id, evidence_id, unit_conn,
+                        output_dir, warning_collector, callbacks,
+                    )
+                    update_inventory_ingestion_status(
+                        unit_conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=sum(counts.values()),
+                    )
 
-                # Parse main tables (playback, sessions)
-                counts = self._parse_media_history(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
-
-                total_playback += counts.get("playback", 0)
-                total_sessions += counts.get("sessions", 0)
-
-                # Parse additional tables (mediaImage, origin) and detect unknown schemas
-                if db_path.exists():
-                    try:
-                        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                        conn.row_factory = sqlite3.Row
-
-                        discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
-                        browser = file_entry["browser"]
-                        profile = file_entry.get("profile", "Default")
-
-                        # Detect unknown tables
-                        unknown_tables = discover_unknown_tables(
-                            conn, KNOWN_MEDIA_HISTORY_TABLES, MEDIA_HISTORY_TABLE_PATTERNS
-                        )
-                        for table_info in unknown_tables:
-                            warning_collector.add_unknown_table(
-                                table_name=table_info["name"],
-                                columns=table_info["columns"],
-                                source_file=file_entry["logical_path"],
-                                artifact_type="media_history",
-                            )
-
-                        # Detect unknown columns in known tables
-                        for table_name, known_columns in KNOWN_COLUMNS_BY_TABLE.items():
-                            unknown_cols = discover_unknown_columns(
-                                conn, table_name, known_columns
-                            )
-                            for col_info in unknown_cols:
-                                warning_collector.add_unknown_column(
-                                    table_name=table_name,
-                                    column_name=col_info["name"],
-                                    column_type=col_info["type"],
-                                    source_file=file_entry["logical_path"],
-                                    artifact_type="media_history",
-                                )
-
-                        # Parse origin table
-                        origin_count = self._parse_origin_table(
-                            conn, browser, profile, file_entry, run_id,
-                            evidence_id, evidence_conn, discovered_by
-                        )
-                        total_origins += origin_count
-
-                        # Parse mediaImage table and extract album art
-                        image_count, image_urls = self._parse_media_image_table(
-                            conn, browser, profile, file_entry, run_id,
-                            evidence_id, evidence_conn, output_dir, discovered_by, callbacks
-                        )
-                        total_images += image_count
-
-                        # Cross-post image URLs
-                        if image_urls:
-                            from urllib.parse import urlparse
-                            url_records = []
-                            for url, timestamp in image_urls:
-                                if url and not url.startswith(("javascript:", "data:")):
-                                    parsed = urlparse(url)
-                                    url_records.append({
-                                        "url": url,
-                                        "domain": parsed.netloc or None,
-                                        "scheme": parsed.scheme or None,
-                                        "discovered_by": discovered_by,
-                                        "run_id": run_id,
-                                        "source_path": file_entry["logical_path"],
-                                        "context": f"media_image:{browser}:{profile}",
-                                        "first_seen_utc": timestamp,
-                                    })
-                            if url_records:
-                                try:
-                                    insert_urls(evidence_conn, evidence_id, url_records)
-                                except Exception as e:
-                                    LOGGER.debug("Failed to cross-post image URLs: %s", e)
-
-                        conn.close()
-
-                    except Exception as e:
-                        LOGGER.warning("Failed to parse additional tables for %s: %s", db_path, e)
-
-                total_records = counts.get("playback", 0) + counts.get("sessions", 0) + total_origins + total_images
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=total_records,
-                )
+                total_playback += counts["playback"]
+                total_sessions += counts["sessions"]
+                total_origins += counts["origins"]
+                total_images += counts["images"]
 
             except Exception as e:
                 error_msg = f"Failed to ingest {file_entry.get('extracted_path', 'unknown')}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -615,12 +536,6 @@ class MediaHistoryExtractor(BaseExtractor):
         }
 
     # Helper Methods
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
@@ -761,15 +676,23 @@ class MediaHistoryExtractor(BaseExtractor):
         file_info: Dict,
         output_dir: Path,
         partition_index: int,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """Copy file from evidence to workspace and collect metadata.
 
         Filename pattern includes partition index and path hash to ensure
         uniqueness across multiple partitions (dual-boot, portable installs).
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
 
-        Also copies SQLite companion files (WAL, journal, shm) if present
-        for potential recovery of uncommitted transactions.
+        The ``-wal``, ``-journal`` and ``-shm`` files go beside the copy
+        (#151); one that the file list has and that cannot be copied is
+        recorded in ``manifest_data``.
         """
         try:
             source_path = file_info["logical_path"]
@@ -780,7 +703,10 @@ class MediaHistoryExtractor(BaseExtractor):
             safe_profile = profile.replace(' ', '_').replace('/', '_')
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_Media_History"
-            dest_path = output_dir / filename
+            # The hash is short: two paths with the same hash get numbered copies
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json", "album_art"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -791,21 +717,13 @@ class MediaHistoryExtractor(BaseExtractor):
             sha256 = hashlib.sha256(file_content).hexdigest()
             size = len(file_content)
 
-            # Copy companion files (WAL, journal, shm) for SQLite recovery
-            companion_files = []
-            for suffix in ["-wal", "-journal", "-shm"]:
-                companion_path = source_path + suffix
-                try:
-                    companion_content = evidence_fs.read_file(companion_path)
-                    companion_dest = Path(str(dest_path) + suffix)
-                    companion_dest.write_bytes(companion_content)
-                    companion_files.append({
-                        "suffix": suffix,
-                        "size_bytes": len(companion_content),
-                    })
-                    callbacks.on_log(f"Copied companion: {companion_path}", "info")
-                except Exception:
-                    pass  # Companion doesn't exist
+            # The journal files of the database, beside its copy (#151)
+            companion_files = copy_sqlite_companions(
+                evidence_fs, source_path, dest_path, output_dir,
+                output_names=output_names, partition_index=partition_index,
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
 
             # Get filesystem type
             fs_type = getattr(evidence_fs, 'fs_type', None)
@@ -818,7 +736,7 @@ class MediaHistoryExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "local_filename": dest_path.name,
                 "browser": browser,
                 "profile": profile,
@@ -850,15 +768,119 @@ class MediaHistoryExtractor(BaseExtractor):
                 "error_message": str(e),
             }
 
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear media history data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_media_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d media records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
+    def _ingest_media_history_file(
+        self,
+        db_path: Path,
+        file_entry: Dict,
+        run_id: str,
+        evidence_id: int,
+        evidence_conn,
+        output_dir: Path,
+        warning_collector: ExtractionWarningCollector,
+        callbacks: ExtractorCallbacks,
+    ) -> Dict[str, int]:
+        """Ingest one Media History database.
+
+        A table that cannot be read is left out (the log says so); an error
+        of a write is raised, so the caller takes the whole file back.
+
+        Returns:
+            Counts of playback, sessions, origins and images
+        """
+        # Parse main tables (playback, sessions)
+        counts = self._parse_media_history(
+            db_path,
+            file_entry,
+            run_id,
+            evidence_id,
+            evidence_conn,
+            callbacks,
+        )
+        result = {
+            "playback": counts.get("playback", 0),
+            "sessions": counts.get("sessions", 0),
+            "origins": 0,
+            "images": 0,
+        }
+
+        # Parse additional tables (mediaImage, origin) and detect unknown schemas
+        conn = None
+        try:
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
+            conn.row_factory = sqlite3.Row
+
+            # Detect unknown tables
+            unknown_tables = discover_unknown_tables(
+                conn, KNOWN_MEDIA_HISTORY_TABLES, MEDIA_HISTORY_TABLE_PATTERNS
+            )
+            for table_info in unknown_tables:
+                warning_collector.add_unknown_table(
+                    table_name=table_info["name"],
+                    columns=table_info["columns"],
+                    source_file=file_entry["logical_path"],
+                    artifact_type="media_history",
+                )
+
+            # Detect unknown columns in known tables
+            for table_name, known_columns in KNOWN_COLUMNS_BY_TABLE.items():
+                unknown_cols = discover_unknown_columns(
+                    conn, table_name, known_columns
+                )
+                for col_info in unknown_cols:
+                    warning_collector.add_unknown_column(
+                        table_name=table_name,
+                        column_name=col_info["name"],
+                        column_type=col_info["type"],
+                        source_file=file_entry["logical_path"],
+                        artifact_type="media_history",
+                    )
+        except Exception as e:
+            LOGGER.warning("Failed to parse additional tables for %s: %s", db_path, e)
+            if conn is not None:
+                conn.close()
+            return result
+
+        try:
+            discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
+            browser = file_entry["browser"]
+            profile = file_entry.get("profile", "Default")
+
+            # Parse origin table
+            result["origins"] = self._parse_origin_table(
+                conn, browser, profile, file_entry, run_id,
+                evidence_id, evidence_conn, discovered_by
+            )
+
+            # Parse mediaImage table and extract album art
+            image_count, image_urls = self._parse_media_image_table(
+                conn, browser, profile, file_entry, run_id,
+                evidence_id, evidence_conn, output_dir, discovered_by, callbacks
+            )
+            result["images"] = image_count
+
+            # Cross-post image URLs
+            if image_urls:
+                from urllib.parse import urlparse
+                url_records = []
+                for url, timestamp in image_urls:
+                    if url and not url.startswith(("javascript:", "data:")):
+                        parsed = urlparse(url)
+                        url_records.append({
+                            "url": url,
+                            "domain": parsed.netloc or None,
+                            "scheme": parsed.scheme or None,
+                            "discovered_by": discovered_by,
+                            "run_id": run_id,
+                            "source_path": file_entry["logical_path"],
+                            "context": f"media_image:{browser}:{profile}",
+                            "first_seen_utc": timestamp,
+                        })
+                if url_records:
+                    insert_urls(evidence_conn, evidence_id, url_records)
+        finally:
+            conn.close()
+
+        return result
 
     def _parse_media_history(
         self,
@@ -876,15 +898,11 @@ class MediaHistoryExtractor(BaseExtractor):
         counts = {"playback": 0, "sessions": 0, "urls_table": 0}
 
         if not db_path.exists():
-            LOGGER.warning("Media history file not found: %s", db_path)
-            return counts
+            raise FileNotFoundError(f"Media history file not found: {db_path}")
 
-        try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            conn.row_factory = sqlite3.Row
-        except Exception as e:
-            LOGGER.error("Failed to open Media History: %s", e)
-            return counts
+        # A database that cannot be opened is reported by the caller
+        conn = open_copy_readonly(db_path, callbacks=callbacks)
+        conn.row_factory = sqlite3.Row
 
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         browser = file_entry["browser"]
@@ -937,12 +955,9 @@ class MediaHistoryExtractor(BaseExtractor):
 
         # Cross-post URLs to unified urls table for analysis
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                counts["urls_table"] = len(url_records)
-                LOGGER.debug("Cross-posted %d media history URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post media history URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            counts["urls_table"] = len(url_records)
+            LOGGER.debug("Cross-posted %d media history URLs to urls table", len(url_records))
 
         return counts
 
@@ -1160,30 +1175,34 @@ class MediaHistoryExtractor(BaseExtractor):
         cursor.execute("PRAGMA table_info(origin)")
         columns = {row[1] for row in cursor.fetchall()}
 
-        cursor.execute("SELECT * FROM origin")
-
+        # The rows read before an error are written; a write error is not
+        # caught here (the caller takes the file back)
         records = []
-        for row in cursor:
-            last_updated = None
-            if "last_updated_time_s" in columns and row["last_updated_time_s"]:
-                last_updated = self._webkit_to_iso8601(int(row["last_updated_time_s"]) * 1_000_000)
-            elif "last_updated_time" in columns and row["last_updated_time"]:
-                last_updated = self._webkit_to_iso8601(row["last_updated_time"])
+        try:
+            cursor.execute("SELECT * FROM origin")
+            for row in cursor:
+                last_updated = None
+                if "last_updated_time_s" in columns and row["last_updated_time_s"]:
+                    last_updated = self._webkit_to_iso8601(int(row["last_updated_time_s"]) * 1_000_000)
+                elif "last_updated_time" in columns and row["last_updated_time"]:
+                    last_updated = self._webkit_to_iso8601(row["last_updated_time"])
 
-            records.append({
-                "browser": browser,
-                "profile": profile,
-                "origin": row["origin"],
-                "origin_id_source": row["id"],  # Preserve source ID for cross-reference
-                "last_updated_utc": last_updated,
-                "run_id": run_id,
-                "source_path": file_entry["logical_path"],
-                "discovered_by": discovered_by,
-                "partition_index": file_entry.get("partition_index"),
-                "fs_type": file_entry.get("fs_type"),
-                "logical_path": file_entry["logical_path"],
-                "forensic_path": file_entry.get("forensic_path"),
-            })
+                records.append({
+                    "browser": browser,
+                    "profile": profile,
+                    "origin": row["origin"],
+                    "origin_id_source": row["id"],  # Preserve source ID for cross-reference
+                    "last_updated_utc": last_updated,
+                    "run_id": run_id,
+                    "source_path": file_entry["logical_path"],
+                    "discovered_by": discovered_by,
+                    "partition_index": file_entry.get("partition_index"),
+                    "fs_type": file_entry.get("fs_type"),
+                    "logical_path": file_entry["logical_path"],
+                    "forensic_path": file_entry.get("forensic_path"),
+                })
+        except Exception as e:
+            LOGGER.warning("Failed to read the origin table of %s: %s", file_entry["logical_path"], e)
 
         if records:
             return insert_media_origins(evidence_conn, evidence_id, records)
@@ -1224,7 +1243,15 @@ class MediaHistoryExtractor(BaseExtractor):
         cursor.execute("PRAGMA table_info(mediaImage)")
         columns = {row[1] for row in cursor.fetchall()}
 
-        cursor.execute("SELECT * FROM mediaImage WHERE data IS NOT NULL")
+        # The rows are read first: a table that cannot be read to its end
+        # keeps the rows read before the error
+        image_rows = []
+        try:
+            cursor.execute("SELECT * FROM mediaImage WHERE data IS NOT NULL")
+            for row in cursor:
+                image_rows.append(row)
+        except Exception as e:
+            LOGGER.warning("Failed to read the mediaImage table of %s: %s", file_entry["logical_path"], e)
 
         # Create album_art subdirectory
         images_dir = output_dir / "album_art"
@@ -1233,7 +1260,7 @@ class MediaHistoryExtractor(BaseExtractor):
         count = 0
         urls = []
 
-        for row in cursor:
+        for row in image_rows:
             try:
                 blob = row["data"]
                 if not blob or len(blob) < 8:
@@ -1269,7 +1296,8 @@ class MediaHistoryExtractor(BaseExtractor):
                     "sha256": sha256,
                     "size_bytes": len(blob),
                     "file_type": mime_type.split("/")[1] if "/" in mime_type else "jpeg",
-                    "extracted_path": str(dest_path),
+                    # relative to the evidence folder, as in the inventory (#174)
+                    "extracted_path": inventory_path(dest_path, output_dir),
                 }
 
                 # Prepare discovery data
@@ -1293,13 +1321,10 @@ class MediaHistoryExtractor(BaseExtractor):
                 }
 
                 # Insert using shared helper (handles dedup)
-                try:
-                    image_id, was_inserted = insert_image_with_discovery(
-                        evidence_conn, evidence_id, image_data, discovery_data
-                    )
-                    count += 1
-                except Exception as e:
-                    LOGGER.debug("Failed to insert album art image: %s", e)
+                image_id, was_inserted = insert_image_with_discovery(
+                    evidence_conn, evidence_id, image_data, discovery_data
+                )
+                count += 1
 
                 # Collect URLs for cross-posting
                 if page_url:
@@ -1307,6 +1332,9 @@ class MediaHistoryExtractor(BaseExtractor):
                 if src_url:
                     urls.append((src_url, None))
 
+            except sqlite3.Error:
+                # A write error fails the whole file (the caller takes it back)
+                raise
             except Exception as e:
                 callbacks.on_log(f"Failed to extract album art: {e}", "warning")
 

@@ -18,6 +18,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.logging import get_logger
+from extractors._shared.sqlite_helpers import open_copy_readonly
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -491,7 +494,7 @@ def parse_quarantine_events(db_path: str, source_path: str, run_id: str) -> List
     results: List[Dict[str, Any]] = []
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
         try:
             cursor = conn.execute(
@@ -553,8 +556,7 @@ def parse_quarantine_events(db_path: str, source_path: str, run_id: str) -> List
             conn.close()
     except Exception as exc:
         # File may not be a valid SQLite DB or table may not exist — graceful fallback
-        import logging
-        logging.getLogger("extractors.system.macos_plist.parsers").debug(
+        get_logger("extractors.system.macos_plist.parsers").debug(
             "Could not parse quarantine DB %s: %s", db_path, exc
         )
 

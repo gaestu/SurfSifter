@@ -58,6 +58,7 @@ def parse_cache_entry(
     file_path: Path,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    source_file: Optional[str] = None,
 ) -> Optional[CacheEntry]:
     """
     Parse a Chromium simple cache entry file (_0 file).
@@ -123,7 +124,7 @@ def parse_cache_entry(
                         severity=SEVERITY_WARNING,
                         category=CATEGORY_BINARY,
                         artifact_type="cache_simple",
-                        source_file=str(file_path),
+                        source_file=source_file or file_path.name,
                         context_json={"expected_version": SIMPLE_ENTRY_VERSION},
                     )
 
@@ -181,7 +182,7 @@ def parse_cache_entry(
                     severity=SEVERITY_INFO,
                     category=CATEGORY_BINARY,
                     artifact_type="cache_simple",
-                    source_file=str(file_path),
+                    source_file=source_file or file_path.name,
                     context_json={"unknown_bits": f"0x{unknown_bits:02x}"},
                 )
 

@@ -5,12 +5,13 @@ Displays investigator download audit rows for the Audit tab.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
+
+from app.common.gui_text import plain_tooltips
 
 from core.database import (
     DatabaseManager,
@@ -18,8 +19,9 @@ from core.database import (
     get_download_audit_count,
     get_download_audit_summary,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DownloadAuditTableModel(QAbstractTableModel):
@@ -36,6 +38,7 @@ class DownloadAuditTableModel(QAbstractTableModel):
         "content_type",
         "duration_s",
         "caller_info",
+        "tls_verified",
         "reason",
     ]
 
@@ -50,6 +53,7 @@ class DownloadAuditTableModel(QAbstractTableModel):
         "Content-Type",
         "Duration",
         "Caller",
+        "TLS",
         "Reason",
     ]
 
@@ -64,6 +68,7 @@ class DownloadAuditTableModel(QAbstractTableModel):
     COL_OUTCOME = 3
     COL_BYTES = 6
     COL_DURATION = 8
+    COL_TLS = 10
 
     def __init__(
         self,
@@ -173,6 +178,7 @@ class DownloadAuditTableModel(QAbstractTableModel):
             return str(section + 1)
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
         if not index.isValid() or index.row() >= len(self._rows):
             return None
@@ -189,6 +195,11 @@ class DownloadAuditTableModel(QAbstractTableModel):
                 if value is None:
                     return ""
                 return f"{float(value):.2f}s"
+            if col == self.COL_TLS:
+                # NULL: written before the column existed (#183)
+                if value is None:
+                    return "–"
+                return "verified" if int(value) else "not verified"
             if value is None:
                 return ""
             return str(value)

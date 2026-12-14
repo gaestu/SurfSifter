@@ -14,11 +14,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QPushButton,
-    QLabel,
     QFrame,
     QSizePolicy,
 )
 from PySide6.QtGui import QFont
+from app.common.gui_text import PlainLabel, plain_text
 
 
 class CollapsibleSection(QWidget):
@@ -111,7 +111,7 @@ class CollapsibleSection(QWidget):
         if self._count > 0:
             title_text += f" ({self._count})"
 
-        self._title_label = QLabel(title_text)
+        self._title_label = PlainLabel(title_text)
         title_font = QFont()
         title_font.setBold(True)
         title_font.setPointSize(10)
@@ -122,7 +122,7 @@ class CollapsibleSection(QWidget):
         # Run All button
         if self._show_run_all:
             self._run_all_btn = QPushButton("▶️ Run All")
-            self._run_all_btn.setToolTip(f"Extract and ingest all extractors in {self._title}")
+            self._run_all_btn.setToolTip(plain_text(f"Extract and ingest all extractors in {self._title}"))
             self._run_all_btn.setMaximumWidth(100)
             self._run_all_btn.setStyleSheet("""
                 QPushButton {
@@ -235,7 +235,7 @@ class CollapsibleSection(QWidget):
                 if item.widget():
                     item.widget().deleteLater()
 
-            empty_label = QLabel(message)
+            empty_label = PlainLabel(message)
             empty_label.setStyleSheet("color: gray; font-style: italic; padding: 10px;")
             self._content_layout.addWidget(empty_label)
 

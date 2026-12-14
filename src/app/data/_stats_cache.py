@@ -180,6 +180,11 @@ class CaseStatsCache:
         with self._lock:
             return self._open_writes.get(evidence_id, 0) > 0
 
+    def evidences_with_open_writes(self) -> Tuple[int, ...]:
+        """The evidences with at least one open ``begin_writes``, in ascending order."""
+        with self._lock:
+            return tuple(sorted(eid for eid, depth in self._open_writes.items() if depth > 0))
+
     # ------------------------------------------------------------------
     # Entries
     # ------------------------------------------------------------------

@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QFont, QPalette
 from PySide6.QtWidgets import QApplication
+from app.common.gui_text import plain_tooltips
 
 from app.data import (
     UrlCursor,
@@ -576,6 +577,7 @@ class UrlsGroupedModel(QAbstractItemModel):
             return self.headers[section]
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         if not index.isValid():
             return None

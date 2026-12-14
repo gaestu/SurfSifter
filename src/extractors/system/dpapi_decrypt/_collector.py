@@ -99,6 +99,24 @@ def manifest_partitions(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
     }]
 
 
+def manifest_stored_paths(manifest: Dict[str, Any]) -> List[Optional[str]]:
+    """
+    The stored paths of the files the ingestion reads: the SYSTEM, SAM and
+    SECURITY hives, the master keys and the Local State files of every
+    partition, relative to the output folder (#174).
+    """
+    paths: List[Optional[str]] = []
+    for partition in manifest_partitions(manifest):
+        hives = partition.get("hives") or {}
+        for hive in ("SYSTEM", "SAM", "SECURITY"):
+            if hives.get(hive):
+                paths.append(hives[hive].get("local_path"))
+        for user in partition.get("users") or []:
+            paths.extend(mk.get("local_path") for mk in user.get("master_keys", []))
+            paths.extend(cp.get("local_state_path") for cp in user.get("chromium_profiles", []))
+    return paths
+
+
 def collect_dpapi_evidence(
     evidence_fs,
     output_dir: Path,

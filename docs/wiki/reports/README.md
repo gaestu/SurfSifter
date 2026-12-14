@@ -8,6 +8,7 @@ Reports let you assemble a final, shareable document from case data. You can mix
 - Modules pull read-only data from the evidence database and respect the filters you set.
 - Appendix items are separate from main sections and always render after them.
 - Settings auto-save as you work.
+- A value from the evidence that holds a character that draws nothing or changes the reading order is printed with a mark such as `⟦U+202E⟧` at the place of the character (see "Characters shown as marks" in [[general/workflow-and-behavior|Workflow and Behavior]]). The text of a section you write in the editor is printed as you wrote it.
 
 ## Report structure
 - Title page with report title, case metadata, and optional branding.

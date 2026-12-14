@@ -24,18 +24,24 @@ Note: Safari support is EXPERIMENTAL.
 from __future__ import annotations
 
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
+from ...._shared.sqlite_companions import companion_stored_paths
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     record_skipped_partition,
     open_listed_partition,
     PartitionUnavailable,
@@ -46,25 +52,18 @@ from ._discovery import discover_storage_files, extract_storage_file
 from ._parsers import parse_safari_localstorage, parse_safari_indexeddb
 
 from core.logging import get_logger
+from core.output_paths import OutputNames
 from core.database import (
     insert_urls,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
     insert_local_storages,
-    delete_local_storage_by_run,
     insert_indexeddb_database,
     insert_indexeddb_entries,
-    delete_indexeddb_databases_by_run,
-    delete_indexeddb_entries_by_run,
     insert_storage_tokens,
-    delete_storage_tokens_by_run,
     insert_storage_identifiers,
-    delete_storage_identifiers_by_run,
-    delete_urls_by_run,
-    delete_emails_by_run,
-    delete_extraction_warnings_by_run,
 )
+from ...._shared.run_id import run_id_for
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
@@ -82,6 +81,21 @@ class SafariStorageExtractor(BaseExtractor):
 
     Note: Safari support is EXPERIMENTAL.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "emails",
+        "indexeddb_databases",
+        "indexeddb_entries",
+        "local_storage",
+        "storage_identifiers",
+        "storage_tokens",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
+    # The names it writes into discovered_by
+    ingestion_discovered_by = ("safari_storage", "safari_storage_indexeddb")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -120,37 +134,6 @@ class SafariStorageExtractor(BaseExtractor):
         """No configuration options."""
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        """Return status widget showing extraction results."""
-        manifest_path = output_dir / "manifest.json"
-
-        if manifest_path.exists():
-            try:
-                data = json.loads(manifest_path.read_text())
-                locations = len(data.get("storage_locations", []))
-                parsed = data.get("parsed_counts", {})
-                ls_count = parsed.get("local_storage", 0)
-                idb_count = parsed.get("indexeddb", 0)
-                status_text = (
-                    f"Safari Storage (EXPERIMENTAL)\n"
-                    f"Locations: {locations}\n"
-                    f"LocalStorage records: {ls_count}\n"
-                    f"IndexedDB entries: {idb_count}\n"
-                    f"Run ID: {data.get('run_id', 'N/A')}"
-                )
-            except Exception:
-                status_text = "Safari Storage - Error reading manifest"
-        else:
-            status_text = "Safari Storage (EXPERIMENTAL)\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(
         self,
         case_root: Path,
@@ -179,7 +162,7 @@ class SafariStorageExtractor(BaseExtractor):
         """
         from core.statistics_collector import StatisticsCollector
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -224,8 +207,8 @@ class SafariStorageExtractor(BaseExtractor):
                 config=config,
                 callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Safari storage files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -255,6 +238,8 @@ class SafariStorageExtractor(BaseExtractor):
             callbacks.on_step(
                 f"Extracting {len(all_locations)} Safari storage files"
             )
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
@@ -273,7 +258,11 @@ class SafariStorageExtractor(BaseExtractor):
 
                             try:
                                 extracted = extract_storage_file(
-                                    fs_to_use, loc, output_dir, callbacks
+                                    fs_to_use, loc, output_dir, callbacks,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["storage_locations"].append(extracted)
                                 if extracted.get("copy_status") == "error":
@@ -374,6 +363,23 @@ class SafariStorageExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         storage_locations = manifest_data.get("storage_locations", [])
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            [
+                *(loc.get("extracted_path") for loc in storage_locations if loc.get("copy_status") != "error"),
+                *companion_stored_paths(storage_locations),
+            ],
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"local_storage": 0, "indexeddb": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -405,21 +411,6 @@ class SafariStorageExtractor(BaseExtractor):
                     )
                 return {"local_storage": 0, "indexeddb": 0}
 
-            # Clear previous data for this run (idempotent re-ingestion)
-            delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-            delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
-            delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
-            delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
-            delete_storage_tokens_by_run(evidence_conn, evidence_id, run_id)
-            delete_storage_identifiers_by_run(
-                evidence_conn, evidence_id, run_id
-            )
-            delete_urls_by_run(evidence_conn, evidence_id, run_id)
-            delete_emails_by_run(evidence_conn, evidence_id, run_id)
-            delete_extraction_warnings_by_run(
-                evidence_conn, evidence_id, self.metadata.name, run_id
-            )
-
             excerpt_size = config.get("excerpt_size", 4096)
 
             # Value analysis setup
@@ -447,6 +438,7 @@ class SafariStorageExtractor(BaseExtractor):
 
             local_count = 0
             indexeddb_count = 0
+            failed_files = 0
 
             # Accumulators for analyzed artifacts
             all_urls: List[Dict[str, Any]] = []
@@ -481,10 +473,20 @@ class SafariStorageExtractor(BaseExtractor):
                     f"Parsing Safari {storage_type}",
                 )
 
+                # What this file adds; kept only when all of it was written
+                inventory_id = None
+                counts_before = (local_count, indexeddb_count)
+                file_urls: List[Dict[str, Any]] = []
+                file_emails: List[Dict[str, Any]] = []
+                file_tokens: List[Dict[str, Any]] = []
+                file_identifiers: List[Dict[str, Any]] = []
                 try:
-                    extracted_path = Path(loc.get("extracted_path", ""))
-                    if not extracted_path.is_absolute():
-                        extracted_path = output_dir / extracted_path
+                    if not loc.get("extracted_path"):
+                        continue
+                    # The stored path is relative to the output folder; one
+                    # of an earlier version is absolute and is mapped to it
+                    # (#174)
+                    extracted_path = resolve_stored_path(loc["extracted_path"], output_dir)
 
                     if not extracted_path.exists():
                         continue
@@ -496,7 +498,7 @@ class SafariStorageExtractor(BaseExtractor):
                         browser="safari",
                         artifact_type=storage_type,
                         run_id=run_id,
-                        extracted_path=str(extracted_path),
+                        extracted_path=inventory_path(extracted_path, output_dir),
                         extraction_status="ok",
                         extraction_timestamp_utc=manifest_data.get(
                             "extraction_timestamp_utc", ""
@@ -511,61 +513,62 @@ class SafariStorageExtractor(BaseExtractor):
                         file_sha256=loc.get("sha256"),
                     )
 
-                    if storage_type == "local_storage":
-                        records = parse_safari_localstorage(
-                            extracted_path,
-                            loc,
-                            run_id,
-                            evidence_id,
-                            excerpt_size,
-                            warning_collector=warning_collector,
-                        )
-
-                        if records:
-                            local_count += insert_local_storages(
-                                evidence_conn, evidence_id, records
+                    # Parse and insert; a file that fails leaves no row
+                    with file_unit(evidence_conn) as conn:
+                        if storage_type == "local_storage":
+                            records = parse_safari_localstorage(
+                                extracted_path,
+                                loc,
+                                run_id,
+                                evidence_id,
+                                excerpt_size,
+                                warning_collector=warning_collector,
                             )
 
-                            # Value analysis
-                            if analyzer:
-                                self._analyze_storage_records(
-                                    records,
-                                    analyzer,
-                                    loc,
-                                    run_id,
-                                    browser,
-                                    profile,
-                                    "local_storage",
-                                    all_urls,
-                                    all_emails,
-                                    all_tokens,
-                                    all_identifiers,
+                            if records:
+                                local_count += insert_local_storages(
+                                    conn, evidence_id, records
                                 )
 
-                        update_inventory_ingestion_status(
-                            evidence_conn,
-                            inventory_id=inventory_id,
-                            status="ok",
-                            records_parsed=len(records),
-                        )
+                                # Value analysis
+                                if analyzer:
+                                    self._analyze_storage_records(
+                                        records,
+                                        analyzer,
+                                        loc,
+                                        run_id,
+                                        browser,
+                                        profile,
+                                        "local_storage",
+                                        file_urls,
+                                        file_emails,
+                                        file_tokens,
+                                        file_identifiers,
+                                    )
 
-                    elif storage_type == "indexeddb":
-                        db_results = parse_safari_indexeddb(
-                            extracted_path,
-                            loc,
-                            run_id,
-                            evidence_id,
-                            excerpt_size,
-                            include_index_records=config.get(
-                                "include_index_records", False
-                            ),
-                            warning_collector=warning_collector,
-                        )
+                            update_inventory_ingestion_status(
+                                conn,
+                                inventory_id=inventory_id,
+                                status="ok",
+                                records_parsed=len(records),
+                            )
 
-                        for db_record, entries in db_results:
-                            try:
+                        elif storage_type == "indexeddb":
+                            db_results = parse_safari_indexeddb(
+                                extracted_path,
+                                loc,
+                                run_id,
+                                evidence_id,
+                                excerpt_size,
+                                include_index_records=config.get(
+                                    "include_index_records", False
+                                ),
+                                warning_collector=warning_collector,
+                            )
+
+                            for db_record, entries in db_results:
                                 db_id = insert_indexeddb_database(
-                                    evidence_conn,
+                                    conn,
                                     evidence_id,
                                     browser="safari",
                                     origin=db_record.get("origin", origin),
@@ -594,7 +597,7 @@ class SafariStorageExtractor(BaseExtractor):
                                     for entry in entries:
                                         entry["database_id"] = db_id
                                     insert_indexeddb_entries(
-                                        evidence_conn, evidence_id, entries
+                                        conn, evidence_id, entries
                                     )
                                     indexeddb_count += len(entries)
 
@@ -608,35 +611,50 @@ class SafariStorageExtractor(BaseExtractor):
                                             browser,
                                             profile,
                                             db_record.get("origin", origin),
-                                            all_urls,
-                                            all_emails,
-                                            all_tokens,
-                                            all_identifiers,
+                                            file_urls,
+                                            file_emails,
+                                            file_tokens,
+                                            file_identifiers,
                                         )
-                            except Exception as e:
-                                LOGGER.error(
-                                    "Failed to insert IndexedDB: %s", e
-                                )
 
-                        total_entries = sum(
-                            len(e) for _, e in db_results
-                        )
-                        update_inventory_ingestion_status(
-                            evidence_conn,
-                            inventory_id=inventory_id,
-                            status="ok",
-                            records_parsed=total_entries,
-                        )
+                            total_entries = sum(
+                                len(e) for _, e in db_results
+                            )
+                            update_inventory_ingestion_status(
+                                conn,
+                                inventory_id=inventory_id,
+                                status="ok",
+                                records_parsed=total_entries,
+                            )
+
+                    all_urls.extend(file_urls)
+                    all_emails.extend(file_emails)
+                    all_tokens.extend(file_tokens)
+                    all_identifiers.extend(file_identifiers)
 
                 except Exception as e:
+                    local_count, indexeddb_count = counts_before
+                    failed_files += 1
                     LOGGER.error(
                         "Failed to parse storage %s: %s",
                         loc.get("extracted_path"),
                         e,
                     )
-                    callbacks.on_log(
-                        f"Failed to parse {storage_type}: {e}", "error"
+                    callbacks.on_error(
+                        f"Failed to parse {storage_type} {loc.get('extracted_path')}", str(e)
                     )
+                    if inventory_id:
+                        update_inventory_ingestion_status(
+                            evidence_conn,
+                            inventory_id=inventory_id,
+                            status="error",
+                            notes=str(e),
+                        )
+
+            if callbacks.is_cancelled():
+                return {"local_storage": 0, "indexeddb": 0}
+
+            # A write error from here on ends the ingestion: it is rolled back
 
             # Insert analyzed artifacts
             url_count = 0
@@ -681,12 +699,7 @@ class SafariStorageExtractor(BaseExtractor):
                 storage_locations, run_id
             )
             if origin_urls:
-                try:
-                    insert_urls(evidence_conn, evidence_id, origin_urls)
-                except Exception as e:
-                    LOGGER.debug(
-                        "Failed to cross-post storage origins: %s", e
-                    )
+                insert_urls(evidence_conn, evidence_id, origin_urls)
 
             # Flush schema warnings to database
             warning_count = warning_collector.flush_to_database(evidence_conn)
@@ -742,6 +755,7 @@ class SafariStorageExtractor(BaseExtractor):
                 "emails": email_count,
                 "tokens": token_count,
                 "identifiers": identifier_count,
+                "failed_files": failed_files,
             }
 
         finally:
@@ -754,12 +768,6 @@ class SafariStorageExtractor(BaseExtractor):
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"storage_safari_{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context safely."""

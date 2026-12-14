@@ -72,8 +72,8 @@ class TestDownloadAuditTableModel:
         """Test model has expected columns."""
         from app.features.audit.models import DownloadAuditTableModel
 
-        assert len(DownloadAuditTableModel.COLUMNS) == 11
-        assert len(DownloadAuditTableModel.HEADERS) == 11
+        assert len(DownloadAuditTableModel.COLUMNS) == 12
+        assert len(DownloadAuditTableModel.HEADERS) == 12
         assert "url" in DownloadAuditTableModel.COLUMNS
         assert "outcome" in DownloadAuditTableModel.COLUMNS
         assert "reason" in DownloadAuditTableModel.COLUMNS
@@ -311,18 +311,20 @@ class TestAuditTabIntegration:
                     bytes_written INTEGER,
                     content_type TEXT,
                     caller_info TEXT,
-                    created_at_utc TEXT NOT NULL DEFAULT (datetime('now'))
+                    created_at_utc TEXT NOT NULL DEFAULT (datetime('now')),
+                    tls_verified INTEGER DEFAULT NULL
                 )
             """)
             conn.executemany("""
                 INSERT INTO download_audit (
                     evidence_id, ts_utc, url, method, outcome, blocked, reason,
                     status_code, attempts, duration_s, bytes_written, content_type,
-                    caller_info
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    caller_info, tls_verified
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [
-                (1, "2026-02-06T10:00:00+00:00", "https://a.test/file1.jpg", "GET", "success", 0, None, 200, 1, 0.21, 1024, "image/jpeg", "download_tab"),
-                (1, "2026-02-06T10:01:00+00:00", "https://b.test/file2.bin", "GET", "blocked", 1, "Blocked content-type application/octet-stream", 200, 1, 0.01, 0, "application/octet-stream", "download_tab"),
+                (1, "2026-02-06T10:00:00+00:00", "https://a.test/file1.jpg", "GET", "success", 0, None, 200, 1, 0.21, 1024, "image/jpeg", "download_tab", 1),
+                (1, "2026-02-06T10:01:00+00:00", "https://b.test/file2.bin", "GET", "blocked", 1, "Blocked content-type application/octet-stream", 200, 1, 0.01, 0, "application/octet-stream", "download_tab", 0),
+                (1, "2026-02-06T09:00:00+00:00", "https://c.test/old.jpg", "GET", "success", 0, None, 200, 1, 0.3, 2048, "image/jpeg", "download_tab", None),
             ])
             conn.commit()
         return db_path
@@ -429,8 +431,29 @@ class TestAuditTabIntegration:
         )
 
         model.load()
-        assert model.rowCount() == 2
-        assert model.total_count == 2
+        assert model.rowCount() == 3
+        assert model.total_count == 3
+
+    def test_download_audit_model_shows_the_tls_state(self, temp_download_audit_db):
+        """verified, not verified, and – for a row written before the column (#183)."""
+        from app.features.audit.models import DownloadAuditTableModel
+
+        mock_db_manager = MagicMock()
+        mock_db_manager.evidence_db_path.return_value = temp_download_audit_db
+        model = DownloadAuditTableModel(db_manager=mock_db_manager, evidence_id=1, evidence_label="test")
+        model.load()
+
+        column = DownloadAuditTableModel.HEADERS.index("TLS")
+        assert DownloadAuditTableModel.COLUMNS[column] == "tls_verified"
+        shown = {
+            model.data(model.index(row, 1)): model.data(model.index(row, column))
+            for row in range(model.rowCount())
+        }
+        assert shown == {
+            "https://a.test/file1.jpg": "verified",
+            "https://b.test/file2.bin": "not verified",
+            "https://c.test/old.jpg": "–",
+        }
 
     def test_download_audit_model_filter_by_outcome(self, temp_download_audit_db):
         """Test DownloadAuditTableModel outcome filtering."""

@@ -13,14 +13,18 @@ mirroring the Firefox storage ``extract_storage_file()`` pattern.
 from __future__ import annotations
 
 import hashlib
-import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ...._shared.file_list_discovery import require_file_list
-from .._discovery import discover_safari_files
+from core.output_paths import OutputNames, safe_name
 
-LOGGER = logging.getLogger(__name__)
+from ...._shared.extracted_paths import stored_path
+from ...._shared.file_list_discovery import require_file_list
+from ...._shared.sqlite_companions import copy_sqlite_companions
+from .._discovery import discover_safari_files
+from core.logging import get_logger
+
+LOGGER = get_logger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -164,18 +168,31 @@ def extract_storage_file(
     loc: Dict[str, Any],
     output_dir: Path,
     callbacks: Any = None,
+    output_names: Optional[OutputNames] = None,
+    *,
+    manifest_data: Optional[Dict[str, Any]] = None,
+    evidence_conn: Any = None,
+    evidence_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Extract (copy) a single storage file from evidence to workspace.
 
     Creates a safe filename incorporating the partition index and a path
-    hash for deduplication. Computes MD5 and SHA256 hashes.
+    hash for deduplication. Computes MD5 and SHA256 hashes. The ``-wal``,
+    ``-journal`` and ``-shm`` files go beside the copy (#151).
 
     Args:
         evidence_fs: Evidence filesystem to read from.
         loc: File location dict (from discovery).
         output_dir: Target directory for extracted files.
         callbacks: Optional ExtractorCallbacks.
+        output_names: The names given in this run. A second file that would
+            get the same name (the hash in the name is short) gets a
+            numbered copy.
+        manifest_data: Manifest of the run; gets a companion file that the
+            file list has and that cannot be copied.
+        evidence_conn: Evidence database (file list of the companion files).
+        evidence_id: Evidence of the file list rows.
 
     Returns:
         Enriched location dict with ``extracted_path``, ``md5``, ``sha256``,
@@ -194,14 +211,17 @@ def extract_storage_file(
         user = loc.get("user", "unknown")
         storage_type = loc.get("storage_type", "storage")
 
-        safe_name = f"safari_{user}_p{partition_idx}_{path_hash}_{original_name}"
-        dest_path = output_dir / safe_name
+        local_name = f"safari_{user}_p{partition_idx}_{path_hash}_{original_name}"
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(local_name, 200), path_str)
         dest_path.write_bytes(content)
 
         md5 = hashlib.md5(content).hexdigest()
         sha256 = hashlib.sha256(content).hexdigest()
 
-        result["extracted_path"] = str(dest_path)
+        # Relative to the output folder (#174)
+        result["extracted_path"] = stored_path(dest_path, output_dir)
         result["md5"] = md5
         result["sha256"] = sha256
         result["size_bytes"] = len(content)
@@ -209,6 +229,14 @@ def extract_storage_file(
 
         if callbacks:
             callbacks.on_log(f"Extracted: {path_str}", "debug")
+
+        # The journal files of the database, beside its copy (#151)
+        result["companion_files"] = copy_sqlite_companions(
+            evidence_fs, path_str, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_idx,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
     except Exception as e:
         LOGGER.warning("Failed to extract storage file %s: %s", path_str, e)

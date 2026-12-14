@@ -56,14 +56,6 @@ class ProcessingStatus(StrEnum):
     SKIPPED = "skipped"
 
 
-class IngestionMode(StrEnum):
-    """Modes for batch ingestion operations."""
-
-    OVERWRITE = "overwrite"  # Clear existing, insert new
-    APPEND = "append"        # Keep existing, add new
-    SKIP = "skip"            # Skip if data exists
-
-
 class ArtifactType(StrEnum):
     """Supported artifact types for database operations."""
 

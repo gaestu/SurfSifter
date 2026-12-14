@@ -9,7 +9,6 @@ Features:
 - Download state and danger type mapping
 - URL chain extraction (redirect history)
 - StatisticsCollector integration for run tracking
-- Browser selection config widget (Chromium browsers only)
 
 Download Schema:
 - target_path, received_bytes, total_bytes
@@ -28,25 +27,30 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
     discover_unknown_tables,
     track_unknown_values,
 )
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     require_file_list,
     glob_to_sql_like,
@@ -62,6 +66,7 @@ from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     parse_downloads,
     get_download_stats,
@@ -79,8 +84,8 @@ from ._schemas import (
     DANGER_TYPE_MAP,
 )
 from core.logging import get_logger
-from core.database import delete_extraction_warnings_by_run, delete_urls_by_run
-from core.database.helpers.browser_downloads import delete_browser_downloads_by_run
+from core.output_paths import OutputNames, safe_name
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.downloads")
 
@@ -103,11 +108,13 @@ class ChromiumDownloadsExtractor(BaseExtractor):
     - Multi-partition extraction support
     - Schema warning support for unknown tables/values
     - StatisticsCollector integration for run tracking
-    - Browser selection config widget
 
     Added multi-partition extraction support
     Added schema warning support, removed URL deduplication
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_downloads", "urls", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -140,33 +147,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Chromium browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Chromium Downloads\nFiles: {file_count}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Chromium Downloads\nNo extraction yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -207,7 +189,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         callbacks.on_step("Initializing Chromium downloads extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Chromium downloads extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -241,8 +223,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Find the History files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium History databases")
@@ -253,8 +235,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                 evidence_conn, evidence_id, browsers, callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "download history databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -285,6 +267,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_history_files), "Extracting History databases")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
@@ -306,7 +290,12 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                                 )
 
                                 extracted = self._extract_file_from_info(
-                                    fs_to_use, file_info, output_dir, run_id
+                                    fs_to_use, file_info, output_dir, run_id,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    callbacks=callbacks,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 extracted["partition_index"] = partition_index
                                 manifest_data["files"].append(extracted)
@@ -378,14 +367,13 @@ class ChromiumDownloadsExtractor(BaseExtractor):
 
         Workflow:
             1. Load manifest.json
-            2. Delete previous run data (if re-running)
-            3. For each extracted file:
+            2. For each extracted file:
                - Parse SQLite database (downloads table)
                - Detect unknown tables and enum values
                - Insert downloads with forensic context
                - Cross-post all URLs to unified urls table
-            4. Flush schema warnings
-            5. Return summary statistics
+            3. Flush schema warnings
+            4. Return summary statistics
         """
         callbacks.on_step("Loading manifest")
 
@@ -393,6 +381,20 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
         evidence_label = config.get("evidence_label", "")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        files = manifest_data.get("files", [])
+        missing = missing_files(
+            [*(f.get("local_filename") for f in files), *companion_stored_paths(files)], output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"downloads": 0, "complete": 0, "dangerous": 0, "urls_crossposted": 0, "failed_files": 0, "schema_warnings": 0}
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -406,19 +408,6 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             evidence_id=evidence_id,
         )
 
-        # Delete previous downloads from this run (for re-ingestion)
-        callbacks.on_step("Cleaning previous run data")
-        # The run id falls back to "unknown": delete only this extractor's
-        # rows (#132).
-        try:
-            delete_browser_downloads_by_run(
-                evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name]
-            )
-        except Exception as e:
-            LOGGER.debug("No previous run data to delete: %s", e)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         total_downloads = 0
         total_complete = 0
         total_dangerous = 0
@@ -430,7 +419,13 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             if callbacks.is_cancelled():
                 break
 
-            local_path = output_dir / file_info.get("local_filename", "")
+            # The stored name is relative to the output folder (#174)
+            local_filename = file_info.get("local_filename")
+            if not local_filename:
+                callbacks.on_log("File not found: the manifest names no local file", level="warning")
+                failed_files += 1
+                continue
+            local_path = resolve_stored_path(local_filename, output_dir)
             if not local_path.exists():
                 callbacks.on_log(f"File not found: {local_path}", level="warning")
                 failed_files += 1
@@ -439,10 +434,12 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             callbacks.on_progress(i + 1, len(files), f"Parsing {local_path.name}")
 
             try:
-                counts = self._ingest_file(
-                    local_path, evidence_conn, evidence_id, file_info, run_id, callbacks,
-                    warning_collector=warning_collector,
-                )
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    counts = self._ingest_file(
+                        local_path, conn, evidence_id, file_info, run_id, callbacks,
+                        warning_collector=warning_collector,
+                    )
                 total_downloads += counts["total"]
                 total_complete += counts["complete"]
                 total_dangerous += counts["dangerous"]
@@ -484,12 +481,6 @@ class ChromiumDownloadsExtractor(BaseExtractor):
     # =========================================================================
     # Private helpers
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"
 
     def _get_tool_version(self) -> str:
         """Get tool version string."""
@@ -638,10 +629,21 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        run_id: str
+        run_id: str,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Extract a single History file from evidence (dict-based API for multi-partition).
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy. The ``-wal``, ``-journal`` and
+        ``-shm`` files go beside the copy (#151); one that the file list has
+        and that cannot be copied is recorded in ``manifest_data``.
 
         Args:
             evidence_fs: Evidence filesystem handle
@@ -664,7 +666,11 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         partition_index = file_info.get("partition_index", 0)
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_History"
-        dest_path = output_dir / filename
+        # The hash is short: two paths with the same hash get numbered copies
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
+        filename = dest_path.name
 
         # Read and write file
         file_content = evidence_fs.read_file(source_path)
@@ -675,26 +681,19 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         sha256_hash = hashlib.sha256(file_content).hexdigest()
         size = len(file_content)
 
-        # Copy companion files (WAL, journal, shm) for SQLite recovery
-        companion_files = []
-        for suffix in ["-wal", "-journal", "-shm"]:
-            companion_path = source_path + suffix
-            try:
-                companion_content = evidence_fs.read_file(companion_path)
-                companion_dest = Path(str(dest_path) + suffix)
-                companion_dest.write_bytes(companion_content)
-                companion_files.append({
-                    "suffix": suffix,
-                    "size_bytes": len(companion_content),
-                })
-            except Exception:
-                pass  # Companion doesn't exist
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
         return {
             "copy_status": "ok",
             "source_path": source_path,
             "local_filename": filename,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "browser": browser,
             "profile": profile,
             "logical_path": source_path,
@@ -796,7 +795,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         found_states = set()  # Track state values for schema warnings
         found_danger_types = set()  # Track danger_type values for schema warnings
 
-        with safe_sqlite_connect(local_path) as conn:
+        with safe_sqlite_connect(local_path, callbacks=callbacks) as conn:
             # Discover unknown tables (schema warnings)
             if warning_collector:
                 try:
@@ -885,6 +884,9 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                             "context": f"download_referrer:{browser}:{profile}",
                             "first_seen_utc": download.start_time_iso,
                         })
+                except sqlite3.Error:
+                    # A write error fails the whole file (the caller takes it back)
+                    raise
                 except Exception as e:
                     LOGGER.debug("Failed to insert download: %s", e)
 
@@ -907,11 +909,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
 
         # Cross-post URLs to unified urls table for analysis
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                counts["urls_table"] = len(url_records)
-                LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post download URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            counts["urls_table"] = len(url_records)
+            LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
 
         return counts

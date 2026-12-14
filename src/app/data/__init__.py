@@ -52,6 +52,8 @@ from ._file_list import (
 from ._images import ImageQueryMixin
 from ._urls import (
     UrlCursor,
+    UrlDeduplicationCancelled,
+    UrlDeduplicationFailed,
     UrlDomainChildPage,
     UrlDomainChildQuery,
     UrlDomainGroup,
@@ -94,6 +96,8 @@ __all__ = [
     "ImageQueryMixin",
     "QueryCancelledError",
     "UrlCursor",
+    "UrlDeduplicationCancelled",
+    "UrlDeduplicationFailed",
     "UrlDomainChildPage",
     "UrlDomainChildQuery",
     "UrlDomainGroup",

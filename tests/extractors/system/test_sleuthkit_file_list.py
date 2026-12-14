@@ -441,7 +441,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_fls_availability_check_not_found(self, evidence_db):
         """Check fls availability when not installed."""
-        with patch("shutil.which", return_value=None):
+        with patch("core.executable_lookup.find_executable", return_value=None):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -451,7 +451,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_fls_availability_check_found(self, evidence_db):
         """Check fls availability when installed."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -461,7 +461,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_generate_returns_error_when_fls_missing(self, evidence_db):
         """Generate returns error result when fls not available."""
-        with patch("shutil.which", return_value=None):
+        with patch("core.executable_lookup.find_executable", return_value=None):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -475,7 +475,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_batch_insert(self, evidence_db):
         """Test batch insert of entries."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -534,7 +534,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_batch_insert_marks_realloc_rows_in_metadata(self, evidence_db):
         """Only a "(deleted-realloc)" row gets the realloc metadata (#121)."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -576,7 +576,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_clear_existing(self, evidence_db):
         """Test clearing existing entries."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             # Insert some data first
             evidence_db.execute("""
                 INSERT INTO file_list (evidence_id, file_path, file_name, import_timestamp)
@@ -614,7 +614,7 @@ class TestSleuthKitFileListGenerator:
         """)
         evidence_db.commit()
 
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -625,7 +625,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_drop_and_create_indexes(self, evidence_db):
         """Test index drop/create for bulk insert optimization."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -653,7 +653,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_duplicate_path_ignored(self, evidence_db):
         """Test that duplicate paths are ignored (INSERT OR IGNORE)."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -686,7 +686,7 @@ class TestSleuthKitFileListGenerator:
 
     def test_same_path_different_partitions(self, evidence_db):
         """Test that same path on different partitions is allowed."""
-        with patch("shutil.which", return_value="/usr/bin/fls"):
+        with patch("core.executable_lookup.find_executable", return_value="/usr/bin/fls"):
             generator = SleuthKitFileListGenerator(
                 evidence_conn=evidence_db,
                 evidence_id=1,
@@ -964,9 +964,23 @@ class TestSchemaMigration:
         conn.close()
 
 
+def _create_released_baseline_without_file_list(conn: sqlite3.Connection) -> None:
+    """Create the evidence baseline (0001) as every released version wrote it, without `file_list`.
+
+    The baseline has not changed since the first public release. The later
+    migrations change its tables, so the stand-in database needs all of them;
+    the test then creates `file_list` in its old form.
+    """
+    from core.database import EVIDENCE_MIGRATIONS_DIR
+
+    baseline = EVIDENCE_MIGRATIONS_DIR / "0001_evidence_schema.sql"
+    conn.executescript(baseline.read_text(encoding="utf-8"))
+    conn.execute("DROP TABLE file_list")
+
+
 @pytest.mark.compat
 class TestV18xUpgradePath:
-    """Regression tests for v1.8.x →  evidence database upgrade."""
+    """Regression tests for the upgrade of a v1.8.x evidence database to the current schema."""
 
     def test_ensure_file_list_partition_columns_adds_missing(self):
         """Test that _ensure_file_list_partition_columns adds columns when missing."""
@@ -1024,7 +1038,7 @@ class TestV18xUpgradePath:
 
         conn = sqlite3.connect(":memory:")
 
-        # Create  schema (already has the columns)
+        # Create the current schema (already has the columns)
         conn.execute("""
             CREATE TABLE file_list (
                 id INTEGER PRIMARY KEY,
@@ -1055,7 +1069,7 @@ class TestV18xUpgradePath:
         conn.close()
 
     def test_v18x_database_upgrade_full_flow(self, tmp_path):
-        """Integration test: simulate opening a v1.8.x evidence database in."""
+        """Integration test: simulate opening a v1.8.x evidence database in the current version."""
         from core.database import migrate
         from core.database import _ensure_file_list_partition_columns, EVIDENCE_MIGRATIONS_DIR
 
@@ -1074,6 +1088,7 @@ class TestV18xUpgradePath:
             )
         """)
         conn.execute("INSERT INTO schema_version (version, applied_at_utc) VALUES (1, '2024-01-01T00:00:00Z')")
+        _create_released_baseline_without_file_list(conn)
 
         # Create old file_list schema
         conn.execute("""
@@ -1098,21 +1113,6 @@ class TestV18xUpgradePath:
                 UNIQUE(evidence_id, file_path)
             )
         """)
-        conn.execute("""
-            CREATE TABLE urls (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url TEXT NOT NULL,
-                domain TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE url_matches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url_id INTEGER NOT NULL
-            )
-        """)
         # Create the old unique index (v1.8.x style, without partition_index)
         conn.execute("CREATE UNIQUE INDEX idx_file_list_unique_path ON file_list(evidence_id, file_path)")
 
@@ -1124,15 +1124,15 @@ class TestV18xUpgradePath:
         conn.commit()
         conn.close()
 
-        # Now re-open as  would (migrate + ensure columns)
+        # Now re-open as the current version would (migrate + ensure columns)
         conn = sqlite3.connect(db_path)
 
-        # Run migrations (0002 is a no-op marker, 0003 adds extractor_statistics)
         migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
 
-        # Verify all migrations were recorded (update when new migrations are added)
+        # Every migration of the folder is recorded
+        expected = sorted(int(path.name.split("_", 1)[0]) for path in EVIDENCE_MIGRATIONS_DIR.glob("*.sql"))
         versions = [row[0] for row in conn.execute("SELECT version FROM schema_version ORDER BY version")]
-        assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert versions == expected
 
         # Run column fixup (this is the critical step)
         _ensure_file_list_partition_columns(conn)
@@ -1185,6 +1185,7 @@ class TestV18xUpgradePath:
             )
         """)
         conn.execute("INSERT INTO schema_version (version, applied_at_utc) VALUES (1, '2024-01-01T00:00:00Z')")
+        _create_released_baseline_without_file_list(conn)
 
         conn.execute("""
             CREATE TABLE file_list (
@@ -1193,21 +1194,6 @@ class TestV18xUpgradePath:
                 file_path TEXT NOT NULL,
                 file_name TEXT NOT NULL,
                 import_timestamp TEXT NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE urls (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url TEXT NOT NULL,
-                domain TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE url_matches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url_id INTEGER NOT NULL
             )
         """)
         # This is the OLD unique index that doesn't include partition_index
@@ -1220,13 +1206,15 @@ class TestV18xUpgradePath:
         migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
         _ensure_file_list_partition_columns(conn)
 
-        # Verify unique index was updated to include partition_index
-        # Get index definition
+        # Verify the unique key replaced the path-only index (#159)
         index_sql = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_file_list_unique_path'"
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_file_list_unique_entry'"
         ).fetchone()[0]
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='idx_file_list_unique_path'"
+        ).fetchone()[0] == 0
 
-        # The new index should include COALESCE(partition_index, -1)
+        # The key should include COALESCE(partition_index, -1)
         assert "partition_index" in index_sql.lower(), f"Index not updated: {index_sql}"
 
         # Now test: insert same path on two different partitions - should succeed
@@ -1306,6 +1294,7 @@ class TestV18xUpgradePath:
             )
         """)
         conn.execute("INSERT INTO schema_version (version, applied_at_utc) VALUES (1, '2024-01-01T00:00:00Z')")
+        _create_released_baseline_without_file_list(conn)
 
         # This creates an auto-index (sqlite_autoindex_file_list_1)
         conn.execute("""
@@ -1316,21 +1305,6 @@ class TestV18xUpgradePath:
                 file_name TEXT NOT NULL,
                 import_timestamp TEXT NOT NULL,
                 UNIQUE(evidence_id, file_path)
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE urls (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url TEXT NOT NULL,
-                domain TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE url_matches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                evidence_id INTEGER NOT NULL,
-                url_id INTEGER NOT NULL
             )
         """)
 
@@ -1361,7 +1335,8 @@ class TestV18xUpgradePath:
         index_names = [row[0] for row in indexes]
         auto_indexes = [name for name in index_names if name.startswith("sqlite_autoindex_")]
         assert len(auto_indexes) == 0, f"Auto-index should have been removed: {auto_indexes}"
-        assert "idx_file_list_unique_path" in index_names
+        assert "idx_file_list_unique_entry" in index_names
+        assert "idx_file_list_unique_path" not in index_names
 
         # Verify columns were added
         columns = {row[1] for row in conn.execute("PRAGMA table_info(file_list)")}
@@ -1425,11 +1400,14 @@ class TestV18xUpgradePath:
         # Run the upgrade helper (columns won't be added, but index should be fixed)
         _ensure_file_list_partition_columns(conn)
 
-        # Verify index was updated
+        # Verify the unique key replaced the old index (#159)
         new_sql = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE name='idx_file_list_unique_path'"
+            "SELECT sql FROM sqlite_master WHERE name='idx_file_list_unique_entry'"
         ).fetchone()[0]
         assert "partition_index" in new_sql.lower(), f"Index not updated: {new_sql}"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='idx_file_list_unique_path'"
+        ).fetchone()[0] == 0
 
         # Verify duplicate paths across partitions now work
         conn.execute("""

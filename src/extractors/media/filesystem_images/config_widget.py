@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QGroupBox,
-    QLabel,
     QLineEdit,
     QPlainTextEdit,
     QSpinBox,
@@ -24,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QGridLayout,
 )
+from extractors._shared.gui_text import PlainLabel, plain_text
 
 from extractors.image_signatures import SUPPORTED_IMAGE_EXTENSIONS
 from .parallel_extractor import MAX_WORKERS_CAP
@@ -56,7 +56,7 @@ class FilesystemImagesConfigWidget(QWidget):
         patterns_layout = QVBoxLayout(patterns_group)
 
         # Include patterns
-        include_label = QLabel("Include Patterns (one per line, leave empty for all files):")
+        include_label = PlainLabel("Include Patterns (one per line, leave empty for all files):")
         self._include_edit = QPlainTextEdit()
         self._include_edit.setPlaceholderText(
             "Examples:\n"
@@ -69,7 +69,7 @@ class FilesystemImagesConfigWidget(QWidget):
         self._include_edit.textChanged.connect(lambda: self.configChanged.emit())
 
         # Exclude patterns
-        exclude_label = QLabel("Exclude Patterns (one per line):")
+        exclude_label = PlainLabel("Exclude Patterns (one per line):")
         self._exclude_edit = QPlainTextEdit()
         self._exclude_edit.setPlaceholderText(
             "Examples:\n"
@@ -98,7 +98,7 @@ class FilesystemImagesConfigWidget(QWidget):
         size_layout = QHBoxLayout(size_group)
 
         # Minimum size
-        size_layout.addWidget(QLabel("Min:"))
+        size_layout.addWidget(PlainLabel("Min:"))
         self._min_size_spin = QSpinBox()
         self._min_size_spin.setRange(0, 999999)
         self._min_size_spin.setValue(1)  # Default: 1 KB (skip zero-byte OneDrive placeholders)
@@ -115,7 +115,7 @@ class FilesystemImagesConfigWidget(QWidget):
         size_layout.addSpacing(20)
 
         # Maximum size
-        size_layout.addWidget(QLabel("Max:"))
+        size_layout.addWidget(PlainLabel("Max:"))
         self._max_size_spin = QSpinBox()
         self._max_size_spin.setRange(0, 999999)
         self._max_size_spin.setValue(0)  # Default: 0 (no limit)
@@ -139,7 +139,7 @@ class FilesystemImagesConfigWidget(QWidget):
 
         # Common formats
         # stateChanged emits int, use lambda to ignore
-        ext_layout.addWidget(QLabel("Common:"), 0, 0)
+        ext_layout.addWidget(PlainLabel("Common:"), 0, 0)
         self._ext_jpg = QCheckBox("JPG/JPEG")
         self._ext_jpg.setChecked(True)
         self._ext_jpg.stateChanged.connect(lambda _: self.configChanged.emit())
@@ -161,7 +161,7 @@ class FilesystemImagesConfigWidget(QWidget):
         ext_layout.addWidget(self._ext_bmp, 0, 4)
 
         # Web formats
-        ext_layout.addWidget(QLabel("Web:"), 1, 0)
+        ext_layout.addWidget(PlainLabel("Web:"), 1, 0)
         self._ext_webp = QCheckBox("WebP")
         self._ext_webp.setChecked(True)
         self._ext_webp.stateChanged.connect(lambda _: self.configChanged.emit())
@@ -178,7 +178,7 @@ class FilesystemImagesConfigWidget(QWidget):
         ext_layout.addWidget(self._ext_heic, 1, 3)
 
         # Other formats
-        ext_layout.addWidget(QLabel("Other:"), 2, 0)
+        ext_layout.addWidget(PlainLabel("Other:"), 2, 0)
         self._ext_tiff = QCheckBox("TIFF")
         self._ext_tiff.setChecked(False)
         self._ext_tiff.stateChanged.connect(lambda _: self.configChanged.emit())
@@ -237,16 +237,16 @@ class FilesystemImagesConfigWidget(QWidget):
         parallel_group = QGroupBox("Performance")
         parallel_layout = QHBoxLayout(parallel_group)
 
-        parallel_layout.addWidget(QLabel("Parallel Workers:"))
+        parallel_layout.addWidget(PlainLabel("Parallel Workers:"))
         self._parallel_workers = QSpinBox()
         self._parallel_workers.setRange(0, MAX_WORKERS_CAP)
         self._parallel_workers.setValue(0)  # 0 = auto
         self._parallel_workers.setSpecialValueText("Auto")
         self._parallel_workers.setToolTip(
-            f"Number of parallel extraction workers (max {MAX_WORKERS_CAP}).\n"
+            plain_text(f"Number of parallel extraction workers (max {MAX_WORKERS_CAP}).\n"
             "Auto (0) uses CPU count minus 2.\n"
             "More workers = faster extraction from E01 images.\n"
-            "Each worker opens its own copy of the E01."
+            "Each worker opens its own copy of the E01.")
         )
         # Lambda ignores the int argument from valueChanged
         self._parallel_workers.valueChanged.connect(lambda _: self.configChanged.emit())
@@ -255,7 +255,7 @@ class FilesystemImagesConfigWidget(QWidget):
         # Add detected CPU count hint
         cpu_count = os.cpu_count() or 4
         parallel_layout.addWidget(
-            QLabel(f"(detected: {cpu_count} CPUs, auto={MAX_WORKERS_CAP})")
+            PlainLabel(f"(detected: {cpu_count} CPUs, auto={MAX_WORKERS_CAP})")
         )
         parallel_layout.addStretch()
 

@@ -47,10 +47,13 @@ class ExtractorCallbacks(Protocol):
 
         Args:
             error: Short error message
-            details: Detailed error information (traceback, etc.)
+            details: What failed, in one sentence. Not a traceback: it
+                goes to the application log with ``LOGGER.error(...,
+                exc_info=True)``; the evidence log writes error and details
+                on one line.
 
         Example:
-            callbacks.on_error("Failed to parse file", traceback.format_exc())
+            callbacks.on_error("Failed to parse file", f"{path}: {exc}")
         """
         ...
 

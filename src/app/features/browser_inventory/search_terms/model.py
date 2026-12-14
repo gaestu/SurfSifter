@@ -8,19 +8,20 @@ Initial implementation for Chromium keyword_search_terms.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
 from core.database.helpers.browser_search_terms import (
     get_search_terms,
     get_search_terms_stats,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SearchTermsTableModel(QAbstractTableModel):
@@ -166,6 +167,7 @@ class SearchTermsTableModel(QAbstractTableModel):
             return 0
         return len(self.COLUMNS)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for cell."""
         if not index.isValid():

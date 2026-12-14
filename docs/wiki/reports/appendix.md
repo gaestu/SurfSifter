@@ -15,3 +15,5 @@ Appendix items are data-only modules that appear after the main report sections.
 - [[reports/appendix/download-audit|Download Audit Log]]
 - [[reports/appendix/download-list|Download List]]
 - [[reports/appendix/web-storage|Web Storage List]]
+- [[reports/appendix/site-engagement|Site Engagement]]
+- [[reports/appendix/tooling-manifest|Tooling & Dependencies Manifest]]

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 from PIL import Image
 
 from ...base import BaseExtractor, ExtractorMetadata
@@ -30,19 +30,28 @@ from extractors._shared.carving.worker import (
     parse_foremost_audit,
 )
 from extractors._shared.carving.enrichment import parse_foremost_audit_with_bytes
-from extractors._shared.carving.ingestion import run_image_ingestion
+from extractors._shared.carving.ingestion import (
+    carved_dir_of,
+    carving_stored_paths,
+    run_image_ingestion,
+)
+from extractors._shared.extracted_paths import missing_files, report_missing_files
 from extractors._shared.carving.common import (
-    generate_run_id,
     get_evidence_context,
     create_manifest,
 )
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
+from ..._shared.tool_calls import ToolCallLog
 
 LOGGER = get_logger("extractors.foremost_carver")
 
 
 class ForemostCarverExtractor(BaseExtractor):
     """Foremost-only image carving extractor."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("image_discoveries",)
 
     # Default carving configuration (dynamically generates config file)
     DEFAULT_FILE_TYPES = {
@@ -151,38 +160,6 @@ class ForemostCarverExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("carved_files", data.get("files", [])))
-            tool_obj = data.get("tool") or {}
-            tool = tool_obj.get("name") or "foremost"
-            ingested = data.get("ingestion", {})
-            skipped = ingested.get("skipped_duplicates", 0) if isinstance(ingested, dict) else 0
-
-            # Get command for verbosity
-            command_list = data.get("command", [])
-            command_str = " ".join(command_list) if isinstance(command_list, list) else str(command_list)
-
-            status_text = (
-                "Foremost (Image Carving)\n"
-                f"Files carved: {file_count}\n"
-                f"Tool: {tool}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}\n"
-                f"Duplicates skipped: {skipped}\n"
-                f"Command: {command_str}"
-            )
-        else:
-            status_text = "Foremost (Image Carving)\nNo extraction run yet"
-        return QLabel(status_text, parent)
-
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         extractor_name = self.metadata.name
         if config and "extractor_name" in config:
@@ -198,7 +175,7 @@ class ForemostCarverExtractor(BaseExtractor):
     ) -> bool:
         callbacks.on_step("Initializing Foremost carving")
         start_time = datetime.now(timezone.utc)
-        run_id = generate_run_id()
+        run_id = run_id_for(config)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         evidence_id = config.get("evidence_id", 1)
@@ -221,12 +198,24 @@ class ForemostCarverExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, "failed")
             return False
 
+        # A process_log row for every program call of the run: ewfmount,
+        # foremost, fusermount (#126)
+        tool_calls = ToolCallLog.for_run(
+            config,
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            run_dir=output_dir,
+        )
         try:
             run_result = run_carving_extraction(
                 evidence_fs=evidence_fs,
                 output_dir=output_dir,
                 carving_tool="foremost",
                 tool_path=foremost.path,
+                tool_calls=tool_calls,
+                carver_version=foremost.version,
                 file_types=file_types,
                 callbacks=callbacks,
             )
@@ -262,6 +251,8 @@ class ForemostCarverExtractor(BaseExtractor):
                 returncode=run_result.returncode,
                 stdout=run_result.stdout,
                 stderr=run_result.stderr,
+                tool_calls=run_result.tool_calls,
+                notes=run_result.notes,
                 audit_entries=audit_entries,
             )
         except ManifestValidationError as exc:
@@ -412,6 +403,17 @@ class ForemostCarverExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
 
+        # A file the manifest names and that is not there stops the run
+        # and the rows of the earlier ingestion stay (#174)
+        missing = missing_files(carving_stored_paths(manifest_data), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return False
+
         # Start statistics tracking for ingestion - use run_id from manifest
         evidence_label = config.get("evidence_label", "")
         stats = StatisticsCollector.instance()
@@ -426,7 +428,7 @@ class ForemostCarverExtractor(BaseExtractor):
             return False
 
         # Parse audit.txt to build offset map for enrichment
-        audit_path = output_dir / "carved" / "audit.txt"
+        audit_path = carved_dir_of(manifest_data, output_dir) / "audit.txt"
         offset_map = {}
         if audit_path.exists():
             offset_map = parse_foremost_audit_with_bytes(audit_path)

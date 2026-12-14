@@ -79,10 +79,11 @@ def run_batch(case_context, tmp_path, extractor) -> tuple:
 def test_partial_run_is_reported_as_partial(case_context, tmp_path, qtbot):
     extractor = _FakeExtractor(tmp_path / "output", "partial")
 
-    (succeeded, partial, skipped, failed, cancelled), log = run_batch(case_context, tmp_path, extractor)
+    (succeeded, partial, skipped, failed, cancelled, cancelled_extractors), log = run_batch(case_context, tmp_path, extractor)
 
     assert extractor.ingested == 1
     assert succeeded == [] and skipped == [] and failed == [] and cancelled is False
+    assert cancelled_extractors == []
     assert partial == ["Fake Extractor"]
     assert any("Completed Fake Extractor with status 'partial'" in line for line in log), log
 
@@ -91,7 +92,7 @@ def test_partial_run_is_reported_as_partial(case_context, tmp_path, qtbot):
 def test_other_runs_stay_succeeded(case_context, tmp_path, qtbot, status):
     extractor = _FakeExtractor(tmp_path / "output", status)
 
-    (succeeded, partial, skipped, failed, _), log = run_batch(case_context, tmp_path, extractor)
+    (succeeded, partial, skipped, failed, _, _), log = run_batch(case_context, tmp_path, extractor)
 
     assert succeeded == ["Fake Extractor"]
     assert partial == [] and skipped == [] and failed == []
@@ -162,7 +163,7 @@ def test_partial_run_whose_ingestion_fails_is_failed(case_context, tmp_path, qtb
         lambda self, *args: (False, "boom"),
     )
 
-    (succeeded, partial, skipped, failed, _), _ = run_batch(case_context, tmp_path, extractor)
+    (succeeded, partial, skipped, failed, _, _), _ = run_batch(case_context, tmp_path, extractor)
 
     assert succeeded == [] and partial == [] and skipped == []
     assert failed == [("Fake Extractor", "Ingestion failed: boom")]

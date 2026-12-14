@@ -31,6 +31,7 @@ from unittest.mock import Mock
 import pytest
 
 from core.statistics_collector import StatisticsCollector
+from tests.fixtures.browser_search_limit import LIMITABLE, search_only
 from tests.fixtures.file_list_discovery import (
     ARTIFACT_PATHS,
     EWF_PATHS,
@@ -113,7 +114,11 @@ def _patch_open(monkeypatch, opener, roots):
     return opened
 
 
-def _run(name, fs, conn, extractor_registry, case_context, tmp_path):
+def _run(name, fs, conn, extractor_registry, case_context, tmp_path, monkeypatch):
+    # The subject is the partition, not the browser coverage: the Chromium
+    # files of ARTIFACT_PATHS are Chrome's (tests/fixtures/browser_search_limit.py)
+    if name in LIMITABLE:
+        search_only(monkeypatch, name, ("chrome",))
     output_dir = tmp_path / "output" / name
     output_dir.mkdir(parents=True)
     callbacks = mock_callbacks()
@@ -162,6 +167,7 @@ def test_unreadable_listed_partition_is_skipped(
 
     ok, output_dir, callbacks = _run(
         name, open_fs, listed_on_partition_2, extractor_registry, case_context, tmp_path,
+        monkeypatch,
     )
 
     # The run ends, with a manifest: partial, a note, the files under skipped_files
@@ -215,6 +221,7 @@ def test_readable_listed_partition_is_read(
 
     ok, output_dir, callbacks = _run(
         name, open_fs, listed_on_partition_2, extractor_registry, case_context, tmp_path,
+        monkeypatch,
     )
 
     assert ok is not False
@@ -250,6 +257,7 @@ def test_listed_file_missing_on_its_partition_is_not_ok(
 
     ok, output_dir, callbacks = _run(
         name, open_fs, listed_on_partition_2, extractor_registry, case_context, tmp_path,
+        monkeypatch,
     )
 
     assert ok is not False

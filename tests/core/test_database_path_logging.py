@@ -4,12 +4,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.data.case_data import CaseDataAccess
+from core.logging import get_logger
 
 
 def test_case_data_access_logs_default_database_path():
     """Test that CaseDataAccess logs when using default database."""
-    import logging
-
     with tempfile.TemporaryDirectory() as tmpdir:
         case_folder = Path(tmpdir)
         db_path = case_folder / "test_surfsifter.sqlite"
@@ -18,7 +17,7 @@ def test_case_data_access_logs_default_database_path():
         db_path.touch()
 
         # Capture log messages from _base module (where BaseDataAccess logs)
-        with patch.object(logging.getLogger("app.data._base"), "info") as mock_info:
+        with patch.object(get_logger("app.data._base"), "info") as mock_info:
             # Create CaseDataAccess without db_path (uses default)
             case_data = CaseDataAccess(case_folder)
 
@@ -32,8 +31,6 @@ def test_case_data_access_logs_default_database_path():
 
 def test_case_data_access_logs_specified_database_path():
     """Test that CaseDataAccess logs when using specified database."""
-    import logging
-
     with tempfile.TemporaryDirectory() as tmpdir:
         case_folder = Path(tmpdir)
         custom_db_path = case_folder / "CUSTOM-001_surfsifter.sqlite"
@@ -42,7 +39,7 @@ def test_case_data_access_logs_specified_database_path():
         custom_db_path.touch()
 
         # Capture log messages from _base module (where BaseDataAccess logs)
-        with patch.object(logging.getLogger("app.data._base"), "info") as mock_info:
+        with patch.object(get_logger("app.data._base"), "info") as mock_info:
             # Create CaseDataAccess with custom db_path
             case_data = CaseDataAccess(case_folder, custom_db_path)
 
@@ -56,7 +53,6 @@ def test_case_data_access_logs_specified_database_path():
 
 def test_iter_urls_logs_query_results(tmp_path):
     """Test that iter_urls logs the query details."""
-    import logging
     from core.database import DatabaseManager
 
     case_folder = tmp_path / "case"
@@ -91,7 +87,7 @@ def test_iter_urls_logs_query_results(tmp_path):
 
     # Capture log messages
     # iter_urls moved to app.data._urls module
-    with patch.object(logging.getLogger("app.data._urls"), "info") as mock_info:
+    with patch.object(get_logger("app.data._urls"), "info") as mock_info:
         # Create CaseDataAccess and query URLs
         case_data = CaseDataAccess(case_folder)
 

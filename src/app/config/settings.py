@@ -50,7 +50,6 @@ class NetworkSettings:
 class ToolPaths:
     bulk_extractor: str = ""
     foremost: str = ""
-    exiftool: str = ""
     ewfmount: str = ""
 
 
@@ -141,7 +140,10 @@ class AppSettings:
         window_data = data.get("window", {})
         window_fields = {f.name for f in WindowSettings.__dataclass_fields__.values()}
         window = WindowSettings(**{k: v for k, v in window_data.items() if k in window_fields})
-        tools = ToolPaths(**data.get("tools", {}))
+        # An entry of an earlier version (exiftool) is dropped
+        tools_data = data.get("tools", {})
+        tools_fields = {f.name for f in ToolPaths.__dataclass_fields__.values()}
+        tools = ToolPaths(**{k: v for k, v in tools_data.items() if k in tools_fields})
         network = NetworkSettings(**data.get("network", {}))
         sandbox_data = data.get("sandbox", {})
         sandbox_fields = {f.name for f in SandboxSettings.__dataclass_fields__.values()}

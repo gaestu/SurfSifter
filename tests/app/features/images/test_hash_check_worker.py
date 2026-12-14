@@ -4,6 +4,7 @@ import sqlite3
 from hashlib import sha256
 from pathlib import Path
 
+from extractors._shared.run_id import is_run_id
 from tests.fixtures.helpers import prepare_case_with_data
 
 
@@ -36,7 +37,7 @@ def test_hash_check_worker_matches_text_hashlist(tmp_path: Path, monkeypatch) ->
         ).fetchone()
         process_row = evidence_conn.execute(
             """
-            SELECT id, task, command, exit_code, stdout, stderr
+            SELECT run_id, task, command, exit_code, stdout, stderr, status, records_ingested
             FROM process_log
             WHERE evidence_id = ? AND task = 'hash_check'
             """,
@@ -44,7 +45,9 @@ def test_hash_check_worker_matches_text_hashlist(tmp_path: Path, monkeypatch) ->
         ).fetchone()
 
     expected_version = sha256(hashlist_content.encode("utf-8")).hexdigest()
-    expected_run_id = f"hash_check:{process_row[0]}"
+    # The matches carry the run id of the process_log row (#168)
+    expected_run_id = process_row[0]
+    assert is_run_id(expected_run_id)
     assert row == (
         "known_images",
         "deadbeef",
@@ -60,6 +63,8 @@ def test_hash_check_worker_matches_text_hashlist(tmp_path: Path, monkeypatch) ->
         0,
         "matches=1",
         "",
+        "success",
+        1,
     )
 
 

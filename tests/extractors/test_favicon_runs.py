@@ -1,15 +1,14 @@
-"""Ingesting a favicon run again leaves the other runs alone (issue #131).
+"""Ingesting a favicon run: the latest run replaces the earlier ones.
 
 Before evidence migration 0013 the favicons key had no run_id: a second run of
 the same database wrote no favicon rows and mapped its pages to the rows of
-the first run. Ingesting the second run again then duplicated its mappings
-(Chromium, Firefox), and ingesting the first run again deleted them through
-ON DELETE CASCADE (Chromium, Firefox, Safari).
+the first run (issue #131). Since #155 the latest ingestion of an extractor
+replaces the rows of all its earlier runs.
 
-Each test runs the three steps of the issue on one database whose one icon is
-used by two pages: ingest run1 and run2, ingest run2 again, ingest run1
-again. After every step each run has its own favicon row and its own two
-mappings, and every mapping points to a row of its own run and database.
+Each test ingests run1, run2, run2 again and run1 again, on one database whose
+one icon is used by two pages. After every step only the run ingested last
+has rows: its own favicon row and its own two mappings, and every mapping
+points to a row of its own run and database.
 """
 from __future__ import annotations
 
@@ -21,7 +20,7 @@ import pytest
 
 from extractors.browser.chromium.favicons import ChromiumFaviconsExtractor
 from extractors.browser.firefox.favicons import FirefoxFaviconsExtractor
-from extractors.browser.safari.favicons.ingestion import FaviconsIngestionHandler
+from extractors.browser.safari.favicons import SafariFaviconsExtractor
 from tests.extractors.test_favicon_counts import (
     SAFARI_DB_SOURCE,
     _Callbacks,
@@ -57,36 +56,6 @@ def _mapped_rows(conn, run_id):
     )
 
 
-def _assert_runs_intact(conn, run_ids, *, browser, source_path, partition_index, rows_per_run=1):
-    assert _per_run(conn, "favicon_mappings", run_ids) == {run_id: 2 for run_id in run_ids}
-    assert _per_run(conn, "favicons", run_ids) == {run_id: rows_per_run for run_id in run_ids}
-    for run_id in run_ids:
-        assert _mapped_rows(conn, run_id) == [
-            (page, run_id, browser, source_path, partition_index) for page in PAGES
-        ]
-    # No mapping without its favicon row
-    assert conn.execute(
-        "SELECT COUNT(*) FROM favicon_mappings m LEFT JOIN favicons f ON f.id = m.favicon_id"
-        " WHERE f.id IS NULL"
-    ).fetchone()[0] == 0
-
-
-def _run_steps(ingest, conn, run_ids, **expected):
-    run1, run2 = run_ids
-    first = ingest(run1)
-    second = ingest(run2)
-    _assert_runs_intact(conn, run_ids, **expected)
-
-    # The second run writes its own rows, so its count is its icons again
-    assert first == second
-
-    ingest(run2)
-    _assert_runs_intact(conn, run_ids, **expected)
-
-    ingest(run1)
-    _assert_runs_intact(conn, run_ids, **expected)
-
-
 # ---------------------------------------------------------------------------
 # Chromium
 # ---------------------------------------------------------------------------
@@ -111,8 +80,12 @@ def _chromium_output(tmp_path: Path, run_id: str) -> Path:
     return output_dir
 
 
-def test_chromium_ingesting_a_run_again_leaves_the_other_run_alone(evidence_db, case_context, tmp_path) -> None:
-    outputs = {run_id: _chromium_output(tmp_path, run_id) for run_id in ("run1", "run2")}
+def test_chromium_ingesting_another_run_replaces_the_earlier_one(evidence_db, case_context, tmp_path) -> None:
+    """The latest ingestion replaces the rows of every earlier run of the
+    extractor (#155); its favicon row and its two mappings are there once,
+    and every mapping points to the row of its own run and database."""
+    run_ids = ("run1", "run2")
+    outputs = {run_id: _chromium_output(tmp_path, run_id) for run_id in run_ids}
     extractor = ChromiumFaviconsExtractor()
 
     def ingest(run_id):
@@ -120,12 +93,29 @@ def test_chromium_ingesting_a_run_again_leaves_the_other_run_alone(evidence_db, 
             outputs[run_id], evidence_db, case_context.evidence_id,
             {"evidence_label": case_context.evidence_label}, MagicMock(**{"is_cancelled.return_value": False}),
         )
+        assert result.status == "success", result
         return result["favicons"], result["favicon_mappings"]
 
-    _run_steps(
-        ingest, evidence_db, ("run1", "run2"),
-        browser="chrome", source_path=CHROMIUM_SOURCE, partition_index=2,
-    )
+    counts = []
+    for run_id in ("run1", "run2", "run2", "run1"):
+        counts.append(ingest(run_id))
+        assert _per_run(evidence_db, "favicon_mappings", run_ids) == {
+            other: (2 if other == run_id else 0) for other in run_ids
+        }
+        assert _per_run(evidence_db, "favicons", run_ids) == {
+            other: (1 if other == run_id else 0) for other in run_ids
+        }
+        assert _mapped_rows(evidence_db, run_id) == [
+            (page, run_id, "chrome", CHROMIUM_SOURCE, 2) for page in PAGES
+        ]
+        # No mapping without its favicon row
+        assert evidence_db.execute(
+            "SELECT COUNT(*) FROM favicon_mappings m LEFT JOIN favicons f ON f.id = m.favicon_id"
+            " WHERE f.id IS NULL"
+        ).fetchone()[0] == 0
+
+    # Every ingestion writes its own rows, so its counts are the same
+    assert len(set(counts)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -151,8 +141,12 @@ def _firefox_output(tmp_path: Path, run_id: str) -> Path:
     return output_dir
 
 
-def test_firefox_ingesting_a_run_again_leaves_the_other_run_alone(evidence_db, case_context, tmp_path) -> None:
-    outputs = {run_id: _firefox_output(tmp_path, run_id) for run_id in ("run1", "run2")}
+def test_firefox_ingesting_another_run_replaces_the_earlier_one(evidence_db, case_context, tmp_path) -> None:
+    """The latest ingestion replaces the rows of every earlier run of the
+    extractor (#155); its favicon row and its two mappings are there once,
+    and every mapping points to the row of its own run and database."""
+    run_ids = ("run1", "run2")
+    outputs = {run_id: _firefox_output(tmp_path, run_id) for run_id in run_ids}
     extractor = FirefoxFaviconsExtractor()
 
     def ingest(run_id):
@@ -160,19 +154,38 @@ def test_firefox_ingesting_a_run_again_leaves_the_other_run_alone(evidence_db, c
             outputs[run_id], evidence_db, case_context.evidence_id,
             {"evidence_label": case_context.evidence_label}, MagicMock(**{"is_cancelled.return_value": False}),
         )
+        assert result.status == "success", result
         return result["favicons"], result["favicon_mappings"]
 
-    _run_steps(
-        ingest, evidence_db, ("run1", "run2"),
-        browser="firefox", source_path=FIREFOX_SOURCE, partition_index=2,
-    )
+    counts = []
+    for run_id in ("run1", "run2", "run2", "run1"):
+        counts.append(ingest(run_id))
+        expected = {other: (2 if other == run_id else 0) for other in run_ids}
+        assert _per_run(evidence_db, "favicon_mappings", run_ids) == expected
+        assert _per_run(evidence_db, "favicons", run_ids) == {
+            other: (1 if other == run_id else 0) for other in run_ids
+        }
+        assert _mapped_rows(evidence_db, run_id) == [
+            (page, run_id, "firefox", FIREFOX_SOURCE, 2) for page in PAGES
+        ]
+        # No mapping without its favicon row
+        assert evidence_db.execute(
+            "SELECT COUNT(*) FROM favicon_mappings m LEFT JOIN favicons f ON f.id = m.favicon_id"
+            " WHERE f.id IS NULL"
+        ).fetchone()[0] == 0
+
+    # Every ingestion writes its own rows, so its counts are the same
+    assert len(set(counts)) == 1
 
 
 # ---------------------------------------------------------------------------
 # Safari
 # ---------------------------------------------------------------------------
 
-def test_safari_ingesting_a_run_again_leaves_the_other_run_alone(evidence_db, case_context, tmp_path) -> None:
+def test_safari_ingesting_another_run_replaces_the_earlier_one(evidence_db, case_context, tmp_path) -> None:
+    """The latest ingestion replaces the rows of every earlier run of the
+    extractor (#155); its favicon rows and its two mappings are there once,
+    and every mapping points to a row of its own run and database."""
     run_ids = ("20260101T000000_run1", "20260102T000000_run2")
     png = _png_bytes()
     # One output folder per run, so each run can be ingested again on its own
@@ -180,18 +193,37 @@ def test_safari_ingesting_a_run_again_leaves_the_other_run_alone(evidence_db, ca
     for run_id in run_ids:
         outputs[run_id] = tmp_path / run_id
         _safari_run(outputs[run_id], run_id, png)
-    handler = FaviconsIngestionHandler("safari_favicons", "test")
+    extractor = SafariFaviconsExtractor()
 
     def ingest(run_id):
-        stats = handler.run(outputs[run_id], evidence_db, case_context.evidence_id, {}, _Callbacks())
-        return stats["favicons_inserted"], stats["mappings_inserted"]
+        result = extractor.run_ingestion(
+            outputs[run_id], evidence_db, case_context.evidence_id,
+            {"evidence_label": case_context.evidence_label}, _Callbacks(),
+        )
+        assert result.status == "success", result
+        return result["favicons_inserted"], result["mappings_inserted"]
 
-    # Each run also has a favicon row of its touch icon, which has no mapping
-    _run_steps(
-        ingest, evidence_db, run_ids,
-        browser="safari", source_path=SAFARI_DB_SOURCE, partition_index=None,
-        rows_per_run=2,
-    )
+    counts = []
+    for run_id in (*run_ids, run_ids[1], run_ids[0]):
+        counts.append(ingest(run_id))
+        assert _per_run(evidence_db, "favicon_mappings", run_ids) == {
+            other: (2 if other == run_id else 0) for other in run_ids
+        }
+        # The run also has a favicon row of its touch icon, which has no mapping
+        assert _per_run(evidence_db, "favicons", run_ids) == {
+            other: (2 if other == run_id else 0) for other in run_ids
+        }
+        assert _mapped_rows(evidence_db, run_id) == [
+            (page, run_id, "safari", SAFARI_DB_SOURCE, None) for page in PAGES
+        ]
+        # No mapping without its favicon row
+        assert evidence_db.execute(
+            "SELECT COUNT(*) FROM favicon_mappings m LEFT JOIN favicons f ON f.id = m.favicon_id"
+            " WHERE f.id IS NULL"
+        ).fetchone()[0] == 0
+
+    # Every ingestion writes its own rows, so its counts are the same
+    assert len(set(counts)) == 1
 
 
 @pytest.mark.parametrize("partition_index", [1, None])

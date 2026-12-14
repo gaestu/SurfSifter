@@ -14,8 +14,11 @@ evidence database and audit logger:
 - a failed generation returns ``failed`` with the extractor's error, and has
   its ``process_log`` row (exit code 1) and its manifest (status ``error``);
 - what cannot start returns ``failed`` with the reason: unknown extractor, no
-  case context, evidence that cannot be opened, directory evidence, existing
-  output, a run that is already active;
+  case context, evidence that cannot be opened, existing output, a run that
+  is already active;
+- directory evidence is listed by a walk of the folder, without SleuthKit
+  (issue #146): same records, rows without a partition number, and the
+  status row of the File List card says so;
 - an exception in the extractor returns ``failed`` with its first line;
 - Cancel returns ``cancelled`` at once and the worker is cleaned up when it
   ends;
@@ -33,6 +36,7 @@ replaced, and ``fls`` is a script (``tests.fixtures.fake_fls``).
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -185,10 +189,20 @@ def evidence_rows(env, sql: str) -> list[tuple]:
 
 
 def process_log_rows(env) -> list[tuple]:
+    """The rows of the runs; the rows of the fls calls are in fls_rows."""
     return evidence_rows(
         env,
         "SELECT task, extractor_name, exit_code, finished_at_utc IS NOT NULL, run_id IS NOT NULL "
-        "FROM process_log ORDER BY id",
+        "FROM process_log WHERE COALESCE(extractor_name, '') NOT LIKE '%:%' ORDER BY id",
+    )
+
+
+def fls_rows(env) -> list[tuple]:
+    """The rows of the fls calls (#126): one per partition and pass."""
+    return evidence_rows(
+        env,
+        "SELECT extractor_name, exit_code, run_id FROM process_log "
+        "WHERE COALESCE(extractor_name, '') LIKE '%:%' ORDER BY id",
     )
 
 
@@ -196,6 +210,13 @@ def file_list_rows(env) -> list[tuple]:
     return evidence_rows(
         env, "SELECT partition_index, file_path FROM file_list ORDER BY partition_index, file_path"
     )
+
+
+def file_list_times(env) -> set[tuple]:
+    """(has modified time, has accessed time) of the file list rows."""
+    return set(evidence_rows(
+        env, "SELECT modified_ts IS NOT NULL, accessed_ts IS NOT NULL FROM file_list"
+    ))
 
 
 def manifest_of(env) -> dict:
@@ -235,6 +256,10 @@ def test_successful_run_writes_process_log_manifest_and_file_list(tab, env, fake
 
     # process_log: one finished row of the extraction
     assert process_log_rows(env) == [("extract:file_list", "file_list", 0, 1, 1)]
+    (run_id,) = evidence_rows(env, "SELECT run_id FROM process_log WHERE extractor_name = 'file_list'")[0]
+    calls = fls_rows(env)
+    assert calls and {call[0] for call in calls} == {"file_list:fls"}
+    assert {call[2] for call in calls} == {run_id}
 
     # The file list, with the partition numbers of the detection
     assert file_list_rows(env) == [
@@ -448,7 +473,8 @@ def test_evidence_that_cannot_be_opened_is_reported_with_the_reason(tab, env, mo
         "The evidence could not be opened.\nFailed to mount E01 image.E01: no partition table",
     )
     assert tab.evidence_fs is None
-    assert process_log_rows(env) == []
+    # The run that was asked for has its row, an error (issue #168)
+    assert process_log_rows(env) == [("extract:file_list", "file_list", 1, 1, 1)]
 
 
 def test_evidence_is_mounted_on_demand_and_kept(tab, env, monkeypatch, three_partitions):
@@ -463,20 +489,56 @@ def test_evidence_is_mounted_on_demand_and_kept(tab, env, monkeypatch, three_par
     assert len(file_list_rows(env)) == 3
 
 
-def test_directory_evidence_is_not_started(tab, env, tmp_path, three_partitions):
+@pytest.fixture
+def folder_evidence(tab, tmp_path, monkeypatch):
+    """The tab's evidence is a folder; SleuthKit is not installed."""
     folder = tmp_path / "folder_evidence"
-    folder.mkdir()
+    for rel_path in ("Users/a/History", "Users/a/Cookies", "notes.txt"):
+        path = folder / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"content")
+    for module in (extractor_module, generator_module):
+        monkeypatch.setattr(module, "get_sleuthkit_bin", lambda name: None)
     tab.evidence_fs = MountedFS(folder)
+    return folder
+
+
+def test_directory_evidence_is_listed_by_a_folder_walk(tab, env, folder_evidence):
+    signals = Signals(tab)
 
     outcome = tab.run_extractor_unattended("file_list", **PROGRESS)
 
-    assert outcome.status == "failed"
-    assert outcome.error.startswith("File List cannot run: No file list is available for directory evidence")
-    assert process_log_rows(env) == []
-    # No worker ran: the evidence log is the record of why there is no file list
+    assert outcome == UnattendedRunOutcome("success", output_dir=env.output_dir)
+    assert file_list_rows(env) == [
+        (-1, "/Users/a/Cookies"), (-1, "/Users/a/History"), (-1, "/notes.txt"),
+    ]
+    assert process_log_rows(env) == [("extract:file_list", "file_list", 0, 1, 1)]
+    manifest = manifest_of(env)
+    assert manifest["source"] == "folder_walk"
+    assert manifest["status"] == "ok"
+    assert manifest["folder"] == str(folder_evidence)
+    assert manifest["file_times"] == "not_stored"
     evidence_log = env.evidence_log.read_text()
-    assert "[evidence.%d.file_list]" % env.ctx.evidence_id in evidence_log
-    assert "Automatic run not started: File List cannot run: No file list is available" in evidence_log
+    assert "Walking the evidence folder (no link is followed)" in evidence_log
+    assert signals.finished == [("File List", True, "File List extraction completed successfully.")]
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads every folder")
+def test_unreadable_folder_in_directory_evidence_returns_partial(tab, env, folder_evidence):
+    locked = folder_evidence / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        outcome = tab.run_extractor_unattended("file_list", **PROGRESS)
+    finally:
+        locked.chmod(0o755)
+
+    assert outcome == UnattendedRunOutcome("partial", output_dir=env.output_dir)
+    assert manifest_of(env)["incomplete_kinds"] == ["unreadable"]
+    assert len(file_list_rows(env)) == 3
+    assert "The file list is incomplete, entries can be missing: 1 folder or entry could not be read (locked" in (
+        env.evidence_log.read_text()
+    )
 
 
 def test_existing_output_is_never_deleted(tab, env, monkeypatch, three_partitions):
@@ -634,6 +696,71 @@ def test_status_row_shows_the_partitions_and_follows_the_runs(
         "allocated pass, exit code 1: "
         "Cannot read block 42; deleted pass, exit code 1: Cannot read block 42"
     ) in text
+
+
+def test_status_row_of_directory_evidence(shown_tab, env, qtbot, folder_evidence):
+    from core.database import set_folder_evidence_options
+
+    tab = shown_tab
+    # Before the folder is known as such: the row of an image
+    qtbot.waitUntil(lambda: "Database: No entries" in status_row_text(tab), timeout=TIMEOUT_MS)
+    assert "folder walk" not in status_row_text(tab)
+
+    conn = env.ctx.manager.get_evidence_conn(env.ctx.evidence_id, env.ctx.evidence_label)
+    set_folder_evidence_options(
+        conn, env.ctx.evidence_id,
+        store_file_times=True, writable_when_added=True, recorded_at_utc="2026-12-05T10:00:00Z",
+    )
+    (folder_evidence / "link").symlink_to(folder_evidence / "notes.txt")
+
+    outcome = tab.run_extractor_unattended("file_list", **PROGRESS)
+    assert outcome.status == "success"
+    qtbot.waitUntil(lambda: "Database: 3 entries" in status_row_text(tab), timeout=TIMEOUT_MS)
+    text = status_row_text(tab)
+    assert "Generated by: folder walk (directory evidence; no deleted files, no inodes)" in text
+    # The folder could be written to when it was added: no accessed time
+    assert (
+        "File times: stored, without the accessed time (given as the original times when the "
+        "folder was added; the accessed time is stored only for a folder on a read-only file system)"
+    ) in text
+    assert "Last walk: 1 link was not followed" in text
+    assert "SleuthKit" not in text
+    assert "Partitions:" not in text
+    assert "Last generation:" not in text
+    assert file_list_times(env) == {(1, 0)}
+
+
+def test_status_row_of_directory_evidence_on_a_read_only_file_system(
+    shown_tab, env, qtbot, folder_evidence, monkeypatch
+):
+    from core.database import set_folder_evidence_options
+
+    tab = shown_tab
+    conn = env.ctx.manager.get_evidence_conn(env.ctx.evidence_id, env.ctx.evidence_label)
+    set_folder_evidence_options(
+        conn, env.ctx.evidence_id,
+        store_file_times=True, writable_when_added=False, recorded_at_utc="2026-12-05T10:00:00Z",
+    )
+    monkeypatch.setattr(MountedFS, "on_read_only_file_system", lambda self: True)
+
+    assert tab.run_extractor_unattended("file_list", **PROGRESS).status == "success"
+    qtbot.waitUntil(lambda: "Database: 3 entries" in status_row_text(tab), timeout=TIMEOUT_MS)
+    text = status_row_text(tab)
+    assert "File times: stored (given as the original times when the folder was added)" in text
+    assert "without the accessed time" not in text
+    assert file_list_times(env) == {(1, 1)}
+
+
+def test_status_row_of_directory_evidence_without_times(shown_tab, env, qtbot, folder_evidence):
+    tab = shown_tab
+
+    assert tab.run_extractor_unattended("file_list", **PROGRESS).status == "success"
+    qtbot.waitUntil(lambda: "Database: 3 entries" in status_row_text(tab), timeout=TIMEOUT_MS)
+    text = status_row_text(tab)
+    assert "Generated by: folder walk" in text
+    assert "File times: not stored" in text
+    assert "Last walk:" not in text
+    assert file_list_times(env) == {(0, 0)}
 
 
 def test_status_row_is_plain_text(shown_tab, env, qtbot, fake_fls, monkeypatch):

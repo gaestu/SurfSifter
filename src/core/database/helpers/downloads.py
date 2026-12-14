@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from core.phash import SimilarSearch
 
 __all__ = [
     "insert_download",
@@ -18,12 +21,14 @@ __all__ = [
     "update_download_image_metadata",
     "get_download",
     "get_download_by_path",
+    "get_download_dest_paths",
     "get_downloads",
     "get_download_count",
     "get_download_stats",
     "get_download_domains",
     "get_url_download_status",
     "find_url_by_filename_domain",
+    "find_similar_downloads",
 ]
 
 
@@ -90,6 +95,7 @@ def update_download_status(
     error_message: Optional[str] = None,
     duration_seconds: Optional[float] = None,
     attempts: Optional[int] = None,
+    tls_verified: Optional[bool] = None,
 ) -> None:
     """
     Update download status and metadata.
@@ -112,6 +118,8 @@ def update_download_status(
         error_message: Error message (for failed status)
         duration_seconds: Download duration
         attempts: Number of download attempts
+        tls_verified: Whether the run verified TLS certificates (its
+            setting; stored as 1 or 0)
     """
     updates = ["status = ?"]
     params: List[Any] = [status]
@@ -146,6 +154,9 @@ def update_download_status(
     if attempts is not None:
         updates.append("attempts = ?")
         params.append(attempts)
+    if tls_verified is not None:
+        updates.append("tls_verified = ?")
+        params.append(1 if tls_verified else 0)
 
     # Set timestamp based on status
     now_utc = datetime.now(timezone.utc).isoformat()
@@ -254,6 +265,23 @@ def get_download_by_path(
     return dict(row) if row else None
 
 
+def get_download_dest_paths(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+) -> List[str]:
+    """
+    The destination paths that rows of the downloads table record, in the order of the rows.
+
+    A path is stored as written by the Download tab: relative to the case
+    folder, or absolute where it did not lie below it.
+    """
+    rows = conn.execute(
+        "SELECT dest_path FROM downloads WHERE evidence_id = ? AND dest_path IS NOT NULL ORDER BY id",
+        (evidence_id,),
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
 def get_downloads(
     conn: sqlite3.Connection,
     evidence_id: int,
@@ -308,7 +336,8 @@ def get_downloads(
             status, dest_path, filename, size_bytes, md5, sha256, content_type,
             phash, exif_json, width, height,
             queued_at_utc, started_at_utc, completed_at_utc,
-            response_code, error_message, attempts, duration_seconds, notes
+            response_code, error_message, attempts, duration_seconds, notes,
+            tls_verified
         FROM downloads
         WHERE {where_clause}
         ORDER BY queued_at_utc DESC
@@ -477,3 +506,92 @@ def find_url_by_filename_domain(
         (evidence_id, domain, f"%/{filename}"),
     ).fetchone()
     return row["id"] if row else None
+
+
+# The downloads Find Similar compares: the completed image downloads, the
+# ones the Images subtab of the Download tab lists (#165)
+_SIMILAR_SCOPE = "evidence_id = ? AND file_type = 'image' AND status = 'completed'"
+
+# Columns of a download row of Find Similar, in this order
+_SIMILAR_COLUMNS = ("id", "filename", "url", "dest_path", "phash")
+
+# Download ids per query when the rows of the matches are read (below the
+# 999-variable limit of older SQLite builds)
+_SIMILAR_ROWS_CHUNK = 500
+
+
+def find_similar_downloads(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    download_id: int,
+    threshold: int,
+) -> Optional["SimilarSearch"]:
+    """
+    Find the downloaded images similar to one download (#165).
+
+    Every other completed image download of the evidence whose
+    perceptual hash is 16 hex digits is compared with the hash of download
+    ``download_id`` (one that is not is counted, not compared),
+    by the number of differing bits (``core.phash.phash_matches``). Only id
+    and hash of each download are read for the comparison; then the rows of
+    the matches.
+
+    Args:
+        conn: SQLite connection to evidence database
+        evidence_id: Evidence ID
+        download_id: The download searched for
+        threshold: Largest distance in bits that is a match
+
+    Returns:
+        None if the download is not in the evidence. Otherwise a
+        ``SimilarSearch`` whose ``reference`` and ``matches`` hold ``id``,
+        ``filename``, ``url``, ``dest_path`` and ``phash`` (the matches also
+        ``hamming_distance``, sorted by distance, then by id). When the hash
+        of the download is not 16 hex digits, nothing is compared.
+        ``without_phash`` counts the completed image downloads of the
+        evidence without a perceptual hash (NULL or empty).
+    """
+    from core.phash import SimilarSearch, phash_matches_counted, phash_to_int
+
+    columns = ", ".join(_SIMILAR_COLUMNS)
+    cursor = conn.cursor()
+    cursor.row_factory = None
+    row = cursor.execute(
+        f"SELECT {columns} FROM downloads WHERE evidence_id = ? AND id = ?",
+        (evidence_id, download_id),
+    ).fetchone()
+    if row is None:
+        return None
+    reference = dict(zip(_SIMILAR_COLUMNS, row))
+    without_phash = int(cursor.execute(
+        f"SELECT COUNT(*) FROM downloads WHERE {_SIMILAR_SCOPE} AND (phash IS NULL OR phash = '')",
+        (evidence_id,),
+    ).fetchone()[0])
+
+    target = phash_to_int(reference["phash"])
+    if target is None:
+        return SimilarSearch(reference, [], 0, 0, without_phash)
+
+    candidates = conn.cursor()
+    candidates.row_factory = None
+    candidates.execute(
+        f"SELECT id, phash FROM downloads WHERE {_SIMILAR_SCOPE} "
+        "AND phash IS NOT NULL AND phash != '' AND id != ?",
+        (evidence_id, download_id),
+    )
+    matches, compared, not_valid = phash_matches_counted(target, candidates, threshold)
+
+    results: List[Dict[str, Any]] = []
+    ids = sorted(matches)
+    for start in range(0, len(ids), _SIMILAR_ROWS_CHUNK):
+        chunk = ids[start:start + _SIMILAR_ROWS_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        for found in cursor.execute(
+            f"SELECT {columns} FROM downloads WHERE evidence_id = ? AND id IN ({placeholders})",
+            (evidence_id, *chunk),
+        ).fetchall():
+            record = dict(zip(_SIMILAR_COLUMNS, found))
+            record["hamming_distance"] = matches[record["id"]]
+            results.append(record)
+    results.sort(key=lambda record: (record["hamming_distance"], record["id"]))
+    return SimilarSearch(reference, results, compared, not_valid, without_phash)

@@ -18,18 +18,23 @@ Settings are auto-saved when you click **Save** in the Preferences dialog. Unkno
 - **Open config directory** — opens the configuration folder in your file manager.
 
 ### Tools
-Configure paths for optional external tools. Each tool has:
-- **Browse** — select the executable path manually.
-- **Test** — verify the tool is functional and meets the minimum version.
-- **Reset** — clear the custom path and revert to PATH-based discovery.
+Shows the optional external tools under **FORENSIC TOOLS** and the Python libraries `pytsk3` and `pyewf` under **PYTHON LIBRARIES**, each with status, version and path. For the selected tool:
+- **Test Tool** — for a program, runs its version command and says whether it answered; for a Python library, says that the module can be imported, as found when the tools were discovered. Only for a tool that was found.
+- **Set Custom Path...** — select the executable manually.
+- **Reset to Auto** — clear the custom path and revert to PATH-based discovery.
 
 Supported tools:
 | Tool | Minimum version | Purpose |
 | --- | --- | --- |
 | bulk_extractor | 1.6.0 | URL/email/crypto/domain bulk extraction |
+| swiftbeaver | 0.4.0 | Image carving and URL extraction |
 | foremost | 1.5.0 | File carving (images, documents) |
-| exiftool | 12.0.0 | EXIF/metadata extraction |
+| scalpel | 1.0.0 | File carving (alternative to foremost) |
+| firejail | 0.9.60 | Sandboxed browser preview |
 | ewfmount | 20140608 | E01 image mounting (carving fallback) |
+| fusermount | — | Unmounts the E01 image mounted by ewfmount (`fusermount3`, then `fusermount`) |
+
+A tool whose version is below the minimum is shown with the status Error. A custom path is used if it is an absolute path that exists; otherwise the tool is looked up on `PATH`. The path shown is found by the same rule as the path the tool is started with.
 
 Custom paths are saved in `~/.config/surfsifter/tool_paths.json` and persist across sessions. See the **External Tools** page for installation guides.
 
@@ -80,10 +85,18 @@ Hash Lists and URL Lists also support **Import Folder**:
 
 ## Sandbox settings
 Controls for the secure URL preview feature (right-click → "Open in Sandbox Browser"):
-- **Prefer external browser** — use Firejail-sandboxed external browser instead of built-in WebEngine (Linux only; requires Firejail).
+- **Prefer external browser** — use an external browser instead of the built-in WebEngine: inside Firejail when the system is Linux, Firejail is found and no **External browser** is set, otherwise with only a temporary profile (see **External browser starts** below).
 - **JavaScript enabled** — enable JavaScript in the built-in preview (disabled by default for security).
 - **External browser** — path to the browser executable for sandboxed preview (auto-detected if empty).
 - **Log opens** — write an audit log entry each time a URL is opened in the sandbox (default: enabled).
+
+The sandbox opens only `http` and `https` addresses. For any other text of the evidence (a file path, another scheme) a message says so and nothing is opened.
+
+### External browser starts
+An external browser is started with one of two methods: inside Firejail with a temporary profile, or with only a temporary profile and without Firejail. In both methods the browser gets a new temporary profile folder.
+
+- **Open with Firejail** (context menu of an address) starts the browser inside Firejail or not at all. Firejail is looked up once for the start, as the Tools tab shows it (the custom path, else the program on `PATH`), and that program is started. When the system is not Linux, Firejail is not found, no browser that works with Firejail is found (a browser whose program is a small wrapper script that starts a snap is skipped), or the start fails, a message says so and nothing is started. The log entry of the start (`Sandbox URL open:` in `processing.log`) names the method `firejail` and ends with `firejail=` and the path of the Firejail program that was started.
+- **Open External** (button of the Sandbox Viewer) starts the browser inside Firejail when the system is Linux and Firejail is found, otherwise with only a temporary profile. When the button is enabled, its tooltip names the method a start uses, as found when the viewer opens and again after each start. After a start, the status line names the method that was used.
 
 ## Restoring defaults
 Click **Restore Defaults** in the Preferences dialog to reset all settings to their default values. The defaults are defined in `config/settings.defaults.json`.

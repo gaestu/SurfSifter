@@ -5,17 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     glob_to_sql_like,
     open_listed_partition,
     PartitionUnavailable,
@@ -26,7 +31,6 @@ from ...._shared.file_list_discovery import (
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     discover_embedded_roots,
@@ -36,17 +40,14 @@ from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from ._parser import parse_local_state_config, parse_preferences_config
 from core.database import (
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_config import (
-    delete_browser_config_by_run,
-    insert_browser_configs,
-)
+from core.database.helpers.browser_config import insert_browser_configs
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.config")
 
@@ -55,6 +56,9 @@ MAX_CONFIG_FILE_BYTES = 64 * 1024 * 1024
 
 class ChromiumConfigExtractor(BaseExtractor):
     """Extract curated Chromium Preferences and Local State settings."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_config", "browser_cache_inventory", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -89,32 +93,8 @@ class ChromiumConfigExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        """Return status widget showing extraction state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = (
-                f"Chromium Browser Config\n"
-                f"Files extracted: {file_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Chromium Browser Config\nNo extraction run yet"
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -135,7 +115,7 @@ class ChromiumConfigExtractor(BaseExtractor):
         """Copy Chromium Preferences and Local State files from evidence."""
         callbacks.on_step("Initializing Chromium browser config extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -161,8 +141,7 @@ class ChromiumConfigExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # Find the config files through the file list, the only source (#91)
         callbacks.on_step("Scanning for Chromium config files")
@@ -175,8 +154,8 @@ class ChromiumConfigExtractor(BaseExtractor):
                 callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "config files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -195,6 +174,8 @@ class ChromiumConfigExtractor(BaseExtractor):
             LOGGER.info("No Chromium config files found")
         else:
             callbacks.on_progress(0, total_files, "Copying Chromium config files")
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_index in self._sorted_partitions(files_by_partition):
                 files = self._sorted_file_entries(files_by_partition[partition_index])
                 if callbacks.is_cancelled():
@@ -218,7 +199,10 @@ class ChromiumConfigExtractor(BaseExtractor):
                                 total_files,
                                 f"Copying {file_info['browser']} {file_info['file_type']}",
                             )
-                            extracted_file = self._extract_file(partition_fs, file_info, output_dir, callbacks)
+                            extracted_file = self._extract_file(
+                                partition_fs, file_info, output_dir, callbacks,
+                                output_names=output_names,
+                            )
                             manifest_data["files"].append(extracted_file)
                             if extracted_file.get("copy_status") == "error":
                                 record_failed_copy(
@@ -282,6 +266,19 @@ class ChromiumConfigExtractor(BaseExtractor):
         files = self._sorted_file_entries(manifest_data.get("files", []))
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("extracted_path") for f in files if f.get("copy_status") != "error"), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"records": 0, "config_records": 0}
+
         stats = StatisticsCollector.instance()
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -291,11 +288,6 @@ class ChromiumConfigExtractor(BaseExtractor):
             run_id=run_id,
             evidence_id=evidence_id,
         )
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         total_records = 0
         callbacks.on_progress(0, len(files), "Parsing Chromium config files")
@@ -315,13 +307,17 @@ class ChromiumConfigExtractor(BaseExtractor):
                     )
                     continue
 
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type="config",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(extracted_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -334,10 +330,6 @@ class ChromiumConfigExtractor(BaseExtractor):
                     file_md5=file_entry.get("md5"),
                     file_sha256=file_entry.get("sha256"),
                 )
-
-                extracted_path = Path(file_entry["extracted_path"])
-                if not extracted_path.is_absolute():
-                    extracted_path = output_dir / extracted_path
 
                 try:
                     self._validate_config_file_size(extracted_path, file_entry)
@@ -354,6 +346,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                         status="error",
                         notes=str(exc),
                     )
+                    callbacks.on_error(f"Failed to read {file_entry['logical_path']}", str(exc))
                     continue
                 except ValueError as exc:
                     warning_collector.add_warning(
@@ -371,6 +364,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                         status="error",
                         notes=str(exc),
                     )
+                    callbacks.on_error(f"Failed to read {file_entry['logical_path']}", str(exc))
                     continue
                 except OSError as exc:
                     warning_collector.add_json_parse_error(
@@ -384,6 +378,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                         status="error",
                         notes=str(exc),
                     )
+                    callbacks.on_error(f"Failed to read {file_entry['logical_path']}", str(exc))
                     continue
 
                 records = self._parse_file_records(config_data, file_entry, run_id, warning_collector)
@@ -506,8 +501,13 @@ class ChromiumConfigExtractor(BaseExtractor):
         file_info: Dict[str, Any],
         output_dir: Path,
         callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
-        """Copy a config file to the case workspace and hash it."""
+        """Copy a config file to the case workspace and hash it.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         source_path = file_info["logical_path"]
         browser = file_info.get("browser") or "chromium"
         profile = file_info.get("profile") or "user_data"
@@ -539,7 +539,10 @@ class ChromiumConfigExtractor(BaseExtractor):
             safe_profile = re.sub(r"[^A-Za-z0-9_-]", "_", str(profile))[:40] or "user_data"
             path_hash = hashlib.sha256(source_path.encode("utf-8")).hexdigest()[:10]
             filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{file_type}.json"
-            dest_path = output_dir / filename
+            # The hash is short: two paths with the same hash get numbered copies
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
             file_content = evidence_fs.read_file(source_path)
@@ -551,7 +554,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                 "file_size_bytes": len(file_content),
                 "md5": hashlib.md5(file_content).hexdigest(),
                 "sha256": hashlib.sha256(file_content).hexdigest(),
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": file_info.get("profile"),
                 "file_type": file_type,
@@ -600,11 +603,6 @@ class ChromiumConfigExtractor(BaseExtractor):
             profile=file_entry.get("profile") or "Default",
             **common,
         )
-
-    def _generate_run_id(self) -> str:
-        """Generate a run identifier for this extractor."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        return f"{timestamp}_{str(uuid.uuid4())[:8]}"
 
     @staticmethod
     def _sorted_partitions(mapping) -> List[Optional[int]]:

@@ -23,6 +23,7 @@ from core.subprocess_env import clean_subprocess_env
 from ..deleted_files import DeletedFileCounts, check_content
 from ..icat_audit import IcatCallLog
 from .base import (
+    free_output_name,
     ExtractionStrategy,
     ExtractionContext,
     ExtractionResult,
@@ -171,7 +172,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
         partition_info = self.partition_offsets(evidence_fs)
 
         # Track used output filenames to avoid collisions
-        used_filenames: set = set()
+        used_filenames = context.used_names
 
         # Process in parallel
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
@@ -204,13 +205,11 @@ class IcatExtractionStrategy(ExtractionStrategy):
                     continue
 
                 # Generate unique output path with collision handling
-                base_filename = Path(file.path).name
-                output_filename = base_filename
-                counter = 0
-                while output_filename in used_filenames:
-                    counter += 1
-                    output_filename = f"{base_filename}_{counter}"
-                used_filenames.add(output_filename)
+                # (a name in the run folder, or one the extractor writes
+                # there itself, is taken too: icat writes into the file)
+                output_filename = free_output_name(
+                    context.output_dir, Path(file.path).name, used_filenames,
+                )
                 output_path = context.output_dir / output_filename
 
                 # Submit icat task

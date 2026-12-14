@@ -28,9 +28,10 @@ Used in legal proceedings — integrity violations can invalidate evidence.
 ## Critical Rules
 
 **DO:**
-- Run tests before committing: `poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q`
+- Run tests before committing: `poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q`, and the GUI suite (see "Testing")
 - Use `core.database.helpers.*` — never raw SQL in UI code
 - Use `core.evidence_fs` for evidence access
+- Show text in the GUI as plain text with `app.common.gui_text` (see "GUI Text")
 - Place new UI code in `src/app/features/<feature>/`
 - Keep extractors self-contained in `src/extractors/` (no `src/app/` imports)
 - Check the migrations directory for the current highest number before adding migrations
@@ -40,6 +41,10 @@ Used in legal proceedings — integrity violations can invalidate evidence.
 - Import between feature modules (`features/*` may not import other `features/*`)
 - Hard-code version numbers or migration counts
 - Mutate evidence — only the case workspace is writable
+- Use `QLabel`, `QMessageBox(...)` or `setTextFormat` directly, or hand `setHtml` a text built from data
+- Create a `logging.Formatter` or call `logging.basicConfig`, or put a traceback into a log message (see "Log Text")
+- Create a `FileHandler` or `RotatingFileHandler` for a log file: a handler with a `backupCount` deletes the oldest file (see "Log Text")
+- Hand a file, a folder or an address to the operating system yourself (`QDesktopServices.openUrl`, `QUrl.fromLocalFile`, `QUrl.fromUserInput`, `os.startfile`): use `app.common.local_files` for a file or folder (a file is opened only if its type is one that is shown or played) and `app.common.web_links` for an address (only `http` and `https`)
 - Add timestamps or randomness to `core/`
 
 ---
@@ -62,6 +67,36 @@ If two features need shared logic → move it to `common/`, `services/`, or `cor
 - **UI:** `app.data.CaseDataAccess` or feature-local query mixins
 - **Core/extractors:** `core.database.helpers.*` modules
 - **Never:** raw SQL in `src/app/features/`
+
+### GUI Text
+Text in the GUI is plain text. Qt guesses the format of a text in a label, a message box, a tooltip, a progress dialog and in `QTextEdit.append` / `setText`, and renders a text that looks like markup. A file name, a URL or an error text from an evidence must be shown as the text it is. The rule holds for every text, so nobody has to judge where a text comes from. Use `app.common.gui_text` (under `src/extractors`: `extractors._shared.gui_text`, the same code):
+
+- `PlainLabel` for every label. Markup on purpose: `RichLabel(markup("<b>{}</b>", value))`; the template is a string literal, `markup()` escapes the values.
+- `PlainMessageBox` for a message box object.
+- `plain_text(text)` for a text that is not a literal in the static `QMessageBox` functions, `setToolTip`, `QProgressDialog`, `QInputDialog`, `QTextEdit.append`.
+- `@plain_tooltips` on the `data` method of every model.
+- `setHtml` only with text made by `markup()`.
+
+A character that draws nothing or changes the reading order of a name (a direction override, a control character, a line or paragraph separator, a filler; the list is `MARKED_CHARACTERS`) is shown as a mark such as `⟦U+202E⟧` (`shown_text`). The helpers above apply it (`plain_text`, the values of `markup`, `PlainLabel`, `PlainMessageBox`; `@plain_tooltips` also for `Qt.DisplayRole`, and it keeps the stored text under `STORED_TEXT_ROLE`). Besides:
+
+- An item of a table, list or tree widget gets its text with `shown_item(QTableWidgetItem(), value)`; code that needs the value back reads `stored_text(item)`, not `item.text()`.
+- A window title, a tab title, a combo box entry (the value as `userData`; the Browser filter of a Browser Inventory sub-tab with `self._add_browser_options(self.browser_filter, browsers)`) and a read-only `QLineEdit` take `shown_text(value)`; a read-only text box takes `shown_text(value, several_lines=True)`. An editable field keeps what the user types.
+- A number in such a text is written with its type (`f"Available ({count:d})"`, `{size:,}`, `{ratio:.1f}`), so that the scan knows it is no text; a width or a precision alone takes a text too.
+- A copy action, Ctrl+C and an export take the stored value (the row of the model, `stored_text()`); only a list copied as a dialog shows it (Copy List of Similar Images) takes the shown text. `install_stored_text_copy` in `main()` makes Ctrl+C in the view that has the focus copy the stored text of its cell (a `str` under `STORED_TEXT_ROLE`). A list entry put together from `shown_text()` parts gets its stored text with `item.setData(STORED_TEXT_ROLE, ...)`.
+- A report template is loaded with `reports.jinja_environment.report_environment()`, which prints every text value that is not markup with the marks (a line feed, a carriage return and a tab stay). A value made markup in the template (`|safe`, `|e`, `|escape`, `|forceescape`, `|urlize`, `|xmlattr`, one of these applied through `|map`, or joined with markup by `~`, `|join` or `|replace`) is printed as it is, so do not use these on a value. A value that is not a str is printed as Jinja prints it, without marks. HTML put together in Python (the error text of a report module) takes a value with `escaped_text()`.
+
+`tests/app/test_gui_text_is_plain.py` and `tests/app/test_gui_text_shows_marks.py` scan the source and fail on a place that does not follow the rule.
+
+### Log Text
+One record of a log is one line. A log line can hold a file name, a path, a value or an error text from an evidence, and such text must not start a line that looks like a record of its own or reach a terminal as a control character. The writers of the logs keep the rule, so a call site passes its text as it is: `core.logging.OneLineFormatter` for `processing.log`, the console, the case audit log and the evidence logs (every character that is not printable is written as an escape, a line over 10,000 characters is cut), `WorkerCallbacks.on_log` for a message of an extractor, and `app.common.log_box` for the log boxes of the GUI (a message keeps its lines; every line after the first is indented, and so is a line the box wraps).
+
+- Log through `core.logging.get_logger`, the case or evidence logger of `core.audit_logging`, or the extractor callbacks. Do not create a formatter or a logging setup of your own.
+- A log file is written by `core.logging.KeepAllRotatingFileHandler`. At a size it starts a new file; the full file gets the next free number as its ending (`processing.log.1`, then `.2`) and keeps that name. No log file is deleted, replaced or renamed a second time, and there is no setting for a number of files to keep.
+- A traceback goes into a record with `exc_info=True` or `LOGGER.exception`, not into the message: the formatter writes it on indented lines. Where only the text of a traceback is at hand (an error handed over from a worker thread): `core.logging.log_traceback_text`.
+- Add a message to a log box with `app.common.log_box.append_log_record`, not with `QTextEdit.append`.
+- `extractors._shared.log_text.log_safe` stays for a line from which the exact text must be readable (it also escapes `\`, `<`, `>` and `&` and cuts at a short limit). `manifest.json` and the databases keep the unchanged values.
+
+`tests/core/test_log_one_record_one_line.py` scans the source and fails on a formatter that is not a `OneLineFormatter`. `tests/core/test_log_files_are_kept.py` fails on a file handler that is not a `KeepAllRotatingFileHandler`, and on code that it finds deleting a log file or the `logs` folder or moving a log file away (the one place allowed is `core/logging.py::_keep_under_next_number`; what the scan cannot see is listed in the test). `tests/core/test_log_reaches_processing_log.py` fails on a logger that is not got from `get_logger`.
 
 ### Network
 All downloads route through `app.services.net_download.py`. URLs sanitized before fetch. `DownloadTask` writes outcomes to per-evidence `download_audit`.
@@ -137,27 +172,39 @@ Key evidence table groups: `urls`, `browser_*`, `cookies`, `bookmarks`, `session
 1. Folder: `extractors/{group}/{name}/` (groups: `browser`, `system`, `media`, `carvers`)
 2. `__init__.py` exports `{Name}Extractor`; `extractor.py` implements `BaseExtractor.run_extraction()` and `run_ingestion()`
 3. If new DB storage: migration → helper in `core/database/helpers/` → export in `helpers/__init__.py`
-4. Optional: `ui.py` (config widget), `worker.py`
-5. Tests for migration + helper + extractor
+4. Ingestion runs inside the ingestion frame (`extractors/_shared/ingestion_frame.py`, put around `run_ingestion` by `BaseExtractor`): one transaction, the extractor's earlier rows of the evidence are replaced, the result says `success`, `partial`, `error` or `cancelled`. So:
+   - declare the tables the ingestion writes in `ingestion_tables` (with `extraction_warnings` if it records warnings), and `ingestion_discovered_by` if it writes other names than its own into `discovered_by`;
+   - a declared table numbers its rows with `AUTOINCREMENT`; a column the ingestion fills with the time of the ingestion goes into `ingestion_not_compared` (or every tag on the extractor's rows is lost at each ingestion); if the settings choose what an ingestion imports, `ingestion_tables_for(config)` returns the tables of what is imported;
+   - never delete earlier rows in the extractor;
+   - report what could not be ingested with `callbacks.on_error` or a `failed_files` count in the returned dict; do not swallow an error while writing;
+   - write the rows of one source file inside `extractors._shared.file_unit.file_unit`, so a file that fails is taken back as a whole;
+   - inside the frame `evidence_conn.commit()` closes a unit and `rollback()` goes back to the last one; `executescript` is refused; do not open a second connection to the evidence database;
+   - add a fixture in `tests/extractors/reingest_fixtures/` (`tests/extractors/test_reingest_all_extractors.py` fails without one).
+5. Optional: `ui.py` (config widget), `worker.py`
+6. Tests for migration + helper + extractor
 
 ---
 
 ## Testing
 
 ```bash
-# Default (CI)
-poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat" -q
+# Default (the CI job `test` also leaves out `e01`)
+poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q
 
-# GUI (needs display or Xvfb)
-poetry run pytest tests/gui -m gui_offscreen -q
+# GUI (Qt on the offscreen platform; a marker selects in the whole tree, not only tests/gui)
+QT_QPA_PLATFORM=offscreen poetry run pytest -n auto -m gui_offscreen --override-ini addopts= -q
 
-# Specific
+# Specific (one file or one test: without -n)
 poetry run pytest tests/path/to/test.py -v
 ```
 
+**Parallel runs:** `-n auto` starts one worker process per processor core (pytest-xdist); on 16 cores the default suite takes about 2 minutes and the GUI suite under 1 minute. While working on a change, run the test files it touches; before a commit, run both suites. A test must not depend on another test or on the order of the tests, and writes only below `tmp_path`. Leave `-n` out for one file and for `--pdb`. Details (temporary files in memory, what is kept of a failed test): `tests/README.md`.
+
 **Markers:** `gui_offscreen`, `gui_live`, `integration`, `e2e`, `slow`, `compat`, `e01`, `pyewf`.
 
-**Known issue:** PyEWF/PyTSK3 C libs have threading bugs → E01 tests excluded by default. Mark new E01-dependent tests with `@pytest.mark.e01`.
+**CI selection:** every test runs in at least one job of `.github/workflows/test.yml`, or carries a marker of the "Run by hand" list in `tests/README.md`. `scripts/check_test_selection.py` (compat job) fails otherwise. A new marker needs a job or a line on that list.
+
+**Known issue:** PyEWF/PyTSK3 C libs have threading bugs → no CI job runs E01 tests (`e01` is on the "Run by hand" list). Mark new E01-dependent tests with `@pytest.mark.e01`.
 
 ---
 
@@ -177,7 +224,7 @@ Don't duplicate global rules in task prompts — reference this file.
 
 ## Pre-Commit Checklist
 
-1. Tests pass (default command above)
+1. Tests pass (default and GUI command above)
 2. Dependency direction respected
 3. DB changes have migration **and** helper
 4. UI uses `CaseDataAccess` / helpers (no raw SQL)
@@ -190,8 +237,6 @@ Don't duplicate global rules in task prompts — reference this file.
 ## Run the App
 
 ```bash
-poetry run python -m app.main
-# or
 poetry run surfsifter
 ```
 

@@ -20,10 +20,11 @@ import webbrowser
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
-    QGroupBox, QPushButton, QLabel, QFileDialog, QMessageBox, QTextEdit
+    QGroupBox, QPushButton, QFileDialog, QMessageBox, QTextEdit
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
+from app.common.gui_text import PlainLabel, plain_text, shown_item, stored_text
 
 from core.tool_discovery import clear_tool_version_cache
 from core.tool_registry import ToolRegistry, ToolInfo
@@ -42,7 +43,7 @@ class ToolsTab(QWidget):
         layout = QVBoxLayout()
 
         # Info label
-        info = QLabel(
+        info = PlainLabel(
             "Tool Discovery runs automatically on startup. "
             "You can override auto-detected paths or test tool functionality."
         )
@@ -70,8 +71,8 @@ class ToolsTab(QWidget):
         layout.addWidget(python_group)
 
         # Tool details section
-        details_label = QLabel("Selected Tool:")
-        self.details_tool_label = QLabel("(select a tool)")
+        details_label = PlainLabel("Selected Tool:")
+        self.details_tool_label = PlainLabel("(select a tool)")
         self.details_tool_label.setStyleSheet("font-weight: bold;")
 
         details_header = QHBoxLayout()
@@ -135,9 +136,9 @@ class ToolsTab(QWidget):
         widget = QWidget()
         layout = QVBoxLayout()
 
-        self.status_label = QLabel()
-        self.version_label = QLabel()
-        self.path_label = QLabel()
+        self.status_label = PlainLabel()
+        self.version_label = PlainLabel()
+        self.path_label = PlainLabel()
         self.path_label.setWordWrap(True)
 
         layout.addWidget(self.status_label)
@@ -145,35 +146,35 @@ class ToolsTab(QWidget):
         layout.addWidget(self.path_label)
 
         # Spacer
-        spacer = QLabel()
+        spacer = PlainLabel()
         spacer.setFixedHeight(10)
         layout.addWidget(spacer)
 
         # Capabilities
-        caps_title = QLabel("Capabilities:")
+        caps_title = PlainLabel("Capabilities:")
         caps_title.setStyleSheet("font-weight: bold;")
         layout.addWidget(caps_title)
 
-        self.capabilities_label = QLabel()
+        self.capabilities_label = PlainLabel()
         self.capabilities_label.setWordWrap(True)
         layout.addWidget(self.capabilities_label)
 
         # Spacer
-        spacer2 = QLabel()
+        spacer2 = PlainLabel()
         spacer2.setFixedHeight(10)
         layout.addWidget(spacer2)
 
         # Required by
-        req_title = QLabel("Required by:")
+        req_title = PlainLabel("Required by:")
         req_title.setStyleSheet("font-weight: bold;")
         layout.addWidget(req_title)
 
-        self.required_by_label = QLabel()
+        self.required_by_label = PlainLabel()
         self.required_by_label.setWordWrap(True)
         layout.addWidget(self.required_by_label)
 
         # Spacer
-        spacer3 = QLabel()
+        spacer3 = PlainLabel()
         spacer3.setFixedHeight(10)
         layout.addWidget(spacer3)
 
@@ -205,7 +206,7 @@ class ToolsTab(QWidget):
 
     def _populate_tables(self):
         """Populate both tables with tool information."""
-        forensic_tools = ["bulk_extractor", "swiftbeaver", "foremost", "scalpel", "exiftool", "firejail", "ewfmount"]
+        forensic_tools = ["bulk_extractor", "swiftbeaver", "foremost", "scalpel", "firejail", "ewfmount", "fusermount"]
         python_tools = ["pytsk3", "pyewf"]
 
         self._populate_table(self.forensic_table, forensic_tools)
@@ -220,30 +221,30 @@ class ToolsTab(QWidget):
 
             if not tool_info:
                 # Tool not discovered yet, show placeholder
-                table.setItem(row, 0, QTableWidgetItem(tool_name))
+                table.setItem(row, 0, shown_item(QTableWidgetItem(), tool_name))
                 table.setItem(row, 1, QTableWidgetItem("⏳ Discovering..."))
                 table.setItem(row, 2, QTableWidgetItem("-"))
                 table.setItem(row, 3, QTableWidgetItem("Not checked yet"))
                 continue
 
             # Tool name
-            table.setItem(row, 0, QTableWidgetItem(tool_name))
+            table.setItem(row, 0, shown_item(QTableWidgetItem(), tool_name))
 
             # Status with icon
             status_text = "✅ Found" if tool_info.status == "found" else (
                 "⚠️ Missing" if tool_info.status == "missing" else "❌ Error"
             )
-            table.setItem(row, 1, QTableWidgetItem(status_text))
+            table.setItem(row, 1, shown_item(QTableWidgetItem(), status_text))
 
             # Version
             version_text = tool_info.version or "-"
-            table.setItem(row, 2, QTableWidgetItem(version_text))
+            table.setItem(row, 2, shown_item(QTableWidgetItem(), version_text))
 
             # Path or error message
             path_text = str(tool_info.path) if tool_info.path else (
                 tool_info.error_message or "Not found on PATH"
             )
-            table.setItem(row, 3, QTableWidgetItem(path_text))
+            table.setItem(row, 3, shown_item(QTableWidgetItem(), path_text))
 
         table.resizeColumnsToContents()
 
@@ -254,11 +255,11 @@ class ToolsTab(QWidget):
         python_selected = self.python_table.selectedItems()
 
         if forensic_selected:
-            tool_name = forensic_selected[0].text()
+            tool_name = stored_text(forensic_selected[0])
             # Clear python table selection
             self.python_table.clearSelection()
         elif python_selected:
-            tool_name = python_selected[0].text()
+            tool_name = stored_text(python_selected[0])
             # Clear forensic table selection
             self.forensic_table.clearSelection()
         else:
@@ -333,13 +334,13 @@ class ToolsTab(QWidget):
             QMessageBox.information(
                 self,
                 "Tool Test Successful",
-                message
+                plain_text(message)
             )
         else:
             QMessageBox.warning(
                 self,
                 "Tool Test Failed",
-                message
+                plain_text(message)
             )
 
     def _set_custom_path(self):

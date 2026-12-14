@@ -16,10 +16,13 @@ Initial implementation with multi-partition support
 from __future__ import annotations
 
 import hashlib
-import logging
 import re
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
+
+from core.output_paths import OutputNames, safe_name
+from ...._shared.extracted_paths import stored_path
+from ...._shared.sqlite_companions import copy_sqlite_companions
 
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -27,11 +30,15 @@ from .._patterns import (
     extract_profile_from_path as patterns_extract_profile,
     detect_browser_from_path as patterns_detect_browser,
 )
+from core.logging import get_logger
 
 if TYPE_CHECKING:
     from extractors.callbacks import ExtractorCallbacks
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
+
+# The storage types a run searches: always both, a run has no options (#162)
+STORAGE_TYPES = ("local_storage", "indexeddb")
 
 
 def extract_profile_from_path(path: str) -> str:
@@ -56,7 +63,6 @@ def discover_storage_multi_partition(
     evidence_conn,
     evidence_id: int,
     browsers: List[str],
-    config: Dict[str, Any],
     callbacks: "ExtractorCallbacks",
 ) -> Dict[int, List[Dict]]:
     """
@@ -69,7 +75,6 @@ def discover_storage_multi_partition(
         evidence_conn: Evidence database connection, or None
         evidence_id: Evidence ID
         browsers: List of browser keys to search
-        config: Extraction config
         callbacks: Extractor callbacks
 
     Returns:
@@ -89,14 +94,7 @@ def discover_storage_multi_partition(
 
     files_by_partition: Dict[int, List[Dict]] = {}
 
-    # Storage types to search for
-    storage_configs = []
-    if config.get("local_storage", True):
-        storage_configs.append("local_storage")
-    if config.get("indexeddb", True):
-        storage_configs.append("indexeddb")
-
-    for storage_type in storage_configs:
+    for storage_type in STORAGE_TYPES:
         # Build patterns using _patterns.py
         combined_patterns = _build_storage_path_patterns(browsers, storage_type)
 
@@ -308,18 +306,31 @@ def extract_storage_file(
     evidence_fs,
     loc: Dict,
     output_dir: Path,
-    callbacks: "ExtractorCallbacks"
+    callbacks: "ExtractorCallbacks",
+    output_names: Optional[OutputNames] = None,
+    *,
+    manifest_data: Optional[Dict[str, Any]] = None,
+    evidence_conn=None,
+    evidence_id: Optional[int] = None,
 ) -> Dict:
     """
     Copy storage SQLite file from evidence to workspace.
 
     Includes partition_index AND path hash in output path to prevent overwrites.
+    The ``-wal``, ``-journal`` and ``-shm`` files go beside the copy (#151).
 
     Args:
         evidence_fs: Evidence filesystem handle
         loc: Location dict with logical_path, browser, profile, partition_index
         output_dir: Output directory
         callbacks: Extractor callbacks
+        output_names: The names given in this run. A second file that would
+            get the same name (the hash in the name is short) gets a
+            numbered copy.
+        manifest_data: Manifest of the run; gets a companion file that the
+            file list has and that cannot be copied
+        evidence_conn: Evidence database (file list of the companion files)
+        evidence_id: Evidence of the file list rows
 
     Returns:
         Dict with copy status and metadata
@@ -350,7 +361,10 @@ def extract_storage_file(
             origin_safe = origin_safe.replace("://", "_").replace(".", "_").replace("/", "_").replace(":", "_")
             dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_indexeddb_{origin_safe}.sqlite"
 
-        dest_path = output_dir / dest_name
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(dest_name, 200), source_path)
+        dest_name = dest_path.name
 
         callbacks.on_log(f"Copying {source_path} to {dest_name}", "info")
 
@@ -361,6 +375,14 @@ def extract_storage_file(
         sha256 = hashlib.sha256(file_content).hexdigest()
         size = len(file_content)
 
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
+
         return {
             "copy_status": "ok",
             "browser": browser,
@@ -369,11 +391,12 @@ def extract_storage_file(
             "storage_format": storage_format,
             "origin": loc.get("origin"),
             "logical_path": source_path,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "file_size_bytes": size,
             "md5": md5,
             "sha256": sha256,
             "partition_index": partition_index,
+            "companion_files": companion_files,
         }
 
     except Exception as e:

@@ -6,7 +6,8 @@ Provides:
 - CaseLogger: Case-level logging (file + database)
 - EvidenceLogger: Evidence-level logging (file + database process_log)
 - ExtractorLoggerAdapter: Safe logging with default extractor field
-- Configured RotatingFileHandler with size-based rotation (no auto-delete)
+- Log files that start a new file at a size and keep every file
+  (core.logging.KeepAllRotatingFileHandler)
 
 Key Design:
 - propagate=False on case/evidence loggers to prevent duplicate writes to global log
@@ -22,13 +23,11 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-import time
 from datetime import datetime, timezone
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .logging import get_logger
+from .logging import KeepAllRotatingFileHandler, OneLineFormatter, get_logger
 
 LOGGER = get_logger("core.audit_logging")
 
@@ -55,6 +54,61 @@ class ExtractorLoggerAdapter(logging.LoggerAdapter):
         return msg, kwargs
 
 
+class EvidenceRemovedError(RuntimeError):
+    """The log of an evidence that was removed from the case is not opened again."""
+
+
+def evidence_log_files(case_path: Path, evidence_id: int) -> List[Path]:
+    """
+    The log files of an evidence: ``logs/evidence_<id>.log`` and the full
+    files kept beside it (``evidence_<id>.log.1``, ``.2``, ...), the oldest
+    first and the current file last. Only files that exist.
+    """
+    logs_dir = case_path / "logs"
+    name = f"evidence_{evidence_id}.log"
+    prefix = name + "."
+    numbered = []
+    if logs_dir.is_dir():
+        for path in logs_dir.iterdir():
+            ending = path.name[len(prefix):]
+            if path.name.startswith(prefix) and ending.isascii() and ending.isdecimal() and path.is_file():
+                numbered.append((int(ending), path))
+    files = [path for _number, path in sorted(numbered)]
+    if (logs_dir / name).is_file():
+        files.append(logs_dir / name)
+    return files
+
+
+def removal_failure_text(
+    step: str, error: BaseException, evidence_folder: Optional[str], folder_deleted: bool
+) -> str:
+    """
+    What a failed removal of an evidence had done, for the evidence log and
+    the case audit log: the text after "Removal of ... failed ".
+
+    Args:
+        step: ``"folder"`` (deleting the evidence folder failed) or
+            ``"record"`` (deleting the row in the case database failed)
+        error: The error
+        evidence_folder: The folder, relative to the case folder; None if the
+            name of the evidence gives no folder name
+        folder_deleted: For ``"record"``: True if the folder was deleted
+            before, False if it was not there
+    """
+    failure = f"({type(error).__name__}: {error})"
+    if step == "folder":
+        return (
+            f"while deleting its folder in the case {failure}. "
+            f"Part of the folder {evidence_folder} may be deleted; the evidence is still in the case."
+        )
+    head = f"while deleting its record in the case database {failure}. "
+    if evidence_folder is None:
+        return head + "It has no evidence folder; the evidence is still in the case."
+    if folder_deleted:
+        return head + f"Its folder {evidence_folder} was deleted; the evidence is still in the case without it."
+    return head + f"Its folder {evidence_folder} was not there; the evidence is still in the case."
+
+
 class AuditLogger:
     """
     Central audit logging coordinator.
@@ -69,14 +123,15 @@ class AuditLogger:
 
         Args:
             logging_config: Optional config dict from AppConfig.logging
-                Keys: app_log_max_mb, case_log_max_mb, evidence_log_max_mb,
-                      app_log_backup_count, case_log_backup_count, evidence_log_backup_count,
-                      level
+                Keys: case_log_max_mb, evidence_log_max_mb (the size at
+                which a new log file is started; every file is kept)
         """
         self.config = logging_config or {}
         self.case_path: Optional[Path] = None
         self._case_logger: Optional[CaseLogger] = None
         self._evidence_loggers: Dict[int, EvidenceLogger] = {}
+        # Evidences removed from the open case: their logs are ended
+        self._removed_evidence_ids: set[int] = set()
 
     def set_case(self, case_path: Path, case_number: str, case_db_path: Path) -> CaseLogger:
         """
@@ -107,7 +162,6 @@ class AuditLogger:
             case_number,
             case_db_path,
             max_bytes=self.config.get("case_log_max_mb", 50) * 1024 * 1024,
-            backup_count=self.config.get("case_log_backup_count", 5)
         )
         self._case_logger.log_case_opened()
         return self._case_logger
@@ -127,9 +181,20 @@ class AuditLogger:
 
         Returns:
             EvidenceLogger instance (cached per evidence_id)
+
+        Raises:
+            EvidenceRemovedError: The evidence was removed from the case
+                (``end_removed_evidence_log``). Its log ends with the line
+                of the removal and is not opened again; an evidence id is
+                not given out again, so nothing else writes to that file.
         """
         if self.case_path is None:
             raise RuntimeError("Cannot create evidence logger without case")
+
+        if evidence_id in self._removed_evidence_ids:
+            raise EvidenceRemovedError(
+                f"Evidence id={evidence_id} was removed from the case; its log is closed"
+            )
 
         if evidence_id not in self._evidence_loggers:
             self._evidence_loggers[evidence_id] = EvidenceLogger(
@@ -137,9 +202,64 @@ class AuditLogger:
                 evidence_id,
                 evidence_db_path,
                 max_bytes=self.config.get("evidence_log_max_mb", 100) * 1024 * 1024,
-                backup_count=self.config.get("evidence_log_backup_count", 5)
             )
         return self._evidence_loggers[evidence_id]
+
+    def end_removed_evidence_log(
+        self,
+        evidence_id: int,
+        label: str,
+        source_path: Optional[str],
+        evidence_folder: Optional[str],
+        folder_deleted: bool,
+    ) -> List[Path]:
+        """
+        End the log of an evidence that was removed from the case.
+
+        Writes the last line of ``logs/evidence_<id>.log`` (the evidence was
+        removed), closes the file and keeps it with the full files beside
+        it. From here on ``get_evidence_logger`` refuses the id, so nothing
+        in this session opens the file again; an ``EvidenceLogger`` that a
+        worker still holds writes nothing more to it. Call it after the
+        removal is done.
+
+        Args:
+            evidence_id: Id of the removed evidence
+            label: Its name
+            source_path: Its image or folder, None if not known
+            evidence_folder: Its folder, relative to the case folder
+                (``evidences/<name>``); None if its name gives no folder name
+            folder_deleted: True if the folder was deleted, False if it was
+                not there
+
+        Returns:
+            The log files of the evidence, the oldest first (they stay)
+
+        Raises:
+            OSError: The last line could not be written (a full disk, a
+                read-only log file, no log file yet in a ``logs`` folder that
+                cannot be written to); the file is closed and the id is
+                refused all the same
+        """
+        if self.case_path is None:
+            raise RuntimeError("Cannot end an evidence log without case")
+        case_path = self.case_path
+        self._removed_evidence_ids.add(evidence_id)
+        evidence_logger = self._evidence_loggers.pop(evidence_id, None)
+        try:
+            if evidence_logger is None:
+                # Not opened in this session: the file is opened to append the line
+                evidence_logger = EvidenceLogger(
+                    case_path,
+                    evidence_id,
+                    None,
+                    max_bytes=self.config.get("evidence_log_max_mb", 100) * 1024 * 1024,
+                )
+            evidence_logger.log_evidence_removed(label, source_path, evidence_folder, folder_deleted)
+        finally:
+            if evidence_logger is not None:
+                evidence_logger.close()
+        return evidence_log_files(case_path, evidence_id)
 
     def close(self):
         """Close all loggers (call on case close or app shutdown)."""
@@ -151,6 +271,7 @@ class AuditLogger:
         for logger in self._evidence_loggers.values():
             logger.close()
         self._evidence_loggers.clear()
+        self._removed_evidence_ids.clear()
         self.case_path = None
 
 
@@ -159,7 +280,7 @@ class CaseLogger:
     Case-level audit logging with file + database.
 
     Writes to:
-    - {case_folder}/case_audit.log (rotating file)
+    - {case_folder}/case_audit.log (a full file is kept as case_audit.log.<n>)
     - case_audit_log table in case database
 
     Logger has propagate=False to prevent duplicate writes to global log.
@@ -171,33 +292,27 @@ class CaseLogger:
         case_number: str,
         case_db_path: Path,
         max_bytes: int = 50 * 1024 * 1024,
-        backup_count: int = 5
     ):
         self.case_path = case_path
         self.case_number = case_number
         self.case_db_path = case_db_path
         self.log_path = case_path / "case_audit.log"
-        self._logger = self._setup_logger(max_bytes, backup_count)
+        self._logger = self._setup_logger(max_bytes)
 
-    def _setup_logger(self, max_bytes: int, backup_count: int) -> logging.Logger:
+    def _setup_logger(self, max_bytes: int) -> logging.Logger:
         # Create unique logger name to avoid conflicts
         logger = logging.getLogger(f"audit.case.{self.case_number}.{id(self)}")
         logger.setLevel(logging.INFO)
         logger.propagate = False  # Prevent duplicate writes to global log
         logger.handlers.clear()
 
-        handler = RotatingFileHandler(
-            self.log_path,
-            maxBytes=max_bytes,
-            backupCount=backup_count,
-            encoding="utf-8"
-        )
-        # Use UTC formatter consistent with global logging
-        handler.setFormatter(logging.Formatter(
+        handler = KeepAllRotatingFileHandler(self.log_path, max_bytes)
+        # UTC, and one record on one line whatever text it holds (a name or
+        # path chosen for an evidence can hold a line break)
+        handler.setFormatter(OneLineFormatter(
             "%(asctime)sZ %(levelname)-5s [case.%(case_number)s] %(message)s",
             datefmt="%Y-%m-%dT%H:%M:%S"
         ))
-        handler.formatter.converter = time.gmtime
         handler.addFilter(_CaseContextFilter(self.case_number))
         logger.addHandler(handler)
         return logger
@@ -233,15 +348,193 @@ class CaseLogger:
 
     def log_evidence_added(self, evidence_id: int, label: str, source_path: str, size_bytes: Optional[int] = None):
         size_str = self._format_size(size_bytes) if size_bytes else "unknown"
-        msg = f"Evidence added: {label} (id={evidence_id}, size={size_str}, path={source_path})"
+        msg = (
+            f"Evidence added: {label} "
+            f"(id={evidence_id}, size={size_str}, path={source_path})"
+        )
         self._logger.info(msg)
         self._write_to_db("INFO", "evidence", "added", "evidence", evidence_id,
                           {"label": label, "source_path": source_path, "size_bytes": size_bytes})
 
-    def log_evidence_removed(self, evidence_id: int, label: str):
-        msg = f"Evidence removed: {label} (id={evidence_id})"
+    def log_evidence_relinked(
+        self,
+        evidence_id: int,
+        label: str,
+        old_source_path: str,
+        new_source_path: str,
+        summary: str,
+        details: Dict[str, Any],
+    ):
+        """
+        Log that an evidence was pointed at its moved image (Relink Image, #41).
+
+        Args:
+            evidence_id: Id of the evidence
+            label: Its name
+            old_source_path: The path it had
+            new_source_path: The path of the selected image
+            summary: What was compared, on one line
+                (``core.ewf_identity.RelinkCheck.summary``)
+            details: The comparisons (``RelinkCheck.details``)
+        """
+        msg = (
+            f"Evidence image relinked: {label} (id={evidence_id}, "
+            f"from {old_source_path} to {new_source_path}); {summary}"
+        )
         self._logger.info(msg)
-        self._write_to_db("INFO", "evidence", "removed", "evidence", evidence_id, {"label": label})
+        self._write_to_db("INFO", "evidence", "relinked", "evidence", evidence_id,
+                          {"label": label, "old_source_path": old_source_path,
+                           "new_source_path": new_source_path, **details})
+
+    def log_evidence_relink_refused(
+        self,
+        evidence_id: int,
+        label: str,
+        source_path: str,
+        selected_path: str,
+        reason: str,
+        summary: str = "",
+        details: Optional[Dict[str, Any]] = None,
+    ):
+        """
+        Log that Relink Image did not change the path of an evidence (#41).
+
+        Args:
+            evidence_id: Id of the evidence
+            label: Its name
+            source_path: The path it keeps
+            selected_path: The image that was selected
+            reason: Why the path was not changed
+            summary: What was compared, on one line; empty if the check did
+                not get that far
+            details: The comparisons, if there are any
+        """
+        msg = (
+            f"Evidence image not relinked: {label} (id={evidence_id}, path {source_path}, "
+            f"selected {selected_path}): {reason}"
+        )
+        if summary:
+            msg += f"; {summary}"
+        self._logger.warning(msg)
+        self._write_to_db("WARNING", "evidence", "relink_refused", "evidence", evidence_id,
+                          {"label": label, "source_path": source_path,
+                           "selected_path": selected_path, "reason": reason, **(details or {})})
+
+    def log_folder_evidence_options(
+        self,
+        evidence_id: int,
+        label: str,
+        folder: str,
+        store_file_times: bool,
+        writable_when_added: Optional[bool],
+        options_stored: bool = True,
+        resolved_folder: Optional[str] = None,
+    ):
+        """
+        Log what was chosen and found when a folder was added as evidence.
+
+        Args:
+            evidence_id: Id of the evidence
+            label: Evidence name
+            folder: The folder
+            store_file_times: True if the file times of the folder are
+                stored in the file list (the user stated that they are the
+                original times)
+            writable_when_added: True if the folder could be written to,
+                False if it is on a read-only file system, None if that is
+                not known
+            options_stored: False if the options could not be written to
+                the evidence database (the file times are then not stored)
+            resolved_folder: The folder with every link in its path
+                resolved, when that differs from ``folder``
+        """
+        writable = {True: "yes", False: "no"}.get(writable_when_added, "unknown")
+        resolved = ""
+        if resolved_folder and resolved_folder != folder:
+            resolved = f", resolves to {resolved_folder}"
+        msg = (
+            f"Folder evidence options: {label} "
+            f"(id={evidence_id}, folder={folder}{resolved}): "
+            f"file times {'stored' if store_file_times else 'not stored'} in the file list, "
+            f"folder writable when added: {writable}"
+        )
+        if not options_stored:
+            msg += "; the options could not be stored with the evidence"
+        level = "WARNING" if writable_when_added or not options_stored else "INFO"
+        self._logger.log(logging.WARNING if level == "WARNING" else logging.INFO, msg)
+        self._write_to_db(level, "evidence", "folder_options", "evidence", evidence_id,
+                          {"label": label, "folder": folder,
+                           "resolved_folder": resolved_folder,
+                           "store_file_times": bool(store_file_times),
+                           "writable_when_added": writable_when_added,
+                           "options_stored": bool(options_stored)})
+
+    def log_evidence_removed(self, evidence_id: int, label: str, log_files: Optional[List[str]] = None):
+        """
+        Log the removal of an evidence.
+
+        Args:
+            evidence_id: Id of the removed evidence
+            label: Its name
+            log_files: The log files of the evidence that stay in the case,
+                relative to the case folder (``logs/evidence_<id>.log``);
+                None if not known
+        """
+        msg = f"Evidence removed: {label} (id={evidence_id})"
+        details: Dict[str, Any] = {"label": label}
+        if log_files is not None:
+            kept = ", ".join(log_files) if log_files else "none"
+            msg += f"; log files kept: {kept}"
+            details["log_files"] = list(log_files)
+        self._logger.info(msg)
+        self._write_to_db("INFO", "evidence", "removed", "evidence", evidence_id, details)
+
+    def log_evidence_removal_failed(
+        self,
+        evidence_id: int,
+        label: str,
+        step: str,
+        error: BaseException,
+        evidence_folder: Optional[str],
+        folder_deleted: bool,
+    ):
+        """
+        Log a removal of an evidence that failed, naming the step and what
+        was already deleted (see ``removal_failure_text``).
+        """
+        msg = f"Removal of evidence failed: {label} (id={evidence_id}), " + removal_failure_text(
+            step, error, evidence_folder, folder_deleted
+        )
+        self._logger.warning(msg)
+        self._write_to_db(
+            "WARNING", "evidence", "removal_failed", "evidence", evidence_id,
+            {
+                "label": label,
+                "step": step,
+                "error": f"{type(error).__name__}: {error}",
+                "evidence_folder": evidence_folder,
+                "folder_deleted": folder_deleted,
+            },
+        )
+
+    def log_case_replaced_by_import(self, package_path: str, replaced_case_folder: str):
+        """
+        Log that this case was imported with Overwrite in place of a case.
+
+        Args:
+            package_path: The export package the case was imported from
+            replaced_case_folder: The folder the replaced case was moved to
+                (it is kept as it was)
+        """
+        msg = (
+            f"Case imported from {package_path}; it replaced the case that was "
+            f"in this folder, which is kept in {replaced_case_folder}"
+        )
+        self._logger.warning(msg)
+        self._write_to_db("WARNING", "case", "replaced_by_import", "case", None,
+                          {"case_number": self.case_number,
+                           "package_path": package_path,
+                           "replaced_case_folder": replaced_case_folder})
 
     def log_case_opened(self):
         msg = f"Case opened: {self.case_number}"
@@ -298,7 +591,7 @@ class EvidenceLogger:
     Evidence-level audit logging with file + process_log table.
 
     Writes to:
-    - {case_folder}/logs/evidence_{id}.log (rotating file)
+    - {case_folder}/logs/evidence_{id}.log (a full file is kept as evidence_{id}.log.<n>)
     - process_log table in evidence database (for structured queries)
 
     Logger has propagate=False to prevent duplicate writes.
@@ -314,10 +607,18 @@ class EvidenceLogger:
         self,
         case_path: Path,
         evidence_id: int,
-        evidence_db_path: Path,
+        evidence_db_path: Optional[Path],
         max_bytes: int = 100 * 1024 * 1024,
-        backup_count: int = 5
     ):
+        """
+        Args:
+            case_path: The case folder
+            evidence_id: Id of the evidence
+            evidence_db_path: Its database, for the ``process_log`` rows;
+                None for a logger that writes only the file (the last line
+                of the log of a removed evidence)
+            max_bytes: Size at which a new log file is started
+        """
         self.case_path = case_path
         self.evidence_id = evidence_id
         self.evidence_db_path = evidence_db_path
@@ -327,30 +628,22 @@ class EvidenceLogger:
         logs_dir.mkdir(exist_ok=True)
         self.log_path = logs_dir / f"evidence_{evidence_id}.log"
 
-        self._logger = self._setup_logger(max_bytes, backup_count)
+        self._logger = self._setup_logger(max_bytes)
 
-        # Track active process_log entries for enrichment
-        self._active_process_log_id: Optional[int] = None
-        self._active_run_id: Optional[str] = None
-
-    def _setup_logger(self, max_bytes: int, backup_count: int) -> ExtractorLoggerAdapter:
+    def _setup_logger(self, max_bytes: int) -> ExtractorLoggerAdapter:
         # Create unique logger name to avoid conflicts
         base_logger = logging.getLogger(f"audit.evidence.{self.evidence_id}.{id(self)}")
         base_logger.setLevel(logging.INFO)
         base_logger.propagate = False  # Prevent duplicate writes
         base_logger.handlers.clear()
 
-        handler = RotatingFileHandler(
-            self.log_path,
-            maxBytes=max_bytes,
-            backupCount=backup_count,
-            encoding="utf-8"
-        )
-        handler.setFormatter(logging.Formatter(
+        handler = KeepAllRotatingFileHandler(self.log_path, max_bytes)
+        # One record on one line: a message of an extractor can hold a file
+        # name, a path or an error text from the evidence
+        handler.setFormatter(OneLineFormatter(
             "%(asctime)sZ %(levelname)-5s [evidence.%(evidence_id)s.%(extractor)s] %(message)s",
             datefmt="%Y-%m-%dT%H:%M:%S"
         ))
-        handler.formatter.converter = time.gmtime
         base_logger.addHandler(handler)
 
         # Wrap in adapter with default extractor field
@@ -364,6 +657,8 @@ class EvidenceLogger:
         by DatabaseManager.get_evidence_conn(). This method creates a simple
         connection for writing to the existing schema.
         """
+        if self.evidence_db_path is None:
+            raise RuntimeError(f"The log of evidence id={self.evidence_id} has no evidence database")
         conn = sqlite3.connect(self.evidence_db_path)
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.row_factory = sqlite3.Row
@@ -381,16 +676,20 @@ class EvidenceLogger:
         """
         Log extraction phase start.
 
-        Creates process_log entry and returns log_id for later enrichment.
+        Creates the process_log row of the step and returns its id, which
+        ``log_extraction_result`` or ``log_ingestion_complete`` completes.
 
         Args:
-            extractor: Extractor name
-            run_id: Unique run ID
-            command: Optional command string for external tools
+            extractor: Extractor name (``<name>:ingest`` for an ingestion)
+            run_id: The run id of the extractor run (#168): the one in its
+                manifest and its rows
+            command: Stored in ``command`` of the row: the batch id of
+                **Run All** and the case-wide run, or the command line of
+                an external tool
             config: Optional config dict
 
         Returns:
-            process_log row ID for use with finalize_extraction()
+            The id of the process_log row
         """
         extra = {"extractor": extractor}
         config_str = f", config={config}" if config else ""
@@ -409,8 +708,65 @@ class EvidenceLogger:
                 log_file_path=str(self.log_path)
             )
             conn.commit()
-            self._active_process_log_id = log_id
-            self._active_run_id = run_id
+            return log_id
+        finally:
+            conn.close()
+
+    def log_not_run(
+        self,
+        extractor: str,
+        run_id: str,
+        reason: str,
+        *,
+        status: str = "skipped",
+        command: Optional[str] = None,
+        log: bool = True,
+    ) -> int:
+        """
+        Record a step that was asked for and did not run (issue #168).
+
+        One process_log row, written whole: its start and end are now. With
+        ``status`` ``skipped`` (the default) the extractor or the run
+        refused the step (its check said no, its output cannot be used);
+        the exit code is NULL, as the step did not fail. With ``error`` the
+        check of the step failed; the exit code is 1. ``reason`` goes to
+        ``stderr`` and, with the status, to the evidence log.
+
+        Args:
+            extractor: Extractor name (``<name>:ingest`` for an ingestion)
+            run_id: The run id the step would have had
+            reason: Why it did not run
+            status: ``skipped`` or ``error``
+            command: As for ``log_extraction_start``
+            log: False when the caller has written the reason to the
+                evidence log already
+
+        Returns:
+            The id of the process_log row
+        """
+        if log:
+            write = self._logger.error if status == "error" else self._logger.info
+            write(f"Not run ({status}): run_id={run_id}: {reason}", extra={"extractor": extractor})
+
+        exit_code = 1 if status == "error" else None
+        conn = self._get_db_conn()
+        try:
+            log_id = create_process_log_enhanced(
+                conn,
+                self.evidence_id,
+                task=f"extract:{extractor}",
+                command=command,
+                run_id=run_id,
+                extractor_name=extractor,
+                log_file_path=str(self.log_path),
+            )
+            finalize_process_log_enhanced(
+                conn, log_id,
+                exit_code=exit_code,
+                stderr=reason or None,
+                status=status,
+            )
+            conn.commit()
             return log_id
         finally:
             conn.close()
@@ -419,10 +775,13 @@ class EvidenceLogger:
         self,
         extractor: str,
         run_id: str,
-        records: int,
+        records: Optional[int],
         errors: int,
         elapsed_sec: float,
-        process_log_id: Optional[int] = None
+        process_log_id: Optional[int] = None,
+        *,
+        status: Optional[str] = None,
+        reason: Optional[str] = None,
     ):
         """
         Log extraction phase completion and finalize process_log entry.
@@ -430,49 +789,54 @@ class EvidenceLogger:
         Args:
             extractor: Extractor name
             run_id: Run ID from log_extraction_start
-            records: Number of records extracted
+            records: What the extraction found: the total of ``discovered``
+                in the statistics of this run (#168); None when the
+                extractor reports none
             errors: Number of errors
             elapsed_sec: Elapsed time in seconds
-            process_log_id: process_log row ID (uses active if not provided)
+            process_log_id: The row of this step, from
+                ``log_extraction_start``. Without it no row is written: a
+                row of another step is never completed here.
+            status: How the extraction ended, stored in the ``status``
+                column of the row: ``success``, ``partial`` (the manifest
+                says so), ``error``, or ``cancelled`` for a run that was
+                cancelled (#177). The exit code is 0 for ``success`` and
+                ``partial``, else 1. Without a status the exit code follows
+                ``errors`` and the column stays NULL.
+            reason: Stored in ``stderr`` of the row (not written to the log
+                file here): the error an extraction ended with.
         """
         extra = {"extractor": extractor}
-        self._logger.info(
-            f"Extraction completed: run_id={run_id}, {records} records, {errors} errors, {elapsed_sec:.1f}s elapsed",
-            extra=extra
-        )
+        if status == "cancelled":
+            self._logger.warning(
+                f"Extraction cancelled: run_id={run_id}, {elapsed_sec:.1f}s elapsed",
+                extra=extra
+            )
+        else:
+            self._logger.info(
+                f"Extraction {'completed' if status in (None, 'success') else status}: run_id={run_id}, "
+                f"{'no count of' if records is None else f'{records:d}'} records, "
+                f"{errors} errors, {elapsed_sec:.1f}s elapsed",
+                extra=extra
+            )
 
-        # Finalize process_log entry
-        log_id = process_log_id or self._active_process_log_id
-        if log_id:
+        if status is None:
+            exit_code = 0 if errors == 0 else 1
+        else:
+            exit_code = 0 if status in ("success", "partial") else 1
+
+        # Complete the row of this step (an extraction ingests nothing)
+        if process_log_id:
             conn = self._get_db_conn()
             try:
                 finalize_process_log_enhanced(
-                    conn, log_id,
-                    exit_code=0 if errors == 0 else 1,
+                    conn, process_log_id,
+                    exit_code=exit_code,
+                    stderr=reason or None,
                     records_extracted=records,
-                    records_ingested=0,  # Updated by log_ingestion_result
-                    warnings_json=None
-                )
-                conn.commit()
-            finally:
-                conn.close()
-
-        self._active_process_log_id = None
-        self._active_run_id = None
-
-    def log_ingestion_result(self, extractor: str, table: str, rows_inserted: int, process_log_id: Optional[int] = None):
-        """Log ingestion completion and update process_log."""
-        extra = {"extractor": extractor}
-        self._logger.info(f"Ingested {rows_inserted} rows into {table}", extra=extra)
-
-        # Update process_log with ingestion count
-        log_id = process_log_id or self._active_process_log_id
-        if log_id:
-            conn = self._get_db_conn()
-            try:
-                conn.execute(
-                    "UPDATE process_log SET records_ingested = COALESCE(records_ingested, 0) + ? WHERE id = ?",
-                    (rows_inserted, log_id)
+                    records_ingested=None,
+                    warnings_json=None,
+                    status=status,
                 )
                 conn.commit()
             finally:
@@ -485,7 +849,10 @@ class EvidenceLogger:
         records_ingested: int,
         errors: int,
         elapsed_sec: float,
-        process_log_id: Optional[int] = None
+        process_log_id: Optional[int] = None,
+        *,
+        status: Optional[str] = None,
+        reason: Optional[str] = None,
     ):
         """
         Log ingestion phase completion and finalize process_log entry.
@@ -498,32 +865,53 @@ class EvidenceLogger:
             records_ingested: Total records ingested
             errors: Number of errors (0 = success)
             elapsed_sec: Elapsed time in seconds
-            process_log_id: process_log row ID (uses active if not provided)
+            process_log_id: The row of this step, from
+                ``log_extraction_start``. Without it no row is written: a
+                row of another step is never completed here.
+            status: How the ingestion ended (``success``, ``partial``,
+                ``error``, ``cancelled``). The exit code of the row is 0
+                for an ingestion that was kept (``success``, ``partial``),
+                else 1. Without a status the exit code follows ``errors``.
+            reason: Why it ended ``error``, or what a ``partial`` ingestion
+                lacks; stored in ``stderr`` of the row (not written to the
+                log file here)
         """
         extra = {"extractor": extractor}
-        self._logger.info(
-            f"Ingestion completed: run_id={run_id}, {records_ingested} records ingested, {errors} errors, {elapsed_sec:.1f}s elapsed",
-            extra=extra
-        )
+        if status is None:
+            exit_code = 0 if errors == 0 else 1
+            self._logger.info(
+                f"Ingestion completed: run_id={run_id}, {records_ingested} records ingested, {errors} errors, {elapsed_sec:.1f}s elapsed",
+                extra=extra
+            )
+        else:
+            exit_code = 0 if status in ("success", "partial") else 1
+            # Without the reason: an error or a missing file is in the log
+            # already, reported when it happened
+            log = self._logger.info if status == "success" else (
+                self._logger.error if status == "error" else self._logger.warning
+            )
+            log(
+                f"Ingestion {status}: run_id={run_id}, {records_ingested} records ingested, "
+                f"{elapsed_sec:.1f}s elapsed",
+                extra=extra,
+            )
 
-        # Finalize process_log entry with ingestion counts
-        log_id = process_log_id or self._active_process_log_id
-        if log_id:
+        # Complete the row of this step (an ingestion extracts nothing)
+        if process_log_id:
             conn = self._get_db_conn()
             try:
                 finalize_process_log_enhanced(
-                    conn, log_id,
-                    exit_code=0 if errors == 0 else 1,
-                    records_extracted=0,  # Ingestion doesn't extract
+                    conn, process_log_id,
+                    exit_code=exit_code,
+                    stderr=reason or None,
+                    records_extracted=None,
                     records_ingested=records_ingested,
-                    warnings_json=None
+                    warnings_json=None,
+                    status=status,
                 )
                 conn.commit()
             finally:
                 conn.close()
-
-        self._active_process_log_id = None
-        self._active_run_id = None
 
     # --- General logging methods ---
 
@@ -592,6 +980,65 @@ class EvidenceLogger:
         hash_str = f", sha256={sha256[:16]}..." if sha256 else ""
         self._logger.info(f"Download acquired: {url} -> {local_path}{hash_str}", extra=extra)
 
+    def log_image_relinked(self, old_source_path: str, new_source_path: str, summary: str):
+        """Log that this evidence was pointed at its moved image (Relink Image, #41)."""
+        self._logger.info(
+            f"Evidence image relinked from {old_source_path} to {new_source_path}; {summary}",
+            extra={"extractor": "relink"},
+        )
+
+    def log_image_relink_refused(self, source_path: str, selected_path: str, reason: str, summary: str = ""):
+        """Log that Relink Image did not change the path of this evidence (#41)."""
+        msg = f"Evidence image not relinked (path {source_path}, selected {selected_path}): {reason}"
+        if summary:
+            msg += f"; {summary}"
+        self._logger.warning(msg, extra={"extractor": "relink"})
+
+    def log_evidence_removed(
+        self, label: str, source_path: Optional[str], evidence_folder: Optional[str], folder_deleted: bool
+    ):
+        """
+        Log the removal of this evidence from the case: the last line of its log.
+
+        Written by ``AuditLogger.end_removed_evidence_log``, which closes the
+        log after it. ``evidence_folder`` is None when the name of the
+        evidence gives no folder name.
+        """
+        extra = {"extractor": "removal"}
+        if evidence_folder is None:
+            folder = "It had no evidence folder (its name gives no folder name)"
+        else:
+            folder = f"Its folder {evidence_folder} was {'deleted' if folder_deleted else 'not there'}"
+        self._logger.info(
+            f"Evidence removed from the case: {label} "
+            f"(id={self.evidence_id}, path={source_path if source_path is not None else 'unknown'}). "
+            f"{folder}; the log files of the evidence are kept and this is their last line.",
+            extra=extra,
+        )
+
+    def log_removal_failed(
+        self, step: str, error: BaseException, evidence_folder: Optional[str], folder_deleted: bool = False
+    ):
+        """
+        Log that a removal of this evidence failed, and what it had deleted.
+
+        Args:
+            step: ``"folder"`` (deleting the evidence folder failed, part of
+                it may be deleted) or ``"record"`` (deleting the row in the
+                case database failed, after the folder)
+            error: The error
+            evidence_folder: The folder, relative to the case folder
+                (``evidences/<name>``); None if the name of the evidence
+                gives no folder name
+            folder_deleted: For ``"record"``: True if the folder was deleted
+                before, False if it was not there
+        """
+        extra = {"extractor": "removal"}
+        self._logger.warning(
+            "Removal of the evidence failed " + removal_failure_text(step, error, evidence_folder, folder_deleted),
+            extra=extra,
+        )
+
     def tail(self, lines: int = 100) -> List[str]:
         """
         Read last N lines from log file for UI display.
@@ -609,6 +1056,7 @@ class EvidenceLogger:
             return []
 
     def close(self):
+        """Close the log file; a record logged after this is not written to it."""
         base_logger = self._logger.logger  # Get underlying logger from adapter
         for handler in base_logger.handlers[:]:
             handler.close()
@@ -626,22 +1074,27 @@ def create_process_log_enhanced(
     extractor_name: Optional[str] = None,
     extractor_version: Optional[str] = None,
     log_file_path: Optional[str] = None,
+    warnings_json: Optional[str] = None,
 ) -> int:
     """
     Create process_log entry with enhanced fields.
 
     Backward compatible: new columns are optional and default to NULL.
     Existing code using create_process_log() continues to work.
+    ``warnings_json`` can be set when the row is created (the tool record of
+    a program call, #126), so that a row that is never finished has it.
     """
     ts_utc = datetime.now(timezone.utc).isoformat()
     cursor = conn.execute(
         """
         INSERT INTO process_log (
             evidence_id, task, command, started_at_utc,
-            run_id, extractor_name, extractor_version, log_file_path
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            run_id, extractor_name, extractor_version, log_file_path,
+            warnings_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (evidence_id, task, command, ts_utc, run_id, extractor_name, extractor_version, log_file_path)
+        (evidence_id, task, command, ts_utc, run_id, extractor_name, extractor_version,
+         log_file_path, warnings_json)
     )
     return cursor.lastrowid
 
@@ -650,25 +1103,47 @@ def finalize_process_log_enhanced(
     conn: sqlite3.Connection,
     log_id: int,
     *,
-    exit_code: int,
+    exit_code: Optional[int],
     stdout: Optional[str] = None,
     stderr: Optional[str] = None,
     records_extracted: Optional[int] = None,
     records_ingested: Optional[int] = None,
     warnings_json: Optional[str] = None,
-) -> None:
+    status: Optional[str] = None,
+) -> bool:
     """
     Finalize process_log entry with enhanced fields.
 
-    Backward compatible: new columns are optional.
+    Backward compatible: new columns are optional. ``status`` says how the
+    step ended (``success``, ``partial``, ``error``, ``cancelled``;
+    ``skipped`` for a step that did not run, #168); a step that records none
+    leaves the column as it is.
+
+    A row is completed once: a row that has ended (``finished_at_utc`` is
+    set) is not changed (issue #168, audit records are append-only).
+    Returns whether the row was completed.
     """
     ts_utc = datetime.now(timezone.utc).isoformat()
-    conn.execute(
+    if status is not None:
+        cursor = conn.execute(
+            """
+            UPDATE process_log
+            SET finished_at_utc = ?, exit_code = ?, stdout = ?, stderr = ?,
+                records_extracted = ?, records_ingested = ?, warnings_json = ?,
+                status = ?
+            WHERE id = ? AND finished_at_utc IS NULL
+            """,
+            (ts_utc, exit_code, stdout, stderr, records_extracted, records_ingested,
+             warnings_json, status, log_id)
+        )
+        return cursor.rowcount > 0
+    cursor = conn.execute(
         """
         UPDATE process_log
         SET finished_at_utc = ?, exit_code = ?, stdout = ?, stderr = ?,
             records_extracted = ?, records_ingested = ?, warnings_json = ?
-        WHERE id = ?
+        WHERE id = ? AND finished_at_utc IS NULL
         """,
         (ts_utc, exit_code, stdout, stderr, records_extracted, records_ingested, warnings_json, log_id)
     )
+    return cursor.rowcount > 0

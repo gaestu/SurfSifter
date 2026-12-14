@@ -1,0 +1,28 @@
+-- File list: the deleted flag and the metadata address in the unique key (issue #159).
+--
+-- The unique index idx_file_list_unique_path covered (evidence_id,
+-- COALESCE(partition_index, -1), file_path). The file list is written with
+-- INSERT OR IGNORE, so of a live file and a deleted entry with the same path
+-- (a file that a program replaced under its name) only the one that fls
+-- listed first was kept: the other was in no file list, also a live file.
+--
+-- The unique key becomes
+--
+--   (evidence_id, COALESCE(partition_index, -1), file_path,
+--    COALESCE(deleted, 0), COALESCE(inode, ''))
+--
+-- under the name idx_file_list_unique_entry; idx_file_list_unique_path is
+-- dropped. Several deleted entries of one path with different metadata
+-- addresses are separate rows too. The old key is stricter than the new one,
+-- so existing rows cannot violate it. A file list made before this migration
+-- stays as it is: the File List has to run again to get the dropped entries.
+--
+-- Marker migration: the index is created by
+-- core.database.manager._ensure_file_list_unique_index, which runs after the
+-- migrations whenever an evidence database is opened. That helper replaced
+-- the former index on every open; it must know the key, or it would put the
+-- path-only index back and remove the rows this key admits.
+--
+-- Migration 0021: file_list_entry_key
+
+SELECT 1;

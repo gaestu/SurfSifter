@@ -270,16 +270,35 @@ FilterField(
 
 ### Template Loading
 
-Always use `Environment` + `FileSystemLoader`:
+Always use `report_environment()` + `FileSystemLoader`:
 
 ```python
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import report_environment
 from ...paths import get_module_template_dir
 
 template_dir = get_module_template_dir(__file__)
-env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+env = report_environment(FileSystemLoader(template_dir))
 template = env.get_template("template.html")
 ```
+
+`report_environment()` escapes every value (`autoescape`) and prints, in
+every text value that is not markup, each character that draws nothing or
+changes the reading order as a mark such as `⟦U+202E⟧`; a line feed, a
+carriage return and a tab of a value stay as they are. A value made markup
+in the template (`|safe`, `|e`, `|escape`, `|forceescape`, `|urlize`,
+`|xmlattr`, one of these applied through `|map`, or joined with markup by
+`~`, `|join` or `|replace`) is printed as it is, so do not use
+these on a value. A value that is not a str is printed as Jinja prints it,
+without marks. HTML that the module puts together in Python, such as its
+error text, takes each value with `escaped_text()` from the same module:
+`f'<div class="module-error">Error loading data: {escaped_text(exc)}</div>'`.
+
+`tests/app/test_gui_text_shows_marks.py` fails on a Jinja environment or
+template made in another way (`Environment`, `SandboxedEnvironment`,
+`Template`), on `finalize` set or replaced, on `html.escape` in report
+code, and on a template that uses one of the filters above on a value
+(`|safe` is allowed on `module.rendered_html` and `section.content` only).
 
 ### Internal Config Keys
 
@@ -483,6 +502,55 @@ Always handle the "no data" case gracefully:
 {% endif %}
 ```
 
+### Images: Name Shown and Sources
+
+A module that lists images names them by the name shown in the Images tab,
+not by `images.filename`. `images.filename` is the name of the copy in the
+case folder that the first ingestion wrote: a carver names a picture by its
+offset, a browser cache by a part of its hash. The name shown is worked out
+from all finds in `image_discoveries`, in this order:
+
+1. the name on the file system: the last part of the `fs_path` of a
+   `filesystem_images` find; of several, the first by partition (not
+   recorded last) and path
+2. the file name of the cache URL: the last part of the URL path of a
+   browser cache find (`CACHE_URL_SOURCES`), without query and fragment,
+   percent-encoding not decoded
+3. the name the carver gave: the last part of `carved_tool_output`; of
+   several, the first by extractor, offset and output name
+4. the name of the copy, `images.filename`
+
+The name is not stored. Select it with the SQL expression of
+`core.database.helpers.image_names`, which also works on a report database
+without `image_discoveries` or without `partition_index`:
+
+```python
+from core.database.helpers.image_names import image_name_sql_for
+
+name_sql = image_name_sql_for(db_conn, "i").name
+query = f"SELECT i.id, {name_sql} AS display_name FROM images i WHERE i.evidence_id = ?"
+```
+
+Sort by `display_name` and end the `ORDER BY` with `i.sha256, i.id`: the id
+depends on the order of the ingestions, the SHA-256 does not.
+
+The sources of a picture come from `reports.image_sources.image_source_lines`:
+one line per source, `"<extractor>: <fact>"` (path on the evidence, URL of
+the cache entry, offset of the carver), in a fixed order. A grid card is not
+split over two pages by WeasyPrint, and a card taller than a page is left out
+of the PDF: give a card only what fits its budget and list the rest after the
+grid, as the Images module and the Image List appendix do. `card_values` of
+`reports.image_sources` takes a `CardBudget` and the sources, the path of the
+copy, the URLs and the cache keys of a card, and says what the card shows and
+what is listed after the grid; `reports.card_budget` counts a text by its
+printed width; every entry counts its width and one line more. A new card, or
+a card with more lines, needs a budget measured in
+`tests/reports/test_report_card_grid_pages.py`. Give the element of a card the
+attributes `data-card-name` and `data-card-md5`: before it writes a PDF,
+`ReportGenerator.generate_pdf` checks that every such element is on a page
+whole (`reports.pdf_cards`), and names a card that is not at the end of the
+PDF.
+
 ---
 
 ## Checklist
@@ -497,7 +565,7 @@ Before submitting a new module:
 - [ ] Description uses `show_description` + `description_text` pattern
 - [ ] CSS is scoped to `.module-{module_id}`
 - [ ] Empty state is handled
-- [ ] `autoescape=True` is set on `Environment`
+- [ ] The environment is made with `report_environment()`; an error text in Python uses `escaped_text()`
 - [ ] Module is exported in `__init__.py`
 - [ ] Template includes `@media print` styles if applicable
 - [ ] Translation keys added to both `en` and `de` in `src/reports/locales.py`

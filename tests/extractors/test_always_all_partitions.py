@@ -15,29 +15,28 @@ import pytest
 SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 
 # Extractors that limited discovery to the open partition when the option
-# was off, with one browser each. One browser keeps the test independent of
-# the number of path patterns a full browser selection produces.
+# was off. Each run searches every browser of its family (#162).
 FORMERLY_OPTIONAL = [
-    ("chromium_autofill", "chrome"),
-    ("chromium_bookmarks", "chrome"),
-    ("chromium_config", "chrome"),
-    ("chromium_cookies", "chrome"),
-    ("chromium_downloads", "chrome"),
-    ("chromium_favicons", "chrome"),
-    ("chromium_history", "chrome"),
-    ("chromium_permissions", "chrome"),
-    ("chromium_sessions", "chrome"),
-    ("chromium_site_engagement", "chrome"),
-    ("chromium_sync_data", "chrome"),
-    ("media_history", "chrome"),
-    ("firefox_autofill", "firefox"),
-    ("firefox_config", "firefox"),
-    ("firefox_cookies", "firefox"),
-    ("firefox_downloads", "firefox"),
-    ("firefox_extensions", "firefox"),
-    ("firefox_history", "firefox"),
-    ("firefox_permissions", "firefox"),
-    ("tor_state", "tor"),
+    "chromium_autofill",
+    "chromium_bookmarks",
+    "chromium_config",
+    "chromium_cookies",
+    "chromium_downloads",
+    "chromium_favicons",
+    "chromium_history",
+    "chromium_permissions",
+    "chromium_sessions",
+    "chromium_site_engagement",
+    "chromium_sync_data",
+    "media_history",
+    "firefox_autofill",
+    "firefox_config",
+    "firefox_cookies",
+    "firefox_downloads",
+    "firefox_extensions",
+    "firefox_history",
+    "firefox_permissions",
+    "tor_state",
 ]
 
 # These two query the file list for other reasons too, so they are checked by
@@ -135,14 +134,14 @@ def test_option_does_not_occur_in_source():
 
 
 def test_formerly_optional_extractors_are_registered(extractor_registry_names):
-    names = {name for name, _ in FORMERLY_OPTIONAL} | {row[0] for row in OPENS_FILE_LIST_PARTITION}
+    names = set(FORMERLY_OPTIONAL) | {row[0] for row in OPENS_FILE_LIST_PARTITION}
     assert len(names) == 22
     assert names <= set(extractor_registry_names)
 
 
-@pytest.mark.parametrize("name,browser", FORMERLY_OPTIONAL)
+@pytest.mark.parametrize("name", FORMERLY_OPTIONAL)
 def test_file_list_is_searched_even_if_the_old_option_is_off(
-    name, browser, extractor_registry, case_context, evidence_conn, tmp_path
+    name, extractor_registry, case_context, evidence_conn, tmp_path
 ):
     statements = []
     evidence_conn.set_trace_callback(statements.append)
@@ -150,7 +149,6 @@ def test_file_list_is_searched_even_if_the_old_option_is_off(
         "evidence_id": case_context.evidence_id,
         "evidence_label": case_context.evidence_label,
         "evidence_conn": evidence_conn,
-        "browsers": [browser],
         "scan_all_partitions": False,
     }
 
@@ -202,7 +200,6 @@ def test_other_partition_is_opened_even_if_the_old_option_is_off(
         "evidence_id": case_context.evidence_id,
         "evidence_label": case_context.evidence_label,
         "evidence_conn": evidence_conn,
-        "browsers": ["chrome"],
         "scan_all_partitions": False,
     }
 

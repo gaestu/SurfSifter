@@ -1,24 +1,25 @@
 """Session tab details dialog."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_item, shown_text
 
 from app.common.screen_fit import limit_to_screen
+from app.common.web_links import connect_open_url_button
 from app.common.widgets import add_dialog_body
+from core.logging import get_logger
 
 
 class SessionDetailsDialog(QDialog):
@@ -81,8 +82,7 @@ class SessionDetailsDialog(QDialog):
                         conn, self.evidence_id, window_id
                     )
         except Exception as e:
-            import logging
-            logging.getLogger(__name__).warning(f"Failed to load session details: {e}")
+            get_logger(__name__).warning(f"Failed to load session details: {e}")
 
     def _setup_ui(self) -> None:
         layout = add_dialog_body(self, read_only=True)
@@ -98,44 +98,44 @@ class SessionDetailsDialog(QDialog):
 
         form = QFormLayout()
 
-        form.addRow("Browser:", QLabel(self.row_data.get("browser", "N/A").capitalize()))
-        form.addRow("Profile:", QLabel(self.row_data.get("profile") or "N/A"))
-        form.addRow("", QLabel(""))
+        form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
+        form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
+        form.addRow("", PlainLabel(""))
         window_id = self.row_data.get("window_id")
         tab_index = self.row_data.get("tab_index")
-        form.addRow("Window ID:", QLabel("N/A" if window_id is None else str(window_id)))
-        form.addRow("Tab Index:", QLabel("N/A" if tab_index is None else str(tab_index)))
-        form.addRow("Pinned:", QLabel("Yes" if self.row_data.get("pinned") else "No"))
+        form.addRow("Window ID:", PlainLabel("N/A" if window_id is None else str(window_id)))
+        form.addRow("Tab Index:", PlainLabel("N/A" if tab_index is None else str(tab_index)))
+        form.addRow("Pinned:", PlainLabel("Yes" if self.row_data.get("pinned") else "No"))
         group_id = self.row_data.get("group_id")
-        form.addRow("Tab Group:", QLabel(str(group_id) if group_id else "None"))
-        form.addRow("", QLabel(""))
-        form.addRow("Navigation History:", QLabel(f"{len(self._history_entries)} entries"))
-        form.addRow("Last Accessed:", QLabel(self.row_data.get("last_accessed_utc") or "N/A"))
+        form.addRow("Tab Group:", PlainLabel(str(group_id) if group_id else "None"))
+        form.addRow("", PlainLabel(""))
+        form.addRow("Navigation History:", PlainLabel(f"{len(self._history_entries)} entries"))
+        form.addRow("Last Accessed:", PlainLabel(self.row_data.get("last_accessed_utc") or "N/A"))
 
         details_layout.addLayout(form)
 
-        details_layout.addWidget(QLabel("Title:"))
+        details_layout.addWidget(PlainLabel("Title:"))
         title_text = QTextEdit()
         title_text.setReadOnly(True)
         title_text.setMaximumHeight(40)
-        title_text.setPlainText(self.row_data.get("title", ""))
+        title_text.setPlainText(shown_text(self.row_data.get("title", ""), several_lines=True))
         details_layout.addWidget(title_text)
 
-        details_layout.addWidget(QLabel("URL:"))
+        details_layout.addWidget(PlainLabel("URL:"))
         url_text = QTextEdit()
         url_text.setReadOnly(True)
         url_text.setMaximumHeight(60)
-        url_text.setPlainText(self.row_data.get("url", ""))
+        url_text.setPlainText(shown_text(self.row_data.get("url", ""), several_lines=True))
         details_layout.addWidget(url_text)
 
         # Source info
         source_path = self.row_data.get("source_path") or self.row_data.get("logical_path")
         if source_path:
-            details_layout.addWidget(QLabel("Source File:"))
+            details_layout.addWidget(PlainLabel("Source File:"))
             source_text = QTextEdit()
             source_text.setReadOnly(True)
             source_text.setMaximumHeight(40)
-            source_text.setPlainText(source_path)
+            source_text.setPlainText(shown_text(source_path, several_lines=True))
             details_layout.addWidget(source_text)
 
         tabs.addTab(details_widget, "Details")
@@ -156,8 +156,7 @@ class SessionDetailsDialog(QDialog):
         button_layout = QHBoxLayout()
         url = self.row_data.get("url", "")
         open_btn = QPushButton("Open URL")
-        open_btn.setEnabled(bool(url))
-        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(url)))
+        connect_open_url_button(open_btn, url)
         button_layout.addWidget(open_btn)
         copy_btn = QPushButton("Copy URL")
         copy_btn.setEnabled(bool(url))
@@ -178,7 +177,7 @@ class SessionDetailsDialog(QDialog):
         layout.setContentsMargins(4, 4, 4, 4)
 
         # Info label
-        info_label = QLabel(
+        info_label = PlainLabel(
             "Navigation history shows all pages visited in this tab (back/forward navigation).\n"
             "Transition types indicate how each page was reached."
         )
@@ -200,25 +199,25 @@ class SessionDetailsDialog(QDialog):
         for row_idx, entry in enumerate(self._history_entries):
             # Index
             nav_index = entry.get("nav_index", row_idx)
-            item = QTableWidgetItem(str(nav_index))
+            item = shown_item(QTableWidgetItem(), str(nav_index))
             item.setTextAlignment(Qt.AlignCenter)
             table.setItem(row_idx, 0, item)
 
             # URL (full, no truncation)
             url = entry.get("url", "")
-            url_item = QTableWidgetItem(url)
-            url_item.setToolTip(url)
+            url_item = shown_item(QTableWidgetItem(), url)
+            url_item.setToolTip(plain_text(url))
             table.setItem(row_idx, 1, url_item)
 
             # Title (full, no truncation)
             title = entry.get("title", "")
-            title_item = QTableWidgetItem(title)
-            title_item.setToolTip(title)
+            title_item = shown_item(QTableWidgetItem(), title)
+            title_item.setToolTip(plain_text(title))
             table.setItem(row_idx, 2, title_item)
 
             # Transition type
             transition = entry.get("transition_type", "")
-            trans_item = QTableWidgetItem(transition)
+            trans_item = shown_item(QTableWidgetItem(), transition)
             # Color-code transition types
             if transition == "typed":
                 trans_item.setForeground(Qt.darkGreen)
@@ -234,12 +233,12 @@ class SessionDetailsDialog(QDialog):
             timestamp = entry.get("timestamp_utc", "")
             if timestamp:
                 timestamp = timestamp[:19]  # Trim to YYYY-MM-DDTHH:MM:SS
-            table.setItem(row_idx, 4, QTableWidgetItem(timestamp))
+            table.setItem(row_idx, 4, shown_item(QTableWidgetItem(), timestamp))
 
             # Referrer URL (full, no truncation)
             referrer = entry.get("referrer_url", "")
-            ref_item = QTableWidgetItem(referrer)
-            ref_item.setToolTip(referrer)
+            ref_item = shown_item(QTableWidgetItem(), referrer)
+            ref_item.setToolTip(plain_text(referrer))
             table.setItem(row_idx, 5, ref_item)
 
             # POST data indicator
@@ -298,11 +297,11 @@ class SessionDetailsDialog(QDialog):
         form = QFormLayout()
 
         # Window ID
-        form.addRow("Window ID:", QLabel(str(self._window_info.get("window_id", "N/A"))))
+        form.addRow("Window ID:", PlainLabel(str(self._window_info.get("window_id", "N/A"))))
 
         # Window type
         window_type = self._window_info.get("window_type", "normal")
-        type_label = QLabel(window_type.capitalize() if window_type else "Normal")
+        type_label = PlainLabel(window_type.capitalize() if window_type else "Normal")
         if window_type == "popup":
             type_label.setStyleSheet("color: orange; font-weight: bold;")
         elif window_type == "devtools":
@@ -311,22 +310,22 @@ class SessionDetailsDialog(QDialog):
 
         # Show state
         show_state = self._window_info.get("show_state", "")
-        form.addRow("Show State:", QLabel(show_state.capitalize() if show_state else "Normal"))
+        form.addRow("Show State:", PlainLabel(show_state.capitalize() if show_state else "Normal"))
 
         # Session type
         session_type = self._window_info.get("session_type", "")
-        session_label = QLabel(session_type.replace("_", " ").title() if session_type else "Current")
+        session_label = PlainLabel(session_type.replace("_", " ").title() if session_type else "Current")
         if session_type == "last":
             session_label.setStyleSheet("color: #666; font-style: italic;")
         form.addRow("Session Type:", session_label)
 
-        form.addRow("", QLabel(""))
+        form.addRow("", PlainLabel(""))
 
         # Selected tab
         selected_tab = self._window_info.get("selected_tab_index")
-        form.addRow("Selected Tab Index:", QLabel(str(selected_tab) if selected_tab is not None else "N/A"))
+        form.addRow("Selected Tab Index:", PlainLabel(str(selected_tab) if selected_tab is not None else "N/A"))
 
-        form.addRow("", QLabel(""))
+        form.addRow("", PlainLabel(""))
 
         # Window bounds
         bounds_x = self._window_info.get("bounds_x")
@@ -335,16 +334,16 @@ class SessionDetailsDialog(QDialog):
         bounds_h = self._window_info.get("bounds_height")
 
         if any(v is not None for v in [bounds_x, bounds_y, bounds_w, bounds_h]):
-            form.addRow(QLabel("<b>Window Position & Size:</b>"), QLabel(""))
-            form.addRow("Position (X, Y):", QLabel(f"{bounds_x or 0}, {bounds_y or 0}"))
-            form.addRow("Size (W × H):", QLabel(f"{bounds_w or 0} × {bounds_h or 0}"))
+            form.addRow(RichLabel(markup("<b>Window Position & Size:</b>")), PlainLabel(""))
+            form.addRow("Position (X, Y):", PlainLabel(f"{bounds_x or 0}, {bounds_y or 0}"))
+            form.addRow("Size (W × H):", PlainLabel(f"{bounds_w or 0} × {bounds_h or 0}"))
 
-        form.addRow("", QLabel(""))
+        form.addRow("", PlainLabel(""))
 
         # Source info
         source_path = self._window_info.get("source_path") or self._window_info.get("logical_path")
         if source_path:
-            form.addRow("Source File:", QLabel(""))
+            form.addRow("Source File:", PlainLabel(""))
 
         layout.addLayout(form)
 
@@ -352,7 +351,7 @@ class SessionDetailsDialog(QDialog):
             source_text = QTextEdit()
             source_text.setReadOnly(True)
             source_text.setMaximumHeight(50)
-            source_text.setPlainText(source_path)
+            source_text.setPlainText(shown_text(source_path, several_lines=True))
             layout.addWidget(source_text)
 
         layout.addStretch()

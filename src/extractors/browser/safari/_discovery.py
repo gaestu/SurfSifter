@@ -12,20 +12,20 @@ Usage::
 
     # Queries the file_list table. Without a file list, or when a query
     # fails, it raises FileListError; the caller ends the run with an error
-    # (abort_on_file_list_error). An empty result means "no match".
+    # for that and for any other exception (abort_on_discovery_error). An
+    # empty result means "no match".
     try:
         files_by_partition = discover_safari_files(
             evidence_conn, evidence_id,
             artifact_names=["history"],
             callbacks=callbacks,
         )
-    except FileListError as exc:
-        return abort_on_file_list_error(exc, ...)
+    except Exception as exc:
+        return abort_on_discovery_error(exc, ...)
 """
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..._shared.file_list_discovery import (
@@ -38,6 +38,7 @@ from ._patterns import (
     SAFARI_BROWSERS,
     extract_user_from_path,
 )
+from core.logging import get_logger
 
 __all__ = [
     "discover_safari_files",
@@ -45,7 +46,7 @@ __all__ = [
     "get_safari_path_patterns",
 ]
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -156,7 +157,7 @@ def discover_safari_files(
             no rows for this evidence.
         FileListQueryError: If a ``file_list`` query fails (database error).
             In both cases the caller must end the run with an error
-            (``abort_on_file_list_error``) and must not search a filesystem.
+            (``abort_on_discovery_error``) and must not search a filesystem.
     """
     require_file_list(evidence_conn, evidence_id)
 

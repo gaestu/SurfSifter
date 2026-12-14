@@ -46,23 +46,28 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Set, Tuple
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from .._patterns import (
     FIREFOX_BROWSERS,
     extract_profile_from_path,
     get_profile_root_like_patterns,
     is_tor_browser_path,
 )
-from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 
 # Import shared utilities
@@ -75,8 +80,7 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 
 # Import local modules
@@ -91,6 +95,7 @@ from ._parsers import (
 
 # Import warning support
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.extensions")
 
@@ -113,6 +118,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
     - Schema warning support for forensic completeness
     - Deduplication: One record per (browser, profile, extension_id)
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_extensions", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -147,35 +155,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            xpi_count = len(data.get("xpi_files", []))
-            status_text = (
-                f"Firefox Extensions\n"
-                f"JSON files: {file_count}\n"
-                f"XPI archives: {xpi_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Firefox Extensions\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
@@ -200,7 +181,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Firefox extension extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Firefox extensions extraction (run_id=%s)", run_id)
 
         # Start statistics tracking (may be None in tests/headless mode)
@@ -227,7 +208,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
+        browsers_to_search = self.SUPPORTED_BROWSERS
         evidence_conn = config.get("evidence_conn")
 
         callbacks.on_step("Scanning for Firefox extension files")
@@ -237,8 +218,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "extension files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -275,6 +256,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             progress = 0
             callbacks.on_progress(0, total_files, "Extracting extension files")
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index in sorted(files_by_partition.keys()):
                 partition_data = files_by_partition[partition_index]
@@ -294,6 +277,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                             fs, json_files, xpi_files, output_dir, callbacks,
                             manifest_data, progress, total_files,
                             stats=stats, evidence_id=evidence_id,
+                            output_names=output_names,
                         )
                 except PartitionUnavailable as exc:
                     record_skipped_partition(
@@ -356,7 +340,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         - Inserts extension metadata into database
         - Deduplicates by (browser, profile, extension_id)
         """
-        from core.database import insert_extensions, delete_extensions_by_run, delete_extraction_warnings_by_run
+        from core.database import insert_extensions
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -380,6 +364,24 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         xpi_files = manifest_data.get("xpi_files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"records": 0, "extensions": 0, "xpi_files": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -399,11 +401,6 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 stats.report_ingested(evidence_id, self.metadata.name, records=0, extensions=0)
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "extensions": 0, "xpi_files": len(xpi_files)}
-
-        # Clear previous data for this run
-        delete_extensions_by_run(evidence_conn, evidence_id, run_id)
-        # Its warnings too (#132)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         # Load known extensions reference list
         known_extensions = load_known_extensions()
@@ -431,7 +428,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                     if file_entry.get("copy_status") == "error":
                         continue
                     addons_metadata = parse_addons_json(
-                        Path(file_entry["extracted_path"]),
+                        resolve_stored_path(file_entry["extracted_path"], output_dir),
                         callbacks,
                         warning_collector=warning_collector,
                         source_file=file_entry.get("logical_path"),
@@ -443,7 +440,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                     if file_entry.get("copy_status") == "error":
                         continue
                     extensions = parse_extensions_json(
-                        Path(file_entry["extracted_path"]),
+                        resolve_stored_path(file_entry["extracted_path"], output_dir),
                         browser,
                         profile,
                         file_entry,
@@ -486,12 +483,6 @@ class FirefoxExtensionsExtractor(BaseExtractor):
     # =========================================================================
     # Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _normalize_text_field(self, value):
         """Normalize a value for insertion into a TEXT column."""
@@ -567,10 +558,12 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Path patterns from the profile roots of the selected browsers (#136)
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list for extension JSON files
@@ -699,6 +692,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         *,
         stats=None,
         evidence_id: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> int:
         """
         Extract files from a single partition.
@@ -715,10 +709,14 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             manifest_data: Manifest dict to update
             progress: Current progress count
             total_files: Total file count
+            output_names: The names given in this run (all partitions)
 
         Returns:
             Updated progress count
         """
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+
         # Extract JSON files
         for file_info in json_files:
             if callbacks.is_cancelled():
@@ -729,7 +727,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             callbacks.on_progress(progress, total_files, f"Copying {file_info.get('filename', 'unknown')}")
 
             try:
-                extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
+                extracted = self._extract_file(
+                    evidence_fs, file_info, output_dir, callbacks, output_names=output_names,
+                )
                 manifest_data["files"].append(extracted)
                 if extracted.get("copy_status") == "error":
                     record_failed_copy(
@@ -754,7 +754,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             callbacks.on_progress(progress, total_files, f"Copying {file_info.get('filename', 'unknown')}")
 
             try:
-                extracted = self._extract_file(evidence_fs, file_info, output_dir, callbacks)
+                extracted = self._extract_file(
+                    evidence_fs, file_info, output_dir, callbacks, output_names=output_names,
+                )
                 manifest_data["xpi_files"].append(extracted)
                 if extracted.get("copy_status") == "error":
                     record_failed_copy(
@@ -776,9 +778,14 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy extension file from evidence to workspace with metadata."""
+        """Copy extension file from evidence to workspace with metadata.
+
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
+        """
         try:
             source_path = file_info["logical_path"]
             browser = file_info["browser"]
@@ -791,7 +798,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             safe_profile = re.sub(r'[^a-zA-Z0-9_-]', '_', profile)[:MAX_SAFE_PROFILE_LENGTH]
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             output_filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{filename}"
-            dest_path = output_dir / output_filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(output_filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -810,7 +819,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "logical_path": source_path,
@@ -855,11 +864,6 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             key = (browser, profile)
             if key not in groups:
                 groups[key] = []
-
-            # Ensure extracted_path is absolute
-            extracted_path = file_entry.get("extracted_path", "")
-            if extracted_path and not Path(extracted_path).is_absolute():
-                file_entry["extracted_path"] = str(output_dir / extracted_path)
 
             groups[key].append(file_entry)
         return groups

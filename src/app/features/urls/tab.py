@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -29,6 +28,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QApplication,
 )
+from app.common.gui_text import PlainLabel, plain_text, shown_text
 
 from app.data import (
     STATS_PROCESS_LOG,
@@ -51,11 +51,13 @@ from app.services.query_loader import (
     QueryRequest,
     QueryResult,
     background_read_limiter,
+    wait_or_retire,
 )
 from app.services.url_search_index_worker import UrlSearchIndexWorker
 from app.common import add_sandbox_url_actions
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class FilterLoadWorker(QThread):
@@ -281,7 +283,7 @@ class UrlsTab(QWidget):
         layout = QVBoxLayout()
 
         filter_layout = QGridLayout()
-        self.domain_label = QLabel("Domain")
+        self.domain_label = PlainLabel("Domain")
         filter_layout.addWidget(self.domain_label, 0, 0)
         # Issue #61: the dropdown selects one exact domain; substring search
         # on domains is a separate field.
@@ -301,7 +303,7 @@ class UrlsTab(QWidget):
         domain_layout.addWidget(self.domain_contains_edit, 1)
         filter_layout.addLayout(domain_layout, 0, 1)
 
-        self.search_label = QLabel("Search")
+        self.search_label = PlainLabel("Search")
         filter_layout.addWidget(self.search_label, 0, 2)
 
         # Search field + button layout (like FileListTab)
@@ -313,7 +315,7 @@ class UrlsTab(QWidget):
 
         # Issue #72: hides URLs containing a literal substring; applied with
         # Search, like the search text.
-        self.exclude_label = QLabel("Exclude")
+        self.exclude_label = PlainLabel("Exclude")
         search_layout.addWidget(self.exclude_label)
         self.exclude_edit = QLineEdit()
         self.exclude_edit.setPlaceholderText("Exclude URLs containing...")
@@ -330,21 +332,21 @@ class UrlsTab(QWidget):
         search_layout.addWidget(self.search_button)
 
         # Search index state (issue #62); hidden while the index is ready.
-        self.search_index_label = QLabel()
+        self.search_index_label = PlainLabel()
         self.search_index_label.setStyleSheet("color: palette(mid);")
         self.search_index_label.hide()
         search_layout.addWidget(self.search_index_label)
 
         filter_layout.addLayout(search_layout, 0, 3)
 
-        self.source_label = QLabel("Source")
+        self.source_label = PlainLabel("Source")
         filter_layout.addWidget(self.source_label, 1, 0)
         self.source_combo = QComboBox()
         self.source_combo.addItem("All sources", userData="")
         self.source_combo.currentIndexChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.source_combo, 1, 1)
 
-        self.match_label = QLabel("Match")  # Initialize with text
+        self.match_label = PlainLabel("Match")  # Initialize with text
         filter_layout.addWidget(self.match_label, 1, 2)  #
         self.match_combo = QComboBox()  #
         self.match_combo.addItem("All URLs", userData="all")
@@ -353,7 +355,7 @@ class UrlsTab(QWidget):
         self.match_combo.currentIndexChanged.connect(self._on_filters_changed)  #
         filter_layout.addWidget(self.match_combo, 1, 3)  #
 
-        self.tag_label = QLabel("Tag")
+        self.tag_label = PlainLabel("Tag")
         filter_layout.addWidget(self.tag_label, 2, 0)
         self.tag_combo = QComboBox()
         self._add_fixed_tag_items(self.tag_combo)
@@ -415,8 +417,8 @@ class UrlsTab(QWidget):
         self.prev_button.clicked.connect(self._page_up)
         self.next_button = QPushButton("Next")
         self.next_button.clicked.connect(self._page_down)
-        self.page_label = QLabel()
-        self.page_size_label = QLabel("Rows per page")
+        self.page_label = PlainLabel()
+        self.page_size_label = PlainLabel("Rows per page")
         self.page_size_combo = QComboBox()
         for size in self.model.PAGE_SIZE_CHOICES:
             self.page_size_combo.addItem(f"{size:,}", userData=size)
@@ -735,7 +737,7 @@ class UrlsTab(QWidget):
         self._filters_loading = False
         for combo, tooltip in self._filter_combo_tooltips.items():
             combo.setEnabled(True)
-            combo.setToolTip(tooltip)
+            combo.setToolTip(plain_text(tooltip))
         self.domain_combo.blockSignals(True)
         self.domain_combo.clear()
         self.domain_combo.addItem("All domains", userData="*")
@@ -797,17 +799,17 @@ class UrlsTab(QWidget):
         combo.blockSignals(True)
         combo.clear()
         if truncated:
-            combo.addItem(f"All domains ({total_domains} total)", userData="*")
+            combo.addItem(f"All domains ({total_domains:d} total)", userData="*")
         else:
             combo.addItem("All domains", userData="*")
         for item in domain_items:
             domain = item["domain"]
             count = item["count"]
-            combo.addItem(f"{domain or '<none>'} ({count:,})", userData=domain)
+            combo.addItem(shown_text(f"{domain or '<none>'} ({count:,})"), userData=domain)
         if truncated:
             # Add note about more domains available
             remaining = total_domains - len(domain_items)
-            combo.addItem(f"... and {remaining} more (use Domain contains)", userData="__more__")
+            combo.addItem(f"... and {remaining:d} more (use Domain contains)", userData="__more__")
         domain = filters.domain if filters.domain not in ("", "*") else "*"
         # The domain filter ignores ASCII case and the listed spelling
         # (MIN(domain)) may change after ingestion: select the listed entry.
@@ -820,7 +822,7 @@ class UrlsTab(QWidget):
         combo.clear()
         combo.addItem("All sources", userData="")
         for source in data.get("sources", []):
-            combo.addItem(source, userData=source)
+            combo.addItem(shown_text(source), userData=source)
         self._select_combo_value(combo, filters.source or "", filters.source)
         combo.blockSignals(False)
 
@@ -832,7 +834,7 @@ class UrlsTab(QWidget):
         combo.addItem("Matched", userData="matched")
         combo.addItem("Not Matched", userData="unmatched")
         for list_name in data.get("match_lists", []):
-            combo.addItem(list_name, userData=list_name)
+            combo.addItem(shown_text(list_name), userData=list_name)
         self._select_combo_value(combo, filters.match or "all", filters.match, insert_at=3)
         combo.blockSignals(False)
 
@@ -842,7 +844,7 @@ class UrlsTab(QWidget):
         combo.clear()
         self._add_fixed_tag_items(combo)
         for tag in data.get("tags", []):
-            combo.addItem(tag["name"], userData=tag["name"])
+            combo.addItem(shown_text(tag["name"]), userData=tag["name"])
         if filters.untagged:
             combo.setCurrentIndex(combo.findData(_UNTAGGED_TAG))
         else:
@@ -851,7 +853,7 @@ class UrlsTab(QWidget):
 
         for combo, tooltip in self._filter_combo_tooltips.items():
             combo.setEnabled(not loading)
-            combo.setToolTip("Loading…" if loading else tooltip)
+            combo.setToolTip(plain_text("Loading…" if loading else tooltip))
 
     @staticmethod
     def _add_fixed_tag_items(combo: QComboBox) -> None:
@@ -887,7 +889,7 @@ class UrlsTab(QWidget):
                     break
         if index < 0:
             index = min(insert_at, combo.count())
-            combo.insertItem(index, label, userData=value)
+            combo.insertItem(index, shown_text(label), userData=value)
         combo.setCurrentIndex(index)
 
     def _combo_filters_differ(self) -> bool:
@@ -1440,9 +1442,9 @@ class UrlsTab(QWidget):
         logger.error("URL search index build failed: %s", error)
         self.search_index_label.setText("Search index: build failed")
         self.search_index_label.setToolTip(
-            f"Building the search index failed: {error}\n"
+            plain_text(f"Building the search index failed: {error}\n"
             "Results stay complete: URLs not indexed yet are scanned. "
-            "The build is retried when the tab is shown again."
+            "The build is retried when the tab is shown again.")
         )
         self.search_index_label.show()
 
@@ -2082,7 +2084,7 @@ class UrlsTab(QWidget):
             QMessageBox.critical(
                 self,
                 "Match Error",
-                f"Failed to start matching: {str(e)}",
+                plain_text(f"Failed to start matching: {str(e)}"),
             )
 
     def _cancel_match_worker(self) -> None:
@@ -2124,7 +2126,7 @@ class UrlsTab(QWidget):
             # Set label BEFORE setValue — setValue(100) with autoClose
             # emits canceled, which nulls self.progress_dialog.
             self.progress_dialog.setLabelText(
-                f"Matching... {progress}%"
+                plain_text(f"Matching... {progress}%")
             )
             # Disconnect canceled before hitting 100%: autoClose emits
             # canceled which would bump _match_worker_generation and
@@ -2147,9 +2149,7 @@ class UrlsTab(QWidget):
         if dlg is not None:
             dlg.close()
             dlg.deleteLater()
-        if self.match_worker is not None:
-            self.match_worker.deleteLater()
-            self.match_worker = None
+        self._release_match_worker()
 
         total_matches = sum(results.values())
         message = f"Matching completed!\n\nTotal matches found: {total_matches:,}\n\n"
@@ -2162,13 +2162,28 @@ class UrlsTab(QWidget):
         QMessageBox.information(
             self,
             "Matching Complete",
-            message,
+            plain_text(message),
         )
 
         # New matches: cached match lists are stale (issue #63). refresh()
         # reloads the data and the dropdown lists (new match lists).
         self._invalidate_match_stats()
         self.refresh()
+
+    def _release_match_worker(self) -> None:
+        """Drop the match worker, keeping it referenced until its thread ends.
+
+        Its result signal is emitted from inside run(), so the thread may still
+        be running when the result arrives; dropping the last reference then
+        would destroy a running QThread (Qt aborts).
+        """
+        worker, self.match_worker = self.match_worker, None
+        if worker is None:
+            return
+        if worker.isRunning():
+            self._pending_match_workers.append(worker)
+        else:
+            worker.deleteLater()
 
     def _invalidate_match_stats(self) -> None:
         """URL list matching wrote url_matches (and process_log) (issue #63)."""
@@ -2188,14 +2203,12 @@ class UrlsTab(QWidget):
         if dlg is not None:
             dlg.close()
             dlg.deleteLater()
-        if self.match_worker is not None:
-            self.match_worker.deleteLater()
-            self.match_worker = None
+        self._release_match_worker()
 
         QMessageBox.critical(
             self,
             "Match Error",
-            f"Matching failed: {error_msg}",
+            plain_text(f"Matching failed: {error_msg}"),
         )
 
     def shutdown(self) -> None:
@@ -2229,13 +2242,15 @@ class UrlsTab(QWidget):
             except (RuntimeError, TypeError, AttributeError):
                 pass
 
+            # The workers use database connections: one that does not stop
+            # in time is kept until it has ended (``wait_or_retire``), not
+            # terminated, where a change of case and Remove Evidence wait for
+            # it (issue #185)
             if worker.isRunning():
                 worker.requestInterruption()
                 worker.quit()
-                if not worker.wait(timeout_ms):
-                    logger.warning("%s did not stop in %dms, terminating", worker_name, timeout_ms)
-                    worker.terminate()
-                    worker.wait(500)
+                if not wait_or_retire(worker, timeout_ms, worker_name):
+                    return
             worker.deleteLater()
 
         # Stop current workers.
@@ -2267,6 +2282,13 @@ class UrlsTab(QWidget):
             except RuntimeError:
                 pass
             self.progress_dialog = None
+
+        # A deduplication that runs on after its dialog was closed: its
+        # result is not shown (issue #202)
+        from app.common.dialogs import DeduplicateUrlsDialog
+
+        for dialog in self.findChildren(DeduplicateUrlsDialog):
+            dialog.ignore_results()
 
         logger.debug("UrlsTab shutdown complete")
 

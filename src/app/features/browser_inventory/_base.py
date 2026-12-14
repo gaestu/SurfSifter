@@ -5,10 +5,9 @@ lazy loading, status label, context menu, and tagging integration.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Iterable, List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -16,7 +15,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -24,10 +22,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.dialogs import TagArtifactsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SubtabContext:
@@ -113,7 +113,7 @@ class BaseArtifactSubtab(QWidget):
         # Optional description label (override to provide)
         desc = self._description_text()
         if desc:
-            desc_label = QLabel(desc)
+            desc_label = PlainLabel(desc)
             desc_label.setWordWrap(True)
             desc_label.setStyleSheet(
                 "QLabel { color: #666; font-style: italic; margin-bottom: 4px; }"
@@ -147,7 +147,7 @@ class BaseArtifactSubtab(QWidget):
         layout.addWidget(self.table)
 
         # Status label
-        self.status_label = QLabel(self._default_status_text())
+        self.status_label = PlainLabel(self._default_status_text())
         layout.addWidget(self.status_label)
 
     def _description_text(self) -> str:
@@ -166,11 +166,17 @@ class BaseArtifactSubtab(QWidget):
 
     def _add_browser_filter(self, filter_layout: QHBoxLayout) -> QComboBox:
         """Add a standard Browser: combo to the filter layout."""
-        filter_layout.addWidget(QLabel("Browser:"))
+        filter_layout.addWidget(PlainLabel("Browser:"))
         combo = QComboBox()
         combo.addItem("All", "")
         filter_layout.addWidget(combo)
         return combo
+
+    @staticmethod
+    def _add_browser_options(combo: QComboBox, browsers: Iterable[str]) -> None:
+        """Add an entry for each browser to the Browser filter ``combo``: the name shown with its marks, the stored name as data."""
+        for browser in browsers:
+            combo.addItem(shown_text(browser.capitalize()), browser)
 
     @staticmethod
     def _set_combo_options(combo: QComboBox, options: List[tuple]) -> None:
@@ -185,7 +191,7 @@ class BaseArtifactSubtab(QWidget):
             combo.clear()
             combo.addItem("All", "")
             for text, value in options:
-                combo.addItem(text, value)
+                combo.addItem(shown_text(text), value)
             index = combo.findData(selected)
             combo.setCurrentIndex(index if index >= 0 else 0)
         finally:

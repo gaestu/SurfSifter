@@ -8,11 +8,9 @@ Expected layout:
 vendor/sleuthkit/
   linux-x86_64/
     fls
-    mmls
     icat (optional)
   win64/
     fls.exe
-    mmls.exe
     icat.exe (optional)
   LICENSE-CPL-1.0.txt
   NOTICE.txt

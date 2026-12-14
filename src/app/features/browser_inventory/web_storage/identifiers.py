@@ -1,23 +1,22 @@
 """Storage identifiers subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .identifiers_dialog import StorageIdentifierDetailsDialog
 from .identifiers_model import StorageIdentifiersTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class StorageIdentifiersSubtab(BaseArtifactSubtab):
@@ -27,7 +26,7 @@ class StorageIdentifiersSubtab(BaseArtifactSubtab):
         return "0 identifiers"
 
     def _setup_filters(self, fl: QHBoxLayout):
-        fl.addWidget(QLabel("Type:"))
+        fl.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.addItem("User ID", "user_id")
@@ -38,13 +37,13 @@ class StorageIdentifiersSubtab(BaseArtifactSubtab):
         self.type_filter.addItem("Email", "email")
         fl.addWidget(self.type_filter)
 
-        fl.addWidget(QLabel("Origin:"))
+        fl.addWidget(PlainLabel("Origin:"))
         self.origin_filter = QLineEdit()
         self.origin_filter.setPlaceholderText("Filter by origin...")
         self.origin_filter.setMaximumWidth(200)
         fl.addWidget(self.origin_filter)
 
-        fl.addWidget(QLabel("Value:"))
+        fl.addWidget(PlainLabel("Value:"))
         self.value_filter = QLineEdit()
         self.value_filter.setPlaceholderText("Filter by value...")
         self.value_filter.setMaximumWidth(150)

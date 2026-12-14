@@ -6,17 +6,22 @@ This package provides domain-specific CRUD operations for all artifact tables.
 Exports:
 - Generic CRUD: insert_rows, insert_row, get_rows, delete_by_run, get_distinct_values, get_count
 - SQL utilities: escape_like, LIKE_ESCAPE_CHAR, bindable_value, bindable_record
-- Transactions: write_transaction
+- Transactions: write_transaction, unit (several committing helpers as one unit),
+  ingestion_transaction (one ingestion, one transaction)
+- Rows of one extractor: ExtractorRows (replace, tag carry-over, pictures without a find)
+- Disk space of an ingestion: check_space (free space against an estimate), cut_back_wal
+  (truncating checkpoint of the -wal file), SpaceCheck, WalCutBack and their outcomes
 - Statistics: upsert_extractor_statistics, get_extractor_statistics_*
 - Browser History: insert_browser_history*, get_browser_history*, delete_browser_history_by_run
 - Cookies: insert_cookie*, get_cookies, get_cookie_*, delete_cookies_by_run
 - Bookmarks: insert_bookmark*, get_bookmarks, delete_bookmarks_by_run
 - Browser Downloads: insert_browser_download*, get_browser_downloads, delete_browser_downloads_by_run
 - Images: insert_image*, get_image*, delete_images_by_run
+- Image names: image_name_sql*, get_image_display_name, fetch_image_sources
 - URLs: insert_url*, get_urls, delete_urls_by_run
 - URL search index: ensure_url_search_index, build_url_search_index_step, plan_url_search_candidates
 - Timeline: insert_timeline_*, get_timeline_*, delete_timeline_by_run
-- Process Log: insert_process_log, get_process_logs
+- Process Log: insert_process_log, get_process_logs, get_tool_call_rows
 - Artifacts (bulk_extractor): insert_bitcoins, insert_emails, insert_ips, etc.
 - Autofill: insert_autofill_*, get_autofill_*, credentials, credit cards
 - Sessions: insert_session_*, get_session_*, closed_tabs
@@ -24,6 +29,7 @@ Exports:
 - Media: insert_media_*, get_media_*
 - HSTS: insert_hsts_*, get_hsts_*
 - Jump Lists: insert_jump_list_*, get_jump_list_*
+- Folder evidence: set_folder_evidence_options, get_folder_evidence_options
 - Extensions: insert_extension*, get_extensions
 - Storage: local_storage, session_storage, indexeddb, tokens, identifiers
 - Sync Data: insert_sync_data*, get_sync_data*
@@ -47,15 +53,46 @@ from .generic import (
     insert_rows,
 )
 from .sql_utils import LIKE_ESCAPE_CHAR, bindable_record, bindable_value, escape_like
-from .transactions import write_transaction
+from .transactions import (
+    IngestionTransaction,
+    commits_held,
+    ingestion_transaction,
+    unit,
+    write_transaction,
+)
+from .ingestion_rows import (
+    DISCOVERED_BY_ADDED_TABLES,
+    SINGLE_WRITER_TABLES,
+    ExtractorRows,
+    LostTag,
+)
+from .ingestion_space import (
+    AFTER_INGESTION,
+    BEFORE_REFUSAL,
+    BUSY,
+    CUT_BACK,
+    ENOUGH,
+    FAILED,
+    NO_FILE,
+    NO_WAL,
+    NOT_CHECKED,
+    REPLACED_ROWS_FACTOR,
+    RESERVE_BYTES,
+    TOO_LITTLE,
+    SpaceCheck,
+    WalCutBack,
+    check_space,
+    cut_back_wal,
+    database_file,
+    error_text,
+    format_size,
+)
 from .statistics import (
     delete_extractor_statistics_by_evidence,
     delete_extractor_statistics_by_run,
     get_extractor_statistics_by_evidence,
     get_extractor_statistics_by_name,
     upsert_extractor_statistics,
-    sync_process_log_from_statistics,
-    sync_process_log_counters,
 )
 
 # Browser History
@@ -119,12 +156,14 @@ from .downloads import (
     update_download_image_metadata,
     get_download,
     get_download_by_path,
+    get_download_dest_paths,
     get_downloads,
     get_download_count,
     get_download_stats,
     get_download_domains,
     get_url_download_status,
     find_url_by_filename_domain,
+    find_similar_downloads,
 )
 
 # Download Audit
@@ -144,6 +183,9 @@ from .images import (
     get_image_by_md5,
     get_image_by_sha256,
     get_image_stats,
+    count_images_without_phash,
+    list_images_without_phash,
+    set_missing_image_phash,
     delete_images_by_run,
     update_image_tags,
     update_image_notes,
@@ -153,6 +195,26 @@ from .images import (
     get_image_sources,
     get_image_fs_path,
     delete_discoveries_by_run,
+)
+
+# Name shown and sources of an image (issue #158)
+from .image_names import (
+    FILE_SYSTEM_SOURCE,
+    CACHE_URL_SOURCES,
+    NAME_FROM_FILE_SYSTEM,
+    NAME_FROM_CACHE_URL,
+    NAME_FROM_CARVER,
+    NAME_OF_COPY,
+    SOURCE_FILE_SYSTEM,
+    SOURCE_CACHE_URL,
+    SOURCE_CARVER,
+    SOURCE_OTHER,
+    ImageNameSql,
+    ImageSource,
+    image_name_sql,
+    image_name_sql_for,
+    get_image_display_name,
+    fetch_image_sources,
 )
 
 # URLs
@@ -236,6 +298,7 @@ from .process_log import (
     get_process_logs,
     create_process_log,
     finalize_process_log,
+    get_tool_call_rows,
 )
 
 # Artifacts (bulk_extractor output)
@@ -414,6 +477,12 @@ from .jump_lists import (
     get_jump_list_stats,
     delete_jump_list_by_run,
     delete_jump_lists_by_run,
+)
+
+# Folder evidence
+from .folder_evidence import (
+    set_folder_evidence_options,
+    get_folder_evidence_options,
 )
 
 # Extensions
@@ -702,14 +771,40 @@ __all__ = [
     "escape_like",
     # Transactions
     "write_transaction",
+    "unit",
+    "IngestionTransaction",
+    "commits_held",
+    "ingestion_transaction",
+    "DISCOVERED_BY_ADDED_TABLES",
+    "SINGLE_WRITER_TABLES",
+    "ExtractorRows",
+    "LostTag",
+    # Disk space of an ingestion
+    "AFTER_INGESTION",
+    "BEFORE_REFUSAL",
+    "BUSY",
+    "CUT_BACK",
+    "ENOUGH",
+    "FAILED",
+    "NO_FILE",
+    "NO_WAL",
+    "NOT_CHECKED",
+    "REPLACED_ROWS_FACTOR",
+    "RESERVE_BYTES",
+    "TOO_LITTLE",
+    "SpaceCheck",
+    "WalCutBack",
+    "check_space",
+    "cut_back_wal",
+    "database_file",
+    "error_text",
+    "format_size",
     # Statistics
     "delete_extractor_statistics_by_evidence",
     "delete_extractor_statistics_by_run",
     "get_extractor_statistics_by_evidence",
     "get_extractor_statistics_by_name",
     "upsert_extractor_statistics",
-    "sync_process_log_from_statistics",
-    "sync_process_log_counters",
     # Browser History
     "insert_browser_history",
     "insert_browser_history_row",
@@ -755,12 +850,14 @@ __all__ = [
     "update_download_image_metadata",
     "get_download",
     "get_download_by_path",
+    "get_download_dest_paths",
     "get_downloads",
     "get_download_count",
     "get_download_stats",
     "get_download_domains",
     "get_url_download_status",
     "find_url_by_filename_domain",
+    "find_similar_downloads",
     # Download Audit
     "insert_download_audit",
     "get_download_audit",
@@ -774,6 +871,9 @@ __all__ = [
     "get_image_by_md5",
     "get_image_by_sha256",
     "get_image_stats",
+    "count_images_without_phash",
+    "list_images_without_phash",
+    "set_missing_image_phash",
     "delete_images_by_run",
     "update_image_tags",
     "update_image_notes",
@@ -783,6 +883,23 @@ __all__ = [
     "get_image_sources",
     "get_image_fs_path",
     "delete_discoveries_by_run",
+    # Image names
+    "FILE_SYSTEM_SOURCE",
+    "CACHE_URL_SOURCES",
+    "NAME_FROM_FILE_SYSTEM",
+    "NAME_FROM_CACHE_URL",
+    "NAME_FROM_CARVER",
+    "NAME_OF_COPY",
+    "SOURCE_FILE_SYSTEM",
+    "SOURCE_CACHE_URL",
+    "SOURCE_CARVER",
+    "SOURCE_OTHER",
+    "ImageNameSql",
+    "ImageSource",
+    "image_name_sql",
+    "image_name_sql_for",
+    "get_image_display_name",
+    "fetch_image_sources",
     # URLs
     "insert_url_row",
     "insert_urls",
@@ -843,6 +960,7 @@ __all__ = [
     "get_process_logs",
     "create_process_log",
     "finalize_process_log",
+    "get_tool_call_rows",
     # Artifacts (bulk_extractor)
     "insert_bitcoins",
     "insert_bitcoin_addresses",
@@ -984,6 +1102,9 @@ __all__ = [
     "get_jump_list_stats",
     "delete_jump_list_by_run",
     "delete_jump_lists_by_run",
+    # Folder evidence
+    "set_folder_evidence_options",
+    "get_folder_evidence_options",
     # Extensions
     "insert_extension",
     "insert_extensions",

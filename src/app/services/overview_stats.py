@@ -20,7 +20,6 @@ One loader per open case; it lives on the GUI thread.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any, Callable, Hashable, Optional, Tuple
 
@@ -34,8 +33,9 @@ from app.services.query_loader import (
     ReadLimiter,
     background_read_limiter,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _load_overview(data_access: Any, request: QueryRequest) -> Tuple[OverviewStats, Hashable]:
@@ -135,6 +135,13 @@ class OverviewStatsLoader(QObject):
         self._clear_pending()
         if not self._shut_down:
             self._worker.cancel()
+
+    def wait_idle(self, timeout_ms: int) -> bool:
+        """Wait up to ``timeout_ms`` until the worker runs no load.
+
+        Call ``cancel()`` first. Returns True if no load is running.
+        """
+        return self._worker.wait_idle(timeout_ms)
 
     def shutdown(self, timeout_ms: int = 2000) -> bool:
         """Stop the worker; later results are ignored.

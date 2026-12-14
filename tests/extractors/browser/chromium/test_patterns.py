@@ -20,7 +20,6 @@ from extractors.browser.chromium._patterns import (
     get_browser_display_name,
     get_all_browsers,
     get_artifact_patterns,
-    get_stable_browsers,
     is_flat_profile_browser,
     get_patterns_for_root,
 )
@@ -66,10 +65,11 @@ class TestChromiumBrowsersConfig:
             assert isinstance(config["profile_roots"], list)
             assert len(config["profile_roots"]) > 0, f"{browser} has empty profile_roots"
 
-    def test_opera_has_flat_profile_flag(self):
-        """Opera browsers have flat_profile=True."""
-        assert CHROMIUM_BROWSERS["opera"].get("flat_profile") is True
-        assert CHROMIUM_BROWSERS["opera_gx"].get("flat_profile") is True
+    def test_opera_has_older_flat_layout_flag(self):
+        """Opera and Opera GX have both layouts since #210, not flat_profile."""
+        for key in ("opera", "opera_gx"):
+            assert CHROMIUM_BROWSERS[key].get("older_flat_layout") is True
+            assert "flat_profile" not in CHROMIUM_BROWSERS[key]
 
     def test_chrome_no_flat_profile_flag(self):
         """Chrome does not have flat_profile flag."""
@@ -176,16 +176,13 @@ class TestGetPatterns:
         linux_patterns = [p for p in patterns if ".config/google-chrome" in p]
         assert len(linux_patterns) > 0
 
-    def test_opera_flat_profile(self):
-        """Opera patterns do NOT include Default/ prefix (flat profile)."""
+    def test_opera_both_layouts(self):
+        """Opera patterns have Default/Profile * and the flat layout (#210)."""
         patterns = get_patterns("opera", "history")
 
-        # Should NOT have Default/ in Opera paths
-        assert not any("Default/" in p for p in patterns)
-
-        # Should have direct path to History
-        assert any(p.endswith("/History") for p in patterns)
-        assert any("Opera Stable/History" in p for p in patterns)
+        assert "Users/*/AppData/Roaming/Opera Software/Opera Stable/Default/History" in patterns
+        assert "Users/*/AppData/Roaming/Opera Software/Opera Stable/Profile */History" in patterns
+        assert "Users/*/AppData/Roaming/Opera Software/Opera Stable/History" in patterns
 
     def test_opera_windows_local_cache_path(self):
         """Opera cache patterns include the Windows Local cache location."""
@@ -196,12 +193,12 @@ class TestGetPatterns:
             for p in patterns
         )
 
-    def test_opera_gx_flat_profile(self):
-        """Opera GX patterns do NOT include Default/ prefix."""
+    def test_opera_gx_both_layouts(self):
+        """Opera GX patterns have Default/Profile * and the flat layout (#210)."""
         patterns = get_patterns("opera_gx", "history")
 
-        assert not any("Default/" in p for p in patterns)
-        assert any("Opera GX Stable/History" in p for p in patterns)
+        assert "Users/*/AppData/Roaming/Opera Software/Opera GX Stable/Default/History" in patterns
+        assert "Users/*/AppData/Roaming/Opera Software/Opera GX Stable/History" in patterns
 
     def test_opera_gx_windows_local_cache_path(self):
         """Opera GX cache patterns include the Windows Local cache location."""
@@ -313,22 +310,10 @@ class TestHelperFunctions:
         # Should include all 14 browsers
         assert len(browsers) >= 14
 
-    def test_get_stable_browsers(self):
-        """get_stable_browsers returns only stable channels."""
-        stable = get_stable_browsers()
-
-        assert "chrome" in stable
-        assert "chromium" in stable
-        assert "opera" in stable
-
-        # Should NOT include beta/dev/canary
-        assert "chrome_beta" not in stable
-        assert "chrome_canary" not in stable
-
     def test_is_flat_profile_browser_opera(self):
-        """Opera is a flat profile browser."""
-        assert is_flat_profile_browser("opera") is True
-        assert is_flat_profile_browser("opera_gx") is True
+        """Opera and Opera GX have both layouts since #210: not flat only."""
+        assert is_flat_profile_browser("opera") is False
+        assert is_flat_profile_browser("opera_gx") is False
 
     def test_is_flat_profile_browser_chrome(self):
         """Chrome is NOT a flat profile browser."""

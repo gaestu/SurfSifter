@@ -8,16 +8,20 @@ secrets (passwords, cookies, credit cards) using offline DPAPI techniques.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files
+)
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.system.dpapi_decrypt")
 
@@ -34,6 +38,16 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
         - Derives boot key, extracts NTLM hashes, decrypts master keys.
         - Unwraps Chromium AES keys and decrypts v10-encrypted blobs.
     """
+
+    has_configuration = True
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "chromium_app_keys",
+        "decrypt_audit",
+        "dpapi_master_keys",
+        "windows_users",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -67,62 +81,6 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
         from .ui import DPAPIDecryptConfigWidget
         return DPAPIDecryptConfigWidget(parent)
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        status_text = "DPAPI Decrypt\n"
-
-        if manifest.exists():
-            try:
-                from ._collector import manifest_partitions
-                data = json.loads(manifest.read_text())
-                users = [
-                    user
-                    for part in manifest_partitions(data)
-                    for user in part.get("users", [])
-                ]
-                user_count = len(users)
-                mk_count = sum(len(u.get("master_keys", [])) for u in users)
-                run_id = data.get("run_id", "N/A")
-                timestamp = data.get("timestamp", "")
-                try:
-                    ts = datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M")
-                except ValueError:
-                    ts = timestamp
-
-                status_text += (
-                    f"Users Found: {user_count}\n"
-                    f"Master Keys: {mk_count}\n"
-                    f"Last Run: {ts}\n"
-                    f"Run ID: {run_id}"
-                )
-            except Exception:
-                status_text += "Error reading manifest"
-        else:
-            status_text += "No extraction run yet"
-
-        # Check for ingestion summary
-        summary_path = output_dir / "ingestion_dpapi.json"
-        if summary_path.exists():
-            try:
-                summary = json.loads(summary_path.read_text())
-                decrypted = summary.get("decrypted", 0)
-                failed = summary.get("failed", 0)
-                status_text += (
-                    f"\n\nDecryption:\n"
-                    f"Decrypted: {decrypted}\n"
-                    f"Failed: {failed}"
-                )
-            except Exception:
-                pass
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(
         self,
         case_root: Path,
@@ -154,7 +112,7 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
 
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
 
         stats = StatisticsCollector.instance()
         if stats:
@@ -255,7 +213,20 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
             return False
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
+        run_id = manifest_data.get("run_id") or run_id_for(config)
+
+        # A file the manifest names and that is not there stops the run
+        # and the rows of the earlier ingestion stay (#174)
+        from ._collector import manifest_stored_paths
+
+        missing = missing_files(manifest_stored_paths(manifest_data), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return False
 
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -288,8 +259,6 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
                         evidence_id, self.metadata.name, credentials=failed
                     )
                 if cancelled:
-                    # The earlier results were deleted at the start of the
-                    # run: what is there now is incomplete
                     status = "cancelled"
                 else:
                     status = "ok" if failed == 0 else "partial"
@@ -319,8 +288,3 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
         )
         return True
 
-    def _generate_run_id(self) -> str:
-        import uuid
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"

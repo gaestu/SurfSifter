@@ -17,6 +17,7 @@ import pytest
 from core.evidence_fs import MountedFS
 from extractors._shared.output_reuse import has_reusable_output, last_run_manifest
 from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
+from tests.fixtures.browser_search_limit import search_only
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -90,6 +91,8 @@ def test_ie_webcache(extractor_registry, evidence_db, case_context, config, tmp_
 
 @pytest.mark.parametrize("cancelled, status", [(True, "cancelled"), (False, "ok")])
 def test_chromium_cache(evidence_db, case_context, config, tmp_path, monkeypatch, cancelled, status):
+    # The cache is Chrome's; the subject is the cancel, not the browser coverage
+    search_only(monkeypatch, "cache_simple", ("chrome",))
     roots = make_partition_roots(tmp_path)
     patch_open_ewf_partition(monkeypatch, roots)
     for name in ("index", "f_000001"):

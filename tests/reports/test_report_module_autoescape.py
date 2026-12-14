@@ -60,7 +60,8 @@ def test_downloaded_images_module_escapes_evidence_fields() -> None:
             width INTEGER,
             height INTEGER,
             file_type TEXT,
-            status TEXT
+            status TEXT,
+            tls_verified INTEGER
         );
         CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
         CREATE TABLE tag_associations (

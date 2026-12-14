@@ -230,7 +230,7 @@ ubuntu_runtime_packages() {
 }
 
 ubuntu_tool_packages() {
-  echo "foremost scalpel libimage-exiftool-perl firejail ewf-tools sleuthkit"
+  echo "foremost scalpel firejail ewf-tools sleuthkit"
 }
 
 fedora_runtime_packages() {
@@ -238,7 +238,7 @@ fedora_runtime_packages() {
 }
 
 fedora_tool_packages() {
-  echo "foremost scalpel perl-Image-ExifTool firejail ewftools sleuthkit"
+  echo "foremost scalpel firejail ewftools sleuthkit"
 }
 
 install_runtime_deps() {
@@ -869,7 +869,7 @@ except Exception:
 
 registry = ToolRegistry()
 tools = registry.discover_all_tools()
-for key in ("bulk_extractor", "foremost", "scalpel", "exiftool", "firejail", "ewfmount", "swiftbeaver"):
+for key in ("bulk_extractor", "foremost", "scalpel", "firejail", "ewfmount", "swiftbeaver"):
     info = tools.get(key)
     if info is None:
         print(f"{key}: missing")
@@ -894,7 +894,7 @@ verify_tools() {
       esac
     done <<< "${output}"
   else
-    local tools=(bulk_extractor foremost scalpel exiftool firejail ewfmount swiftbeaver)
+    local tools=(bulk_extractor foremost scalpel firejail ewfmount swiftbeaver)
     local t
     for t in "${tools[@]}"; do
       if have_cmd "${t}"; then
@@ -907,7 +907,7 @@ verify_tools() {
   fi
 
   local sk
-  for sk in fls mmls icat; do
+  for sk in fls icat; do
     if have_cmd "${sk}"; then
       printf '  sleuthkit:%s: found (%s)\n' "${sk}" "$(command -v "${sk}")"
     elif [[ -x "${PROJECT_ROOT}/vendor/sleuthkit/$(arch_token)/${sk}" ]]; then
@@ -1081,7 +1081,7 @@ print_summary() {
   if [[ -n "${BIN_TARGET}" ]]; then
     printf '  %q --version\n' "${BIN_TARGET}"
   fi
-  printf '  command -v fls mmls icat\n'
+  printf '  command -v fls icat\n'
 }
 
 main() {

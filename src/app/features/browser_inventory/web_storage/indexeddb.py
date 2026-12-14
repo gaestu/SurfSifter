@@ -1,23 +1,22 @@
 """IndexedDB subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
 )
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .storage_keys_dialog import StorageKeyDetailsDialog
 from .indexeddb_model import IndexedDBTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class IndexedDBSubtab(BaseArtifactSubtab):
@@ -27,19 +26,19 @@ class IndexedDBSubtab(BaseArtifactSubtab):
         return "0 entries (0 databases)"
 
     def _setup_filters(self, fl: QHBoxLayout):
-        fl.addWidget(QLabel("Origin:"))
+        fl.addWidget(PlainLabel("Origin:"))
         self.origin_filter = QLineEdit()
         self.origin_filter.setPlaceholderText("Filter by origin...")
         self.origin_filter.setMaximumWidth(200)
         fl.addWidget(self.origin_filter)
 
-        fl.addWidget(QLabel("Database:"))
+        fl.addWidget(PlainLabel("Database:"))
         self.database_filter = QLineEdit()
         self.database_filter.setPlaceholderText("Filter by database...")
         self.database_filter.setMaximumWidth(150)
         fl.addWidget(self.database_filter)
 
-        fl.addWidget(QLabel("Object Store:"))
+        fl.addWidget(PlainLabel("Object Store:"))
         self.store_filter = QComboBox()
         self.store_filter.addItem("All", "")
         self.store_filter.setMinimumWidth(120)
@@ -70,7 +69,7 @@ class IndexedDBSubtab(BaseArtifactSubtab):
     def _populate_filter_options(self):
         self.store_filter.blockSignals(True)
         for store in self._model.get_object_stores():
-            self.store_filter.addItem(store, store)
+            self.store_filter.addItem(shown_text(store), store)
         self.store_filter.blockSignals(False)
 
     def _apply_filters(self):
@@ -92,7 +91,7 @@ class IndexedDBSubtab(BaseArtifactSubtab):
         self.store_filter.clear()
         self.store_filter.addItem("All", "")
         for store in self._model.get_object_stores():
-            self.store_filter.addItem(store, store)
+            self.store_filter.addItem(shown_text(store), store)
         # Restore selection
         idx = self.store_filter.findData(current_store)
         if idx >= 0:

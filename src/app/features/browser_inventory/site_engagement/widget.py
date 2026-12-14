@@ -1,16 +1,16 @@
 """Site engagement subtab widget."""
 from __future__ import annotations
 
-import logging
-
-from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QMenu
+from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import SiteEngagementDetailsDialog
 from .model import SiteEngagementTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SiteEngagementSubtab(BaseArtifactSubtab):
@@ -22,14 +22,14 @@ class SiteEngagementSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Type:"))
+        fl.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.addItem("Site Engagement", "site_engagement")
         self.type_filter.addItem("Media Engagement", "media_engagement")
         fl.addWidget(self.type_filter)
 
-        fl.addWidget(QLabel("Min Score:"))
+        fl.addWidget(PlainLabel("Min Score:"))
         self.min_score = QComboBox()
         self.min_score.addItem("Any", None)
         self.min_score.addItem("1+", 1.0)
@@ -61,8 +61,7 @@ class SiteEngagementSubtab(BaseArtifactSubtab):
         t.setColumnWidth(8, 120)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:

@@ -20,6 +20,8 @@ from extractors._shared.file_list_discovery import (
     open_partition_handle,
 )
 from .base import (
+    UsedNames,
+    free_output_name,
     ExtractionStrategy,
     ExtractionContext,
     ExtractionResult,
@@ -101,7 +103,7 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
         work_queue: queue.Queue = queue.Queue(maxsize=WORK_QUEUE_SIZE)
 
         # Thread-safe filename collision tracking
-        used_filenames: set = set()
+        used_filenames = context.used_names
         filename_lock = threading.Lock()
 
         # Results collection with atomic counters for real-time progress
@@ -253,7 +255,7 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
         file: DiscoveredFile,
         worker_fs: Any,
         context: ExtractionContext,
-        used_filenames: set,
+        used_filenames: UsedNames,
         filename_lock: threading.Lock,
     ) -> ExtractionResult:
         """
@@ -267,7 +269,7 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
             file: File to extract
             worker_fs: Worker-local EvidenceFS
             context: Extraction context
-            used_filenames: Set of already used filenames (thread-safe)
+            used_filenames: Names already given in this run (used under filename_lock)
             filename_lock: Lock for filename set access
 
         Returns:
@@ -281,16 +283,12 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
             # A name already on disk is taken too, as in the sequential
             # strategy: a failed copy removes its output, which must never
             # be a file of the run folder, e.g. the manifest part file (#125)
+            # The same holds for a name the extractor writes later (the
+            # manifest, a further part file)
             with filename_lock:
-                output_filename = base_filename
-                counter = 0
-                while (
-                    output_filename in used_filenames
-                    or (context.output_dir / output_filename).exists()
-                ):
-                    counter += 1
-                    output_filename = f"{base_filename}_{counter}"
-                used_filenames.add(output_filename)
+                output_filename = free_output_name(
+                    context.output_dir, base_filename, used_filenames,
+                )
 
             output_path = context.output_dir / output_filename
 

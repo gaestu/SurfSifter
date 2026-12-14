@@ -7,7 +7,6 @@ by querying the file_list for Info.plist and manifest.json files within
 """
 from __future__ import annotations
 
-import logging
 from typing import Any, Dict, List, Optional
 
 from extractors._shared.file_list_discovery import (
@@ -15,8 +14,9 @@ from extractors._shared.file_list_discovery import (
     require_file_list,
 )
 from .._patterns import extract_user_from_path
+from core.logging import get_logger
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 def discover_app_extensions(

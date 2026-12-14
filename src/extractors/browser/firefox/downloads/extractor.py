@@ -22,24 +22,29 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
     open_listed_partition,
     PartitionUnavailable,
     record_skipped_partition,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
@@ -49,21 +54,20 @@ from .._patterns import (
     extract_profile_from_path,
     detect_browser_from_path,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import (
     parse_downloads,
     get_download_stats,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_browser_download_row,
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_downloads import delete_browser_downloads_by_run
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.firefox.downloads")
@@ -85,12 +89,19 @@ class FirefoxDownloadsExtractor(BaseExtractor):
     - PRTime timestamp conversion to ISO 8601
     - StatisticsCollector integration for run tracking
     - WAL/journal file copying for SQLite recovery
-    - Browser selection config widget
     - Multi-partition extraction support
     - Schema warning support for unknown tables/values
 
     Note: Firefox stores downloads in places.sqlite (same file as history).
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_downloads",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -123,33 +134,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget filtered to Firefox browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Firefox Downloads\nFiles: {file_count}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Firefox Downloads\nNo extraction yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -186,7 +172,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         callbacks.on_step("Initializing Firefox downloads extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Firefox downloads extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -220,8 +206,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Find the downloads files (places.sqlite) through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox downloads databases")
@@ -230,8 +216,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "downloads databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -264,6 +250,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_downloads_files), "Extracting downloads databases")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
@@ -289,7 +277,11 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                                 )
 
                                 extracted = self._extract_file(
-                                    fs_to_use, file_info, output_dir, run_id, callbacks
+                                    fs_to_use, file_info, output_dir, run_id, callbacks,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 extracted["partition_index"] = partition_index
                                 manifest_data["files"].append(extracted)
@@ -357,16 +349,15 @@ class FirefoxDownloadsExtractor(BaseExtractor):
 
         Workflow:
             1. Read manifest.json
-            2. Delete previous run data (for re-ingestion)
-            3. Create schema warning collector
-            4. Register files in browser_cache_inventory
-            5. For each downloads database:
+            2. Create schema warning collector
+            3. Register files in browser_cache_inventory
+            4. For each downloads database:
                - Parse SQLite moz_annos or moz_downloads
                - Detect unknown tables and enum values
                - Insert into browser_downloads table
                - Cross-post URLs to unified urls table
-            6. Flush schema warnings
-            7. Return summary statistics
+            5. Flush schema warnings
+            6. Return summary statistics
         """
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -380,6 +371,19 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            [*(f.get("extracted_path") for f in files), *companion_stored_paths(files)], output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"downloads": 0, "records": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -391,19 +395,6 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         collector = self._get_statistics_collector()
         if collector:
             collector.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
-
-        # Delete previous downloads from this run (for re-ingestion)
-        callbacks.on_step("Cleaning previous run data")
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        try:
-            deleted = delete_browser_downloads_by_run(evidence_conn, evidence_id, run_id)
-            if deleted > 0:
-                LOGGER.debug("Deleted %d previous download records for run %s", deleted, run_id)
-        except Exception as e:
-            LOGGER.debug("No previous run data to delete: %s", e)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         if not files:
             callbacks.on_log("No files to ingest", "warning")
@@ -429,7 +420,12 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('browser', 'unknown')} downloads"
             )
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 # Register in inventory
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
@@ -437,7 +433,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "unknown"),
                     artifact_type="browser_downloads",
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry.get("logical_path", ""),
@@ -451,20 +447,17 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                # Parse and insert records
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
-
-                counts = self._parse_and_insert(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # Parse and insert records; an error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    counts = self._parse_and_insert(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        unit_conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
 
                 # Update inventory
                 update_inventory_ingestion_status(
@@ -486,7 +479,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
 
-                if "inventory_id" in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -522,12 +515,6 @@ class FirefoxDownloadsExtractor(BaseExtractor):
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""
@@ -605,13 +592,15 @@ class FirefoxDownloadsExtractor(BaseExtractor):
 
         require_file_list(evidence_conn, evidence_id)
 
-        # Path patterns from the profile roots of the selected browsers
-        # (#136). A places.sqlite outside every profile root (a copy in a
-        # folder named "Firefox backup", a profile folder set in profiles.ini)
-        # is not searched, as in the other Firefox extractors.
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family (#136, #162). A places.sqlite outside
+        # every profile root (a copy in a folder named "Firefox backup", a
+        # profile folder set in profiles.ini) is not searched, as in the
+        # other Firefox extractors.
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list for places.sqlite files
@@ -678,13 +667,20 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         file_info: Dict,
         output_dir: Path,
         run_id: str,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with metadata.
 
         Filename includes partition index to prevent collisions when same
         browser/profile exists on multiple partitions.
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
         """
         source_path = file_info["logical_path"]
         browser = file_info["browser"]
@@ -696,7 +692,10 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         safe_profile = profile.replace(" ", "_").replace("/", "_").replace(".", "_")
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_places_downloads.sqlite"
-        dest_path = output_dir / filename
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
+        filename = dest_path.name
 
         callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -709,28 +708,20 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         sha256 = hashlib.sha256(file_content).hexdigest()
         size = len(file_content)
 
-        # Copy companion files (WAL, journal, shm)
-        companion_files = []
-        for suffix in ["-wal", "-journal", "-shm"]:
-            companion_path = source_path + suffix
-            try:
-                companion_content = evidence_fs.read_file(companion_path)
-                companion_dest = Path(str(dest_path) + suffix)
-                companion_dest.write_bytes(companion_content)
-                companion_files.append({
-                    "suffix": suffix,
-                    "size_bytes": len(companion_content),
-                })
-                callbacks.on_log(f"Copied companion: {companion_path}", "info")
-            except Exception:
-                pass  # Companion doesn't exist
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
         return {
             "copy_status": "ok",
             "file_size_bytes": size,
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "local_filename": filename,
             "browser": browser,
             "profile": profile,
@@ -787,90 +778,11 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         url_records = []  # Collect URLs for unified urls table
 
         try:
-            for download in parse_downloads(
+            downloads = list(parse_downloads(
                 db_path,
                 source_file=source_path,
                 warning_collector=warning_collector,
-            ):
-                # Build notes with Firefox-specific metadata
-                notes_parts = []
-                if download.deleted:
-                    notes_parts.append("deleted=true")
-                notes = "; ".join(notes_parts) if notes_parts else None
-
-                insert_browser_download_row(
-                    evidence_conn,
-                    evidence_id=evidence_id,
-                    browser=browser,
-                    profile=profile,
-                    url=download.url,
-                    target_path=download.target_path,
-                    filename=download.filename,
-                    start_time_utc=download.start_time_utc,
-                    end_time_utc=download.end_time_utc,
-                    total_bytes=download.total_bytes,
-                    received_bytes=download.received_bytes,
-                    mime_type=download.mime_type,
-                    referrer=download.referrer,
-                    state=download.state,
-                    danger_type=download.danger_type,  # From metaData.reputationCheckVerdict
-                    opened=None,  # Firefox doesn't track opened status
-                    run_id=run_id,
-                    source_path=source_path,
-                    discovered_by=discovered_by,
-                    partition_index=file_entry.get("partition_index"),
-                    fs_type=file_entry.get("fs_type"),
-                    logical_path=file_entry.get("logical_path"),
-                    forensic_path=file_entry.get("forensic_path"),
-                    notes=notes,
-                )
-                count += 1
-
-                # Track statistics
-                if download.state == "complete":
-                    complete_count += 1
-                if download.danger_type:
-                    dangerous_count += 1
-
-                # Collect URL for unified urls table
-                if download.url:
-                    parsed = urlparse(download.url)
-                    url_records.append({
-                        "url": download.url,
-                        "domain": parsed.netloc or None,
-                        "scheme": parsed.scheme or None,
-                        "discovered_by": discovered_by,
-                        "run_id": run_id,
-                        "source_path": source_path,
-                        "context": f"download:{browser}:{profile}",
-                        "first_seen_utc": download.start_time_utc,
-                        "content_type": download.mime_type,
-                    })
-
-                # Also backfill referrer URL if present
-                if download.referrer and not download.referrer.startswith(("javascript:", "data:")):
-                    ref_parsed = urlparse(download.referrer)
-                    url_records.append({
-                        "url": download.referrer,
-                        "domain": ref_parsed.netloc or None,
-                        "scheme": ref_parsed.scheme or None,
-                        "discovered_by": discovered_by,
-                        "run_id": run_id,
-                        "source_path": source_path,
-                        "context": f"download_referrer:{browser}:{profile}",
-                        "first_seen_utc": download.start_time_utc,
-                    })
-
-            # Cross-post URLs to unified urls table for analysis
-            urls_crossposted = 0
-            if url_records:
-                try:
-                    insert_urls(evidence_conn, evidence_id, url_records)
-                    urls_crossposted = len(url_records)
-                    LOGGER.debug("Cross-posted %d download URLs to urls table", urls_crossposted)
-                except Exception as e:
-                    LOGGER.debug("Failed to cross-post download URLs: %s", e)
-
+            ))
         except Exception as e:
             LOGGER.error("Failed to read downloads database %s: %s", db_path, e)
             if warning_collector:
@@ -883,7 +795,85 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                     item_name=str(db_path.name),
                     item_value=str(e),
                 )
-            return {"total": 0, "complete": 0, "dangerous": 0, "urls_crossposted": 0}
+            # The file is reported by the caller
+            raise RuntimeError(f"Could not read the downloads database: {e}") from e
+
+        for download in downloads:
+            # Build notes with Firefox-specific metadata
+            notes_parts = []
+            if download.deleted:
+                notes_parts.append("deleted=true")
+            notes = "; ".join(notes_parts) if notes_parts else None
+
+            insert_browser_download_row(
+                evidence_conn,
+                evidence_id=evidence_id,
+                browser=browser,
+                profile=profile,
+                url=download.url,
+                target_path=download.target_path,
+                filename=download.filename,
+                start_time_utc=download.start_time_utc,
+                end_time_utc=download.end_time_utc,
+                total_bytes=download.total_bytes,
+                received_bytes=download.received_bytes,
+                mime_type=download.mime_type,
+                referrer=download.referrer,
+                state=download.state,
+                danger_type=download.danger_type,  # From metaData.reputationCheckVerdict
+                opened=None,  # Firefox doesn't track opened status
+                run_id=run_id,
+                source_path=source_path,
+                discovered_by=discovered_by,
+                partition_index=file_entry.get("partition_index"),
+                fs_type=file_entry.get("fs_type"),
+                logical_path=file_entry.get("logical_path"),
+                forensic_path=file_entry.get("forensic_path"),
+                notes=notes,
+            )
+            count += 1
+
+            # Track statistics
+            if download.state == "complete":
+                complete_count += 1
+            if download.danger_type:
+                dangerous_count += 1
+
+            # Collect URL for unified urls table
+            if download.url:
+                parsed = urlparse(download.url)
+                url_records.append({
+                    "url": download.url,
+                    "domain": parsed.netloc or None,
+                    "scheme": parsed.scheme or None,
+                    "discovered_by": discovered_by,
+                    "run_id": run_id,
+                    "source_path": source_path,
+                    "context": f"download:{browser}:{profile}",
+                    "first_seen_utc": download.start_time_utc,
+                    "content_type": download.mime_type,
+                })
+
+            # Also backfill referrer URL if present
+            if download.referrer and not download.referrer.startswith(("javascript:", "data:")):
+                ref_parsed = urlparse(download.referrer)
+                url_records.append({
+                    "url": download.referrer,
+                    "domain": ref_parsed.netloc or None,
+                    "scheme": ref_parsed.scheme or None,
+                    "discovered_by": discovered_by,
+                    "run_id": run_id,
+                    "source_path": source_path,
+                    "context": f"download_referrer:{browser}:{profile}",
+                    "first_seen_utc": download.start_time_utc,
+                })
+
+        # Cross-post URLs to unified urls table for analysis
+        urls_crossposted = 0
+        if url_records:
+            insert_urls(evidence_conn, evidence_id, url_records)
+            urls_crossposted = len(url_records)
+            LOGGER.debug("Cross-posted %d download URLs to urls table", urls_crossposted)
 
         if count:
             callbacks.on_log(f"Inserted {count} downloads from {browser} ({complete_count} complete)", "info")

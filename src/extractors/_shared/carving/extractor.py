@@ -7,12 +7,11 @@ Main extractor class for forensic image carving using foremost/scalpel.
 from __future__ import annotations
 
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from PIL import Image
 
@@ -26,15 +25,15 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .worker import CarvingRunResult
 
-from .ingestion import run_image_ingestion
+from .ingestion import carving_stored_paths, run_image_ingestion
+from ..extracted_paths import missing_files, report_missing_files
 from .common import (
-    generate_run_id,
     get_evidence_context,
     create_manifest,
     summarize_carved_files,
-    safe_rel_path,
     verify_image,
 )
+from ..run_id import run_id_for
 
 LOGGER = get_logger("extractors._shared.carving")
 
@@ -53,6 +52,9 @@ class ImageCarvingExtractor(BaseExtractor):
     - EXIF metadata extraction
     - Parallel image processing
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("image_discoveries",)
 
     # Default carving configuration
     DEFAULT_FILE_TYPES = {
@@ -160,27 +162,6 @@ class ImageCarvingExtractor(BaseExtractor):
         # See docs/developer/DEFERRED_FEATURES.md
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        # MVP: Simple label
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("carved_files", data.get("files", [])))
-            tool_obj = data.get("tool") or {}
-            tool = tool_obj.get("name") or data.get("carving_tool", "unknown")
-            status_text = f"Image Carving\\nFiles carved: {file_count}\\nTool: {tool}\\nRun ID: {data.get('run_id', 'N/A')}"
-        else:
-            status_text = "Image Carving\\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor.
 
@@ -234,7 +215,7 @@ class ImageCarvingExtractor(BaseExtractor):
         start_time = datetime.now(timezone.utc)
 
         # Generate run_id
-        run_id = generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting image carving (run_id=%s)", run_id)
 
         # Create output directory
@@ -336,7 +317,7 @@ class ImageCarvingExtractor(BaseExtractor):
 
         Workflow:
             1. Read manifest.json
-            2. Process images in parallel (phash, EXIF, thumbnails)
+            2. Process images in parallel (hashes, phash, EXIF)
             3. Insert to images table with forensic fields
             4. Log ingestion completion
 
@@ -360,6 +341,17 @@ class ImageCarvingExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id")
+
+        # A file the manifest names and that is not there stops the run
+        # and the rows of the earlier ingestion stay (#174)
+        missing = missing_files(carving_stored_paths(manifest_data), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id or "",
+            )
+            return False
 
         LOGGER.info("Starting image ingestion (run_id=%s)", run_id)
 
@@ -495,7 +487,7 @@ class ImageCarvingExtractor(BaseExtractor):
 
         # Generate manifest
         callbacks.on_step("Generating manifest")
-        run_id = generate_run_id()
+        run_id = run_id_for(config)
         start_time = datetime.now(timezone.utc)
 
         try:

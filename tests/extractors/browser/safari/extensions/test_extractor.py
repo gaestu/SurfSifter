@@ -171,7 +171,8 @@ def test_can_run_ingestion_no_manifest(tmp_path: Path) -> None:
 
 
 def test_ingesting_a_run_again_replaces_its_warnings(tmp_path: Path, case_context, evidence_db) -> None:
-    """A second ingestion of the same run keeps one set of warnings (#132)."""
+    """A second ingestion of the same run keeps one set of warnings (#132);
+    the warnings of an earlier run of the extractor are replaced (#155)."""
     from core.database import insert_extraction_warning
 
     extensions_plist = _plist_bytes({
@@ -192,10 +193,12 @@ def test_ingesting_a_run_again_replaces_its_warnings(tmp_path: Path, case_contex
     extractor = SafariExtensionsExtractor()
     config = {"evidence_id": evidence_id, "evidence_label": "test", "evidence_conn": evidence_db}
     assert extractor.run_extraction(evidence_fs, tmp_path / "safari_extensions", config, _Callbacks()) is True
-    output_dir = next((tmp_path / "safari_extensions").glob("*/manifest.json")).parent
-    run_id = json.loads((output_dir / "manifest.json").read_text())["run_id"]
+    # The output folder of the extractor; the run's manifest is in a run folder
+    output_dir = tmp_path / "safari_extensions"
+    run_id = json.loads(next(output_dir.glob("*/manifest.json")).read_text())["run_id"]
 
-    # Warnings of another extractor with the same run id, and of another run, must stay.
+    # Warnings of another extractor with the same run id must stay; those of
+    # another run of this extractor are replaced.
     insert_extraction_warning(evidence_db, evidence_id, run_id, "safari_history", "unknown_column", "other_extractor")
     insert_extraction_warning(evidence_db, evidence_id, "other_run", "safari_extensions", "unknown_column", "other_run")
 
@@ -215,7 +218,8 @@ def test_ingesting_a_run_again_replaces_its_warnings(tmp_path: Path, case_contex
     first = snapshot()
     own = [w for w in first[0] if w[0] == "safari_extensions" and w[1] == run_id]
     assert own, "the fixture must make the extractor write a warning"
-    assert {"other_extractor", "other_run"} <= {w[3] for w in first[0]}
+    assert "other_extractor" in {w[3] for w in first[0]}
+    assert "other_run" not in {w[3] for w in first[0]}
     assert first[1] == 1
 
     extractor.run_ingestion(output_dir, evidence_db, evidence_id, config, _Callbacks())

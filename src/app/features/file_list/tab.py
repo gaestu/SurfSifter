@@ -4,14 +4,12 @@ File List Tab - UI for viewing and managing file list entries.
 from __future__ import annotations
 
 import csv
-import logging
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QThread, Signal, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QThread, Signal, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -20,7 +18,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -34,6 +31,8 @@ from PySide6.QtWidgets import (
 )
 
 from PySide6.QtCore import QThreadPool
+from app.common.gui_text import PlainLabel, plain_text, shown_text
+from app.common.local_files import open_folder
 
 from core.database import DatabaseManager
 from core.matching import ReferenceListManager, ReferenceListMatcher
@@ -44,8 +43,10 @@ from app.data.case_data import CaseDataAccess
 from app.services.matching_workers import FileListMatchWorker as MatchWorker
 from app.services.evidence_access import evidence_has_source
 from app.services.file_export_worker import FileExportRequest, FileExportTask
+from app.services.query_loader import wait_or_retire
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 # MatchWorker imported from app.services.matching_workers
@@ -239,6 +240,13 @@ class FileListTab(QWidget):
         self._data_loaded = False
         self._load_pending = not defer_load  # If not deferred, mark as pending immediate load
         self._filter_worker: Optional[FileListFilterLoadWorker] = None
+        # Filter workers the tab no longer listens to, kept until their thread has ended
+        self._ended_filter_workers: List[FileListFilterLoadWorker] = []
+        # Matchings stopped by Cancel; one is taken out when its result is
+        # handled (issue #202)
+        self._stopped_match_workers: List[MatchWorker] = []
+        # Matchings the tab had at shutdown(); their results are ignored
+        self._unheard_match_workers: List[MatchWorker] = []
         self._case_data: Optional[CaseDataAccess] = None
 
         # Stale data flag for lazy refresh after ingestion
@@ -320,14 +328,14 @@ class FileListTab(QWidget):
         filter_layout = QGridLayout()
 
         # Extension filter
-        filter_layout.addWidget(QLabel("Extension:"), 0, 0)
+        filter_layout.addWidget(PlainLabel("Extension:"), 0, 0)
         self.extension_combo = QComboBox()
         self.extension_combo.addItem("All", "")
         self.extension_combo.currentTextChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.extension_combo, 0, 1)
 
         # Size filter
-        filter_layout.addWidget(QLabel("Size:"), 0, 2)
+        filter_layout.addWidget(PlainLabel("Size:"), 0, 2)
         self.size_combo = QComboBox()
         self.size_combo.addItem("Any", "")
         self.size_combo.addItem("> 1 MB", "1048576")
@@ -337,7 +345,7 @@ class FileListTab(QWidget):
         filter_layout.addWidget(self.size_combo, 0, 3)
 
         # Deleted filter
-        filter_layout.addWidget(QLabel("Deleted:"), 0, 4)
+        filter_layout.addWidget(PlainLabel("Deleted:"), 0, 4)
         self.deleted_combo = QComboBox()
         self.deleted_combo.addItem("All", "all")
         self.deleted_combo.addItem("Hide Deleted", "hide")
@@ -346,7 +354,7 @@ class FileListTab(QWidget):
         filter_layout.addWidget(self.deleted_combo, 0, 5)
 
         # Matches filter
-        filter_layout.addWidget(QLabel("Matches:"), 1, 0)
+        filter_layout.addWidget(PlainLabel("Matches:"), 1, 0)
         self.matches_combo = QComboBox()
         self.matches_combo.addItem("All", "")
         self.matches_combo.addItem("Any Match", "any")
@@ -354,7 +362,7 @@ class FileListTab(QWidget):
         filter_layout.addWidget(self.matches_combo, 1, 1)
 
         # Tags filter
-        filter_layout.addWidget(QLabel("Tags:"), 1, 2)
+        filter_layout.addWidget(PlainLabel("Tags:"), 1, 2)
         self.tags_combo = QComboBox()
         self._add_fixed_tag_items(self.tags_combo)
         # By index: a tag named "Untagged" has the fixed entry's text (issue #73)
@@ -362,7 +370,7 @@ class FileListTab(QWidget):
         filter_layout.addWidget(self.tags_combo, 1, 3)
 
         # Search filter with button
-        filter_layout.addWidget(QLabel("Search:"), 1, 4)
+        filter_layout.addWidget(PlainLabel("Search:"), 1, 4)
         search_layout = QHBoxLayout()
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search filename or path...")
@@ -375,7 +383,7 @@ class FileListTab(QWidget):
 
         # Issue #73: hides files whose name or path contains a literal
         # substring; applied with Search, like the search text.
-        self.exclude_label = QLabel("Exclude:")
+        self.exclude_label = PlainLabel("Exclude:")
         search_layout.addWidget(self.exclude_label)
         self.exclude_edit = QLineEdit()
         self.exclude_edit.setPlaceholderText("Exclude filename or path...")
@@ -437,7 +445,7 @@ class FileListTab(QWidget):
         self.prev_page_btn.clicked.connect(self._load_previous_page)
         pagination_layout.addWidget(self.prev_page_btn)
 
-        self.page_label = QLabel("Page 1")
+        self.page_label = PlainLabel("Page 1")
         self.page_label.setStyleSheet("font-weight: bold; padding: 0 10px;")
         pagination_layout.addWidget(self.page_label)
 
@@ -451,7 +459,7 @@ class FileListTab(QWidget):
 
         # Summary bar
         summary_layout = QHBoxLayout()
-        self.summary_label = QLabel()
+        self.summary_label = PlainLabel()
         summary_layout.addWidget(self.summary_label)
 
         # Selection actions
@@ -527,13 +535,7 @@ class FileListTab(QWidget):
         Now uses background loading to prevent UI freeze with large databases.
         """
         # Cancel any existing worker
-        if self._filter_worker is not None:
-            try:
-                self._filter_worker.finished.disconnect()
-                self._filter_worker.error.disconnect()
-            except RuntimeError:
-                pass  # Already disconnected
-            self._filter_worker = None
+        self._release_filter_worker()
 
         # Show loading state in dropdowns
         self._set_filters_loading()
@@ -547,6 +549,40 @@ class FileListTab(QWidget):
         self._filter_worker.finished.connect(self._on_filters_loaded)
         self._filter_worker.error.connect(self._on_filters_load_error)
         self._filter_worker.start()
+
+    def _release_filter_worker(self) -> None:
+        """
+        Stop listening to the filter worker without destroying a running thread.
+
+        The worker emits its result from ``run()``, so its thread can still be
+        running when the result is handled. Qt ends the application when a
+        thread object is destroyed while its thread runs; the worker is kept
+        until its thread has ended.
+        """
+        worker, self._filter_worker = self._filter_worker, None
+        self._ended_filter_workers = [w for w in self._ended_filter_workers if w.isRunning()]
+        if worker is None:
+            return
+        for signal in (worker.finished, worker.error):
+            try:
+                signal.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        if worker.isRunning():
+            self._ended_filter_workers.append(worker)
+
+    def _is_from_replaced_filter_worker(self) -> bool:
+        """
+        True when the signal being handled comes from a filter worker that is
+        no longer the current one.
+
+        A result that was already on its way when a new load replaced its
+        worker is still delivered after the disconnect. It must not be shown
+        in place of the lists of the new load, and must not release the new
+        worker. A call that is not the handling of a signal has no sender.
+        """
+        sender = self.sender()
+        return sender is not None and sender is not self._filter_worker
 
     def _set_filters_loading(self) -> None:
         """Show loading state in filter dropdowns."""
@@ -564,7 +600,9 @@ class FileListTab(QWidget):
         Args:
             data: Dict with extensions, matches, tags lists
         """
-        self._filter_worker = None
+        if self._is_from_replaced_filter_worker():
+            return
+        self._release_filter_worker()
 
         # Block signals while repopulating to prevent premature filtering
         self.extension_combo.blockSignals(True)
@@ -580,13 +618,13 @@ class FileListTab(QWidget):
 
             extensions = data.get("extensions", [])
             for ext in extensions:
-                self.extension_combo.addItem(ext, ext)
+                self.extension_combo.addItem(shown_text(ext), ext)
 
             # Show truncation indicator if needed
             if data.get("truncated", False):
                 total = data.get("extension_count", len(extensions))
                 self.extension_combo.addItem(
-                    f"... ({total - len(extensions)} more)",
+                    f"... ({total - len(extensions):d} more)",
                     _TRUNCATED_DATA
                 )
             # Keep the applied selections (issue #73)
@@ -598,7 +636,7 @@ class FileListTab(QWidget):
             self.matches_combo.addItem("All", "")
             self.matches_combo.addItem("Any Match", FILE_LIST_ANY_MATCH)
             for match in data.get("matches", []):
-                self.matches_combo.addItem(match, match)
+                self.matches_combo.addItem(shown_text(match), match)
             self._select_combo_data(self.matches_combo, filters.match_list or "", filters.match_list, insert_at=2)
 
             # Populate tags combo
@@ -607,9 +645,9 @@ class FileListTab(QWidget):
             self._add_fixed_tag_items(self.tags_combo)
             for tag in data.get("tags", []):
                 if isinstance(tag, dict):
-                    self.tags_combo.addItem(tag.get("name", ""), tag.get("name", ""))
+                    self.tags_combo.addItem(shown_text(tag.get("name", "")), tag.get("name", ""))
                 else:
-                    self.tags_combo.addItem(str(tag), str(tag))
+                    self.tags_combo.addItem(shown_text(str(tag)), str(tag))
             self._select_applied_tag()
 
             logger.debug(
@@ -633,7 +671,9 @@ class FileListTab(QWidget):
 
     def _on_filters_load_error(self, error_msg: str) -> None:
         """Handle filter loading error."""
-        self._filter_worker = None
+        if self._is_from_replaced_filter_worker():
+            return
+        self._release_filter_worker()
         logger.error("FileListTab filter load error: %s", error_msg)
 
         # Show the rows anyway (they are no longer loaded at construction;
@@ -670,7 +710,7 @@ class FileListTab(QWidget):
         index = combo.findData(value)
         if index < 0:
             index = min(insert_at, combo.count())
-            combo.insertItem(index, label or str(value), value)
+            combo.insertItem(index, shown_text(label or str(value)), value)
         combo.setCurrentIndex(index)
 
     def _select_applied_tag(self) -> None:
@@ -871,40 +911,114 @@ class FileListTab(QWidget):
             self.progress_dialog.show()
 
         except Exception as e:
-            QMessageBox.critical(self, "Match Error", f"Failed to start matching: {e}")
+            QMessageBox.critical(self, "Match Error", plain_text(f"Failed to start matching: {e}"))
 
     def _cancel_match_worker(self) -> None:
-        """Gracefully cancel match worker when user clicks Cancel."""
-        if hasattr(self, 'match_worker') and self.match_worker is not None:
-            if self.match_worker.isRunning():
-                self.match_worker.requestInterruption()
-                self.match_worker.quit()
-                if not self.match_worker.wait(1000):
-                    logger.warning("MatchWorker did not stop on cancel, terminating")
-                    self.match_worker.terminate()
-                    self.match_worker.wait(500)
-            self.match_worker = None
+        """
+        Stop the matching when the user clicks Cancel (issue #202).
+
+        Only ``progress`` is disconnected. A worker that stops as cancelled
+        emits nothing; one that had passed its last stop point when it was
+        asked to stop runs to its end, and its ``finished`` or ``error`` is
+        handled as after a normal end (``_take_match_result_source`` tells it
+        apart). The worker stops before a list, after every 100 entries of
+        the file list it has compared, and after the last entry of a list,
+        before that list is committed; it rolls back the matches of the list
+        in work. One that has not ended after 1 second is kept until it ends
+        (``wait_or_retire``), not ended by force: it writes through a
+        database connection, and a change of case and Remove Evidence wait
+        for it up to 10 seconds and are refused when it has not ended by
+        then.
+        """
+        worker = getattr(self, "match_worker", None)
+        if worker is None:
+            return
+        self.match_worker = None
+        try:
+            worker.progress.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        # Listed until its result is handled, or until shutdown() if it sends none
+        self._stopped_match_workers.append(worker)
+        worker.requestInterruption()
+        wait_or_retire(worker, 1000, "MatchWorker")
+
+    def _take_match_result_source(self) -> str:
+        """
+        Which run a result signal belongs to (issue #202).
+
+        ``"ignore"``: its sender is in ``_unheard_match_workers``
+        (``shutdown()`` ran: nothing is shown). ``"current"``: its sender is
+        the worker of the tab, or there is no sender (a direct call).
+        ``"stopped"``: any other sender; one in ``_stopped_match_workers`` is
+        taken out of that list.
+
+        ``finished`` and ``error`` stay connected: ``sender()`` names a
+        worker only while a connection from it to the tab remains, and the
+        result and progress handlers tell the runs apart by it.
+        """
+        sender = self.sender()
+        if sender is not None and sender in self._unheard_match_workers:
+            return "ignore"
+        if sender is None or sender is getattr(self, "match_worker", None):
+            return "current"
+        if sender in self._stopped_match_workers:
+            self._stopped_match_workers.remove(sender)
+        return "stopped"
 
     def _update_match_progress(self, current, total):
         """Update match progress dialog."""
+        # A report a worker sent before Cancel or shutdown() can still arrive:
+        # only the worker of the tab updates the dialog (issue #202)
+        sender = self.sender()
+        if sender is not None and sender is not getattr(self, "match_worker", None):
+            return
         # shutdown() sets the attribute to None
         dialog = getattr(self, "progress_dialog", None)
         if total > 0 and dialog is not None:
             progress = int((current / total) * 100)
             # setValue() of a modal dialog that is shown processes events, so
             # _match_finished can run inside it: label first, nothing after.
-            dialog.setLabelText(f"Matching... {progress}%")
+            dialog.setLabelText(plain_text(f"Matching... {progress}%"))
             dialog.setValue(progress)
 
-    def _match_finished(self, results):
-        """Handle match completion."""
-        self.progress_dialog.close()
+    def _close_match_progress(self) -> None:
+        """
+        Close the progress dialog of the match after its result.
 
-        # Clean up worker thread
-        if hasattr(self, 'match_worker') and self.match_worker is not None:
-            self.match_worker.wait(1000)  # Wait up to 1 second for thread to finish
-            self.match_worker.deleteLater()
-            self.match_worker = None
+        ``close()`` of a progress dialog emits ``canceled``, which would handle
+        the worker that has just reported as cancelled
+        (``_cancel_match_worker``): that connection is removed first
+        (issue #185).
+        """
+        dialog = getattr(self, "progress_dialog", None)
+        if dialog is None:  # shutdown() set it to None
+            return
+        try:
+            dialog.canceled.disconnect(self._cancel_match_worker)
+        except (RuntimeError, TypeError):
+            pass
+        dialog.close()
+
+    def _match_finished(self, results):
+        """
+        Show the result of the matching of the tab or of one stopped by
+        Cancel; nothing for one the tab had at ``shutdown()`` (issue #202).
+        """
+        source = self._take_match_result_source()
+        if source == "ignore":
+            return
+        if source == "current":
+            self._close_match_progress()
+
+            # Clean up worker thread: its thread can still run a moment after
+            # the result; it is kept until it has ended if it still runs after
+            # 1 second, as a thread object is not destroyed with its thread
+            # running (issue #185)
+            if hasattr(self, 'match_worker') and self.match_worker is not None:
+                if wait_or_retire(self.match_worker, 1000, "MatchWorker"):
+                    self.match_worker.deleteLater()
+                self.match_worker = None
 
         total_matches = sum(results.values())
         message = f"Matching completed!\n\nTotal matches found: {total_matches:,}\n\n"
@@ -914,7 +1028,7 @@ class FileListTab(QWidget):
             count = results[list_name]
             message += f"• {list_name}: {count:,} matches\n"
 
-        QMessageBox.information(self, "Matching Complete", message)
+        QMessageBox.information(self, "Matching Complete", plain_text(message))
 
         # Defer refresh to allow UI to settle after message box closes.
         # This prevents UI freeze by allowing the event loop to process
@@ -949,10 +1063,11 @@ class FileListTab(QWidget):
         """Handle model refresh completion."""
         self._refresh_progress.close()
 
-        # Clean up worker
+        # Clean up worker (kept until it has ended if it still runs after
+        # 1 second, as the match worker)
         if hasattr(self, '_refresh_worker') and self._refresh_worker is not None:
-            self._refresh_worker.wait(1000)
-            self._refresh_worker.deleteLater()
+            if wait_or_retire(self._refresh_worker, 1000, "ModelRefreshWorker"):
+                self._refresh_worker.deleteLater()
             self._refresh_worker = None
 
         # Update model with loaded data
@@ -969,25 +1084,32 @@ class FileListTab(QWidget):
         """Handle model refresh error."""
         self._refresh_progress.close()
 
-        # Clean up worker
+        # Clean up worker (kept until it has ended, as in _on_refresh_finished)
         if hasattr(self, '_refresh_worker') and self._refresh_worker is not None:
-            self._refresh_worker.wait(1000)
-            self._refresh_worker.deleteLater()
+            if wait_or_retire(self._refresh_worker, 1000, "ModelRefreshWorker"):
+                self._refresh_worker.deleteLater()
             self._refresh_worker = None
 
-        QMessageBox.warning(self, "Refresh Error", f"Failed to refresh file list: {error_msg}")
+        QMessageBox.warning(self, "Refresh Error", plain_text(f"Failed to refresh file list: {error_msg}"))
 
     def _match_error(self, error_msg):
-        """Handle match error."""
-        self.progress_dialog.close()
+        """
+        Show the error of the matching of the tab or of one stopped by
+        Cancel; nothing for one the tab had at ``shutdown()`` (issue #202).
+        """
+        source = self._take_match_result_source()
+        if source == "ignore":
+            return
+        if source == "current":
+            self._close_match_progress()
 
-        # Clean up worker thread
-        if hasattr(self, 'match_worker') and self.match_worker is not None:
-            self.match_worker.wait(1000)  # Wait up to 1 second for thread to finish
-            self.match_worker.deleteLater()
-            self.match_worker = None
+            # Clean up worker thread (kept until it has ended, as in _match_finished)
+            if hasattr(self, 'match_worker') and self.match_worker is not None:
+                if wait_or_retire(self.match_worker, 1000, "MatchWorker"):
+                    self.match_worker.deleteLater()
+                self.match_worker = None
 
-        QMessageBox.critical(self, "Match Error", f"Matching failed: {error_msg}")
+        QMessageBox.critical(self, "Match Error", plain_text(f"Matching failed: {error_msg}"))
 
     def export_csv(self):
         """Export filtered file list to CSV."""
@@ -1047,10 +1169,10 @@ class FileListTab(QWidget):
             else:
                 msg = f"Exported {exported_count:,} files to {file_path}"
 
-            QMessageBox.information(self, "Export Complete", msg)
+            QMessageBox.information(self, "Export Complete", plain_text(msg))
 
         except Exception as e:
-            QMessageBox.critical(self, "Export Error", f"Export failed: {e}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Export failed: {e}"))
 
     def _show_context_menu(self, position):
         """Show context menu for table."""
@@ -1106,6 +1228,11 @@ class FileListTab(QWidget):
     # Evidence file export
     # ------------------------------------------------------------------
 
+    def evidence_source_changed(self) -> None:
+        """The source of the evidence was changed (Relink Image, #41): it is
+        checked again when the context menu is opened next."""
+        self._evidence_has_source = None
+
     def _check_evidence_source(self) -> None:
         """Resolve whether the evidence has an accessible source on disk.
 
@@ -1159,7 +1286,7 @@ class FileListTab(QWidget):
         # Wire up progress dialog
         total = len(requests)
         progress = QProgressDialog(
-            f"Exporting 0 / {total} files…",
+            plain_text(f"Exporting 0 / {total} files…"),
             "Cancel",
             0,
             100,
@@ -1174,7 +1301,7 @@ class FileListTab(QWidget):
                 task.cancel()
                 return
             progress.setValue(percent)
-            progress.setLabelText(message)
+            progress.setLabelText(plain_text(message))
 
         def _on_result(result: object) -> None:
             progress.close()
@@ -1184,17 +1311,17 @@ class FileListTab(QWidget):
             answer = QMessageBox.information(
                 self,
                 "Export Complete",
-                result.summary_message(),
+                plain_text(result.summary_message()),
                 buttons,
                 QMessageBox.Open,
             )
             if answer == QMessageBox.Open:
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest_path)))
+                open_folder(dest_path)
             self._export_task = None
 
         def _on_error(error: str, _tb: str) -> None:
             progress.close()
-            QMessageBox.critical(self, "Export Error", f"Export failed:\n{error}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Export failed:\n{error}"))
             self._export_task = None
 
         task.signals.progress.connect(_on_progress)
@@ -1246,7 +1373,7 @@ class FileListTab(QWidget):
         for tag in tags:
             name = tag["name"]
             count = tag["usage_count"]
-            self.tags_combo.addItem(f"{name} ({count})", userData=name)
+            self.tags_combo.addItem(shown_text(f"{name} ({count})"), userData=name)
 
         # Keep the applied selection (issue #73)
         self._select_applied_tag()
@@ -1260,21 +1387,18 @@ class FileListTab(QWidget):
         Called by MainWindow.closeEvent() and _on_close_evidence_tab() to prevent
         Qt abort from destroying QThread while still running.
         """
-        # Stop filter worker
-        if self._filter_worker is not None:
-            try:
-                self._filter_worker.finished.disconnect()
-                self._filter_worker.error.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            if self._filter_worker.isRunning():
-                self._filter_worker.requestInterruption()
-                self._filter_worker.quit()
-                if not self._filter_worker.wait(2000):
-                    logger.warning("FileListFilterLoadWorker did not stop in 2s, terminating")
-                    self._filter_worker.terminate()
-                    self._filter_worker.wait(500)
-            self._filter_worker = None
+        # Stop the filter worker, and the earlier ones whose thread has not
+        # ended yet. The workers use database connections: one that does not
+        # stop in time is kept until it has ended (``wait_or_retire``), not
+        # terminated, where a change of case and Remove Evidence wait for it
+        # (issue #185)
+        self._release_filter_worker()
+        for worker in self._ended_filter_workers:
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.quit()
+                wait_or_retire(worker, 2000, "FileListFilterLoadWorker")
+        self._ended_filter_workers.clear()
 
         # Stop import worker
         if hasattr(self, 'import_worker') and self.import_worker is not None:
@@ -1287,28 +1411,29 @@ class FileListTab(QWidget):
             if self.import_worker.isRunning():
                 self.import_worker.requestInterruption()
                 self.import_worker.quit()
-                if not self.import_worker.wait(2000):
-                    logger.warning("ImportWorker did not stop in 2s, terminating")
-                    self.import_worker.terminate()
-                    self.import_worker.wait(500)
+                wait_or_retire(self.import_worker, 2000, "ImportWorker")
             self.import_worker = None
 
-        # Stop match worker
-        if hasattr(self, 'match_worker') and self.match_worker is not None:
+        # Stop the matching: ``progress`` is disconnected; the worker goes to
+        # ``_unheard_match_workers``, so a result it sends is ignored.
+        # ``finished`` and ``error`` stay connected: ``sender()`` names a
+        # worker only while a connection from it to the tab remains, and the
+        # result and progress handlers tell the runs apart by it
+        worker = getattr(self, "match_worker", None)
+        if worker is not None:
+            self.match_worker = None
             try:
-                self.match_worker.progress.disconnect()
-                self.match_worker.finished.disconnect()
-                self.match_worker.error.disconnect()
+                worker.progress.disconnect()
             except (RuntimeError, TypeError):
                 pass
-            if self.match_worker.isRunning():
-                self.match_worker.requestInterruption()
-                self.match_worker.quit()
-                if not self.match_worker.wait(2000):
-                    logger.warning("MatchWorker did not stop in 2s, terminating")
-                    self.match_worker.terminate()
-                    self.match_worker.wait(500)
-            self.match_worker = None
+            self._unheard_match_workers.append(worker)
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.quit()
+                wait_or_retire(worker, 2000, "MatchWorker")
+        # Matchings stopped by Cancel: their results are ignored too (issue #202)
+        self._unheard_match_workers.extend(self._stopped_match_workers)
+        self._stopped_match_workers.clear()
 
         # Close progress dialog if open
         if hasattr(self, 'progress_dialog') and self.progress_dialog is not None:

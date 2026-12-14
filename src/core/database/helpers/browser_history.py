@@ -65,6 +65,9 @@ def insert_browser_history_row(
     hidden: Optional[int] = None,
     chromium_visit_id: Optional[int] = None,
     chromium_url_id: Optional[int] = None,
+    foreground_duration_ms: Optional[int] = None,
+    page_end_reason: Optional[int] = None,
+    page_end_reason_name: Optional[str] = None,
 ) -> None:
     """
     Insert single browser history row with full forensic provenance.
@@ -97,6 +100,10 @@ def insert_browser_history_row(
         hidden: Whether visit is hidden (subframes, errors)
         chromium_visit_id: Original visit.id from Chromium database
         chromium_url_id: Original urls.id from Chromium database
+        foreground_duration_ms: total_foreground_duration of the Chromium
+            context_annotations row of the visit, in milliseconds
+        page_end_reason: page_end_reason of that row (raw code)
+        page_end_reason_name: Name of the page end reason code
     """
     record = {
         "browser": browser,
@@ -121,6 +128,9 @@ def insert_browser_history_row(
         "hidden": hidden,
         "chromium_visit_id": chromium_visit_id,
         "chromium_url_id": chromium_url_id,
+        "foreground_duration_ms": foreground_duration_ms,
+        "page_end_reason": page_end_reason,
+        "page_end_reason_name": page_end_reason_name,
     }
     insert_row(conn, TABLE_SCHEMAS["browser_history"], evidence_id, record)
 
@@ -143,7 +153,8 @@ def insert_browser_history_rows(
                  visit_count, typed_count, last_visit_time_utc, source_path,
                  discovered_by, run_id, partition_index, fs_type, logical_path,
                  forensic_path, tags, notes, transition_type, from_visit,
-                 visit_duration_ms, hidden, chromium_visit_id, chromium_url_id
+                 visit_duration_ms, hidden, chromium_visit_id, chromium_url_id,
+                 foreground_duration_ms, page_end_reason, page_end_reason_name
 
     Returns:
         Number of rows inserted
@@ -209,7 +220,8 @@ def get_browser_history_by_id(conn: sqlite3.Connection, history_id: int) -> Opti
                visit_count, typed_count, last_visit_time_utc, discovered_by,
                tags, notes, run_id, partition_index, fs_type, logical_path, forensic_path,
                transition_type, from_visit, visit_duration_ms, hidden,
-               chromium_visit_id, chromium_url_id
+               chromium_visit_id, chromium_url_id,
+               foreground_duration_ms, page_end_reason, page_end_reason_name
         FROM browser_history WHERE id = ?
         """,
         (history_id,)

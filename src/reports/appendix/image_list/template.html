@@ -16,9 +16,42 @@
     gap: 12px;
 }
 
+/* On the screen a row takes no box: its cards are items of the grid above */
+.appendix-images-row {
+    display: contents;
+}
+
+/* In print every row is a grid of its own (issue #212). WeasyPrint 63 can
+   leave out the last row of a grid that goes on from an earlier page when that
+   row no longer fits on the page (it did with the cards of this template); a
+   grid of one row never goes on from an earlier page, so its row is not left
+   out that way. The padding above a row is the gap between the rows; it stays
+   at the top of a new page, where the rows of the one grid also began one gap
+   low. */
 @media print {
     .appendix-images-grid {
-        grid-template-columns: repeat(3, 1fr);
+        display: block;
+    }
+
+    /* minmax(0, ...): a long text does not widen its column (WeasyPrint does
+       not give a card with overflow: hidden the minimum size 0) */
+    .appendix-images-row {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        column-gap: 12px;
+    }
+
+    .appendix-images-row + .appendix-images-row {
+        padding-top: 12px;
+    }
+
+    /* A word longer than the column wraps in these texts, where it would be
+       cut off at the edge of the card without a mark; a text with
+       white-space: nowrap keeps its ellipsis, a text with word-break:
+       break-all breaks as before */
+    .appendix-image-timestamp,
+    .appendix-image-partition {
+        overflow-wrap: anywhere;
     }
 }
 
@@ -93,6 +126,47 @@
     color: #333;
 }
 
+.appendix-image-source {
+    color: #333;
+    word-break: break-all;
+}
+
+.appendix-image-sources-more,
+.appendix-image-values-more {
+    color: #888;
+    font-style: italic;
+}
+
+.appendix-image-sources-after {
+    margin-top: 12px;
+    font-size: 0.85em;
+}
+
+.appendix-image-sources-after-title {
+    font-weight: bold;
+    margin-bottom: 6px;
+}
+
+.appendix-image-sources-entry {
+    margin-bottom: 8px;
+}
+
+.appendix-image-sources-entry-name {
+    font-weight: bold;
+    word-break: break-all;
+}
+
+.appendix-image-source-listed {
+    color: #333;
+    word-break: break-all;
+    padding-left: 12px;
+}
+
+.appendix-image-listed-label {
+    color: #888;
+    padding-left: 12px;
+}
+
 .appendix-image-exif {
     margin-top: 3px;
     padding-top: 3px;
@@ -155,8 +229,11 @@
 <div class="appendix-images">
 {% if images %}
     <div class="appendix-images-grid">
-        {% for image in images %}
-        <div class="appendix-image-card">
+        {# One row of the printed grid: as many cards as it has columns in print #}
+        {% for row in images | batch(3) %}
+        <div class="appendix-images-row">
+        {% for image in row %}
+        <div class="appendix-image-card" data-card-name="{{ image.filename }}" data-card-md5="{{ image.md5 or '' }}">
             <div class="appendix-image-thumbnail">
                 {% if image.thumbnail_src %}
                 <img src="{{ image.thumbnail_src }}" alt="{{ image.filename }}" />
@@ -180,7 +257,12 @@
                 {% if image.found_by %}
                 <div class="appendix-image-found-by">
                     <span class="appendix-found-by-label">{{ t.found_by | default('Found by') }}:</span>
-                    <span class="appendix-found-by-value">{{ image.found_by | join(', ') }}</span>
+                    {% for source in image.card_sources %}
+                    <div class="appendix-image-source">{{ source }}</div>
+                    {% endfor %}
+                    {% if image.more_sources %}
+                    <div class="appendix-image-sources-more">{% if image.card_sources %}{{ t.more_sources | default('and {count} more, listed after the images') | replace('{count}', image.more_sources|string) }}{% elif image.more_sources == 1 %}{{ t.source_after | default('1 source, listed after the images') }}{% else %}{{ t.sources_after | default('{count} sources, listed after the images') | replace('{count}', image.more_sources|string) }}{% endif %}</div>
+                    {% endif %}
                 </div>
                 {% endif %}
                 {% if image.partition_label %}
@@ -197,26 +279,69 @@
                 </div>
                 {% endif %}
                 {% if include_filepath and image.rel_path %}
-                <div class="appendix-image-path" title="{{ image.rel_path }}">{{ image.rel_path }}</div>
+                <div class="appendix-image-path" title="{{ image.rel_path }}"><span class="appendix-found-by-label">{{ t.copy_path | default('Copy') }}:</span> {{ image.card_path }}{% if image.path_cut %}… <span class="appendix-image-values-more">{{ t.value_after | default('listed in full after the images') }}</span>{% endif %}</div>
                 {% endif %}
                 {% if include_url and image.urls %}
                 <div class="appendix-image-urls">
-                    {% for url in image.urls %}
+                    {% for url in image.card_urls %}
                     <div class="appendix-image-url">{{ url }}</div>
                     {% endfor %}
+                    {% if image.more_urls %}
+                    <div class="appendix-image-values-more">{% if image.card_urls and image.more_urls == 1 %}{{ t.more_card_url | default('and 1 more URL, listed after the images') }}{% elif image.card_urls %}{{ t.more_card_urls | default('and {count} more URLs, listed after the images') | replace('{count}', image.more_urls|string) }}{% elif image.more_urls == 1 %}{{ t.card_url_after | default('1 URL, listed after the images') }}{% else %}{{ t.card_urls_after | default('{count} URLs, listed after the images') | replace('{count}', image.more_urls|string) }}{% endif %}</div>
+                    {% endif %}
                 </div>
                 {% endif %}
                 {% if include_cache_key and image.cache_keys %}
                 <div class="appendix-image-urls">
-                    {% for key in image.cache_keys %}
+                    {% for key in image.card_cache_keys %}
                     <div class="appendix-image-cache-key">🔑 {{ key }}</div>
                     {% endfor %}
+                    {% if image.more_cache_keys %}
+                    <div class="appendix-image-values-more">{% if image.card_cache_keys and image.more_cache_keys == 1 %}{{ t.more_card_cache_key | default('and 1 more cache key, listed after the images') }}{% elif image.card_cache_keys %}{{ t.more_card_cache_keys | default('and {count} more cache keys, listed after the images') | replace('{count}', image.more_cache_keys|string) }}{% elif image.more_cache_keys == 1 %}{{ t.card_cache_key_after | default('1 cache key, listed after the images') }}{% else %}{{ t.card_cache_keys_after | default('{count} cache keys, listed after the images') | replace('{count}', image.more_cache_keys|string) }}{% endif %}</div>
+                    {% endif %}
                 </div>
                 {% endif %}
             </div>
         </div>
         {% endfor %}
+        </div>
+        {% endfor %}
     </div>
+    {% set listed_after = images | selectattr("listed_after") | list %}
+    {% if listed_after %}
+    {# A grid card is not split over two pages: what does not fit its card goes here #}
+    {% set only_sources = not (listed_after | selectattr("path_cut") | list or listed_after | selectattr("more_urls") | list or listed_after | selectattr("more_cache_keys") | list) %}
+    <div class="appendix-image-sources-after">
+        <div class="appendix-image-sources-after-title">{% if only_sources %}{{ t.all_sources | default('Sources of images with long source lists') }}{% else %}{{ t.all_card_values | default('Sources, paths, URLs and cache keys not shown in full on the cards') }}{% endif %}</div>
+        {% for image in listed_after %}
+        <div class="appendix-image-sources-entry">
+            <div class="appendix-image-sources-entry-name">{{ image.filename }}{% if image.md5 %} ({{ t.md5 | default('MD5') }}: {{ image.md5 }}){% endif %}</div>
+            {% if image.more_sources %}
+            {% if not only_sources %}<div class="appendix-image-listed-label">{{ t.found_by | default('Found by') }}:</div>{% endif %}
+            {% for source in image.found_by %}
+            <div class="appendix-image-source-listed">{{ source }}</div>
+            {% endfor %}
+            {% endif %}
+            {% if image.path_cut %}
+            <div class="appendix-image-listed-label">{{ t.copy_path | default('Copy') }}:</div>
+            <div class="appendix-image-source-listed">{{ image.rel_path }}</div>
+            {% endif %}
+            {% if image.more_urls %}
+            <div class="appendix-image-listed-label">{{ t.urls | default('URLs') }}:</div>
+            {% for url in image.urls %}
+            <div class="appendix-image-source-listed">{{ url }}</div>
+            {% endfor %}
+            {% endif %}
+            {% if image.more_cache_keys %}
+            <div class="appendix-image-listed-label">{{ t.cache_keys_label | default('Cache keys') }}:</div>
+            {% for key in image.cache_keys %}
+            <div class="appendix-image-source-listed">{{ key }}</div>
+            {% endfor %}
+            {% endif %}
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
     <p class="image-count">{{ total_count }} {{ t.images | default('images') }}</p>
 {% else %}
     <p class="empty-message">{{ t.no_images_found | default('No images found matching the filter criteria.') }}</p>

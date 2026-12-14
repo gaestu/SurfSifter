@@ -8,6 +8,8 @@ from typing import Callable, Iterable, Optional
 
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
+from app.common.gui_text import PlainMessageBox
+
 
 def show_error_dialog(
     parent: QWidget,
@@ -26,7 +28,7 @@ def show_error_dialog(
         details: Additional details (shown in detailed text)
         log_provider: Optional callable returning log lines
     """
-    dialog = QMessageBox(parent)
+    dialog = PlainMessageBox(parent)
     dialog.setWindowTitle(title)
     dialog.setIcon(QMessageBox.Warning)
     dialog.setText(message)

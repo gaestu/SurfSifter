@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name, safe_relative_path
+from extractors._shared.output_reuse import run_manifests_by_time
 from extractors._shared.extracted_files_audit import record_browser_files
+from extractors._shared.extracted_paths import stored_path
 from extractors._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     record_skipped_partition,
     open_listed_partition,
     PartitionUnavailable,
@@ -26,12 +27,23 @@ from ....callbacks import ExtractorCallbacks
 from .._discovery import discover_safari_files
 from .._patterns import extract_user_from_path, get_patterns
 from .ingestion import FaviconsIngestionHandler
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.safari.favicons")
 
 
 class SafariFaviconsExtractor(BaseExtractor):
     """Extract Safari favicon cache artifacts from macOS evidence."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "favicon_mappings",
+        "favicons",
+        "urls",
+        "image_discoveries",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -58,6 +70,10 @@ class SafariFaviconsExtractor(BaseExtractor):
             manifest = json.loads(manifest_path.read_text())
         except Exception as exc:
             return False, f"Failed to read manifest: {exc}"
+        if not isinstance(manifest, dict):
+            # JSON, but not an object (#214)
+            name = manifest_path.relative_to(output_dir).as_posix()
+            return False, f"Manifest {name} is not a JSON object - re-run extraction"
         status = manifest.get("status", "ok")
         # A partial run (#79: files of a partition that cannot be opened were
         # skipped) still has the files that were copied
@@ -71,33 +87,6 @@ class SafariFaviconsExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """No configuration options."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest_path = self._find_latest_manifest(output_dir)
-        if not manifest_path:
-            return QLabel("Safari Favicons\nNo extraction run yet", parent)
-        try:
-            manifest = json.loads(manifest_path.read_text())
-            files = manifest.get("files", [])
-            db_count = sum(1 for f in files if f.get("artifact_type") == "favicons_db")
-            touch_count = sum(1 for f in files if f.get("artifact_type") == "touch_icon_file")
-            template_count = sum(1 for f in files if f.get("artifact_type") == "template_icon_file")
-            text = (
-                "Safari Favicons\n"
-                f"Run ID: {manifest.get('run_id', 'N/A')}\n"
-                f"Favicons.db Files: {db_count}\n"
-                f"Touch Icon Files: {touch_count}\n"
-                f"Template Icon Files: {template_count}"
-            )
-        except Exception:
-            text = "Safari Favicons\nFailed to read manifest"
-        return QLabel(text, parent)
 
     def get_output_dir(
         self,
@@ -116,7 +105,7 @@ class SafariFaviconsExtractor(BaseExtractor):
     ) -> bool:
         from core.statistics_collector import StatisticsCollector
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         callbacks.on_step("Initializing Safari favicons extraction")
@@ -152,8 +141,8 @@ class SafariFaviconsExtractor(BaseExtractor):
                 artifact_names=["favicons"],
                 callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Safari favicon artifacts", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -180,6 +169,9 @@ class SafariFaviconsExtractor(BaseExtractor):
             manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Safari favicon cache artifacts found")
         else:
+            # The folders and names of the copies of this run
+            run_names = OutputNames(run_dir, own_names=["manifest.json"])
+            run_folders: Dict[tuple, str] = {}
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
 
@@ -195,6 +187,8 @@ class SafariFaviconsExtractor(BaseExtractor):
                             try:
                                 file_info = self._extract_file(
                                     fs_to_use, file_data["logical_path"], run_dir, output_dir,
+                                    partition_index=partition_idx,
+                                    names=run_names, folders=run_folders,
                                 )
                             except Exception as e:
                                 record_failed_copy(
@@ -257,26 +251,53 @@ class SafariFaviconsExtractor(BaseExtractor):
         source_path: str,
         run_dir: Path,
         output_dir: Path,
+        partition_index: Optional[int] = None,
+        names: Optional[OutputNames] = None,
+        folders: Optional[Dict[tuple, str]] = None,
     ) -> Optional[Dict[str, Any]]:
+        """
+        Copy one file to ``<group>/<profile>/<path below the cache folder>``.
+
+        ``names`` and ``folders`` hold the names given in this run. The
+        files of one cache folder of the evidence (a database with its
+        ``-wal`` and ``-shm`` files, the icons) stay together in one
+        folder; a second cache folder that would get the same one (the same
+        path on another partition, two profiles with one name) gets a
+        numbered folder, so that no file replaces one of another source.
+        """
         artifact_type, group, relative_tail = self._classify_source_path(source_path)
         if artifact_type is None or group is None:
             return None
+        if names is None:
+            names = OutputNames(run_dir, own_names=["manifest.json"])
+        if folders is None:
+            folders = {}
 
         content = evidence_fs.read_file(source_path)
 
         user = extract_user_from_path(source_path) or "unknown"
         profile = self._extract_profile(source_path, user=user)
-        dest_path = run_dir / group / _safe_slug(profile) / relative_tail
+        # Profile and tail come from the evidence path: every part is made
+        # one safe name, and the copy stays below the folder of the run
+        tail = relative_tail.as_posix()
+        normalized = source_path.replace("\\", "/")
+        source_folder = normalized[: -len(tail)] if normalized.endswith(tail) else normalized
+        folder_key = (partition_index, group, source_folder)
+        folder = folders.get(folder_key)
+        if folder is None:
+            folder_path = names.unique_folder(
+                f"{group}/{safe_name(_safe_slug(profile))}", source_folder,
+            )
+            folder = folder_path.relative_to(names.root).as_posix()
+            folders[folder_key] = folder
+        dest_path = names.unique(f"{folder}/{safe_relative_path(tail)}", source_path)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        if dest_path.exists():
-            # Preserve both files deterministically if a collision occurs.
-            suffix = hashlib.sha1(source_path.encode("utf-8", errors="ignore")).hexdigest()[:8]
-            dest_path = dest_path.with_name(f"{dest_path.stem}_{suffix}{dest_path.suffix}")
         dest_path.write_bytes(content)
 
-        extracted_path = str(dest_path.relative_to(output_dir.parent))
+        # Relative to the output folder (#174)
+        extracted_path = stored_path(dest_path, output_dir)
         return {
-            "local_path": str(dest_path),
+            "local_path": extracted_path,
             "extracted_path": extracted_path,
             "source_path": source_path,
             "artifact_type": artifact_type,
@@ -329,18 +350,13 @@ class SafariFaviconsExtractor(BaseExtractor):
 
     @staticmethod
     def _find_latest_manifest(output_dir: Path) -> Optional[Path]:
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if manifests:
             return manifests[-1]
         fallback = output_dir / "manifest.json"
         if fallback.exists():
             return fallback
         return None
-
-    @staticmethod
-    def _generate_run_id() -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        return f"{timestamp}_{str(uuid.uuid4())[:8]}"
 
     @staticmethod
     def _get_e01_context(evidence_fs) -> Dict[str, Any]:

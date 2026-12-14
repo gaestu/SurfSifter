@@ -26,16 +26,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
@@ -44,8 +50,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
     require_file_list,
     FileListDiscoveryResult,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -54,14 +59,12 @@ from .._patterns import (
     get_profile_root_like_patterns,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_permissions,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_permissions_by_run,
-    delete_extraction_warnings_by_run,
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
@@ -69,10 +72,12 @@ from ._schemas import (
     FIREFOX_PERMISSION_VALUES,
     FIREFOX_PERMISSION_TYPE_MAP,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import (
     parse_permissions_file,
     parse_content_prefs_file,
 )
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.permissions")
 
@@ -89,6 +94,9 @@ class FirefoxPermissionsExtractor(BaseExtractor):
     - Schema warnings: Tracks unknown tables/columns for schema evolution
     - Content-prefs: Also extracts site-specific preferences from content-prefs.sqlite
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("site_permissions", "browser_cache_inventory", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -127,35 +135,8 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            partitions = data.get("partitions_with_artifacts", [])
-            status_text = (
-                f"Firefox Permissions\n"
-                f"Files: {file_count}\n"
-                f"Partitions: {len(partitions)}\n"
-                f"Run: {data.get('run_id', 'N/A')[:20]}"
-            )
-        else:
-            status_text = "Firefox Permissions\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -179,7 +160,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Firefox permissions extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -191,12 +172,10 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         if stats:
             stats.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        # Get browser selection from config
-        browsers = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        if isinstance(browsers, str):
-            browsers = [browsers]
+        # Every browser of the family: a run has no options (#162)
+        browsers = list(self.SUPPORTED_BROWSERS)
 
-        callbacks.on_log(f"Selected browsers: {browsers}", "info")
+        callbacks.on_log(f"Browsers searched: {browsers}", "info")
 
         # Ensure output directory exists
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -228,8 +207,8 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_fs, evidence_conn, evidence_id, browsers, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "permissions databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -262,6 +241,8 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_permission_files), "Extracting permission files")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90).
@@ -292,7 +273,12 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                                     "info",
                                 )
                                 extracted = self._extract_single_file(
-                                    fs_to_use, file_info, output_dir, partition_index
+                                    fs_to_use, file_info, output_dir, partition_index,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    callbacks=callbacks,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted)
                                 file_index += 1
@@ -374,7 +360,6 @@ class FirefoxPermissionsExtractor(BaseExtractor):
 
         Features:
         - Schema warning collection for unknown tables/columns
-        - Clears previous run data before inserting
         - Tracks statistics for UI display
         """
         callbacks.on_step("Starting Firefox permissions ingestion")
@@ -385,9 +370,26 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             return {"records": 0, "permissions": 0}
 
         manifest = json.loads(manifest_path.read_text())
-        run_id = manifest.get("run_id", self._generate_run_id())
+        run_id = manifest.get("run_id") or run_id_for(config)
         files = manifest.get("files", [])
         evidence_label = config.get("evidence_label", "")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"records": 0, "permissions": 0}
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
@@ -410,13 +412,13 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "permissions": 0}
 
-        # Clear previous run data to avoid duplicates on re-run
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         total_permissions = 0
         failed_files = 0
 
         for i, file_entry in enumerate(files, 1):
+            if callbacks.is_cancelled():
+                break
+
             callbacks.on_progress(i, len(files), f"Parsing {file_entry.get('browser', 'unknown')}")
 
             # Skip files that failed extraction
@@ -427,10 +429,12 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 )
                 continue
 
-            extracted_path = file_entry.get("extracted_path")
-            if not extracted_path or not Path(extracted_path).exists():
-                callbacks.on_log(f"Skipping missing file: {extracted_path}", "warn")
+            if not file_entry.get("extracted_path"):
+                callbacks.on_log("Skipping an entry without a file", "warn")
                 continue
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
             inventory_id = None
             try:
@@ -445,7 +449,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                     file_entry.get("browser", "firefox"),
                     artifact_type,
                     run_id,
-                    extracted_path,
+                    inventory_path(extracted_path, output_dir),
                     "ok",  # extraction_status
                     manifest.get("extraction_timestamp_utc", datetime.now(timezone.utc).isoformat()),
                     logical_path,
@@ -466,25 +470,28 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 # Parse permissions based on file type using modular parsers
                 if file_type == "content_prefs_sqlite":
                     records = parse_content_prefs_file(
-                        Path(extracted_path),
+                        extracted_path,
                         file_entry,
                         run_id,
                         discovered_by,
                         warning_collector=warning_collector,
+                        on_error=callbacks.on_error,
                     )
                 else:
                     records = parse_permissions_file(
-                        Path(extracted_path),
+                        extracted_path,
                         file_entry,
                         run_id,
                         discovered_by,
                         warning_collector=warning_collector,
+                        on_error=callbacks.on_error,
                     )
 
-                # Insert records
+                # Insert records; an error takes back the rows of the file
                 count = 0
                 if records:
-                    count = insert_permissions(evidence_conn, evidence_id, records)
+                    with file_unit(evidence_conn) as unit_conn:
+                        count = insert_permissions(unit_conn, evidence_id, records)
                     callbacks.on_log(
                         f"Parsed {count} permissions from {file_entry.get('browser', 'firefox')} "
                         f"partition {file_entry.get('partition_index', 0)}",
@@ -533,12 +540,6 @@ class FirefoxPermissionsExtractor(BaseExtractor):
     # Helper Methods
     # =========================================================================
 
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
-
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
         try:
@@ -574,15 +575,6 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             versions.append("pyewf:not_installed")
 
         return ";".join(versions)
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear permission data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_permissions_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d permission records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     # =========================================================================
     # File Discovery
@@ -623,10 +615,12 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         # Build filename patterns for permissions files
         filename_patterns = ["permissions.sqlite", "content-prefs.sqlite"]
 
-        # Path patterns from the profile roots of the selected browsers (#136)
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list table
@@ -697,11 +691,22 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         file_info: Dict,
         output_dir: Path,
         partition_index: int,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """
         Extract a single permissions or content-prefs SQLite file.
 
-        Filename includes partition index and content hash to prevent collisions.
+        Filename includes partition index and content hash. Two files with
+        the same profile name and content (under two users) get numbered
+        copies (``output_names`` holds the names given in this run), so
+        that each keeps its own ``-wal``, ``-journal`` and ``-shm`` files
+        (#151); one that the file list has and that cannot be copied is
+        recorded in ``manifest_data``.
         """
         logical_path = file_info["logical_path"]
         browser = file_info["browser"]
@@ -724,46 +729,29 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             short_hash = md5[:8]
 
             if file_type == "content_prefs_sqlite":
-                safe_name = f"{browser}_{safe_profile}_p{partition_index}_{short_hash}_content-prefs.sqlite"
+                local_name = f"{browser}_{safe_profile}_p{partition_index}_{short_hash}_content-prefs.sqlite"
             else:
-                safe_name = f"{browser}_{safe_profile}_p{partition_index}_{short_hash}_permissions.sqlite"
+                local_name = f"{browser}_{safe_profile}_p{partition_index}_{short_hash}_permissions.sqlite"
 
-            output_path = output_dir / safe_name
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            output_path = output_names.unique(safe_name(local_name, 200), logical_path)
             output_path.write_bytes(content)
 
-            sidecar_files = []
-            for sidecar_suffix in ("-wal", "-shm"):
-                sidecar_logical = f"{logical_path}{sidecar_suffix}"
-                try:
-                    sidecar_content = evidence_fs.read_file(sidecar_logical)
-                except Exception:
-                    continue
-
-                sidecar_md5 = hashlib.md5(sidecar_content).hexdigest()
-                sidecar_sha256 = hashlib.sha256(sidecar_content).hexdigest()
-                sidecar_name = f"{output_path.name}{sidecar_suffix}"
-                sidecar_path = output_dir / sidecar_name
-
-                try:
-                    sidecar_path.write_bytes(sidecar_content)
-                    sidecar_files.append({
-                        "file_type": "sqlite_sidecar",
-                        "suffix": sidecar_suffix,
-                        "logical_path": sidecar_logical,
-                        "extracted_path": str(sidecar_path),
-                        "file_size_bytes": len(sidecar_content),
-                        "md5": sidecar_md5,
-                        "sha256": sidecar_sha256,
-                    })
-                except Exception as e:
-                    LOGGER.debug("Failed to extract sidecar %s: %s", sidecar_logical, e)
+            # The journal files of the database, beside its copy (#151)
+            companion_files = copy_sqlite_companions(
+                evidence_fs, logical_path, output_path, output_dir,
+                output_names=output_names, partition_index=partition_index,
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
 
             return {
                 "copy_status": "ok",
                 "file_size_bytes": len(content),
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(output_path),
+                "extracted_path": stored_path(output_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "file_type": file_type,
@@ -772,7 +760,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 "fs_type": file_info.get("fs_type"),
                 "forensic_path": file_info.get("forensic_path"),
                 "inode": file_info.get("inode"),
-                "sidecar_files": sidecar_files,
+                "companion_files": companion_files,
             }
 
         except Exception as e:

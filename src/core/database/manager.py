@@ -11,14 +11,17 @@ Extracted from db_manager.py during database refactor.
 """
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import threading
+import weakref
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Set, Tuple
 
-from .connection import init_db, migrate
+from .connection import HoldingConnection, init_db, migrate
 from .helpers.url_search_index import ensure_url_search_index
+from core.audit_logging import EvidenceRemovedError
 from core.logging import get_logger
 
 __all__ = [
@@ -32,6 +35,8 @@ __all__ = [
     "LEGACY_CASE_DB_SUFFIX",
     "CASE_DB_GLOB",
     "LEGACY_CASE_DB_GLOB",
+    "EvidenceRemovedError",
+    "clear_refused_evidences",
 ]
 
 LOGGER = get_logger("core.database.manager")
@@ -159,6 +164,39 @@ def _open_lock(path_key: str) -> threading.Lock:
         return lock
 
 
+# Every DatabaseManager of the process, and the evidence ids that are refused
+# per case database (issue #175). Loaders and workers open managers of their
+# own, so closing the connections of a removed evidence and refusing its id
+# must reach all of them, not only the manager of the main window.
+_MANAGERS: "weakref.WeakSet[DatabaseManager]" = weakref.WeakSet()
+_REFUSED_EVIDENCES: Dict[str, Set[int]] = {}
+_REGISTRY_LOCK = threading.Lock()
+
+# Identity of a database file: (device, inode); None when there is no file
+_FileId = Optional[Tuple[int, int]]
+
+
+def _file_id(path: str) -> _FileId:
+    """Device and inode of the file at ``path``, None if it is not there."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_dev, stat.st_ino)
+
+
+def clear_refused_evidences(case_db_path: Path) -> None:
+    """
+    Admit every evidence id of a case database again (a case was opened).
+
+    A refused id belongs to one session of a case: within one case database
+    an evidence id is not given out again, but **Import Case** with
+    **Overwrite** can put a database whose ids start over at the same path.
+    """
+    with _REGISTRY_LOCK:
+        _REFUSED_EVIDENCES.pop(str(Path(case_db_path).resolve()), None)
+
+
 class DatabaseManager:
     """
     Helper responsible for resolving and opening case/evidence databases.
@@ -189,8 +227,12 @@ class DatabaseManager:
         # Thread-safe connection cache
         # Key: (thread_id, db_path_str), Value: sqlite3.Connection
         self._conn_cache: Dict[tuple, sqlite3.Connection] = {}
+        # The file each cached connection was opened on (same key; issue #175)
+        self._conn_file_ids: Dict[tuple, _FileId] = {}
         self._cache_lock = threading.Lock()
         ensure_case_structure(self.case_folder)
+        with _REGISTRY_LOCK:
+            _MANAGERS.add(self)
 
     def __enter__(self) -> "DatabaseManager":
         return self
@@ -217,10 +259,16 @@ class DatabaseManager:
 
         Evidence-local databases are not enabled yet; the case connection is returned
         as a temporary measure to preserve existing behaviour.
+
+        Raises:
+            EvidenceRemovedError: The evidence was removed from the case (or
+                is being removed, see ``refuse_evidence``); no folder and no
+                file is made for it
         """
         if not self.enable_split:
             return self.get_case_conn()
 
+        self._check_not_refused(evidence_id)
         db_path = self.evidence_db_path(evidence_id, label)
         return self._get_or_create_conn(db_path, init_case=False, evidence_id=evidence_id)
 
@@ -235,7 +283,14 @@ class DatabaseManager:
         Resolve the on-disk path for the evidence database.
 
         Directories are created by default so callers can immediately persist files.
+
+        Raises:
+            EvidenceRemovedError: ``create_dirs`` is True and the evidence was
+                removed from the case (``refuse_evidence``); its folder is
+                not made again
         """
+        if create_dirs:
+            self._check_not_refused(evidence_id)
         slug = slugify_label(label, evidence_id)
         evidences_dir = ensure_case_structure(self.case_folder)
         evidence_dir = evidences_dir / slug
@@ -293,6 +348,7 @@ class DatabaseManager:
                     LOGGER.warning("Error closing connection %s: %s", key[1], e)
             for key in keys_to_remove:
                 self._conn_cache.pop(key, None)
+                self._conn_file_ids.pop(key, None)
 
     def close_thread_connections(self) -> None:
         """
@@ -306,11 +362,90 @@ class DatabaseManager:
             keys_to_remove = [k for k in self._conn_cache if k[0] == thread_id]
             for key in keys_to_remove:
                 conn = self._conn_cache.pop(key)
+                self._conn_file_ids.pop(key, None)
                 try:
                     conn.close()
                     LOGGER.debug("Closed thread connection: %s", key[1])
                 except Exception as e:
                     LOGGER.warning("Error closing thread connection %s: %s", key[1], e)
+
+    # Removed evidences (issue #175) ------------------------------------
+
+    def refuse_evidence(self, evidence_id: int) -> None:
+        """
+        Refuse the evidence from now on, in every manager of this case.
+
+        ``get_evidence_conn`` and ``evidence_db_path`` (with ``create_dirs``)
+        raise ``EvidenceRemovedError`` for it, so a late request (a worker
+        that is still ending) does not make its folder and database again.
+        Lasts until ``admit_evidence`` or ``clear_refused_evidences``.
+        """
+        with _REGISTRY_LOCK:
+            _REFUSED_EVIDENCES.setdefault(str(self._case_db_path), set()).add(int(evidence_id))
+
+    def admit_evidence(self, evidence_id: int) -> None:
+        """Take back ``refuse_evidence`` (the removal did not happen)."""
+        with _REGISTRY_LOCK:
+            refused = _REFUSED_EVIDENCES.get(str(self._case_db_path))
+            if refused is not None:
+                refused.discard(int(evidence_id))
+
+    def is_evidence_refused(self, evidence_id: int) -> bool:
+        """True if the evidence is refused (``refuse_evidence``)."""
+        with _REGISTRY_LOCK:
+            return int(evidence_id) in _REFUSED_EVIDENCES.get(str(self._case_db_path), ())
+
+    def close_evidence_connections(self, evidence_id: int, label: Optional[str]) -> int:
+        """
+        Close and forget every cached connection to the database of one
+        evidence: of all threads, in every ``DatabaseManager`` of this case
+        in the process.
+
+        The caller makes sure that no thread is working on the evidence (no
+        run, no load): closing a connection while another thread runs a
+        statement on it ends the process. A thread that still holds such a
+        connection gets ``sqlite3.ProgrammingError`` when it uses it.
+
+        Returns:
+            The number of connections closed (0 for a name that gives no
+            folder name: such an evidence has no database)
+        """
+        try:
+            db_path = self.evidence_db_path(evidence_id, label, create_dirs=False)
+        except ValueError:
+            return 0
+        path_key = str(db_path.resolve())
+        with _REGISTRY_LOCK:
+            managers = [
+                manager for manager in list(_MANAGERS)
+                if manager._case_db_path == self._case_db_path
+            ]
+        closed = 0
+        for manager in managers:
+            closed += manager._close_path_connections(path_key)
+        if closed:
+            LOGGER.info("Closed %d cached connection(s) of evidence id=%s", closed, evidence_id)
+        return closed
+
+    def _close_path_connections(self, path_key: str) -> int:
+        """Close and forget the cached connections to ``path_key``, of all threads."""
+        with self._cache_lock:
+            keys = [key for key in self._conn_cache if key[1] == path_key]
+            conns = [self._conn_cache.pop(key) for key in keys]
+            for key in keys:
+                self._conn_file_ids.pop(key, None)
+        for key, conn in zip(keys, conns):
+            try:
+                conn.close()
+            except Exception as exc:
+                LOGGER.warning("Error closing connection %s: %s", key[1], exc)
+        return len(conns)
+
+    def _check_not_refused(self, evidence_id: int) -> None:
+        if self.is_evidence_refused(evidence_id):
+            raise EvidenceRemovedError(
+                f"Evidence id={evidence_id} was removed from the case; its database is not opened again"
+            )
 
     # Internal helpers -------------------------------------------------
 
@@ -335,18 +470,30 @@ class DatabaseManager:
             # Check if we have a cached connection for this thread+path
             if cache_key in self._conn_cache:
                 conn = self._conn_cache[cache_key]
-                # Verify connection is still valid
-                try:
-                    conn.execute("SELECT 1")
-                    return conn
-                except sqlite3.Error:
-                    # Connection is broken, remove from cache
-                    LOGGER.debug("Removing stale connection from cache: %s", cache_key)
+                # A connection whose file was deleted or replaced still
+                # answers, and writes to the old file (issue #175)
+                if _file_id(cache_key[1]) != self._conn_file_ids.get(cache_key):
+                    LOGGER.warning(
+                        "Database file was deleted or replaced, opening it again: %s", cache_key[1]
+                    )
+                    reusable = False
+                else:
+                    # Verify connection is still valid
                     try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    del self._conn_cache[cache_key]
+                        conn.execute("SELECT 1")
+                        reusable = True
+                    except sqlite3.Error:
+                        LOGGER.debug("Removing stale connection from cache: %s", cache_key)
+                        reusable = False
+                if reusable:
+                    return conn
+                # This thread's own connection: closing it here is safe
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                del self._conn_cache[cache_key]
+                self._conn_file_ids.pop(cache_key, None)
 
         # Create the new connection outside the cache lock, but one thread at a
         # time per database file (issue #106): the existence check, baseline
@@ -361,6 +508,8 @@ class DatabaseManager:
             else:
                 conn = _open_evidence_conn(real_path)
 
+        file_id = _file_id(str(real_path))
+
         # Cache the connection
         with self._cache_lock:
             # Double-check another thread didn't create one while we were connecting
@@ -372,6 +521,7 @@ class DatabaseManager:
                     pass
                 return self._conn_cache[cache_key]
             self._conn_cache[cache_key] = conn
+            self._conn_file_ids[cache_key] = file_id
             LOGGER.debug("Cached new connection: %s (total: %d)", cache_key, len(self._conn_cache))
 
         return conn
@@ -388,7 +538,7 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         real_path.parent.mkdir(parents=True, exist_ok=True)
     db_exists = real_path.exists()
 
-    conn = sqlite3.connect(real_path, check_same_thread=False)
+    conn = sqlite3.connect(real_path, check_same_thread=False, factory=HoldingConnection)
     try:
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -403,7 +553,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         if db_exists:
             _assert_evidence_baseline(conn, real_path)
         migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
-        # Ensure  columns exist (handles v1.8.x upgrade path)
+        # Ensure  columns exist (handles v1.8.x upgrade path), and the unique
+        # key of a file_list row (issue #159)
         _ensure_file_list_partition_columns(conn)
         # Ensure  columns exist (handles  upgrade path)
         _ensure_cookies_origin_attributes_columns(conn)
@@ -427,6 +578,16 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_os_indicators_partition_column(conn)
         # Partition of the source file in image_discoveries and its key (issue #122)
         _ensure_image_discoveries_partition_key(conn)
+        # The extractor of a row in the tables several extractors share (issue #155)
+        _ensure_discovered_by_on_shared_tables(conn)
+        # How a step ended, in process_log (issue #155)
+        _ensure_process_log_status_column(conn)
+        # Whether the run of a download verified TLS certificates (issue #183)
+        _ensure_download_tls_verified_columns(conn)
+        # Foreground time and page end reason of a Chromium visit (issue #9)
+        _ensure_browser_history_context_annotation_columns(conn)
+        # The file the state of a Chromium extension came from (issue #160)
+        _ensure_browser_extensions_state_source_column(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -447,8 +608,9 @@ def _ensure_file_list_partition_columns(conn: sqlite3.Connection) -> None:
     didn't include these columns. SQLite doesn't support "ALTER TABLE ... ADD
     COLUMN IF NOT EXISTS", so we check via PRAGMA and add if missing.
 
-    Also updates unique constraints to include partition_index, allowing the same
-    file path to exist on different partitions (multi-partition EWF support).
+    Also ensures the unique key of a row (``_ensure_file_list_unique_index``):
+    the same file path on different partitions (multi-partition EWF support),
+    and a live and a deleted entry of one path (#159), are separate rows.
     Handles both named indexes and table-level UNIQUE constraints (auto-indexes).
 
     Called after migrate() to ensure columns exist before any code uses them.
@@ -476,6 +638,12 @@ def _ensure_file_list_partition_columns(conn: sqlite3.Connection) -> None:
         LOGGER.info("Added inode column to file_list (v1.8.x upgrade)")
         needs_commit = True
 
+    # Part of the unique key (#159); the baseline has it, older tables may not
+    if "deleted" not in columns:
+        conn.execute("ALTER TABLE file_list ADD COLUMN deleted BOOLEAN DEFAULT 0")
+        LOGGER.info("Added deleted column to file_list")
+        needs_commit = True
+
     # Ensure partition index exists (idempotent)
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_file_list_partition
@@ -490,93 +658,89 @@ def _ensure_file_list_partition_columns(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+# Unique key of file_list since migration 0021 (#159), and the index it
+# replaces. A live file and a deleted entry with the same path are two rows, and
+# so are deleted entries of one path with different metadata addresses. Rows
+# equal in all five parts name the same metadata record, from which fls takes
+# times and size: the first one stays (INSERT OR IGNORE).
+FILE_LIST_UNIQUE_KEY_INDEX = "idx_file_list_unique_entry"
+FILE_LIST_FORMER_UNIQUE_INDEX = "idx_file_list_unique_path"
+FILE_LIST_UNIQUE_KEY_SQL = (
+    f"CREATE UNIQUE INDEX IF NOT EXISTS {FILE_LIST_UNIQUE_KEY_INDEX} ON file_list("
+    "evidence_id, COALESCE(partition_index, -1), file_path, "
+    "COALESCE(deleted, 0), COALESCE(inode, ''))"
+)
+
+
 def _ensure_file_list_unique_index(conn: sqlite3.Connection) -> None:
     """
-    Ensure file_list unique constraint includes partition_index.
+    Ensure file_list has its unique key (marker migration 0021, #159).
 
     Handles three cases:
-    1. Named index 'idx_file_list_unique_path' without partition_index → drop and recreate
-    2. Table-level UNIQUE constraint (auto-index) → recreate table
-    3. Correct index already exists → no-op
+    1. Table-level UNIQUE constraint (auto-index of a test or very old
+       database) → recreate the table without it, with the key
+    2. Key index present, former index gone → no-op
+    3. Otherwise → create the key index, drop the former path-only index
+
+    The former key (evidence, partition, path) is stricter than the new one,
+    so creating the new index cannot fail on rows the former index allowed.
+    Without any unique index (a database the helper never saw) duplicates are
+    possible: then the later rows of a key are removed first.
     """
-    # Get all indexes on file_list
     indexes = conn.execute("""
-        SELECT name, sql FROM sqlite_master
+        SELECT name FROM sqlite_master
         WHERE type='index' AND tbl_name='file_list'
     """).fetchall()
-
-    # Check if we already have the correct unique index
-    for name, sql in indexes:
-        if name == "idx_file_list_unique_path" and sql:
-            # Check if it includes partition_index
-            if "partition_index" in sql.lower():
-                LOGGER.debug("idx_file_list_unique_path already includes partition_index")
-                return
-
-    # Check for named index that needs updating
     index_names = {row[0] for row in indexes}
-    if "idx_file_list_unique_path" in index_names:
-        conn.execute("DROP INDEX idx_file_list_unique_path")
-        try:
-            conn.execute("""
-                CREATE UNIQUE INDEX idx_file_list_unique_path
-                ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-            """)
-        except sqlite3.IntegrityError:
-            _dedupe_file_list(conn)
-            conn.execute("""
-                CREATE UNIQUE INDEX idx_file_list_unique_path
-                ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-            """)
-        LOGGER.info("Updated idx_file_list_unique_path to include partition_index")
-        conn.commit()
-        return
 
-    # Check for auto-indexes from table-level UNIQUE constraints
-    # These have names like 'sqlite_autoindex_file_list_1'
-    auto_indexes = [name for name in index_names if name.startswith("sqlite_autoindex_")]
-
-    if auto_indexes:
-        # Table has a UNIQUE constraint - need to recreate the table
+    # Auto-indexes from table-level UNIQUE constraints have names like
+    # 'sqlite_autoindex_file_list_1'; they would hold a path to one row
+    if any(name.startswith("sqlite_autoindex_") for name in index_names):
         LOGGER.info("Detected table-level UNIQUE constraint, rebuilding file_list table")
         _rebuild_file_list_without_unique_constraint(conn)
         return
 
-    # No conflicting unique constraint found, create the correct one
+    if (
+        FILE_LIST_UNIQUE_KEY_INDEX in index_names
+        and FILE_LIST_FORMER_UNIQUE_INDEX not in index_names
+    ):
+        LOGGER.debug("%s already present", FILE_LIST_UNIQUE_KEY_INDEX)
+        return
+
     try:
-        conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_file_list_unique_path
-            ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-        """)
+        conn.execute(FILE_LIST_UNIQUE_KEY_SQL)
     except sqlite3.IntegrityError:
         _dedupe_file_list(conn)
-        conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_file_list_unique_path
-            ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-        """)
+        conn.execute(FILE_LIST_UNIQUE_KEY_SQL)
+    conn.execute(f"DROP INDEX IF EXISTS {FILE_LIST_FORMER_UNIQUE_INDEX}")
     conn.commit()
+    LOGGER.info(
+        "file_list unique key includes the deleted flag and the metadata address"
+    )
 
 
 def _dedupe_file_list(conn: sqlite3.Connection) -> None:
     """
-    Remove duplicate file_list rows that violate the unique path constraint.
+    Remove duplicate file_list rows that violate the unique key; the first row
+    of a key stays.
     """
     dupes = conn.execute("""
         SELECT COUNT(*) FROM (
-            SELECT evidence_id, COALESCE(partition_index, -1) AS partition_key, file_path
-            FROM file_list
-            GROUP BY evidence_id, partition_key, file_path
+            SELECT 1 FROM file_list
+            GROUP BY evidence_id, COALESCE(partition_index, -1), file_path,
+                     COALESCE(deleted, 0), COALESCE(inode, '')
             HAVING COUNT(*) > 1
         )
     """).fetchone()[0]
     if not dupes:
         return
-    LOGGER.warning("Deduplicating %d file_list key(s) before recreating unique index", dupes)
+    LOGGER.warning("Deduplicating %d file_list key(s) before creating the unique index", dupes)
     conn.execute("""
         DELETE FROM file_list
         WHERE id NOT IN (
             SELECT MIN(id) FROM file_list
-            GROUP BY evidence_id, COALESCE(partition_index, -1), file_path
+            GROUP BY evidence_id, COALESCE(partition_index, -1), file_path,
+                     COALESCE(deleted, 0), COALESCE(inode, '')
         )
     """)
     conn.commit()
@@ -624,11 +788,9 @@ def _rebuild_file_list_without_unique_constraint(conn: sqlite3.Connection) -> No
     conn.execute("DROP TABLE file_list")
     conn.execute("ALTER TABLE file_list_new RENAME TO file_list")
 
-    # Create correct indexes (only for columns that exist)
-    conn.execute("""
-        CREATE UNIQUE INDEX idx_file_list_unique_path
-        ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-    """)
+    # Create correct indexes (only for columns that exist). The table-level
+    # constraint was stricter than the key, so the key cannot fail.
+    conn.execute(FILE_LIST_UNIQUE_KEY_SQL)
 
     if "partition_index" in col_set:
         conn.execute("""
@@ -647,7 +809,7 @@ def _rebuild_file_list_without_unique_constraint(conn: sqlite3.Connection) -> No
         """)
 
     conn.commit()
-    LOGGER.info("Rebuilt file_list table with partition-aware unique index")
+    LOGGER.info("Rebuilt file_list table with its unique key")
 
 
 def _ensure_extensions_preferences_columns(conn: sqlite3.Connection) -> None:
@@ -1027,6 +1189,201 @@ def _ensure_hsts_entries_key(conn: sqlite3.Connection) -> None:
         )
         conn.execute(f"DROP INDEX IF EXISTS {HSTS_ENTRIES_FORMER_UNIQUE_INDEX}")
     LOGGER.info("hsts_entries unique key includes partition and entry type")
+
+
+def _ensure_process_log_status_column(conn: sqlite3.Connection) -> None:
+    """
+    Ensure process_log has the status column (marker migration 0017, #155).
+
+    Rows written before the migration keep NULL: only their exit code says
+    how the step ended.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "process_log" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(process_log)")}
+    if "status" not in existing:
+        conn.execute("ALTER TABLE process_log ADD COLUMN status TEXT DEFAULT NULL")
+        LOGGER.info("Added status column to process_log")
+        conn.commit()
+
+
+def _ensure_download_tls_verified_columns(conn: sqlite3.Connection) -> None:
+    """
+    Ensure download_audit and downloads have ``tls_verified`` (marker
+    migration 0019, issue #183).
+
+    1 = the run verified TLS certificates, 0 = it did not. Rows written
+    before the migration keep NULL.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    needs_commit = False
+    for table in ("download_audit", "downloads"):
+        if table not in tables:
+            continue
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "tls_verified" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN tls_verified INTEGER DEFAULT NULL")
+            LOGGER.info("Added tls_verified column to %s", table)
+            needs_commit = True
+
+    if needs_commit:
+        conn.commit()
+
+
+def _ensure_browser_extensions_state_source_column(conn: sqlite3.Connection) -> None:
+    """
+    Ensure browser_extensions has ``state_source_path`` (marker migration
+    0022, issue #160): the evidence path of the Secure Preferences or
+    Preferences file the state of a Chromium extension came from. Rows
+    written before the migration keep NULL.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "browser_extensions" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(browser_extensions)")}
+    if "state_source_path" not in existing:
+        conn.execute("ALTER TABLE browser_extensions ADD COLUMN state_source_path TEXT DEFAULT NULL")
+        LOGGER.info("Added state_source_path column to browser_extensions")
+        conn.commit()
+
+
+def _ensure_browser_history_context_annotation_columns(conn: sqlite3.Connection) -> None:
+    """
+    Ensure browser_history has the columns of the Chromium context annotations
+    (marker migration 0020, issue #9).
+
+    ``foreground_duration_ms`` and ``page_end_reason`` hold the values of
+    ``context_annotations`` of the Chromium History database,
+    ``page_end_reason_name`` the name of the code. Rows written before the
+    migration keep NULL.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "browser_history" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(browser_history)")}
+    needs_commit = False
+    for col_name, col_type in (
+        ("foreground_duration_ms", "INTEGER"),
+        ("page_end_reason", "INTEGER"),
+        ("page_end_reason_name", "TEXT"),
+    ):
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE browser_history ADD COLUMN {col_name} {col_type} DEFAULT NULL")
+            LOGGER.info("Added %s column to browser_history", col_name)
+            needs_commit = True
+
+    if needs_commit:
+        conn.commit()
+
+
+def _ensure_discovered_by_on_shared_tables(conn: sqlite3.Connection) -> None:
+    """Ensure the tables several extractors share have ``discovered_by`` (marker migration 0016).
+
+    Adds the column to the tables of ``DISCOVERED_BY_ADDED_TABLES`` that
+    lack it and attributes the rows written before, where it is certain:
+    the run id of the row is recorded for exactly one extractor in
+    ``extracted_files``, ``extraction_warnings`` or ``extractor_statistics``
+    of the same evidence, and that extractor writes the table
+    (``SHARED_TABLE_WRITERS``). A row that cannot be attributed keeps NULL
+    and is never replaced by an ingestion (issue #155); their number is
+    logged.
+
+    The rows are attributed only in the call that adds the column, in the
+    same transaction: rows written afterwards get the name from the
+    ingestion frame.
+    """
+    from .helpers.ingestion_rows import DISCOVERED_BY_ADDED_TABLES, SHARED_TABLE_WRITERS
+
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    to_add = []
+    for table in DISCOVERED_BY_ADDED_TABLES:
+        if table not in tables:
+            continue
+        # Safe: table comes from the hardcoded DISCOVERED_BY_ADDED_TABLES
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "discovered_by" not in existing:
+            to_add.append((table, "run_id" in existing and "evidence_id" in existing))
+    if not to_add:
+        return
+
+    sources = [
+        table for table in ("extracted_files", "extraction_warnings", "extractor_statistics")
+        if table in tables
+    ]
+    # One transaction: a column that was added has its rows attributed, or
+    # is not there. (ALTER TABLE alone does not open one.)
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if sources:
+            union = " UNION ".join(
+                f"SELECT evidence_id, run_id, extractor_name FROM {source}" for source in sources
+            )
+            conn.execute("DROP TABLE IF EXISTS temp.run_extractor")
+            conn.execute(
+                "CREATE TEMP TABLE run_extractor AS "
+                "SELECT evidence_id, run_id, MIN(extractor_name) AS extractor_name "
+                f"FROM ({union}) "
+                "WHERE run_id IS NOT NULL AND run_id != '' "
+                "AND extractor_name IS NOT NULL AND extractor_name != '' "
+                "GROUP BY evidence_id, run_id HAVING COUNT(DISTINCT extractor_name) = 1"
+            )
+            conn.execute(
+                "CREATE INDEX temp.idx_run_extractor ON run_extractor(evidence_id, run_id)"
+            )
+        not_attributed = {}
+        for table, has_run in to_add:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN discovered_by TEXT DEFAULT NULL")
+            if sources and has_run:
+                # Only an extractor that writes the table: a run id can be
+                # shared, and another extractor may have recorded nothing
+                writers = SHARED_TABLE_WRITERS.get(table)
+                limit = ""
+                if writers is not None:
+                    limit = f" AND r.extractor_name IN ({', '.join('?' for _ in writers)})"
+                conn.execute(
+                    f"UPDATE {table} SET discovered_by = ("
+                    "SELECT r.extractor_name FROM temp.run_extractor r "
+                    f"WHERE r.evidence_id = {table}.evidence_id AND r.run_id = {table}.run_id{limit}) "
+                    "WHERE run_id IS NOT NULL",
+                    list(writers or ()),
+                )
+            left = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE discovered_by IS NULL"
+            ).fetchone()[0]
+            if left:
+                not_attributed[table] = left
+        if sources:
+            conn.execute("DROP TABLE IF EXISTS temp.run_extractor")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+    for table, _has_run in to_add:
+        if table in not_attributed:
+            LOGGER.warning(
+                "Added discovered_by to %s: %d row(s) written before could not be "
+                "attributed to an extractor; no ingestion will replace them",
+                table, not_attributed[table],
+            )
+        else:
+            LOGGER.info("Added discovered_by column to %s", table)
 
 
 # Unique index of image_discoveries since migration 0012 (#122), and the one it replaces

@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pathlib import Path
 import re
+
+from .app_paths import app_root
 
 
 @lru_cache(maxsize=1)
 def get_app_version() -> str:
     """Return the project version from ``pyproject.toml``."""
-    import sys
-    if getattr(sys, 'frozen', False):
-        # PyInstaller bundle — pyproject.toml is bundled alongside the executable
-        pyproject_path = Path(getattr(sys, '_MEIPASS', '.')) / "pyproject.toml"
-    else:
-        pyproject_path = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    # The source tree, or the unpacked bundle of a build (pyproject.toml is bundled)
+    pyproject_path = app_root() / "pyproject.toml"
     try:
         content = pyproject_path.read_text(encoding="utf-8")
     except OSError:

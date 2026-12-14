@@ -31,16 +31,23 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
@@ -48,8 +55,7 @@ from ...._shared.file_list_discovery import (
     record_failed_copy,
     record_skipped_partition,
     require_file_list,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -59,6 +65,7 @@ from .._patterns import (
     get_all_browsers,
     get_profile_root_like_patterns,
 )
+from extractors._shared.file_unit import file_unit
 from ._schemas import classify_autofill_file
 from ._parsers import (
     parse_moz_formhistory,
@@ -68,21 +75,18 @@ from ._parsers import (
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_autofill_entries,
     insert_credentials,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_autofill_by_run,
-    delete_credentials_by_run,
-    delete_extraction_warnings_by_run,
 )
 from core.database.helpers.deleted_form_history import (
     insert_deleted_form_history_entries,
-    delete_deleted_form_history_by_run,
 )
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.autofill")
 
@@ -105,6 +109,15 @@ class FirefoxAutofillExtractor(BaseExtractor):
     - Filename collision prevention with partition_index and path hash
     - Companion file copying (-wal, -shm)
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "autofill",
+        "credentials",
+        "deleted_form_history",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -139,39 +152,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Firefox browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            partition_count = len(data.get("partitions_with_artifacts", [1]))
-            status_text = (
-                f"Firefox Autofill\n"
-                f"Files: {file_count}\n"
-                f"Partitions: {partition_count}\n"
-                f"Run: {data.get('run_id', 'N/A')[:20]}"
-            )
-        else:
-            status_text = "Firefox Autofill\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -200,7 +182,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Firefox autofill extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -231,7 +213,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
+        browsers_to_search = self.SUPPORTED_BROWSERS
 
         # Find the autofill files through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox autofill databases")
@@ -240,8 +222,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "autofill files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -270,6 +252,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
@@ -295,7 +279,11 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
                             try:
                                 extracted_file = self._extract_file(
-                                    fs, file_info, output_dir, callbacks
+                                    fs, file_info, output_dir, callbacks,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -389,6 +377,23 @@ class FirefoxAutofillExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"autofill": 0, "credentials": 0, "deleted_form_history": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -412,8 +417,6 @@ class FirefoxAutofillExtractor(BaseExtractor):
         total_credentials = 0
         total_deleted = 0
 
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing Firefox autofill databases")
 
         for i, file_entry in enumerate(files):
@@ -426,14 +429,19 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} {file_entry['file_type']}")
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                file_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type=f"autofill_{file_entry['file_type']}",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(file_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -447,14 +455,12 @@ class FirefoxAutofillExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                file_path = Path(file_entry["extracted_path"])
-                if not file_path.is_absolute():
-                    file_path = output_dir / file_path
-
-                counts = self._parse_autofill_file(
-                    file_path, file_entry, run_id, evidence_id, evidence_conn, callbacks,
-                    warning_collector=warning_collector,
-                )
+                # An error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    counts = self._parse_autofill_file(
+                        file_path, file_entry, run_id, evidence_id, unit_conn, callbacks,
+                        warning_collector=warning_collector,
+                    )
 
                 total_autofill += counts.get("autofill", 0)
                 total_credentials += counts.get("credentials", 0)
@@ -470,7 +476,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(evidence_conn, inventory_id=inventory_id, status="error", notes=str(e))
 
         # Flush collected warnings to database before commit
@@ -492,12 +498,6 @@ class FirefoxAutofillExtractor(BaseExtractor):
     # -------------------------------------------------------------------------
     # Private Helper Methods
     # -------------------------------------------------------------------------
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
@@ -562,10 +562,12 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Path patterns from the profile roots of the selected browsers (#136)
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list for autofill-related files
@@ -634,7 +636,12 @@ class FirefoxAutofillExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with collision-safe naming.
@@ -643,6 +650,9 @@ class FirefoxAutofillExtractor(BaseExtractor):
         This prevents collisions when:
         - Same browser/profile exists on multiple partitions (dual-boot)
         - Profile name sanitization produces duplicates
+
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
         """
         try:
             source_path = file_info["logical_path"]
@@ -656,7 +666,9 @@ class FirefoxAutofillExtractor(BaseExtractor):
             safe_profile = profile.replace(' ', '_').replace('/', '_').replace('.', '_')
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{file_type}"
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -667,22 +679,17 @@ class FirefoxAutofillExtractor(BaseExtractor):
             sha256 = hashlib.sha256(file_content).hexdigest()
             size = len(file_content)
 
-            # Copy companion files (-wal, -shm) for SQLite databases
+            # The journal files of an SQLite database (formhistory.sqlite,
+            # signons.sqlite, key4.db; key3.db is Berkeley DB), beside its
+            # copy (#151)
             companion_files = []
-            if file_type in ("formhistory", "signons"):
-                for suffix in ["-wal", "-shm"]:
-                    companion_path = source_path + suffix
-                    try:
-                        companion_content = evidence_fs.read_file(companion_path)
-                        companion_dest = Path(str(dest_path) + suffix)
-                        companion_dest.write_bytes(companion_content)
-                        companion_files.append({
-                            "suffix": suffix,
-                            "size_bytes": len(companion_content),
-                        })
-                        callbacks.on_log(f"Copied companion: {companion_path}", "info")
-                    except Exception:
-                        pass  # Companion doesn't exist
+            if file_type in ("formhistory", "signons", "key4"):
+                companion_files = copy_sqlite_companions(
+                    evidence_fs, source_path, dest_path, output_dir,
+                    output_names=output_names, partition_index=partition_index,
+                    manifest_data=manifest_data, callbacks=callbacks,
+                    evidence_conn=evidence_conn, evidence_id=evidence_id,
+                )
 
             return {
                 "copy_status": "ok",
@@ -690,7 +697,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "file_type": file_type,
@@ -716,18 +723,6 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 "partition_index": file_info.get("partition_index", 0),
                 "error_message": str(e),
             }
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear autofill data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = 0
-        deleted += delete_autofill_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_credentials_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_deleted_form_history_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d autofill records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _parse_autofill_file(
         self,
@@ -790,7 +785,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
         counts = {"autofill": 0, "deleted_form_history": 0}
 
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
             conn.row_factory = sqlite3.Row
         except Exception as e:
             LOGGER.error("Failed to open formhistory.sqlite: %s", e)
@@ -800,7 +795,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
                     error=str(e),
                     artifact_type="autofill",
                 )
-            return counts
+            # The file is reported by the caller
+            raise RuntimeError(f"Could not open formhistory.sqlite: {e}") from e
 
         try:
             # Parse main form history
@@ -864,7 +860,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
     ) -> int:
         """Parse legacy Firefox signons.sqlite database."""
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
             conn.row_factory = sqlite3.Row
         except Exception as e:
             LOGGER.error("Failed to open signons.sqlite: %s", e)
@@ -874,7 +870,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
                     error=str(e),
                     artifact_type="credentials",
                 )
-            return 0
+            # The file is reported by the caller
+            raise RuntimeError(f"Could not open signons.sqlite: {e}") from e
 
         try:
             records = parse_moz_logins_signons(

@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "surfsifter"
-version = "v0.5.0-beta"
+version = "v0.5.1-beta"
 description = "SurfSifter — cross-platform, rule-driven forensic triage for browser evidence in EWF images."
 authors = ["gaestu <gaestu@users.noreply.github.com>"]
 maintainers = ["gaestu <gaestu@users.noreply.github.com>"]
@@ -53,6 +53,10 @@ ccl-chromium-reader = { git = "https://github.com/cclgroupltd/ccl_chromium_reade
 # LGPL-3.0 License - https://github.com/libyal/libesedb
 libesedb-python = ">=20240420"
 cryptography = "^46.0.5"
+
+# Downloads verify TLS certificates against the trust store of the system
+# MIT License - https://github.com/sethmlarson/truststore
+truststore = "^0.10.5"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^7.4.4"

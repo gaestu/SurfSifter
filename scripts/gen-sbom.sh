@@ -18,7 +18,9 @@ else
   exit 1
 fi
 
-poetry run pip-licenses --format=markdown --with-authors --with-urls > "$LICENSES_OUTPUT"
+# --output-file writes UTF-8 on every system (a redirect of stdout is written
+# in the ANSI code page on Windows, which cannot hold every author name)
+poetry run pip-licenses --format=markdown --with-authors --with-urls --output-file "$LICENSES_OUTPUT"
 test -s "$SBOM_OUTPUT"
 test -s "$LICENSES_OUTPUT"
 

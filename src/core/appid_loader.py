@@ -32,12 +32,13 @@ Usage:
 from __future__ import annotations
 
 import json
-import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional, Set, Tuple
 
-LOGGER = logging.getLogger(__name__)
+from core.logging import get_logger
+
+LOGGER = get_logger(__name__)
 
 # Path to the JSON registry file
 _APPIDS_JSON_PATH = Path(__file__).parent / "appids.json"

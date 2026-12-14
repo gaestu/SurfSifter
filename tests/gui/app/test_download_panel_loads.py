@@ -19,7 +19,8 @@ from typing import List
 import pytest
 from PIL import Image
 from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 import app.main as main_module
 from app.data.case_data import CaseDataAccess
@@ -168,6 +169,105 @@ def test_typing_a_domain_in_available_starts_one_load(case_env, starts) -> None:
 
     assert len(starts) == 1
     assert panel._worker.domain_filter == "domain1"
+
+
+MARKED_DOMAIN = "zz\u202eevil.example"
+
+
+def _domain_panel(case_env, starts, monkeypatch):
+    """A shown Available panel whose Domain filter lists one.example and a domain with a hidden character."""
+    monkeypatch.setattr(
+        type(case_env.case_data),
+        "list_url_domains",
+        lambda self, evidence_id, limit=200: ["one.example", MARKED_DOMAIN],
+    )
+    panel = _shown_and_loaded(case_env, starts, AvailableDownloadsPanel)
+    panel.activateWindow()
+    case_env.qtbot.waitUntil(lambda: QApplication.activeWindow() is panel, timeout=TIMEOUT_MS)
+    return panel
+
+
+def _type_in_domain_field(case_env, panel, text: str) -> None:
+    """Type ``text`` key by key into the empty Domain field (the field completes inline), then wait for the load."""
+    line = panel.domain_filter.lineEdit()
+    line.setFocus()
+    line.clear()
+    QTest.keyClicks(line, text)
+    case_env.qtbot.wait(QUIET_MS)
+    _wait_until_loaded(case_env.qtbot, panel)
+
+
+@pytest.mark.parametrize("typed", ["zz", "ZZ"])
+@pytest.mark.parametrize("refreshed", [False, True], ids=["typed", "refreshed"])
+def test_typing_the_start_of_a_domain_with_a_hidden_character_filters_by_the_stored_domain(
+    case_env, starts, monkeypatch, typed, refreshed
+) -> None:
+    """The field completes the typed start to the entry, which shows marks; the query gets the stored domain."""
+    panel = _domain_panel(case_env, starts, monkeypatch)
+
+    _type_in_domain_field(case_env, panel, typed)
+    # Qt keeps the typed characters and adds the rest of the entry, with its mark
+    assert panel.domain_filter.currentText() == typed + "⟦U+202E⟧evil.example"
+    assert panel.domain_filter.currentData() == ""
+    if refreshed:
+        panel.refresh()
+        case_env.qtbot.wait(QUIET_MS)
+        _wait_until_loaded(case_env.qtbot, panel)
+        assert panel.domain_filter.currentText() == typed + "⟦U+202E⟧evil.example"
+
+    assert panel._worker.domain_filter == MARKED_DOMAIN
+
+
+# "ON" is completed to "ONe.example": HEAD filtered by that text, now by the
+# entry it is completed to; the query matches without regard to case (LIKE),
+# so both find the same URLs
+@pytest.mark.parametrize("typed, domain", [("on", "one.example"), ("ON", "one.example"), ("qq", "qq")])
+def test_typing_the_start_of_a_domain_without_marks_or_of_no_domain_filters_as_before(
+    case_env, starts, monkeypatch, typed, domain
+) -> None:
+    panel = _domain_panel(case_env, starts, monkeypatch)
+
+    _type_in_domain_field(case_env, panel, typed)
+
+    assert panel._worker.domain_filter == domain
+
+
+def test_a_domain_with_a_hidden_character_is_shown_with_a_mark_and_filters_by_the_stored_domain(
+    case_env, starts, monkeypatch
+) -> None:
+    """Issue #167: the entry shows the mark; the filter, the refill and a typed text use the stored domain."""
+    marked = "na\u202eme.example"
+    monkeypatch.setattr(
+        type(case_env.case_data), "list_url_domains", lambda self, evidence_id, limit=200: ["one.example", marked]
+    )
+    panel = _shown_and_loaded(case_env, starts, AvailableDownloadsPanel)
+    combo = panel.domain_filter
+    index = combo.findData(marked)
+    assert combo.itemText(index) == "na⟦U+202E⟧me.example"
+
+    combo.setCurrentIndex(index)
+    case_env.qtbot.waitUntil(lambda: len(starts) == 1, timeout=TIMEOUT_MS)
+    _wait_until_loaded(case_env.qtbot, panel)
+    assert panel._worker.domain_filter == marked
+
+    # A refresh refills the entries and finds the picked one again by its data
+    starts.clear()
+    panel.refresh()
+    case_env.qtbot.waitUntil(lambda: len(starts) >= 1, timeout=TIMEOUT_MS)
+    _wait_until_loaded(case_env.qtbot, panel)
+    case_env.qtbot.wait(QUIET_MS)
+    assert combo.currentData() == marked
+    assert panel._worker.domain_filter == marked
+
+    # A typed text filters as typed, also with the character in it
+    combo.setCurrentIndex(0)
+    _wait_until_loaded(case_env.qtbot, panel)
+    case_env.qtbot.wait(QUIET_MS)
+    starts.clear()
+    combo.setEditText(marked)
+    case_env.qtbot.waitUntil(lambda: len(starts) == 1, timeout=TIMEOUT_MS)
+    _wait_until_loaded(case_env.qtbot, panel)
+    assert panel._worker.domain_filter == marked
 
 
 @pytest.mark.parametrize("panel_class, worker_class", LIST_PANELS)

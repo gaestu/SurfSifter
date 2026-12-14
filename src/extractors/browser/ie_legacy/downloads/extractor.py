@@ -24,17 +24,23 @@ Features:
 from __future__ import annotations
 
 import json
+import sqlite3
 import re
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from urllib.parse import urlparse, unquote
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from .._patterns import (
     IE_BROWSERS,
     get_browser_display_name,
@@ -49,13 +55,11 @@ from .._timestamps import filetime_to_iso, filetime_to_datetime
 from core.logging import get_logger
 from core.database import (
     insert_browser_download_row,
-    delete_browser_downloads_by_run,
-    delete_browser_inventory_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.downloads")
@@ -81,6 +85,9 @@ class IEDownloadsExtractor(BaseExtractor):
     Note: This extractor only handles ingestion. The extraction phase
     is performed by IEWebCacheExtractor.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_downloads", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -122,32 +129,8 @@ class IEDownloadsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return ESE status widget for configuration display."""
-        from ....widgets import ESEStatusWidget
-        return ESEStatusWidget(parent, show_install_hint=True)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len([f for f in data.get("files", []) if f.get("file_type") != "log"])
-            status_text = f"IE/Edge Downloads\nWebCache files: {file_count}"
-        else:
-            status_text = "IE/Edge Downloads\nNo WebCache extracted"
-
-        # Add ESE library status
-        ese_ok, ese_info = check_ese_available()
-        if not ese_ok:
-            status_text += "\n⚠️ ESE library not installed"
-
-        return QLabel(status_text, parent)
+        """No configuration options; a missing ESE library is reported by can_run_ingestion()."""
+        return None
 
     def get_output_dir(
         self,
@@ -209,11 +192,26 @@ class IEDownloadsExtractor(BaseExtractor):
             return {"downloads": 0}
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
-        # The WebCache extractors share this run id: delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("downloads",))
-        delete_browser_downloads_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        run_id = manifest_data.get("run_id") or run_id_for(config)
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in manifest_data.get("files", [])
+                if (f.get("file_type") == "database" or f.get("artifact_type") == "webcache")
+                and f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"downloads": 0}
         evidence_label = config.get("evidence_label", "")
 
         # Filter to WebCache database files only
@@ -245,11 +243,13 @@ class IEDownloadsExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('user', 'unknown')} downloads"
             )
 
+            inventory_id = None
             try:
                 # Parse WebCache and insert downloads
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
+                # The stored path is relative to the output folder of IE
+                # WebCache; one of an earlier version is absolute and is
+                # mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not db_path.exists():
                     callbacks.on_log(f"WebCache file not found: {db_path}", "warning")
@@ -263,7 +263,7 @@ class IEDownloadsExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "ie"),
                     artifact_type="downloads",
                     run_id=run_id,
-                    extracted_path=str(db_path),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                     logical_path=file_entry.get("logical_path", ""),
@@ -277,22 +277,24 @@ class IEDownloadsExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                downloads = self._parse_and_insert_downloads(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
+                # Parse and insert records; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    downloads = self._parse_and_insert_downloads(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                    )
 
-                # Update inventory with ingestion status
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=downloads,
-                )
+                    # Update inventory with ingestion status
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=downloads,
+                    )
 
                 total_downloads += downloads
 
@@ -303,7 +305,7 @@ class IEDownloadsExtractor(BaseExtractor):
                 failed_files += 1
 
                 # Update inventory status on failure
-                if "inventory_id" in locals() and inventory_id:
+                if inventory_id:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -329,17 +331,11 @@ class IEDownloadsExtractor(BaseExtractor):
             "info"
         )
 
-        return {"downloads": total_downloads}
+        return {"downloads": total_downloads, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""
@@ -477,18 +473,23 @@ class IEDownloadsExtractor(BaseExtractor):
                     except Exception:
                         pass
 
+        except sqlite3.Error:
+            # A write error fails the file: the caller's unit takes its rows
+            # back and the file is marked as failed
+            raise
         except Exception as e:
+            # Take back the downloads of this file written before the error
+            # (inside the file's unit: back to its start)
+            evidence_conn.rollback()
             LOGGER.error("Failed to read WebCache %s: %s", db_path, e, exc_info=True)
             callbacks.on_error(f"ESE parse error: {e}", str(db_path))
             return 0
 
-        # Cross-post URLs to unified urls table for analysis
+        # Cross-post URLs to unified urls table for analysis; a write error
+        # goes to the caller, whose unit takes the rows of this file back
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post download URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
 
         if total_downloads > 0:
             callbacks.on_log(

@@ -8,7 +8,7 @@ Features:
 - Session Storage (LevelDB-based)
 - IndexedDB (LevelDB with blob storage)
 - IndexedDB blob image extraction
-- Configurable value excerpt size
+- Value excerpts of a fixed size (EXCERPT_SIZE)
 - Deleted record recovery via LevelDB
 - StatisticsCollector integration for run tracking
 - Multi-partition support via file_list discovery
@@ -36,27 +36,31 @@ Initial implementation
 from __future__ import annotations
 
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, TYPE_CHECKING
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
     record_discovery_notes,
     record_skipped_partition,
 )
+from extractors._shared.file_unit import file_unit
 from .._patterns import CHROMIUM_BROWSERS
-from .widget import ChromiumStorageWidget
 from ._discovery import (
+    STORAGE_TYPES,
     discover_storage_multi_partition,
     extract_storage_directory,
     extract_profile_from_path,
@@ -67,12 +71,22 @@ from ._parsers import (
 )
 
 from core.logging import get_logger
+from core.output_paths import OutputNames
 from core.statistics_collector import StatisticsCollector
+from ...._shared.recorded_options import log_recorded_options
+from ...._shared.run_id import is_run_id, run_id_for
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.browser.chromium.storage")
+
+# A run has no options (#162): every storage type (STORAGE_TYPES), value
+# excerpts of this size, deleted records and the images of IndexedDB blobs.
+# The manifest records the values of the run.
+EXCERPT_SIZE = 4096
+INCLUDE_DELETED = True
+EXTRACT_IMAGES = True
 
 
 class ChromiumStorageExtractor(BaseExtractor):
@@ -82,6 +96,19 @@ class ChromiumStorageExtractor(BaseExtractor):
     Uses ccl_chromium_reader for LevelDB parsing when available.
     Supports Chrome, Edge, Brave, Opera with multi-partition discovery.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "indexeddb_databases",
+        "indexeddb_entries",
+        "local_storage",
+        "session_storage",
+        "urls",
+        "image_discoveries",
+        "extraction_warnings",
+    )
+    # The names it writes into discovered_by
+    ingestion_discovered_by = ("chromium_browser_storage", "browser_storage_indexeddb")
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -116,35 +143,8 @@ class ChromiumStorageExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget."""
-        return ChromiumStorageWidget(parent, supported_browsers=self.SUPPORTED_BROWSERS)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            storage_count = len(data.get("storage_locations", []))
-            partitions = set(
-                loc.get("partition_index", 0)
-                for loc in data.get("storage_locations", [])
-            )
-            partition_info = f" across {len(partitions)} partition(s)" if len(partitions) > 1 else ""
-            status_text = (
-                f"Chromium Storage\n"
-                f"Locations found: {storage_count}{partition_info}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Chromium Storage\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser and storage type (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
@@ -160,7 +160,7 @@ class ChromiumStorageExtractor(BaseExtractor):
         """Extract Chromium storage directories from evidence."""
         callbacks.on_step("Initializing Chromium storage extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -185,12 +185,10 @@ class ChromiumStorageExtractor(BaseExtractor):
             "storage_locations": [],
             "partitions_scanned": [],
             "config": {
-                "local_storage": config.get("local_storage", True),
-                "session_storage": config.get("session_storage", True),
-                "indexeddb": config.get("indexeddb", True),
-                "excerpt_size": config.get("excerpt_size", 4096),
-                "include_deleted": config.get("include_deleted", True),
-                "extract_images": config.get("extract_images", True),
+                **{storage_type: True for storage_type in STORAGE_TYPES},
+                "excerpt_size": EXCERPT_SIZE,
+                "include_deleted": INCLUDE_DELETED,
+                "extract_images": EXTRACT_IMAGES,
             },
             "status": "ok",
             "notes": [],
@@ -198,8 +196,7 @@ class ChromiumStorageExtractor(BaseExtractor):
 
         callbacks.on_step("Discovering Chromium storage (multi-partition)")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # Find the storage folders through the file list, the only source (#91)
         discovery_notes: List[str] = []
@@ -208,12 +205,11 @@ class ChromiumStorageExtractor(BaseExtractor):
                 evidence_conn,
                 evidence_id,
                 browsers_to_search,
-                config,
                 callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "storage directories", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -243,6 +239,8 @@ class ChromiumStorageExtractor(BaseExtractor):
 
             location_idx = 0
             cancelled = False
+            # The folders of the copies of this run: two locations never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             # Every location is read from the partition the file list gives
             # for it, also when all locations are on one other partition. A
             # partition that cannot be read is skipped (#79, #90).
@@ -269,7 +267,8 @@ class ChromiumStorageExtractor(BaseExtractor):
 
                             try:
                                 extracted = extract_storage_directory(
-                                    partition_fs, loc, output_dir, run_id, callbacks
+                                    partition_fs, loc, output_dir, run_id, callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["storage_locations"].append(extracted)
                                 if extracted.get("copy_status") == "cancelled":
@@ -373,16 +372,15 @@ class ChromiumStorageExtractor(BaseExtractor):
         from extractors._shared.leveldb_wrapper import is_leveldb_available
         from extractors._shared.extraction_warnings import ExtractionWarningCollector
         from core.database import (
-            insert_local_storages, delete_local_storage_by_run,
-            insert_session_storages, delete_session_storage_by_run,
+            insert_local_storages,
+            insert_session_storages,
             insert_indexeddb_database, insert_indexeddb_entries,
-            delete_indexeddb_entries_by_run, delete_indexeddb_databases_by_run,
-            insert_image_with_discovery, delete_discoveries_by_run,
-            insert_urls, delete_urls_by_run, delete_extraction_warnings_by_run,
+            insert_image_with_discovery,
+            insert_urls,
         )
         from core.database.helpers.transactions import write_transaction
         from extractors._shared.log_text import log_safe
-        from ._parsers import INDEXEDDB_IMAGE_SOURCE, indexeddb_origin_to_url
+        from ._parsers import indexeddb_origin_to_url
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -392,9 +390,26 @@ class ChromiumStorageExtractor(BaseExtractor):
             return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data["run_id"]
+        run_id = manifest_data.get("run_id")
+        # The run id names the folder of the pictures (#168)
+        if not is_run_id(run_id):
+            callbacks.on_error("The manifest has no valid run id", str(manifest_path))
+            return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
         storage_locations = manifest_data.get("storage_locations", [])
-        manifest_config = manifest_data.get("config", {})
+
+        # A folder the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (loc.get("extracted_path") for loc in storage_locations if loc.get("copy_status") != "error"),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
 
         # Create warning collector
         warning_collector = ExtractionWarningCollector(
@@ -419,12 +434,7 @@ class ChromiumStorageExtractor(BaseExtractor):
             callbacks.on_error("Missing dependency", error_msg)
             LOGGER.error("Ingestion failed: %s", error_msg)
             # Flush any collected warnings before early return
-            try:
-                warning_count = warning_collector.flush_to_database(evidence_conn)
-                if warning_count > 0:
-                    callbacks.on_log(f"Recorded {warning_count} extraction warnings", "info")
-            except Exception as e:
-                LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            self._flush_warnings(warning_collector, evidence_conn, callbacks)
             if stats:
                 stats.report_ingested(
                     evidence_id, self.metadata.name,
@@ -439,12 +449,7 @@ class ChromiumStorageExtractor(BaseExtractor):
         if not storage_locations:
             callbacks.on_log("No storage to ingest", "warning")
             # Flush any collected warnings before early return
-            try:
-                warning_count = warning_collector.flush_to_database(evidence_conn)
-                if warning_count > 0:
-                    callbacks.on_log(f"Recorded {warning_count} extraction warnings", "info")
-            except Exception as e:
-                LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            self._flush_warnings(warning_collector, evidence_conn, callbacks)
             if stats:
                 stats.report_ingested(
                     evidence_id, self.metadata.name,
@@ -456,22 +461,16 @@ class ChromiumStorageExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"local_storage": 0, "session_storage": 0, "indexeddb": 0, "images": 0, "urls": 0}
 
-        # Clear previous data for this run
-        delete_local_storage_by_run(evidence_conn, evidence_id, run_id)
-        delete_session_storage_by_run(evidence_conn, evidence_id, run_id)
-        delete_indexeddb_entries_by_run(evidence_conn, evidence_id, run_id)
-        delete_indexeddb_databases_by_run(evidence_conn, evidence_id, run_id)
-        # Images carved from IndexedDB values: their discoveries of this run
-        # (the image rows are shared by every source and stay, #132)
-        delete_discoveries_by_run(
-            evidence_conn, evidence_id, run_id, discovered_by=[INDEXEDDB_IMAGE_SOURCE]
-        )
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
-        excerpt_size = manifest_config.get("excerpt_size", 4096)
-        include_deleted = manifest_config.get("include_deleted", True)
-        extract_images = manifest_config.get("extract_images", True)
+        # The fixed options (#162); a manifest of an earlier version may
+        # record other values, the ingestion takes these and says so
+        excerpt_size = EXCERPT_SIZE
+        include_deleted = INCLUDE_DELETED
+        extract_images = EXTRACT_IMAGES
+        log_recorded_options(callbacks, manifest_data, {
+            "excerpt_size": excerpt_size,
+            "include_deleted": include_deleted,
+            "extract_images": extract_images,
+        })
 
         # Setup image output directory
         images_dir = output_dir / run_id / "indexeddb_images"
@@ -486,6 +485,8 @@ class ChromiumStorageExtractor(BaseExtractor):
         # IndexedDB databases and images that could not be written (#139)
         failed_databases = 0
         failed_images = 0
+        # Storage folders that could not be read or written
+        failed_locations = 0
 
         # Collect ALL URLs (no deduplication - forensic completeness)
         url_records: List[Dict[str, Any]] = []
@@ -509,7 +510,9 @@ class ChromiumStorageExtractor(BaseExtractor):
                 # the output folder itself must not be parsed in its place
                 if loc.get("copy_status") == "error" or not loc.get("extracted_path"):
                     continue
-                extracted_path = output_dir / loc["extracted_path"]
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                extracted_path = resolve_stored_path(loc["extracted_path"], output_dir)
 
                 if not extracted_path.exists():
                     continue
@@ -581,16 +584,8 @@ class ChromiumStorageExtractor(BaseExtractor):
                                     evidence_conn, evidence_id, entries, commit=False
                                 )
                         except Exception as e:
+                            # The write transaction has taken the database back
                             LOGGER.error("Failed to insert IndexedDB: %s", e)
-                            if evidence_conn.in_transaction:
-                                # The rollback failed: any later commit on this connection would
-                                # store the half-written database. Stop here, write nothing more
-                                # (no warnings, no statistics), as the Sync Data extractors (#134).
-                                callbacks.on_error(
-                                    "IndexedDB ingestion stopped",
-                                    "A database could not be written and its transaction could not be rolled back",
-                                )
-                                raise
                             failed_databases += 1
                             callbacks.on_log(
                                 "IndexedDB database not written: "
@@ -619,9 +614,11 @@ class ChromiumStorageExtractor(BaseExtractor):
                             discovery_data["extractor_version"] = self.metadata.version
                             try:
                                 before = evidence_conn.total_changes
-                                insert_image_with_discovery(
-                                    evidence_conn, evidence_id, image_data, discovery_data
-                                )
+                                # The image row and its discovery: both or neither
+                                with file_unit(evidence_conn) as conn:
+                                    insert_image_with_discovery(
+                                        conn, evidence_id, image_data, discovery_data
+                                    )
                                 if evidence_conn.total_changes > before:
                                     image_count += 1
                             except Exception as img_err:
@@ -634,27 +631,18 @@ class ChromiumStorageExtractor(BaseExtractor):
                                 )
 
             except Exception as e:
-                if evidence_conn.in_transaction:
-                    raise  # a database transaction left open, see above
                 LOGGER.error("Failed to parse storage %s: %s", loc.get("extracted_path"), e)
-                callbacks.on_log(f"Failed to parse {storage_type}: {e}", "error")
+                callbacks.on_error(f"Failed to parse {storage_type}", f"{loc.get('extracted_path')}: {e}")
+                failed_locations += 1
 
         # Insert ALL collected URLs (no deduplication)
         url_count = 0
         if url_records:
-            try:
-                url_count = insert_urls(evidence_conn, evidence_id, url_records, run_id=run_id)
-                callbacks.on_log(f"Inserted {url_count} URLs from storage origins", "info")
-            except Exception as e:
-                LOGGER.warning("Failed to insert URLs: %s", e)
+            url_count = insert_urls(evidence_conn, evidence_id, url_records, run_id=run_id)
+            callbacks.on_log(f"Inserted {url_count} URLs from storage origins", "info")
 
         # Flush extraction warnings
-        try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
-            if warning_count > 0:
-                callbacks.on_log(f"Recorded {warning_count} extraction warnings", "info")
-        except Exception as e:
-            LOGGER.warning("Failed to flush extraction warnings: %s", e)
+        self._flush_warnings(warning_collector, evidence_conn, callbacks)
 
         evidence_conn.commit()
 
@@ -700,17 +688,24 @@ class ChromiumStorageExtractor(BaseExtractor):
             "indexeddb": indexeddb_count,
             "images": image_count,
             "urls": url_count,
+            # Counted by the ingestion frame: the result is partial
+            "failed_files": failed_locations + failed_databases + failed_images,
         }
+
+    def _flush_warnings(self, warning_collector, evidence_conn, callbacks: ExtractorCallbacks) -> None:
+        """Write the extraction warnings; ones that cannot be written are reported, none is kept."""
+        try:
+            with file_unit(evidence_conn) as conn:
+                warning_count = warning_collector.flush_to_database(conn)
+            if warning_count > 0:
+                callbacks.on_log(f"Recorded {warning_count} extraction warnings", "info")
+        except Exception as e:
+            LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Failed to write the extraction warnings", str(e))
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"storage_chromium_{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""

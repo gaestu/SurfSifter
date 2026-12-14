@@ -130,7 +130,7 @@ class TestSyncData:
 
         ok = ChromiumSyncDataExtractor().run_extraction(
             fs, output_dir,
-            {"evidence_conn": conn, "evidence_id": case_context.evidence_id, "browsers": ["chrome"]},
+            {"evidence_conn": conn, "evidence_id": case_context.evidence_id},
             callbacks,
         )
 
@@ -185,7 +185,7 @@ class TestSyncData:
 
         ok = ChromiumSyncDataExtractor().run_extraction(
             fs, output_dir,
-            {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id, "browsers": ["chrome"]},
+            {"evidence_conn": evidence_db, "evidence_id": case_context.evidence_id},
             callbacks,
         )
 
@@ -212,7 +212,7 @@ class TestTransportSecurity:
     def run(self, conn, fs, output_dir, case_context, callbacks):
         return ChromiumTransportSecurityExtractor().run_extraction(
             fs, output_dir,
-            {"evidence_conn": conn, "evidence_id": case_context.evidence_id, "browsers": ["chrome"]},
+            {"evidence_conn": conn, "evidence_id": case_context.evidence_id},
             callbacks,
         )
 
@@ -318,7 +318,7 @@ class TestTransportSecurity:
 
         ok = ChromiumTransportSecurityExtractor().run_extraction(
             fs, output_dir,
-            {"evidence_id": case_context.evidence_id, "browsers": ["chrome"]},
+            {"evidence_id": case_context.evidence_id},
             callbacks,
         )
 
@@ -349,7 +349,7 @@ class TestFavicons:
 
         ok = ChromiumFaviconsExtractor().run_extraction(
             fs, output_dir,
-            {"evidence_conn": conn, "evidence_id": case_context.evidence_id, "browsers": ["chrome"]},
+            {"evidence_conn": conn, "evidence_id": case_context.evidence_id},
             callbacks,
         )
 

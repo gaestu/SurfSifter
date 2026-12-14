@@ -12,7 +12,6 @@ so it can be exercised from tests and the architecture boundary
 """
 from __future__ import annotations
 
-import logging
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -24,6 +23,7 @@ from core.safe_io import ensure_dir_no_follow, unlink_no_follow
 
 from reports.tag_summary_export import write_tag_summary_xlsx
 from reports.tag_summary_presentation import compose_tag_summary
+from core.logging import get_logger
 
 __all__ = [
     "TagSummaryExportError",
@@ -32,7 +32,7 @@ __all__ = [
 ]
 
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _renderer_metadata() -> str:

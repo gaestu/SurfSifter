@@ -18,25 +18,30 @@ from __future__ import annotations
 
 import json
 import plistlib
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path
+)
 from ..._shared.file_list_discovery import (
-    FileListError,
     abort_extraction,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_root_globs,
     require_file_list,
 )
 from ..._shared.listed_file_copy import copy_listed_files, safe_name
+from ..._shared.sqlite_companions import companion_stored_paths
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.system.macos_plist")
 
@@ -115,6 +120,9 @@ def _manifest_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
             "md5": entry.get("md5"),
             "sha256": entry.get("sha256"),
         })
+        if "companion_files" in entry:
+            # Stored relative to the output folder, not the plists folder
+            result["companion_files"] = entry["companion_files"]
     else:
         result["error_message"] = entry.get("error_message")
         result["error"] = entry.get("error_message")
@@ -134,6 +142,12 @@ class SystemMacosPlistExtractor(BaseExtractor):
     - Forensic provenance tracking via ``os_indicators.provenance = 'macos_plist'``
     - StatisticsCollector integration
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("os_indicators",)
+    # A finding without a date of its own gets the time of the ingestion:
+    # not compared when a tag looks for the equal new row
+    ingestion_not_compared = {"os_indicators": ("detected_at_utc",)}
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -168,53 +182,9 @@ class SystemMacosPlistExtractor(BaseExtractor):
     # UI widgets
     # ------------------------------------------------------------------
 
-    def get_config_widget(self, parent: QWidget) -> QWidget:
-        return QLabel("No configuration required — all known plist paths will be scanned.", parent)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        status_text = "macOS Plist Reader\n"
-
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                file_count = sum(
-                    1 for f in data.get("files", []) if f.get("copy_status", "ok") == "ok"
-                )
-                run_id = data.get("run_id", "N/A")
-                timestamp = data.get("timestamp", "")
-                try:
-                    ts = datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M")
-                except ValueError:
-                    ts = timestamp
-                status_text += (
-                    f"Files Copied: {file_count}\n"
-                    f"Last Run: {ts}\n"
-                    f"Run ID: {run_id}"
-                )
-            except Exception:
-                status_text += "Error reading manifest"
-        else:
-            status_text += "No extraction run yet"
-
-        # Ingestion summary
-        summary_path = output_dir / "ingestion_macos_plist.json"
-        if summary_path.exists():
-            try:
-                summary = json.loads(summary_path.read_text())
-                indicators = summary.get("indicators_inserted", 0)
-                errors_count = summary.get("errors", 0)
-                status_text += f"\n\nIngestion:\nIndicators: {indicators}\nErrors: {errors_count}"
-            except Exception:
-                pass
-
-        return QLabel(status_text, parent)
+    def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
+        """No options: every known plist path is searched."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         return case_root / "evidences" / evidence_label / "macos_plist"
@@ -240,7 +210,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
 
         stats = StatisticsCollector.instance()
         if stats:
@@ -270,10 +240,10 @@ class SystemMacosPlistExtractor(BaseExtractor):
             found = discover_root_globs(
                 evidence_conn, evidence_id, [p[0] for p in PLIST_SEARCH_PATTERNS]
             )
-        except FileListError as exc:
-            # No file list, or a file list query failed: no filesystem search
-            # in its place (#91, #97)
-            return abort_on_file_list_error(
+        except Exception as exc:
+            # No file list, a file list query failed, or another error of the
+            # discovery: no filesystem search in its place (#91, #97, #153)
+            return abort_on_discovery_error(
                 exc, "plist files", manifest, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -308,6 +278,11 @@ class SystemMacosPlistExtractor(BaseExtractor):
                 entries, cancelled = copy_listed_files(
                     evidence_fs, plists, output_dir, manifest, callbacks,
                     artifact="plist file",
+                    # QuarantineEventsV2 is SQLite: its journal files go
+                    # beside the copy (#151)
+                    is_sqlite=lambda plist: plist["parser"] == "quarantine_events",
+                    evidence_conn=evidence_conn,
+                    evidence_id=evidence_id,
                 )
                 manifest["files"] = [_manifest_entry(entry) for entry in entries]
                 if cancelled:
@@ -405,7 +380,26 @@ class SystemMacosPlistExtractor(BaseExtractor):
             return False
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
+        run_id = manifest_data.get("run_id") or run_id_for(config)
+
+        # A file the manifest names and that is not there stops the run
+        # and the rows of the earlier ingestion stay (#174). ``local_path``
+        # is relative to the plists folder of the output folder.
+        missing = missing_files(
+            (
+                entry.get("local_path")
+                for entry in manifest_data.get("files", [])
+                if entry.get("copy_status", "ok") == "ok"
+            ),
+            output_dir / "plists",
+        ) + missing_files(companion_stored_paths(manifest_data.get("files", [])), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return False
 
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -432,16 +426,6 @@ class SystemMacosPlistExtractor(BaseExtractor):
         errors = 0
 
         try:
-            # Delete prior run's indicators for idempotent re-ingestion
-            try:
-                from core.database import delete_os_indicators_by_run
-                deleted = delete_os_indicators_by_run(evidence_conn, evidence_id, run_id)
-                if deleted:
-                    callbacks.on_log(f"Cleaned up {deleted} previous macOS plist indicators", "info")
-                    LOGGER.info("Deleted %d os_indicators for run_id=%s", deleted, run_id)
-            except Exception as e:
-                LOGGER.warning("Failed to delete prior os_indicators for run_id=%s: %s", run_id, e)
-
             for idx, file_info in enumerate(files_list, 1):
                 if callbacks.is_cancelled():
                     callbacks.on_log("Cancelled by user", "warning")
@@ -459,12 +443,15 @@ class SystemMacosPlistExtractor(BaseExtractor):
                 # Partition the plist was read from; None in a manifest
                 # written before the partition was recorded (#93)
                 partition_index = file_info.get("partition_index")
-                local_path = plists_dir / local_rel
+                # Relative to the plists folder; an absolute path is mapped
+                # to it as well (#174)
+                local_path = resolve_stored_path(local_rel, plists_dir)
 
                 callbacks.on_progress(idx, len(files_list), f"Parsing: {Path(local_rel).name}")
 
                 if not local_path.exists():
                     LOGGER.warning("File not found: %s", local_path)
+                    callbacks.on_error("Plist file not found", str(local_rel))
                     errors += 1
                     continue
 
@@ -480,7 +467,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
                         )
                     except Exception as e:
                         LOGGER.error("Error parsing quarantine DB %s: %s", local_path, e)
-                        callbacks.on_log(f"Error parsing quarantine DB: {e}", "error")
+                        callbacks.on_error("Error parsing quarantine DB", f"{local_rel}: {e}")
                         errors += 1
                     continue
 
@@ -488,6 +475,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
                 parser_func = parser_map.get(parser_name)
                 if not parser_func:
                     LOGGER.warning("Unknown parser %s for %s", parser_name, local_rel)
+                    callbacks.on_error("Unknown plist parser", f"{parser_name} for {local_rel}")
                     errors += 1
                     continue
 
@@ -496,7 +484,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
                     plist_data = plistlib.loads(raw_data)
                 except Exception as e:
                     LOGGER.error("Failed to parse plist %s: %s", local_path, e)
-                    callbacks.on_log(f"Failed to parse {Path(local_rel).name}: {e}", "error")
+                    callbacks.on_error("Failed to parse plist", f"{local_rel}: {e}")
                     errors += 1
                     continue
 
@@ -511,7 +499,7 @@ class SystemMacosPlistExtractor(BaseExtractor):
                         )
                 except Exception as e:
                     LOGGER.error("Error in parser %s for %s: %s", parser_name, local_rel, e)
-                    callbacks.on_log(f"Parser error for {Path(local_rel).name}: {e}", "error")
+                    callbacks.on_error("Plist parser error", f"{local_rel}: {e}")
                     errors += 1
 
             # Batch insert
@@ -566,8 +554,3 @@ class SystemMacosPlistExtractor(BaseExtractor):
     # Helpers
     # ------------------------------------------------------------------
 
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"

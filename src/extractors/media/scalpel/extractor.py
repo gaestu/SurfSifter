@@ -13,11 +13,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 from PIL import Image
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from core.app_paths import app_root
 from core.logging import get_logger
 from core.tool_discovery import discover_tools
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
@@ -26,19 +27,24 @@ from core.database.helpers.extracted_files import (
     delete_extracted_files_by_run,
 )
 from extractors._shared.carving.worker import run_carving_extraction
-from extractors._shared.carving.ingestion import run_image_ingestion
+from extractors._shared.carving.ingestion import carving_stored_paths, run_image_ingestion
+from extractors._shared.extracted_paths import missing_files, report_missing_files
 from extractors._shared.carving.common import (
-    generate_run_id,
     get_evidence_context,
     create_manifest,
 )
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
+from ..._shared.tool_calls import ToolCallLog
 
 LOGGER = get_logger("extractors.scalpel")
 
 
 class ScalpelExtractor(BaseExtractor):
     """Scalpel image carving extractor."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("image_discoveries",)
 
     # Default config file path (in extractor directory).
     # In frozen builds __file__ resolves inside _MEIPASS which is correct
@@ -84,32 +90,6 @@ class ScalpelExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("carved_files", data.get("files", [])))
-            tool_obj = data.get("tool") or {}
-            tool = tool_obj.get("name") or "scalpel"
-            ingested = data.get("ingestion", {})
-            skipped = ingested.get("skipped_duplicates", 0) if isinstance(ingested, dict) else 0
-            status_text = (
-                "Scalpel\n"
-                f"Files carved: {file_count}\n"
-                f"Tool: {tool}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}\n"
-                f"Duplicates skipped: {skipped}"
-            )
-        else:
-            status_text = "Scalpel\nNo extraction run yet"
-        return QLabel(status_text, parent)
-
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         extractor_name = self.metadata.name
         if config and "extractor_name" in config:
@@ -125,7 +105,7 @@ class ScalpelExtractor(BaseExtractor):
     ) -> bool:
         callbacks.on_step("Initializing Scalpel carving")
         start_time = datetime.now(timezone.utc)
-        run_id = generate_run_id()
+        run_id = run_id_for(config)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         evidence_id = config.get("evidence_id", 1)
@@ -144,12 +124,7 @@ class ScalpelExtractor(BaseExtractor):
 
         if not config_file.is_absolute():
             # Resolve relative to project root
-            import sys as _sys
-            if getattr(_sys, "frozen", False):
-                project_root = Path(getattr(_sys, "_MEIPASS", "."))
-            else:
-                project_root = Path(__file__).parent.parent.parent.parent.parent
-            config_file = project_root / config_file
+            config_file = app_root() / config_file
 
         if not config_file.exists():
             callbacks.on_error(f"Carving config file not found: {config_file}")
@@ -166,12 +141,24 @@ class ScalpelExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, "failed")
             return False
 
+        # A process_log row for every program call of the run: ewfmount,
+        # scalpel, fusermount (#126)
+        tool_calls = ToolCallLog.for_run(
+            config,
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            run_dir=output_dir,
+        )
         try:
             run_result = run_carving_extraction(
                 evidence_fs=evidence_fs,
                 output_dir=output_dir,
                 carving_tool="scalpel",
                 tool_path=scalpel.path,
+                tool_calls=tool_calls,
+                carver_version=scalpel.version,
                 config_file=config_file,
                 callbacks=callbacks,
             )
@@ -207,6 +194,8 @@ class ScalpelExtractor(BaseExtractor):
                 returncode=run_result.returncode,
                 stdout=run_result.stdout,
                 stderr=run_result.stderr,
+                tool_calls=run_result.tool_calls,
+                notes=run_result.notes,
             )
         except ManifestValidationError as exc:
             callbacks.on_error(f"Manifest validation failed: {exc}")
@@ -345,6 +334,17 @@ class ScalpelExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
+
+        # A file the manifest names and that is not there stops the run
+        # and the rows of the earlier ingestion stay (#174)
+        missing = missing_files(carving_stored_paths(manifest_data), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return False
 
         # Start statistics tracking for ingestion - use run_id from manifest
         evidence_label = config.get("evidence_label", "")

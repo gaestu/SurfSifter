@@ -43,14 +43,16 @@ class BaseExtractor(ABC):
 
     Each module is responsible for:
     1. Declaring capabilities and requirements (metadata)
-    2. Providing configuration UI (get_config_widget)
+    2. Providing configuration UI (get_config_widget), only an extractor
+       with options (has_configuration)
     3. Running extraction phase - write files (run_extraction)
     4. Running ingestion phase - load database (run_ingestion)
-    5. Reporting status (get_status_widget)
+    5. Optionally a status row on its card (get_status_widget, default: none)
 
     Lifecycle:
         1. Registry discovers module
-        2. UI requests status widget → display current state
+        2. UI builds the extractor's card (Configure button if has_configuration,
+           state of the last run)
         3. User clicks "Run Extraction" → run_extraction() → write files
         4. User clicks "Ingest Results" → run_ingestion() → load database
 
@@ -84,6 +86,66 @@ class BaseExtractor(ABC):
                 # ...
                 return {"artifacts": 123}
     """
+
+    # True for an extractor whose get_config_widget() returns a widget with
+    # get_config(): the Extraction tab shows Configure only for such an
+    # extractor, so that no widget is built just to find out whether there
+    # is one. An extractor without options (the browser extractors, #162)
+    # leaves it False and returns None from get_config_widget(); a run of it
+    # always extracts the maximum.
+    has_configuration: bool = False
+
+    # ---------------------------------------------------------------------
+    # Ingestion frame (issue #155)
+    # ---------------------------------------------------------------------
+    # The tables this extractor writes artifact rows into. Before the
+    # extractor's own ingestion code runs, the frame deletes the extractor's
+    # rows of the evidence in these tables, of every run: the latest
+    # ingestion replaces the earlier ones. How the extractor's rows are told
+    # apart is a property of the table (a ``discovered_by`` or
+    # ``extractor_name`` column, or a table with one writer; see
+    # ``core.database.helpers.ingestion_rows``). Not listed: ``images`` (one
+    # row per picture, shared; the finds are in ``image_discoveries``) and
+    # ``extracted_files`` (the list of what an extraction copied, kept per
+    # run; only an extractor that writes that list during its ingestion
+    # declares it). With ``extraction_warnings`` when the ingestion records
+    # warnings. An extractor whose ingestion writes no rows leaves it empty.
+    ingestion_tables: tuple = ()
+
+    # The names this extractor writes into ``discovered_by`` (the value is
+    # the name or starts with ``<name>:``). Empty: its registered name.
+    ingestion_discovered_by: tuple = ()
+
+    # Columns, by table, that this extractor fills with the time of the
+    # ingestion (not with a value read from the evidence). They differ
+    # between two ingestions of the same output, so they are left out when
+    # a tag on a replaced row looks for the equal new row.
+    ingestion_not_compared: dict = {}
+
+    def ingestion_tables_for(self, config: Dict[str, Any]) -> tuple:
+        """The tables one ingestion writes, given its configuration.
+
+        Default: ``ingestion_tables``. An extractor whose configuration
+        chooses what an ingestion imports (Bulk Extractor: which kinds of
+        artifacts) returns the tables of what is imported, so that the
+        earlier rows of the kinds left out stay.
+        """
+        return tuple(self.ingestion_tables)
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        """Put the ingestion frame around the ``run_ingestion`` of every extractor class.
+
+        So no extractor runs an ingestion without the frame: one
+        transaction, the latest run replaces the earlier rows of the
+        extractor, and the result says what happened (issue #155; see
+        ``extractors._shared.ingestion_frame``).
+        """
+        super().__init_subclass__(**kwargs)
+        method = cls.__dict__.get("run_ingestion")
+        if callable(method) and not getattr(method, "__isabstractmethod__", False):
+            from ._shared.ingestion_frame import ingestion_frame
+
+            cls.run_ingestion = ingestion_frame(method)
 
     @property
     @abstractmethod
@@ -158,6 +220,9 @@ class BaseExtractor(ABC):
         """
         Return configuration widget or None if no config needed.
 
+        None for an extractor without options; a widget only for an
+        extractor with ``has_configuration`` True (the two must agree).
+
         Widget should:
         - Allow user to configure extractor settings
         - Emit configChanged signal when settings change
@@ -175,23 +240,22 @@ class BaseExtractor(ABC):
         """
         pass
 
-    @abstractmethod
     def get_status_widget(
         self,
         parent: QWidget,
         output_dir: Path,
         evidence_conn,
         evidence_id: int
-    ) -> QWidget:
+    ) -> Optional[QWidget]:
         """
-        Return widget showing current status.
+        Return a status row for the extractor's card, or None.
 
-        Widget should display:
-        - Extraction status (not run | running | complete | failed)
-        - Output file counts and sizes
-        - Database record counts
-        - Last run timestamp
-        - Any warnings or errors
+        The default is None: the card shows the state of the last run by
+        itself, and the results of every run are in Audit → Statistics.
+        Override this only for an extractor that has more to show on its
+        card than the last run, and add its name to STATUS_ROW_EXTRACTORS
+        in app/features/extraction/tab.py; the Extraction tab asks no other
+        extractor. File List is the only one today.
 
         Args:
             parent: Parent widget for Qt hierarchy
@@ -200,12 +264,23 @@ class BaseExtractor(ABC):
             evidence_id: Evidence ID in database
 
         Returns:
-            Status widget
-
-        Example:
-            return BulkExtractorStatusWidget(parent, output_dir, evidence_conn, evidence_id)
+            Status widget, or None for no status row
         """
-        pass
+        return None
+
+    def output_run_id(self, output_dir: Path) -> Optional[str]:
+        """
+        The run id of the extraction whose output is in ``output_dir``, or
+        None when the output does not say (issue #168).
+
+        An ingestion belongs to that run: its process_log row and its rows
+        take this id (the worker passes it in ``config["run_id"]``). By
+        default the ``run_id`` of the last run's manifest; an extractor that
+        keeps its run id elsewhere returns it from there.
+        """
+        from ._shared.output_reuse import manifest_run_id
+
+        return manifest_run_id(output_dir)
 
     @abstractmethod
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
@@ -252,7 +327,8 @@ class BaseExtractor(ABC):
         Args:
             evidence_fs: Evidence filesystem (pytsk3 FS or mounted path)
             output_dir: Where to write output files (already created)
-            config: Configuration dict from get_config_widget()
+            config: The run context (evidence id, label and connection, run
+                id) and, with has_configuration, the get_config() of the widget
             callbacks: Progress/log/error callbacks
 
         Returns:
@@ -290,12 +366,47 @@ class BaseExtractor(ABC):
         """
         Run ingestion phase (load files into database).
 
+        The method of every extractor class runs inside the ingestion frame
+        (``extractors._shared.ingestion_frame``, issue #155), which
+        ``BaseExtractor`` puts around it. The caller gets an
+        ``IngestionResult`` with a status and the counts; the method itself
+        only has to do the following.
+
         Responsibilities:
         - Parse output files from output_dir
-        - Insert records into evidence database
+        - Insert records into evidence database, into the tables named in
+          ``ingestion_tables``. The earlier rows of the extractor in these
+          tables are already deleted when the method starts; it does not
+          delete rows itself.
         - Report progress via callbacks
-        - Handle cancellation
-        - Rollback on failure
+        - Stop when ``callbacks.is_cancelled()`` says so (return or break):
+          the frame rolls everything back
+        - Say what could not be ingested: ``callbacks.on_error`` for each
+          file that is missing or could not be read or written, or a
+          ``failed_files`` count in the returned dict. With rows written
+          the ingestion then ends ``partial``, without any row ``error``.
+          Rows that only list the files of the run do not make it
+          ``partial`` on their own: warnings and the list of carved files
+          (``extracted_files``) never count, and Browser Inventory rows
+          (``browser_cache_inventory``) alone end ``error`` when the
+          extractor has earlier rows, which then stay.
+        - Raise, or return ``False``, when the ingestion cannot be done at
+          all: the frame rolls everything back and the rows of an earlier
+          ingestion stay
+
+        Commits and rollbacks inside the frame: a ``commit()`` on
+        ``evidence_conn`` only closes a unit, and a ``rollback()`` goes back
+        to the last closed unit; nothing reaches the database file before
+        the frame commits. The insert helpers commit on their own, so a
+        rollback after a failed file does NOT take back what a helper
+        committed before. Write the rows of one source file inside
+        ``extractors._shared.file_unit.file_unit``: a file that fails is
+        then taken back as a whole, and the method goes on with the next
+        one. ``executescript`` cannot be used on ``evidence_conn``, and the
+        method must not open a second connection to the evidence database.
+
+        Values other than the extractor's own name in ``discovered_by`` are
+        declared in ``ingestion_discovered_by``.
 
         Args:
             output_dir: Where output files are located
@@ -305,24 +416,27 @@ class BaseExtractor(ABC):
             callbacks: Progress/log/error callbacks
 
         Returns:
-            Dictionary of artifact counts ingested
+            Dictionary of artifact counts ingested (kept in the
+            ``IngestionResult`` for the log; the counts shown are counted by
+            the frame in the database)
 
         Example:
             callbacks.on_step("Parsing url.txt")
+
+            manifest = output_dir / "manifest.json"
+            if not manifest.exists():
+                callbacks.on_error("Manifest not found", str(manifest))
+                return {"urls": 0}
 
             urls = []
             with open(output_dir / "url.txt") as f:
                 for line in f:
                     if callbacks.is_cancelled():
-                        evidence_conn.rollback()
-                        return {}
+                        return {"urls": 0}
                     urls.append(parse_url(line))
 
             callbacks.on_step("Writing to database")
-            cursor = evidence_conn.cursor()
-            for url in urls:
-                cursor.execute("INSERT INTO urls (...) VALUES (...)", url)
-            evidence_conn.commit()
+            insert_urls(evidence_conn, evidence_id, urls)
 
             callbacks.on_log(f"Ingested {len(urls)} URLs")
             return {"urls": len(urls)}

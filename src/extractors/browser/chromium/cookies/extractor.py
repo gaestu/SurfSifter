@@ -10,7 +10,6 @@ Features:
 - SameSite attribute parsing with raw value preservation
 - Schema warning support for unknown columns and enum values
 - StatisticsCollector integration for run tracking
-- Browser selection config widget (Chromium browsers only)
 
 Cookie Schema:
 - host_key, name, value, path
@@ -31,20 +30,25 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     require_file_list,
     glob_to_sql_like,
@@ -60,6 +64,7 @@ from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     extract_profile_from_path,
     detect_browser_from_path,
@@ -76,9 +81,9 @@ from extractors._shared.extraction_warnings import (
     discover_unknown_tables,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
-from core.database import delete_extraction_warnings_by_run
-from core.database.helpers.cookies import delete_cookies_by_run
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.cookies")
 
@@ -100,8 +105,10 @@ class ChromiumCookiesExtractor(BaseExtractor):
     - WebKit timestamp conversion to ISO 8601
     - Schema warning support for unknown columns
     - StatisticsCollector integration for run tracking
-    - Browser selection config widget
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("cookies", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -134,33 +141,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Chromium browsers only.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Chromium Cookies\nFiles: {file_count}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Chromium Cookies\nNo extraction yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -191,7 +173,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
         callbacks.on_step("Initializing Chromium cookies extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Chromium cookies extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -222,8 +204,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         evidence_conn = config.get("evidence_conn")
 
@@ -236,8 +218,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
                 evidence_conn, evidence_id, browsers, callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "cookie databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -257,6 +239,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
         # Every file is read from the partition the file list gives for it;
         # a partition that cannot be read is skipped (#79, #90, #111)
         file_index = 0
+        # The names of the copies of this run: two files never share one
+        output_names = OutputNames(output_dir, own_names=["manifest.json"])
         for partition_index, files in files_by_partition.items():
             try:
                 with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
@@ -272,7 +256,12 @@ class ChromiumCookiesExtractor(BaseExtractor):
                         try:
                             file_info = self._extract_file(
                                 fs_to_use, source_path, output_dir, browser, run_id,
-                                partition_index=partition_index
+                                partition_index=partition_index,
+                                output_names=output_names,
+                                manifest_data=manifest_data,
+                                callbacks=callbacks,
+                                evidence_conn=evidence_conn,
+                                evidence_id=evidence_id,
                             )
                             manifest_data["files"].append(file_info)
                         except Exception as e:
@@ -329,12 +318,11 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
         Workflow:
             1. Load manifest.json
-            2. Delete previous run data (if re-running)
-            3. Create warning collector for schema discovery
-            4. For each extracted file:
+            2. Create warning collector for schema discovery
+            3. For each extracted file:
                - Parse SQLite database with schema warnings
                - Insert cookies with forensic context
-            5. Flush warnings and return summary statistics
+            4. Flush warnings and return summary statistics
         """
         callbacks.on_step("Loading manifest")
 
@@ -342,6 +330,20 @@ class ChromiumCookiesExtractor(BaseExtractor):
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
         evidence_label = config.get("evidence_label", "")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        files = manifest_data.get("files", [])
+        missing = missing_files(
+            [*(f.get("local_filename") for f in files), *companion_stored_paths(files)], output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"cookies": 0, "encrypted": 0, "failed_files": 0}
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
@@ -355,14 +357,6 @@ class ChromiumCookiesExtractor(BaseExtractor):
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        # Delete previous run data before re-ingesting. The run id falls back
-        # to "unknown": delete only this extractor's rows (#132).
-        try:
-            delete_cookies_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        except Exception as e:
-            LOGGER.debug("No previous run data to delete: %s", e)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         total_cookies = 0
         total_encrypted = 0
         failed_files = 0
@@ -372,7 +366,13 @@ class ChromiumCookiesExtractor(BaseExtractor):
             if callbacks.is_cancelled():
                 break
 
-            local_path = output_dir / file_info.get("local_filename", "")
+            # The stored name is relative to the output folder (#174)
+            local_filename = file_info.get("local_filename")
+            if not local_filename:
+                callbacks.on_log("File not found: the manifest names no local file", level="warning")
+                failed_files += 1
+                continue
+            local_path = resolve_stored_path(local_filename, output_dir)
             if not local_path.exists():
                 callbacks.on_log(f"File not found: {local_path}", level="warning")
                 failed_files += 1
@@ -381,10 +381,12 @@ class ChromiumCookiesExtractor(BaseExtractor):
             callbacks.on_progress(i + 1, len(files), f"Parsing {local_path.name}")
 
             try:
-                count, encrypted = self._ingest_file(
-                    local_path, evidence_conn, evidence_id, file_info, run_id, callbacks,
-                    warning_collector=warning_collector,
-                )
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    count, encrypted = self._ingest_file(
+                        local_path, conn, evidence_id, file_info, run_id, callbacks,
+                        warning_collector=warning_collector,
+                    )
                 total_cookies += count
                 total_encrypted += encrypted
             except Exception as e:
@@ -395,19 +397,22 @@ class ChromiumCookiesExtractor(BaseExtractor):
                     stats.report_failed(evidence_id, self.metadata.name, files=1)
                 # Record file corruption in warnings
                 warning_collector.add_file_corrupt(
-                    filename=str(local_path),
+                    filename=inventory_path(local_path, output_dir),
                     error=str(e),
                     artifact_type="cookies",
                 )
 
-        # Flush warnings to database
+        # Flush warnings to database; warnings that cannot be written are
+        # reported and none of them is kept
         try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
+            with file_unit(evidence_conn) as conn:
+                warning_count = warning_collector.flush_to_database(conn)
             if warning_count > 0:
                 LOGGER.info("Recorded %d extraction warnings for cookies", warning_count)
                 callbacks.on_log(f"Schema warnings: {warning_count} items detected")
         except Exception as e:
             LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Failed to write the extraction warnings", str(e))
 
         # Report ingestion stats
         if stats:
@@ -430,12 +435,6 @@ class ChromiumCookiesExtractor(BaseExtractor):
     # =========================================================================
     # Private helpers
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"
 
     def _get_tool_version(self) -> str:
         """Get tool version string."""
@@ -544,33 +543,49 @@ class ChromiumCookiesExtractor(BaseExtractor):
         output_dir: Path,
         browser: str,
         run_id: str,
-        partition_index: Optional[int] = None
+        partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        callbacks: Optional[ExtractorCallbacks] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Extract a single cookie file from evidence.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy. The ``-wal``, ``-journal`` and
+        ``-shm`` files go beside the copy (#151); one that the file list has
+        and that cannot be copied is recorded in ``manifest_data``.
 
         Returns:
             File info dict for manifest
         """
         # Generate safe local filename (include partition for uniqueness)
-        safe_name = source_path.replace("/", "_").replace("\\", "_")
+        flat_path = source_path.replace("/", "_").replace("\\", "_")
         partition_prefix = f"p{partition_index}_" if partition_index is not None else ""
-        local_filename = f"{partition_prefix}{browser}_{safe_name}"
-        local_path = output_dir / local_filename
+        # One usable file name (a long path is cut and gets a hash of the
+        # whole name). Two paths that give the same name ("a/b_c", "a_b/c")
+        # get numbered copies.
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        local_path = output_names.unique(
+            safe_name(f"{partition_prefix}{browser}_{flat_path}", 200), source_path,
+        )
+        local_filename = local_path.name
 
         # Copy file from evidence using read_file
         file_content = evidence_fs.read_file(source_path)
         local_path.write_bytes(file_content)
 
-        # Copy companion files (WAL, journal, shm) for SQLite recovery
-        for suffix in ["-wal", "-journal", "-shm"]:
-            companion_path = source_path + suffix
-            try:
-                companion_content = evidence_fs.read_file(companion_path)
-                companion_dest = Path(str(local_path) + suffix)
-                companion_dest.write_bytes(companion_content)
-            except Exception:
-                pass  # Companion doesn't exist
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, local_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
         # Calculate hash
         md5_hash = hashlib.md5(file_content).hexdigest()
@@ -588,6 +603,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
             "sha256": sha256_hash,
             "size_bytes": local_path.stat().st_size,
             "extracted_at": datetime.now(timezone.utc).isoformat(),
+            "companion_files": companion_files,
         }
 
         if partition_index is not None:
@@ -630,7 +646,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
         count = 0
         encrypted = 0
 
-        with safe_sqlite_connect(local_path) as conn:
+        with safe_sqlite_connect(local_path, callbacks=callbacks) as conn:
             # Discover unknown tables for schema warnings
             if warning_collector:
                 try:
@@ -682,6 +698,9 @@ class ChromiumCookiesExtractor(BaseExtractor):
                     count += 1
                     if cookie.is_encrypted:
                         encrypted += 1
+                except sqlite3.Error:
+                    # A write error fails the whole file (the caller takes it back)
+                    raise
                 except Exception as e:
                     LOGGER.debug("Failed to insert cookie: %s", e)
 

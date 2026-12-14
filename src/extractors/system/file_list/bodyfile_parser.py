@@ -15,16 +15,17 @@ Edge cases handled:
 """
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Iterator, Optional
 
+from core.logging import get_logger
+
 __all__ = ["BodyfileParser", "BodyfileEntry"]
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass

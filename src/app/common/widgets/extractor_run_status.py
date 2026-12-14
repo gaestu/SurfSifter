@@ -14,6 +14,7 @@ from typing import Optional, TYPE_CHECKING
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QLabel
+from app.common.gui_text import Markup, PlainLabel, markup, plain_text
 
 if TYPE_CHECKING:
     from core.process_log_service import RunInfo
@@ -76,7 +77,7 @@ class ExtractorRunStatusWidget(QWidget):
         layout.addWidget(extraction_label)
 
         # Separator
-        sep = QLabel("|")
+        sep = PlainLabel("|")
         sep.setStyleSheet("color: #888;")
         layout.addWidget(sep)
 
@@ -101,9 +102,9 @@ class ExtractorRunStatusWidget(QWidget):
             text = "❌ Extraction: Not run yet"
             tooltip = "No successful extraction recorded for this evidence"
 
-        label = QLabel(text)
+        label = PlainLabel(text)
         label.setStyleSheet(self._get_style(bool(self._extraction_info)))
-        label.setToolTip(tooltip)
+        label.setToolTip(plain_text(tooltip))
         return label
 
     def _create_ingestion_label(self) -> QLabel:
@@ -111,15 +112,24 @@ class ExtractorRunStatusWidget(QWidget):
         if self._ingestion_info:
             ts = self._format_timestamp(self._ingestion_info.get("finished_at"))
             records = self._ingestion_info.get("records_ingested", 0) or 0
-            text = f"✅ Ingestion: {ts} ({records:,} records)"
+            # A partial ingestion kept what could be read (issue #155)
+            partial = self._ingestion_info.get("status") == "partial"
+            if partial:
+                text = f"⚠️ Ingestion: {ts} ({records:,} records, partial)"
+            else:
+                text = f"✅ Ingestion: {ts} ({records:,} records)"
             tooltip = self._build_tooltip("Ingestion", self._ingestion_info)
         else:
+            partial = False
             text = "❌ Ingestion: Not run yet"
             tooltip = "No successful ingestion recorded for this evidence"
 
-        label = QLabel(text)
-        label.setStyleSheet(self._get_style(bool(self._ingestion_info)))
-        label.setToolTip(tooltip)
+        label = PlainLabel(text)
+        if partial:
+            label.setStyleSheet("color: #b8860b; font-size: 9pt;")
+        else:
+            label.setStyleSheet(self._get_style(bool(self._ingestion_info)))
+        label.setToolTip(plain_text(tooltip))
         return label
 
     def _format_timestamp(self, ts: Optional[str]) -> str:
@@ -139,9 +149,9 @@ class ExtractorRunStatusWidget(QWidget):
         except Exception:
             return ts[:16] if len(ts) > 16 else ts
 
-    def _build_tooltip(self, phase: str, info: "RunInfo") -> str:
+    def _build_tooltip(self, phase: str, info: "RunInfo") -> Markup:
         """Build detailed tooltip with run ID."""
-        lines = [f"<b>{phase} Status</b>"]
+        lines = [markup("<b>{} Status</b>", phase)]
 
         if info.get("finished_at"):
             lines.append(f"Completed: {info['finished_at']}")
@@ -149,12 +159,15 @@ class ExtractorRunStatusWidget(QWidget):
             lines.append(f"Started: {info['started_at']} (not finalized)")
 
         if info.get("run_id"):
-            lines.append(f"Run ID: <code>{info['run_id']}</code>")
+            lines.append(markup("Run ID: <code>{}</code>", info['run_id']))
 
         if info.get("records_ingested") is not None:
             lines.append(f"Records: {info['records_ingested']:,}")
 
-        return "<br>".join(lines)
+        if info.get("status") == "partial":
+            lines.append("Partial: not everything could be ingested; the evidence log names what is missing")
+
+        return markup("<br>").join(lines)
 
     def _get_style(self, success: bool) -> str:
         """Get CSS style based on status."""
@@ -186,19 +199,19 @@ class ExtractorRunStatusWidget(QWidget):
             color = "#17a2b8"  # Blue for info
             icon = "ℹ️"
 
-        label = QLabel(f"{icon} {total}")
+        label = PlainLabel(f"{icon} {total}")
         label.setStyleSheet(f"color: {color}; font-size: 9pt; font-weight: bold;")
 
         # Build tooltip with breakdown
-        tooltip_lines = ["<b>Extraction Warnings</b>"]
+        tooltip_lines = [markup("<b>Extraction Warnings</b>")]
         if error_count > 0:
             tooltip_lines.append(f"❌ Errors: {error_count}")
         if warning_count > 0:
             tooltip_lines.append(f"⚠️ Warnings: {warning_count}")
         if info_count > 0:
             tooltip_lines.append(f"ℹ️ Info: {info_count}")
-        tooltip_lines.append("<br><i>View in Audit → Warnings tab</i>")
-        label.setToolTip("<br>".join(tooltip_lines))
+        tooltip_lines.append(markup("<br><i>View in Audit → Warnings tab</i>"))
+        label.setToolTip(plain_text(markup("<br>").join(tooltip_lines)))
 
         return label
 

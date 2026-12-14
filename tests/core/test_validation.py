@@ -354,7 +354,7 @@ def test_tool_dependency_check_all_available(mock_registry, valid_case_folder):
     """Test tool dependency check when all tools are available."""
     mock_registry.return_value.discover_all_tools.return_value = {
         "bulk_extractor": Mock(status="found"),
-        "exiftool": Mock(status="found"),
+        "foremost": Mock(status="found"),
     }
 
     check = ToolDependencyCheck(valid_case_folder)
@@ -369,7 +369,7 @@ def test_tool_dependency_check_missing_tools(mock_registry, valid_case_folder):
     """Test tool dependency check when tools are missing."""
     mock_registry.return_value.discover_all_tools.return_value = {
         "bulk_extractor": Mock(status="missing"),
-        "exiftool": Mock(status="found"),
+        "foremost": Mock(status="found"),
     }
 
     check = ToolDependencyCheck(valid_case_folder)

@@ -34,21 +34,19 @@ import json
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import (
-    QWidget, QLabel, QVBoxLayout, QHBoxLayout, QGroupBox,
-    QSpinBox, QComboBox,
-)
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.output_reuse import run_manifests_by_time
+from ...._shared.run_id import run_id_for
 from ...._shared.file_list_discovery import (
     FileListError,
     FileListQueryError,
-    file_list_error_message,
+    discovery_error_message,
     file_list_error_title,
     PartitionUnavailable,
     get_ewf_paths_from_evidence_fs,
@@ -90,9 +88,12 @@ from core.statistics_collector import StatisticsCollector
 
 LOGGER = get_logger("extractors.cache_firefox")
 
-# Configuration Constants
+# A run has no options (#162): this many workers, and the hashes are
+# computed at extraction. The ingestion reads the hash mode from the manifest
+# of the run, so an output of an earlier version with "ingestion" still gets
+# its hashes.
 DEFAULT_WORKERS = min(12, os.cpu_count() or 4)
-MAX_WORKERS = 16
+HASH_MODE = "extraction"
 
 
 class CacheFirefoxExtractor(BaseExtractor):
@@ -108,6 +109,15 @@ class CacheFirefoxExtractor(BaseExtractor):
     - ConcurrentExtractionStrategy: ThreadPool with per-worker E01 handles
     - SequentialExtractionStrategy: Simple sequential fallback
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "firefox_cache_index",
+        "urls",
+        "image_discoveries",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -134,107 +144,28 @@ class CacheFirefoxExtractor(BaseExtractor):
         ``partial`` is a finished run in which files of a partition that could
         not be read were skipped; the copied files are complete.
         """
-        manifests = list(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if not manifests:
             return False, "No extraction manifests found. Run extraction first."
 
-        latest_manifest = sorted(manifests)[-1]
+        latest_manifest = manifests[-1]
+        name = f"{latest_manifest.parent.name}/{latest_manifest.name}"
         try:
             manifest_data = json.loads(latest_manifest.read_text())
-            status = manifest_data.get("status", "ok")
-            if status not in ("ok", "partial"):
-                return False, f"Extraction status is '{status}', not 'ok'. Re-run extraction."
-        except (json.JSONDecodeError, IOError) as e:
-            return False, f"Cannot read manifest: {e}"
+        except (ValueError, OSError, RecursionError) as e:
+            # ValueError: the JSON cannot be parsed or the text cannot be decoded (#214)
+            return False, f"Cannot read manifest {name}: {e}"
+        if not isinstance(manifest_data, dict):
+            return False, f"Manifest {name} is not a JSON object. Re-run extraction."
+        status = manifest_data.get("status", "ok")
+        if status not in ("ok", "partial"):
+            return False, f"Extraction status is '{status}', not 'ok'. Re-run extraction."
 
         return True, ""
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget for extraction options."""
-        widget = QWidget(parent)
-        layout = QVBoxLayout(widget)
-
-        # Performance options
-        perf_group = QGroupBox("Performance Options")
-        perf_layout = QVBoxLayout(perf_group)
-
-        # Worker count
-        worker_row = QHBoxLayout()
-        worker_label = QLabel("Worker Threads:")
-        worker_label.setToolTip(
-            "Number of parallel extraction threads.\n"
-            "More workers = faster extraction but higher memory usage."
-        )
-        self._worker_spinbox = QSpinBox()
-        self._worker_spinbox.setRange(1, MAX_WORKERS)
-        self._worker_spinbox.setValue(DEFAULT_WORKERS)
-        self._worker_spinbox.setToolTip("Recommended: 4-8 for HDD, 8-14 for SSD/NVMe")
-        worker_row.addWidget(worker_label)
-        worker_row.addWidget(self._worker_spinbox)
-        worker_row.addStretch()
-        perf_layout.addLayout(worker_row)
-
-        # Hash mode
-        hash_row = QHBoxLayout()
-        hash_label = QLabel("Hash Mode:")
-        hash_label.setToolTip(
-            "When to compute SHA-256 hashes:\n"
-            "• During Extraction: Hash computed inline (slower)\n"
-            "• During Ingestion: Faster extraction (recommended)\n"
-            "• Disabled: For testing only"
-        )
-        self._hash_combo = QComboBox()
-        self._hash_combo.addItems([
-            "During Extraction",
-            "During Ingestion (Recommended)",
-            "Disabled (Testing Only)",
-        ])
-        self._hash_combo.setCurrentIndex(1)
-        hash_row.addWidget(hash_label)
-        hash_row.addWidget(self._hash_combo)
-        hash_row.addStretch()
-        perf_layout.addLayout(hash_row)
-
-        layout.addWidget(perf_group)
-        layout.addStretch()
-
-        return widget
-
-    def _get_config_from_widget(self) -> Dict[str, Any]:
-        """Extract configuration values from widget controls."""
-        config = {
-            "worker_count": DEFAULT_WORKERS,
-            "hash_mode": "extraction",
-        }
-
-        if hasattr(self, "_worker_spinbox"):
-            config["worker_count"] = self._worker_spinbox.value()
-
-        if hasattr(self, "_hash_combo"):
-            idx = self._hash_combo.currentIndex()
-            config["hash_mode"] = ["extraction", "ingestion", "disabled"][idx]
-
-        return config
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing last extraction run."""
-        manifests = sorted(output_dir.glob("*/manifest.json"))
-        if not manifests:
-            return QLabel("No extraction runs found.", parent)
-
-        latest = manifests[-1]
-        manifest_data = json.loads(latest.read_text())
-        run_id = manifest_data.get("run_id", "unknown")
-        file_count = len(manifest_data.get("files", []))
-
-        status_text = f"Last run: {run_id[:16]}... ({file_count} files)"
-        return QLabel(status_text, parent)
+        """No options: a fixed worker count, the hashes at extraction (#162)."""
+        return None
 
     def has_existing_output(self, output_dir: Path) -> bool:
         """Check if output directory has existing extraction output."""
@@ -259,15 +190,11 @@ class CacheFirefoxExtractor(BaseExtractor):
         2. E01 image with PyEwfTskFS → ConcurrentStrategy
         3. Fallback → SequentialStrategy
         """
-        # Merge widget config
-        widget_config = self._get_config_from_widget()
-        merged_config = {**widget_config, **config}
-
-        worker_count = merged_config.get("worker_count", DEFAULT_WORKERS)
-        hash_mode = merged_config.get("hash_mode", "extraction")
-        evidence_id = merged_config.get("evidence_id", 0)
-        evidence_label = merged_config.get("evidence_label", "")
-        run_id = merged_config.get("run_id") or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        worker_count = DEFAULT_WORKERS
+        hash_mode = HASH_MODE
+        evidence_id = config.get("evidence_id", 0)
+        evidence_label = config.get("evidence_label", "")
+        run_id = run_id_for(config)
 
         compute_hash = hash_mode == "extraction"
 
@@ -294,14 +221,16 @@ class CacheFirefoxExtractor(BaseExtractor):
         # Discover files
         try:
             discovered_files, discovery_cancelled = self._discover_cache_files(
-                evidence_fs, output_dir, merged_config, callbacks
+                evidence_fs, output_dir, config, callbacks
             )
-        except FileListError as e:
-            # No file list, or a database error. Neither is "nothing found":
-            # which cache files exist is unknown, and no filesystem is
-            # searched in place of the file list.
-            error_msg = file_list_error_message(e, "cache files")
-            LOGGER.error(error_msg)
+        except Exception as e:
+            # No file list, a database error, or another error of the
+            # discovery (#153). None is "nothing found": which cache files
+            # exist is unknown, and no filesystem is searched in place of the
+            # file list. The traceback of an error that is not a
+            # FileListError goes to the application log.
+            error_msg = discovery_error_message(e, "cache files")
+            LOGGER.error(error_msg, exc_info=None if isinstance(e, FileListError) else e)
             callbacks.on_error(file_list_error_title(e), error_msg)
             manifest_writer.write_partial("error", notes=[error_msg])
             if stats_collector:
@@ -560,7 +489,7 @@ class CacheFirefoxExtractor(BaseExtractor):
                 conn = config.get("evidence_conn")
                 if conn is not None:
                     return conn, False
-                _, conn, _, _ = self._open_evidence_conn(output_dir, merged_config, callbacks)
+                _, conn, _, _ = self._open_evidence_conn(output_dir, config, callbacks)
                 return conn, conn is not None
 
             icat_record = IcatRunRecord(

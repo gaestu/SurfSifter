@@ -381,65 +381,11 @@ class _StubCallbacks:
         return False
 
 
-def _make_evidence_db(tmp_path: Path) -> sqlite3.Connection:
-    """Create a minimal evidence database with urls and process_log tables."""
-    db_path = tmp_path / "evidence.sqlite"
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE urls (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            evidence_id INTEGER NOT NULL,
-            url TEXT NOT NULL,
-            domain TEXT,
-            scheme TEXT,
-            discovered_by TEXT NOT NULL,
-            first_seen_utc TEXT,
-            last_seen_utc TEXT,
-            source_path TEXT,
-            tags TEXT,
-            notes TEXT,
-            context TEXT,
-            run_id TEXT,
-            cache_key TEXT,
-            cache_filename TEXT,
-            response_code INTEGER,
-            content_type TEXT,
-            file_extension TEXT,
-            file_type TEXT,
-            occurrence_count INTEGER,
-            partition_index INTEGER,
-            fs_type TEXT,
-            logical_path TEXT,
-            forensic_path TEXT
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE process_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            evidence_id INTEGER NOT NULL,
-            task TEXT NOT NULL,
-            command TEXT,
-            started_at_utc TEXT NOT NULL,
-            finished_at_utc TEXT,
-            exit_code INTEGER,
-            stdout TEXT,
-            stderr TEXT,
-            run_id TEXT,
-            extractor_name TEXT,
-            extractor_version TEXT,
-            records_extracted INTEGER,
-            records_ingested INTEGER,
-            warnings_json TEXT,
-            log_file_path TEXT
-        )
-        """
-    )
-    conn.commit()
-    return conn
+@pytest.fixture()
+def evidence_rows_db(evidence_db):
+    """The evidence database of a case (evidence 1), rows readable by name."""
+    evidence_db.row_factory = sqlite3.Row
+    return evidence_db
 
 
 class TestIngestion:
@@ -454,7 +400,7 @@ class TestIngestion:
     """)
 
     @pytest.fixture()
-    def setup_ingestion(self, tmp_path):
+    def setup_ingestion(self, tmp_path, evidence_rows_db):
         """Set up manifest, extracted debug.log, and evidence DB."""
         from extractors.browser.chromium.embedded_artifacts import ChromiumEmbeddedArtifactsExtractor
 
@@ -488,7 +434,7 @@ class TestIngestion:
         }
         (output_dir / "manifest.json").write_text(json.dumps(manifest))
 
-        conn = _make_evidence_db(tmp_path)
+        conn = evidence_rows_db
         ext = ChromiumEmbeddedArtifactsExtractor()
         callbacks = _StubCallbacks()
 
@@ -577,8 +523,9 @@ class TestIngestion:
         assert "context=console_source" in row["notes"]
         assert "severity=INFO" in row["notes"]
 
-    def test_ingestion_missing_file_skipped(self, tmp_path):
-        """Ingestion should skip files that no longer exist and not crash."""
+    def test_ingestion_missing_file_skipped(self, tmp_path, evidence_rows_db):
+        """A file that is no longer there is reported and does not crash the
+        ingestion; with nothing written the ingestion ends ``error``."""
         from extractors.browser.chromium.embedded_artifacts import ChromiumEmbeddedArtifactsExtractor
 
         output_dir = tmp_path / "output"
@@ -601,11 +548,13 @@ class TestIngestion:
         }
         (output_dir / "manifest.json").write_text(json.dumps(manifest))
 
-        conn = _make_evidence_db(tmp_path)
+        conn = evidence_rows_db
         ext = ChromiumEmbeddedArtifactsExtractor()
         callbacks = _StubCallbacks()
         result = ext.run_ingestion(output_dir, conn, 1, {}, callbacks)
-        assert result["urls"] == 0
+        assert result.status == "error"
+        assert any(line.startswith("[ERROR]") and "nonexistent.log" in line for line in callbacks.logs)
+        assert conn.execute("SELECT COUNT(*) FROM urls WHERE evidence_id = 1").fetchone()[0] == 0
 
 
 # ──────────────────────────────────────────────────────────────────────

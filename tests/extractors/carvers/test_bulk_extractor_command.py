@@ -32,7 +32,7 @@ def test_command_construction_multiple_scanners(extractor, mock_tools, tmp_path)
 
     callbacks = Mock()
 
-    with patch("extractors.carvers.bulk_extractor.extractor.subprocess.Popen") as mock_popen:
+    with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen:
         mock_process = Mock()
         mock_process.stdout = iter([])
         mock_process.stderr = Mock()
@@ -76,7 +76,7 @@ def test_command_construction_carve_images(extractor, mock_tools, tmp_path):
 
     callbacks = Mock()
 
-    with patch("extractors.carvers.bulk_extractor.extractor.subprocess.Popen") as mock_popen:
+    with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen:
         mock_process = Mock()
         mock_process.stdout = iter([])
         mock_process.stderr = Mock()

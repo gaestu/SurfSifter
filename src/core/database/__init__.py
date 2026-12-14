@@ -113,6 +113,21 @@ from .manager import (
     LEGACY_CASE_DB_GLOB,
 )
 
+# Evidence names: one slug per evidence of a case (issue #157)
+from .evidence_names import (
+    EvidenceNameTaken,
+    evidence_label_slug,
+    evidence_with_same_slug,
+    free_evidence_label,
+    insert_evidence,
+)
+
+# The image of an evidence: Relink Image (issue #41)
+from .evidence_source import (
+    EvidenceSourceChanged,
+    relink_evidence_source,
+)
+
 # Generic CRUD helpers
 from .helpers import (
     insert_row,
@@ -130,8 +145,6 @@ from .helpers.statistics import (
     get_extractor_statistics_by_name,
     delete_extractor_statistics_by_evidence,
     delete_extractor_statistics_by_run,
-    sync_process_log_from_statistics,
-    sync_process_log_counters,
 )
 
 # Domain-specific helpers (all re-exported from helpers package)
@@ -174,12 +187,14 @@ from .helpers import (
     update_download_image_metadata,
     get_download,
     get_download_by_path,
+    get_download_dest_paths,
     get_downloads,
     get_download_count,
     get_download_stats,
     get_download_domains,
     get_url_download_status,
     find_url_by_filename_domain,
+    find_similar_downloads,
     # Download Audit
     insert_download_audit,
     get_download_audit,
@@ -193,6 +208,9 @@ from .helpers import (
     get_image_by_md5,
     get_image_by_sha256,
     get_image_stats,
+    count_images_without_phash,
+    list_images_without_phash,
+    set_missing_image_phash,
     delete_images_by_run,
     update_image_tags,
     update_image_notes,
@@ -202,6 +220,23 @@ from .helpers import (
     get_image_sources,
     get_image_fs_path,
     delete_discoveries_by_run,
+    # Image names
+    FILE_SYSTEM_SOURCE,
+    CACHE_URL_SOURCES,
+    NAME_FROM_FILE_SYSTEM,
+    NAME_FROM_CACHE_URL,
+    NAME_FROM_CARVER,
+    NAME_OF_COPY,
+    SOURCE_FILE_SYSTEM,
+    SOURCE_CACHE_URL,
+    SOURCE_CARVER,
+    SOURCE_OTHER,
+    ImageNameSql,
+    ImageSource,
+    image_name_sql,
+    image_name_sql_for,
+    get_image_display_name,
+    fetch_image_sources,
     # URLs
     insert_url_row,
     insert_urls,
@@ -347,6 +382,9 @@ from .helpers import (
     get_jump_list_entries,
     get_jump_list_stats,
     delete_jump_list_by_run,
+    # Folder evidence
+    set_folder_evidence_options,
+    get_folder_evidence_options,
     # Extensions
     insert_extension,
     insert_extensions,
@@ -608,6 +646,14 @@ __all__ = [
     "LEGACY_CASE_DB_SUFFIX",
     "CASE_DB_GLOB",
     "LEGACY_CASE_DB_GLOB",
+    # Evidence names
+    "EvidenceNameTaken",
+    "evidence_label_slug",
+    "evidence_with_same_slug",
+    "free_evidence_label",
+    "insert_evidence",
+    "EvidenceSourceChanged",
+    "relink_evidence_source",
     # Generic CRUD helpers
     "insert_row",
     "insert_rows",
@@ -621,7 +667,6 @@ __all__ = [
     "get_extractor_statistics_by_name",
     "delete_extractor_statistics_by_evidence",
     "delete_extractor_statistics_by_run",
-    "sync_process_log_from_statistics",
     # Browser History
     "insert_browser_history",
     "insert_browser_history_row",
@@ -660,12 +705,14 @@ __all__ = [
     "update_download_image_metadata",
     "get_download",
     "get_download_by_path",
+    "get_download_dest_paths",
     "get_downloads",
     "get_download_count",
     "get_download_stats",
     "get_download_domains",
     "get_url_download_status",
     "find_url_by_filename_domain",
+    "find_similar_downloads",
     # Download Audit
     "insert_download_audit",
     "get_download_audit",
@@ -679,6 +726,9 @@ __all__ = [
     "get_image_by_md5",
     "get_image_by_sha256",
     "get_image_stats",
+    "count_images_without_phash",
+    "list_images_without_phash",
+    "set_missing_image_phash",
     "delete_images_by_run",
     "update_image_tags",
     "update_image_notes",
@@ -688,6 +738,23 @@ __all__ = [
     "get_image_sources",
     "get_image_fs_path",
     "delete_discoveries_by_run",
+    # Image names
+    "FILE_SYSTEM_SOURCE",
+    "CACHE_URL_SOURCES",
+    "NAME_FROM_FILE_SYSTEM",
+    "NAME_FROM_CACHE_URL",
+    "NAME_FROM_CARVER",
+    "NAME_OF_COPY",
+    "SOURCE_FILE_SYSTEM",
+    "SOURCE_CACHE_URL",
+    "SOURCE_CARVER",
+    "SOURCE_OTHER",
+    "ImageNameSql",
+    "ImageSource",
+    "image_name_sql",
+    "image_name_sql_for",
+    "get_image_display_name",
+    "fetch_image_sources",
     # URLs
     "insert_url_row",
     "insert_urls",
@@ -846,6 +913,9 @@ __all__ = [
     "get_jump_list_stats",
     "delete_jump_list_by_run",
     "delete_jump_lists_by_run",
+    # Folder evidence
+    "set_folder_evidence_options",
+    "get_folder_evidence_options",
     # Extensions
     "insert_extension",
     "insert_extensions",

@@ -1,7 +1,8 @@
 """Autofill container with nested subtabs."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QLabel, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
+from app.common.gui_text import RichLabel, markup
 
 from app.features.browser_inventory._base import SubtabContext
 from app.features.browser_inventory.autofill.form_data import FormDataSubtab
@@ -26,7 +27,7 @@ class AutofillContainer(QWidget):
     def _setup_ui(self):
         layout = QVBoxLayout(self)
 
-        desc_label = QLabel(
+        desc_label = RichLabel(markup(
             "<b>Autofill Data:</b> Form field values and saved logins from browsers. "
             "Form Data shows individual field entries; "
             "Saved Logins shows stored website credentials; "
@@ -36,7 +37,7 @@ class AutofillContainer(QWidget):
             "Deleted History shows Firefox's deleted form entries; "
             "Block List shows Edge autofill exclusions; "
             "IBANs shows stored banking IBAN entries."
-        )
+        ))
         desc_label.setWordWrap(True)
         desc_label.setStyleSheet(
             "QLabel { padding: 4px; background-color: #f0f0f0; "

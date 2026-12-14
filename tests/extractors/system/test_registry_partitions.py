@@ -630,7 +630,7 @@ def fake_rules(monkeypatch):
     """Two targets; a parser that reports which copy it was given."""
     parsed: list[Path] = []
 
-    def fake_process_hive_file(hive_path: Path, target: dict):
+    def fake_process_hive_file(hive_path: Path, target: dict, problems=None):
         parsed.append(hive_path)
         return finding_of(hive_path, target)
 
@@ -734,7 +734,7 @@ class TestIngestion:
     def test_every_finding_of_a_hive_has_its_partition(
         self, monkeypatch, evidence_db, evidence_id, output_dir,
     ):
-        def three_findings(hive_path, target):
+        def three_findings(hive_path, target, problems=None):
             return [
                 RegistryFinding(
                     detector_id="t", name=f"browser:typed_url_{number}", value=f"https://{number}.example",
@@ -849,9 +849,10 @@ class TestIngestion:
         ]
         assert sorted(path.name for path in fake_rules) == ["NTUSER_1.hive", "SOFTWARE_0.hive"]
 
-    def test_second_ingestion_replaces_the_rows_of_the_run(
-        self, fake_rules, evidence_db, evidence_id, output_dir,
+    def test_ingestion_of_a_new_run_replaces_the_rows_of_the_earlier_one(
+        self, fake_rules, evidence_db, evidence_id, output_dir, extractor, config,
     ):
+        """The frame of the ingestion deletes the extractor's earlier rows, of every run (#155)."""
         manifest = {
             "run_id": "run-1",
             "extracted_hives": [
@@ -859,11 +860,17 @@ class TestIngestion:
                 hive_entry(output_dir, SOFTWARE, 2, b"software of partition 2"),
             ],
         }
+        results = []
+        for run_id in ("run-1", "run-1", "run-2"):
+            manifest["run_id"] = run_id
+            (output_dir / "manifest.json").write_text(json.dumps(manifest))
+            results.append(
+                extractor.run_ingestion(output_dir, evidence_db, evidence_id, config, mock_callbacks())
+            )
 
-        self.ingest(manifest, evidence_db, evidence_id, output_dir)
-        self.ingest(manifest, evidence_db, evidence_id, output_dir)
-
+        assert [result.status for result in results] == ["success"] * 3
         assert [row[0] for row in indicator_rows(evidence_db, evidence_id)] == [1, 2]
+        assert {row[0] for row in evidence_db.execute("SELECT run_id FROM os_indicators")} == {"run-2"}
 
     def test_summary_names_the_partition_of_each_hive(self, fake_rules, evidence_db, evidence_id, output_dir):
         manifest = {
@@ -887,7 +894,7 @@ class TestIngestion:
         """The file list writes ``/Windows/...``; the search before #93 gave ``Windows/...``."""
         parsed = []
 
-        def fake_process_hive_file(hive_path, target):
+        def fake_process_hive_file(hive_path, target, problems=None):
             parsed.append((hive_path.name, target["name"]))
             return []
 
@@ -913,9 +920,9 @@ class TestExtractionThenIngestion:
         assert extractor.run_extraction(open_fs, output_dir, config, mock_callbacks()) is True
         callbacks = mock_callbacks()
 
-        ok = extractor.run_ingestion(output_dir, evidence_db, evidence_id, config, callbacks)
+        result = extractor.run_ingestion(output_dir, evidence_db, evidence_id, config, callbacks)
 
-        assert ok is True
+        assert result.status == "success"
         rows = evidence_db.execute(
             "SELECT partition_index, hive, extra_json FROM os_indicators ORDER BY partition_index, hive"
         ).fetchall()

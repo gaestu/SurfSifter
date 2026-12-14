@@ -8,9 +8,10 @@ from typing import Any, Dict, List
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QLineEdit,
-    QTextEdit, QLabel, QGroupBox, QHBoxLayout, QPushButton
+    QTextEdit, QGroupBox, QHBoxLayout, QPushButton
 )
 from PySide6.QtCore import Signal
+from app.common.gui_text import PlainLabel
 
 from .evidence_list import EvidenceListWidget
 from .scroll_area import add_scroll_body
@@ -90,7 +91,7 @@ class CaseInfoWidget(QWidget):
         layout.addStretch()
 
         # Info label
-        info = QLabel(
+        info = PlainLabel(
             "Changes are automatically saved to the case database."
         )
         info.setStyleSheet("color: gray; font-style: italic;")

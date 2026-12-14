@@ -17,6 +17,13 @@ from .case import (
 
 # Evidence removal dialog
 from .remove_evidence import RemoveEvidenceDialog
+from .relink_image import RelinkImageDialog
+
+# Add Folder dialog (directory evidence)
+from .add_folder_evidence import AddFolderEvidenceDialog
+
+# Evidence Name dialog (an image whose name the case has)
+from .evidence_name import EvidenceNameDialog
 
 # Progress and validation dialogs
 from .progress import (
@@ -69,7 +76,9 @@ from .sandbox_browser import (
     SandboxSettings as DialogSandboxSettings,  # Alias to avoid conflict with config
     open_url_sandboxed,
     open_url_external_sandboxed,
+    start_browser_in_firejail,
     get_sandbox_availability,
+    find_firejail,
     has_firejail,
     has_firejail_compatible_browser,
     detect_browser,
@@ -84,6 +93,14 @@ from .deduplicate_urls import DeduplicateUrlsDialog
 # Tag & Match summary inspector
 from .tag_match_summary import TagMatchSummaryDialog
 
+# Result of Find Similar (Images tab and Download tab)
+from .similar_images import (
+    SimilarImagesDialog,
+    SimilarReference,
+    describe_similarity,
+    similar_count_line,
+)
+
 __all__ = [
     # Utilities
     "show_error_dialog",
@@ -92,6 +109,10 @@ __all__ = [
     "PartitionSelectionDialog",
     # Evidence removal
     "RemoveEvidenceDialog",
+    "RelinkImageDialog",
+    # Folder evidence
+    "AddFolderEvidenceDialog",
+    "EvidenceNameDialog",
     # Progress
     "EnhancedProgressDialog",
     "ValidationDialog",
@@ -123,7 +144,9 @@ __all__ = [
     "DialogSandboxSettings",
     "open_url_sandboxed",
     "open_url_external_sandboxed",
+    "start_browser_in_firejail",
     "get_sandbox_availability",
+    "find_firejail",
     "has_firejail",
     "has_firejail_compatible_browser",
     "detect_browser",
@@ -133,4 +156,9 @@ __all__ = [
     "DeduplicateUrlsDialog",
     # Tag & Match summary
     "TagMatchSummaryDialog",
+    # Find Similar
+    "SimilarImagesDialog",
+    "SimilarReference",
+    "describe_similarity",
+    "similar_count_line",
 ]

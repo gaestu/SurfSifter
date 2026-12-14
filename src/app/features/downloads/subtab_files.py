@@ -6,12 +6,12 @@ Extracted from downloads/tab.py
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QCheckBox,
     QPushButton,
-    QLabel,
     QLineEdit,
     QComboBox,
     QSpinBox,
@@ -31,15 +30,23 @@ from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
 )
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtCore import QUrl
+from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
+from app.common.file_export import ExportItem, export_files, show_export_result
+from app.common.local_files import open_file_or_explain, open_folder
 
 from app.data.case_data import CaseDataAccess
 from core.file_classifier import FILE_TYPE_LABELS
 from app.features.downloads.workers import DownloadsListWorker
-from app.features.downloads.helpers import get_downloads_folder
+from app.features.downloads.helpers import (
+    TLS_NOT_VERIFIED_COLOR,
+    TLS_NOT_VERIFIED_TOOLTIP,
+    get_downloads_folder,
+    tls_state_text,
+)
+from app.services.query_loader import wait_or_retire
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DownloadedFilesPanel(QWidget):
@@ -80,21 +87,21 @@ class DownloadedFilesPanel(QWidget):
         # Filters
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Type:"))
+        filter_layout.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         for ftype in ["video", "audio", "document", "archive", "other"]:
-            self.type_filter.addItem(FILE_TYPE_LABELS.get(ftype, ftype), ftype)
+            self.type_filter.addItem(shown_text(FILE_TYPE_LABELS.get(ftype, ftype)), ftype)
         self.type_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.type_filter)
 
-        filter_layout.addWidget(QLabel("Domain:"))
+        filter_layout.addWidget(PlainLabel("Domain:"))
         self.domain_filter = QComboBox()
         self.domain_filter.addItem("All", "")
         self.domain_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.domain_filter)
 
-        filter_layout.addWidget(QLabel("Search:"))
+        filter_layout.addWidget(PlainLabel("Search:"))
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Filter by filename...")
         self.search_edit.setClearButtonEnabled(True)
@@ -106,9 +113,9 @@ class DownloadedFilesPanel(QWidget):
 
         # Table
         self.table = QTableWidget()
-        self.table.setColumnCount(6)
+        self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels([
-            "Filename", "Type", "Size", "Domain", "Downloaded", "SHA256"
+            "Filename", "Type", "Size", "Domain", "Downloaded", "SHA256", "TLS"
         ])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.setColumnWidth(1, 80)
@@ -116,6 +123,7 @@ class DownloadedFilesPanel(QWidget):
         self.table.setColumnWidth(3, 120)
         self.table.setColumnWidth(4, 140)
         self.table.setColumnWidth(5, 120)
+        self.table.setColumnWidth(6, 90)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
@@ -148,7 +156,7 @@ class DownloadedFilesPanel(QWidget):
         layout.addLayout(actions_layout)
 
         # Status
-        self.status_label = QLabel("0 files downloaded")
+        self.status_label = PlainLabel("0 files downloaded")
         layout.addWidget(self.status_label)
 
     def _on_filter_changed(self):
@@ -252,7 +260,7 @@ class DownloadedFilesPanel(QWidget):
                 self.domain_filter.clear()
                 self.domain_filter.addItem("All", "")
                 for domain in domains:
-                    self.domain_filter.addItem(domain, domain)
+                    self.domain_filter.addItem(shown_text(domain), domain)
 
                 # Restore selection
                 selection_kept = not current
@@ -276,19 +284,19 @@ class DownloadedFilesPanel(QWidget):
 
         for row, download in enumerate(self._downloads):
             # Filename
-            filename_item = QTableWidgetItem(download.get("filename") or "")
+            filename_item = shown_item(QTableWidgetItem(), download.get("filename") or "")
             filename_item.setData(Qt.UserRole, download)
             self.table.setItem(row, 0, filename_item)
 
             # Type
-            self.table.setItem(row, 1, QTableWidgetItem(download.get("file_type") or ""))
+            self.table.setItem(row, 1, shown_item(QTableWidgetItem(), download.get("file_type") or ""))
 
             # Size
             size = download.get("size_bytes") or 0
-            self.table.setItem(row, 2, QTableWidgetItem(self._format_size(size)))
+            self.table.setItem(row, 2, shown_item(QTableWidgetItem(), self._format_size(size)))
 
             # Domain
-            self.table.setItem(row, 3, QTableWidgetItem(download.get("domain") or ""))
+            self.table.setItem(row, 3, shown_item(QTableWidgetItem(), download.get("domain") or ""))
 
             # Downloaded timestamp
             completed = download.get("completed_at_utc") or ""
@@ -299,13 +307,20 @@ class DownloadedFilesPanel(QWidget):
                     completed = dt.strftime("%Y-%m-%d %H:%M")
                 except Exception:
                     pass
-            self.table.setItem(row, 4, QTableWidgetItem(completed))
+            self.table.setItem(row, 4, shown_item(QTableWidgetItem(), completed))
 
             # SHA256 (truncated)
             sha256 = download.get("sha256") or ""
             if sha256:
                 sha256 = sha256[:16] + "..."
-            self.table.setItem(row, 5, QTableWidgetItem(sha256))
+            self.table.setItem(row, 5, shown_item(QTableWidgetItem(), sha256))
+
+            # Whether the run verified TLS certificates (#183)
+            tls_item = shown_item(QTableWidgetItem(), tls_state_text(download.get("tls_verified")))
+            if download.get("tls_verified") == 0:
+                tls_item.setForeground(QColor(TLS_NOT_VERIFIED_COLOR))
+                tls_item.setToolTip(plain_text(TLS_NOT_VERIFIED_TOOLTIP))
+            self.table.setItem(row, 6, tls_item)
 
     @staticmethod
     def _format_size(size_bytes: int) -> str:
@@ -339,14 +354,8 @@ class DownloadedFilesPanel(QWidget):
             return
 
         download = item.data(Qt.UserRole)
-        if not download or not self.case_folder:
-            return
-
-        dest_path = download.get("dest_path")
-        if dest_path:
-            full_path = self.case_folder / dest_path
-            if full_path.exists():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(full_path)))
+        if download:
+            self._open_download(download)
 
     def _show_context_menu(self, pos):
         """Show context menu."""
@@ -383,14 +392,14 @@ class DownloadedFilesPanel(QWidget):
         menu.exec_(self.table.mapToGlobal(pos))
 
     def _open_download(self, download: Dict[str, Any]):
-        """Open downloaded file."""
+        """Open a downloaded file, if its type is one that is shown or played."""
         if not self.case_folder:
             return
         dest_path = download.get("dest_path")
         if dest_path:
             full_path = self.case_folder / dest_path
             if full_path.exists():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(full_path)))
+                open_file_or_explain(self, full_path)
 
     def _open_containing_folder(self, download: Dict[str, Any]):
         """Open folder containing the file."""
@@ -399,8 +408,7 @@ class DownloadedFilesPanel(QWidget):
         dest_path = download.get("dest_path")
         if dest_path:
             full_path = self.case_folder / dest_path
-            if full_path.parent.exists():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(full_path.parent)))
+            open_folder(full_path.parent)
 
     def _on_tag_clicked(self):
         """Tag selected downloaded files."""
@@ -439,20 +447,17 @@ class DownloadedFilesPanel(QWidget):
         if not folder:
             return
 
-        import shutil
-        exported = 0
+        items = []
         for download in selected:
             dest_path = download.get("dest_path")
             if dest_path and self.case_folder:
                 src = self.case_folder / dest_path
-                if src.exists():
-                    try:
-                        shutil.copy2(src, Path(folder) / src.name)
-                        exported += 1
-                    except Exception as e:
-                        logger.warning("Failed to export %s: %s", src, e)
-
-        QMessageBox.information(self, "Export Complete", f"Exported {exported} files.")
+                items.append(ExportItem(src, src.name, dest_path))
+            else:
+                label = download.get("filename") or download.get("url") or "download"
+                items.append(ExportItem(None, label, label))
+        result = export_files(items, Path(folder))
+        show_export_result(self, result, "file", "files")
 
     def _on_properties_clicked(self):
         """Show properties of selected file."""
@@ -476,8 +481,9 @@ class DownloadedFilesPanel(QWidget):
         props.append(f"Downloaded: {download.get('completed_at_utc', 'N/A')}")
         props.append(f"Duration: {download.get('duration_seconds', 0):.2f}s")
         props.append(f"Path: {download.get('dest_path', 'N/A')}")
+        props.append(f"TLS: {tls_state_text(download.get('tls_verified'))}")
 
-        QMessageBox.information(self, "File Properties", "\n".join(props))
+        QMessageBox.information(self, "File Properties", plain_text("\n".join(props)))
 
     def _on_open_folder_clicked(self):
         """Open downloads folder."""
@@ -488,7 +494,7 @@ class DownloadedFilesPanel(QWidget):
             self.case_folder, self.evidence_id, self.case_db_path
         )
         if downloads_folder and downloads_folder.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(downloads_folder)))
+            open_folder(downloads_folder)
         else:
             QMessageBox.information(self, "No Downloads", "Downloads folder does not exist yet.")
 
@@ -522,13 +528,14 @@ class DownloadedFilesPanel(QWidget):
                 self._worker.error.disconnect()
             except (RuntimeError, TypeError):
                 pass
+            # The workers read through database connections: one that does
+            # not stop in time is kept until it has ended (``wait_or_retire``),
+            # not terminated, where a change of case and Remove Evidence wait
+            # for it (issue #185)
             if self._worker.isRunning():
                 self._worker.requestInterruption()
                 self._worker.quit()
-                if not self._worker.wait(2000):
-                    logger.warning("DownloadsListWorker did not stop in 2s, terminating")
-                    self._worker.terminate()
-                    self._worker.wait(500)
+                wait_or_retire(self._worker, 2000, "DownloadsListWorker")
             self._worker = None
 
         # Stop all pending workers
@@ -541,10 +548,7 @@ class DownloadedFilesPanel(QWidget):
             if worker.isRunning():
                 worker.requestInterruption()
                 worker.quit()
-                if not worker.wait(1000):
-                    logger.warning("Pending DownloadsListWorker did not stop, terminating")
-                    worker.terminate()
-                    worker.wait(500)
+                wait_or_retire(worker, 1000, "Pending DownloadsListWorker")
         self._pending_workers.clear()
 
         logger.debug("DownloadedFilesPanel shutdown complete")

@@ -13,9 +13,10 @@ Data Format:
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
+
+from core.logging import get_logger
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
@@ -36,7 +37,7 @@ __all__ = [
     "discover_unknown_sync_keys",
 ]
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 def chrome_timestamp_to_iso(timestamp: int) -> Optional[str]:

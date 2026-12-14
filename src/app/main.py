@@ -1,9 +1,25 @@
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and not getattr(sys.flags, "safe_path", False):
+    # "python -m app.main" puts the folder it is started from first on the
+    # module search path, before the packages of the application. The other
+    # ways to start do not: the "surfsifter" command, "python src/run.py", a
+    # build, and Python with -P. Refused here, before any package of the
+    # application or of its dependencies is imported. (It cannot help when
+    # the start folder holds a module with the name of one that Python
+    # itself imports first; that is why this way to start is not offered.)
+    raise SystemExit(
+        "SurfSifter is not started with 'python -m app.main': that command loads "
+        "Python modules from the folder it is started in.\n"
+        "Start it with 'surfsifter' (from the source tree: 'poetry run surfsifter')."
+    )
+
 import logging
 import html
+import os
 import sqlite3
-import sys
 import time
 import weakref
 from contextlib import contextmanager
@@ -18,7 +34,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -35,27 +50,49 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap, QColor
+from app.common.gui_text import PlainLabel, PlainMessageBox, install_stored_text_copy, plain_text, shown_text
+from app.common.log_box import append_log_record
+from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
+from core.app_paths import app_root
 from core.config import AppConfig, load_app_config
 from core.validation import validate_case_full, ValidationReport
 from core.audit_logging import AuditLogger
 from core.database import create_process_log, finalize_process_log, init_db
-from core.database import DatabaseManager, find_case_database, slugify_label
+from core.database import (
+    DatabaseManager,
+    evidence_label_slug,
+    evidence_with_same_slug,
+    find_case_database,
+    free_evidence_label,
+    insert_evidence,
+    relink_evidence_source,
+    slugify_label,
+)
+from core.database.manager import clear_refused_evidences
 from core.evidence_fs import MountedFS, PyEwfTskFS, find_ewf_segments, list_ewf_partitions
-from core.logging import configure_logging, get_logger
+from core.ewf_identity import RelinkCheck, identity_json, read_ewf_identity
+from core.logging import configure_logging, get_logger, log_traceback_text
 
 from .data import STATS_PROCESS_LOG, OverviewStats, discard_case_stats_cache
 from .data.case_data import CaseDataAccess, EvidenceCounts
 from .features.urls import UrlsTab
 from .services.batch_summary import case_wide_summary
 from .services.overview_stats import OverviewStatsLoader
+from .services.query_loader import wait_for_retiring_threads
 from .services.url_search_index_worker import wait_for_url_search_index_builds
 from .features.images import ImagesTab
 from .features.os_artifacts import OSArtifactsTab
 from .features.timeline import TimelineTab
 from .features.tags import TagsTab
 from .features.settings import PreferencesDialog
-from .common.dialogs import show_error_dialog, CreateCaseDialog, ValidationDialog, ExportDialog, ImportDialog, RemoveEvidenceDialog
+from .common.dialogs import show_error_dialog, CreateCaseDialog, ValidationDialog, ExportDialog, ImportDialog, RemoveEvidenceDialog, AddFolderEvidenceDialog, EvidenceNameDialog
+from .common.dialogs import RelinkImageDialog
+from .common.dialogs.relink_image import relink_result_text
+from .services.evidence_access import is_first_segment
+from .services.relink_image_worker import RelinkCheckConfig, RelinkImageCheckTask
+from .common.dialogs.add_folder_evidence import MAX_LABEL_LENGTH
+from .common.dialogs.evidence_name import is_same_image
 from .services.workers import (
     ExecutorTask,
     ExecutorTaskConfig,
@@ -81,6 +118,24 @@ _MAX_COORDINATE = 2**20  # far larger than any desktop
 FILE_LIST_GENERATION_FAILED_TITLE = "File list generation failed"
 FILE_LIST_INCOMPLETE_TITLE = "File list incomplete"
 
+# How long Remove Evidence waits for background work that may still read the
+# evidence before it stops without deleting anything (issue #175)
+REMOVAL_WAIT_MS = 10000
+
+
+class EvidenceRemovalRefused(Exception):
+    """Remove Evidence did not delete anything; the text says why (issue #175)."""
+
+
+# How long a change of case (Open Case, Create Case, Import Case) waits for the
+# background work of the open case, once before and once after its evidence
+# tabs are stopped, before it is refused (issue #185)
+CASE_CHANGE_WAIT_MS = 10000
+
+
+class CaseChangeRefused(Exception):
+    """The open case was not closed; the text says why and what is still running (issue #185)."""
+
 
 def _show_plain_warning(parent, title: str, text: str) -> None:
     """
@@ -89,8 +144,7 @@ def _show_plain_warning(parent, title: str, text: str) -> None:
     For texts that hold tool output or other data from an evidence: a
     message box renders text that looks like HTML as rich text otherwise.
     """
-    box = QMessageBox(QMessageBox.Warning, title, text, QMessageBox.Ok, parent)
-    box.setTextFormat(Qt.PlainText)
+    box = PlainMessageBox(QMessageBox.Warning, title, text, QMessageBox.Ok, parent)
     box.exec()
 
 
@@ -124,13 +178,12 @@ class MainWindow(QMainWindow):
         self.settings_file = settings_file
         self._restore_window_geometry()
 
-        # Apply logging config (level, rotation sizes)
+        # Apply logging config (level, size at which a new log file is started)
         log_level = getattr(logging, self.app_config.logging.level.upper(), logging.INFO)
         configure_logging(
             self.app_config.logs_dir,
             level=log_level,
             max_bytes=self.app_config.logging.app_log_max_mb * 1024 * 1024,
-            backup_count=self.app_config.logging.app_log_backup_count
         )
         self.logger = get_logger("app.gui")
 
@@ -170,9 +223,7 @@ class MainWindow(QMainWindow):
         # Forensic audit logging
         logging_config = {
             "case_log_max_mb": self.app_config.logging.case_log_max_mb,
-            "case_log_backup_count": self.app_config.logging.case_log_backup_count,
             "evidence_log_max_mb": self.app_config.logging.evidence_log_max_mb,
-            "evidence_log_backup_count": self.app_config.logging.evidence_log_backup_count,
         }
         self.audit_logger = AuditLogger(logging_config)
 
@@ -196,6 +247,9 @@ class MainWindow(QMainWindow):
         self._case_load_set_value_depth = 0
         # Result or error handler calls that arrived inside setValue()
         self._case_load_deferred: List[Callable[[], None]] = []
+        # True while _close_open_case runs (issue #185): handlers of finished
+        # work run inside it and may handle input (processEvents)
+        self._closing_open_case = False
 
         self._setup_ui()
         self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
@@ -205,6 +259,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """Handle application close - cancel all running tasks and wait for thread pool."""
+        if self._case_change_busy():
+            event.ignore()
+            return
         LOGGER.info("Application closing - shutting down workers...")
         self._persist_window_geometry()
 
@@ -222,16 +279,37 @@ class MainWindow(QMainWindow):
             self._case_load_task = None
         self._case_load_generation += 1
 
+        # A Relink Image check reads the whole image: it is cancelled, and
+        # its end no longer shows a message (issue #41)
+        for task in list(self._active_tasks):
+            if isinstance(task, RelinkImageCheckTask):
+                try:
+                    task.signals.finished.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+                task.cancel()
+
         # Wait for thread pool to finish (with timeout)
         LOGGER.info("Waiting for background tasks to complete...")
         if not self.thread_pool.waitForDone(5000):  # 5 second timeout
             LOGGER.warning("Some background tasks did not complete in time - forcing exit")
+        # Tab workers that were told to stop are no longer ended by force
+        # (issue #185): wait for them too. The connections of a worker that
+        # is still running are left open, as closing a connection that
+        # another thread uses ends the process; main() then ends the process
+        # without waiting for the worker (_end_process)
+        tab_workers_ended = wait_for_retiring_threads(5000)
+        if not tab_workers_ended:
+            LOGGER.warning(
+                "Some tab workers did not end in time; their database connections are left open "
+                "until the process ends"
+            )
 
         # Close audit loggers
         if hasattr(self, 'audit_logger') and self.audit_logger:
             self.audit_logger.close()
 
-        if self.db_manager is not None:
+        if self.db_manager is not None and tab_workers_ended:
             self.db_manager.close_all()
         if self.conn is not None:
             try:
@@ -305,7 +383,7 @@ class MainWindow(QMainWindow):
 
         # Header with buttons and settings
         header_layout = QHBoxLayout()
-        self.case_label = QLabel("No case open.")
+        self.case_label = PlainLabel("No case open.")
         self.case_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
         self.open_case_button = QPushButton("Open Case")
@@ -318,14 +396,32 @@ class MainWindow(QMainWindow):
         self.add_evidence_button.setEnabled(False)
         self.add_evidence_button.clicked.connect(self._add_evidence_dialog)
 
+        # A folder (mounted image, logical copy) has its own form (issue #146)
+        self.add_folder_button = QPushButton("Add Folder")
+        self.add_folder_button.setToolTip(
+            "Add a folder as evidence, for example a mounted image or a logical copy"
+        )
+        self.add_folder_button.setEnabled(False)
+        self.add_folder_button.clicked.connect(self._add_folder_evidence_dialog)
+
         self.remove_evidence_button = QPushButton("Remove Evidence")
         self.remove_evidence_button.setEnabled(False)
         self.remove_evidence_button.clicked.connect(self._remove_evidence_dialog)
 
+        # Point an evidence at its moved image, after a hash check (issue #41)
+        self.relink_image_button = QPushButton("Relink Image")
+        self.relink_image_button.setToolTip(
+            "Point an evidence at its image after the image or the case was moved"
+        )
+        self.relink_image_button.setEnabled(False)
+        self.relink_image_button.clicked.connect(self._relink_image_dialog)
+
         header_layout.addWidget(self.open_case_button)
         header_layout.addWidget(self.create_case_button)
         header_layout.addWidget(self.add_evidence_button)
+        header_layout.addWidget(self.add_folder_button)
         header_layout.addWidget(self.remove_evidence_button)
+        header_layout.addWidget(self.relink_image_button)
         header_layout.addStretch()
         header_layout.addWidget(self.case_label)
 
@@ -377,7 +473,7 @@ class MainWindow(QMainWindow):
 
         # Status bar with validation warning icon
         status_bar = self.statusBar()
-        self.validation_warning_label = QLabel()
+        self.validation_warning_label = PlainLabel()
         self.validation_warning_label.setVisible(False)
         self.validation_warning_label.setStyleSheet("QLabel { color: #d97000; }")  # Orange text
         self.validation_warning_label.setText("⚠ Validation issues")
@@ -399,7 +495,7 @@ class MainWindow(QMainWindow):
         layout = add_scroll_body(outer)
 
         # Info label explaining workflow
-        info_label = QLabel(
+        info_label = PlainLabel(
             "All partitions are processed automatically. Review them below before running extractors."
         )
         info_label.setWordWrap(True)
@@ -409,17 +505,17 @@ class MainWindow(QMainWindow):
         # Evidence summary statistics (read-only)
         stats_group = QGroupBox("Evidence Summary")
         stats_form = QFormLayout()
-        urls_count_label = QLabel("—")
-        images_count_label = QLabel("—")
-        indicators_count_label = QLabel("—")
-        last_run_label = QLabel("—")
-        coverage_label = QLabel("Full Image (all partitions)")
+        urls_count_label = PlainLabel("—")
+        images_count_label = PlainLabel("—")
+        indicators_count_label = PlainLabel("—")
+        last_run_label = PlainLabel("—")
+        coverage_label = PlainLabel("Full Image (all partitions)")
         coverage_label.setStyleSheet("color: green; font-weight: bold;")
-        stats_form.addRow(QLabel("Partition Coverage"), coverage_label)
-        stats_form.addRow(QLabel("URLs"), urls_count_label)
-        stats_form.addRow(QLabel("Images"), images_count_label)
-        stats_form.addRow(QLabel("Indicators"), indicators_count_label)
-        stats_form.addRow(QLabel("Last Extraction (UTC)"), last_run_label)
+        stats_form.addRow(PlainLabel("Partition Coverage"), coverage_label)
+        stats_form.addRow(PlainLabel("URLs"), urls_count_label)
+        stats_form.addRow(PlainLabel("Images"), images_count_label)
+        stats_form.addRow(PlainLabel("Indicators"), indicators_count_label)
+        stats_form.addRow(PlainLabel("Last Extraction (UTC)"), last_run_label)
         stats_group.setLayout(stats_form)
         layout.addWidget(stats_group)
 
@@ -432,10 +528,10 @@ class MainWindow(QMainWindow):
         # Tag summary statistics
         tag_group = QGroupBox("Tag Summary")
         tag_form = QFormLayout()
-        tags_count_label = QLabel("—")
-        tagged_artifacts_label = QLabel("—")
-        tag_form.addRow(QLabel("Total Tags"), tags_count_label)
-        tag_form.addRow(QLabel("Tagged Artifacts"), tagged_artifacts_label)
+        tags_count_label = PlainLabel("—")
+        tagged_artifacts_label = PlainLabel("—")
+        tag_form.addRow(PlainLabel("Total Tags"), tags_count_label)
+        tag_form.addRow(PlainLabel("Tagged Artifacts"), tagged_artifacts_label)
         tag_group.setLayout(tag_form)
         layout.addWidget(tag_group)
 
@@ -446,7 +542,7 @@ class MainWindow(QMainWindow):
         disk_group = QGroupBox("Disk & Partitions")
         disk_layout = QVBoxLayout()
 
-        disk_info_label = QLabel(
+        disk_info_label = PlainLabel(
             "Partitions are detected for reference. The analyzer processes the entire E01 image."
         )
         disk_info_label.setWordWrap(True)
@@ -465,7 +561,6 @@ class MainWindow(QMainWindow):
         # Overview text browser (read-only)
         overview_text = QTextBrowser()
         overview_text.setReadOnly(True)
-        overview_text.setOpenExternalLinks(True)
         overview_text.setOpenLinks(True)
         layout.addWidget(overview_text)
 
@@ -630,6 +725,8 @@ class MainWindow(QMainWindow):
         images_tab = ImagesTab()
         with self._discard_sub_tab_on_failure(images_tab):
             images_tab.set_thumbnail_size(self.settings.general.thumbnail_size)
+            # For the line of Compute Missing Hashes in the evidence log (#164)
+            images_tab.set_audit_logger(self.audit_logger)
             images_tab.hashLookupFinished.connect(
                 lambda tabs=evidence_tabs: self._on_hash_lookup_finished(tabs)
             )
@@ -763,7 +860,7 @@ class MainWindow(QMainWindow):
     def _build_placeholder_tab(self, label: str) -> QWidget:
         widget = QWidget()
         layout = QVBoxLayout()
-        layout.addWidget(QLabel(f"{label} tab placeholder – functionality coming soon."))
+        layout.addWidget(PlainLabel(f"{label} tab placeholder – functionality coming soon."))
         layout.addStretch()
         widget.setLayout(layout)
         return widget
@@ -857,7 +954,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Validation Error",
-                f"Validation failed:\n{exc}"
+                plain_text(f"Validation failed:\n{exc}")
             )
 
     def _show_validation_dialog(self) -> None:
@@ -874,6 +971,8 @@ class MainWindow(QMainWindow):
 
     def _open_case_file_dialog(self) -> None:
         """Open an existing case by selecting its SQLite database file."""
+        if self._case_change_busy():
+            return
         db_file, _ = QFileDialog.getOpenFileName(
             self,
             "Select Case Database",
@@ -901,6 +1000,8 @@ class MainWindow(QMainWindow):
 
     def _create_case_dialog(self) -> None:
         """Show dialog to create a new case with metadata."""
+        if self._case_change_busy():
+            return
         dialog = CreateCaseDialog(self, self.browse_dir)
         if dialog.exec() != QDialog.Accepted:
             return
@@ -908,6 +1009,14 @@ class MainWindow(QMainWindow):
         case_data = dialog.get_case_data()
         case_folder = case_data['case_folder']
         db_filename = case_data['db_filename']
+
+        # A write to the open case refuses the change before anything is made
+        # (issue #185); the rest of the check comes in _open_case
+        refusal = self._open_writes_refusal()
+        if refusal is not None:
+            self.logger.info("Case not created: %s", refusal)
+            _show_plain_warning(self, "Case Not Created", refusal)
+            return
 
         # Check if folder already exists (user chose to open it)
         if case_folder.exists():
@@ -921,7 +1030,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(
                     self,
                     "Error",
-                    f"Case folder exists but database file not found:\n{str(db_path)}"
+                    plain_text(f"Case folder exists but database file not found:\n{str(db_path)}")
                 )
                 return
 
@@ -933,7 +1042,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to create case folder:\n{exc}"
+                plain_text(f"Failed to create case folder:\n{exc}")
             )
             self.logger.exception("Failed to create case folder")
             return
@@ -967,7 +1076,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to initialize case database:\n{exc}"
+                plain_text(f"Failed to initialize case database:\n{exc}")
             )
             self.logger.exception("Failed to initialize database")
             # Clean up failed folder
@@ -978,7 +1087,11 @@ class MainWindow(QMainWindow):
             return
 
         # Open the newly created case
-        self._open_case(case_folder, db_path)
+        self._open_case(
+            case_folder, db_path,
+            refused_note=f"The new case was created but not opened. Its database is:\n{db_path}\n"
+            "Open it with Open Case later.",
+        )
 
     def _validate_case_database(self, db_path: Path) -> bool:
         """
@@ -1005,23 +1118,22 @@ class MainWindow(QMainWindow):
             self.logger.warning("Failed to validate database %s: %s", db_path, exc)
             return False
 
-    def _open_case(self, case_path: Path, db_path: Optional[Path] = None) -> None:
+    def _open_case(self, case_path: Path, db_path: Optional[Path] = None, *, refused_note: str = "") -> bool:
         """
         Open a case folder with background loading (Phase 2).
 
         Shows a progress dialog while loading case data in a background thread,
         keeping the UI responsive.
+
+        The case that is open is closed first (``_close_open_case``). When
+        that is refused, a message says why, with ``refused_note`` added
+        below, and nothing is loaded.
+
+        Returns:
+            False if the change of case was refused, True if the load started.
         """
-        # Clean up any existing case state
-        if self.db_manager is not None:
-            self.db_manager.close_all()
-            self.db_manager = None
-        if self.conn is not None:
-            try:
-                self.conn.close()
-            except Exception:
-                pass
-            self.conn = None
+        if not self._close_open_case(refused_note):
+            return False
 
         # Store for use after loading
         self._pending_case_path = case_path
@@ -1068,6 +1180,271 @@ class MainWindow(QMainWindow):
         # Start the background task
         self.logger.info("Starting background case load for %s", case_path)
         start_task(self._case_load_task)
+        return True
+
+    def _close_open_case(self, refused_note: str = "") -> bool:
+        """
+        Stop the work of the open case and close its database connections,
+        before another case is opened (issue #185).
+
+        Closing a connection while another thread runs a statement on it ends
+        the process, so the case is closed only once no other thread can use
+        its connections (``_stop_open_case_work``). Otherwise a message says
+        what is still running, with ``refused_note`` added below; the
+        connections stay open and False is returned.
+
+        While it runs, ``_closing_open_case`` is set: the handlers that run
+        inside it may handle input, and a close of the window, another change
+        of case and Remove Evidence are then not done (``_case_change_busy``).
+        """
+        refusal: Optional[CaseChangeRefused] = None
+        self._closing_open_case = True
+        try:
+            self._stop_open_case_work()
+            if self.db_manager is not None:
+                self.db_manager.close_all()
+                self.db_manager = None
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
+        except CaseChangeRefused as exc:
+            refusal = exc
+        finally:
+            self._closing_open_case = False
+        if refusal is not None:
+            self.logger.info("Open case not closed: %s", refusal)
+            text = f"{refusal}\n\n{refused_note}" if refused_note else str(refusal)
+            _show_plain_warning(self, "Case Not Opened", text)
+            return False
+        return True
+
+    def _case_change_busy(self) -> bool:
+        """
+        True while the open case is being closed (``_close_open_case``); a
+        status bar line then says that the action was not done (issue #185).
+
+        For a close of the window, Open Case, Create Case, Import Case and
+        Remove Evidence, which can get in through a handler that handles
+        events while the change of case waits.
+        """
+        if not self._closing_open_case:
+            return False
+        self.logger.info("Action not done: the open case is being closed")
+        self.statusBar().showMessage(
+            "The open case is being closed; try again when that has ended.", 10000
+        )
+        return True
+
+    def _stop_open_case_work(self) -> None:
+        """
+        Make sure that no other thread uses a connection of the open case
+        any more (issue #185).
+
+        1. A write to a database of the case (an extraction, an ingestion,
+           Run All, a case-wide run) refuses the change; nothing is stopped.
+        2. The tasks of the thread pool are waited for before the evidence
+           tabs are stopped, and the signals they sent before they ended are
+           handled while the case is still open; what those handlers start
+           (such as the processing of downloaded images) is waited for in
+           the same time. If it does not end in time, nothing is stopped.
+           A write opened meanwhile refuses the change as in step 1.
+        3. The evidence tabs are shut down as when the application closes,
+           and the Overview loader, the URL search index builds, the tab
+           workers that are still ending and the thread pool are waited for.
+        4. A write opened meanwhile refuses the change; the evidence tabs
+           were stopped.
+
+        Raises:
+            CaseChangeRefused: The text says what is still running and what
+                the user can do
+        """
+        if self.case_data is None and self.db_manager is None:
+            return  # no case open
+
+        refusal = self._open_writes_refusal()
+        if refusal is not None:
+            raise CaseChangeRefused(refusal)
+
+        if not self._settle_thread_pool(CASE_CHANGE_WAIT_MS):
+            raise CaseChangeRefused(
+                "Background work of the open case is still running and may still use its databases:\n\n"
+                + "\n".join(self._case_work_still_running(threads=False))
+                + "\n\nThe open case was not changed and stays open. Try again when the work has ended."
+            )
+        # A handler that ran in the wait may have started a run that writes
+        refusal = self._open_writes_refusal()
+        if refusal is not None:
+            raise CaseChangeRefused(refusal)
+
+        if hasattr(self, 'main_tabs'):
+            self._shutdown_all_evidence_tabs()
+        if not self._wait_for_background_work(None, CASE_CHANGE_WAIT_MS, any_evidence=True):
+            text = (
+                "Background work of the open case is still running and may still use its databases:\n\n"
+                + "\n".join(self._case_work_still_running(threads=True))
+                + "\n\nThe open case stays open, but the background work of its evidence tabs was "
+                "stopped. Try again in a moment, or open the case again to go on working with it."
+            )
+            self._refresh_overview_after_stop()
+            raise CaseChangeRefused(text)
+
+        # Directly before the connections are closed
+        refusal = self._open_writes_refusal(tabs_stopped=True)
+        if refusal is not None:
+            self._refresh_overview_after_stop()
+            raise CaseChangeRefused(refusal)
+
+    def _refresh_overview_after_stop(self) -> None:
+        """
+        Load the Overview of the tab shown again after a refused change of
+        case: the wait cancelled its load (as in ``_remove_evidence``).
+        """
+        try:
+            self._refresh_counts()
+        except Exception as exc:
+            self.logger.warning("Could not refresh the Overview: %s", exc)
+
+    def _settle_thread_pool(self, timeout_ms: int) -> bool:
+        """
+        Wait for the tasks of the thread pool and handle the signals they
+        sent, until no task runs any more (issue #185). Returns False if that
+        is not reached within ``timeout_ms`` in all.
+
+        A task's signals are queued to this thread and are handled only when
+        it handles events again: a download run that ended during the wait
+        still has to write its rows to the downloads table and may start the
+        processing of the images it downloaded. Its handlers run here, while
+        the databases of the case are still open, and what they start is
+        waited for in turn.
+
+        The posted ``QEvent.MetaCall`` events are delivered: the queued
+        signal calls of all threads to this one, and the timers of
+        ``QTimer.singleShot(0, ...)``, which PySide posts as such calls. The
+        handlers are those of the evidence tabs too, and a handler may handle
+        all events (``processEvents``, or a message box): input, also a close
+        of the window, can then get in. ``_close_open_case`` refuses the
+        actions that could harm (``_case_change_busy``), and
+        ``_stop_open_case_work`` checks again for a write that was opened.
+        """
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000
+
+        def remaining_ms() -> int:
+            return max(0, int((deadline - time.monotonic()) * 1000))
+
+        while True:
+            if not self.thread_pool.waitForDone(remaining_ms()):
+                return False
+            QCoreApplication.sendPostedEvents(None, QEvent.MetaCall)
+            if self.thread_pool.waitForDone(0):
+                # A task that ended while they were handled has sent its
+                # signals by now
+                QCoreApplication.sendPostedEvents(None, QEvent.MetaCall)
+                if self.thread_pool.waitForDone(0):
+                    return True
+            # The handlers keep starting tasks: not past the time given
+            if remaining_ms() == 0:
+                return False
+
+    def _open_writes_refusal(self, *, tabs_stopped: bool = False) -> Optional[str]:
+        """
+        The text that refuses a change of case while a write to a database of
+        the open case is open, for any evidence (issue #185), or None.
+
+        An open write is an open statistics write scope: the extractions,
+        ingestions, Run All and Purge Data of the Extractors tab and
+        Case-Wide Extract & Ingest hold one while they write. Such a run is
+        not stopped from here. With ``tabs_stopped`` the text says that the
+        background work of the evidence tabs was stopped (a check after
+        ``_shutdown_all_evidence_tabs``).
+        """
+        if self.case_data is None:
+            return None
+        evidence_ids = self.case_data.stats_cache.evidences_with_open_writes()
+        if not evidence_ids:
+            return None
+        labels = self._evidence_labels()
+        lines = "\n".join(
+            f"• {self._evidence_name(labels, evidence_id, start=True)} is being extracted or ingested."
+            for evidence_id in evidence_ids
+        )
+        if tabs_stopped:
+            return (
+                "The open case cannot be closed while its databases are written to:\n\n"
+                f"{lines}\n\n"
+                "The open case stays open, but the background work of its evidence tabs was stopped. "
+                "Cancel the run or wait until it has ended, then try again, or open the case again "
+                "to go on working with it."
+            )
+        return (
+            "The open case cannot be closed while its databases are written to:\n\n"
+            f"{lines}\n\n"
+            "Cancel the run or wait until it has ended, then try again. The open case was not "
+            "changed and stays open."
+        )
+
+    def _case_work_still_running(self, *, threads: bool) -> List[str]:
+        """
+        What of the background work of the open case still runs, one line each
+        for a message (issue #185). Does not wait.
+
+        With ``threads`` also the Overview loader, the URL search index builds
+        and the tab workers that were told to stop and are still ending.
+        """
+        lines: List[str] = []
+        labels: Optional[Dict[int, str]] = None
+
+        def name(evidence_id: int) -> str:
+            nonlocal labels
+            if labels is None:
+                labels = self._evidence_labels()
+            return self._evidence_name(labels, evidence_id)
+
+        known_tasks = 0
+        download = self._download_task
+        if download is not None and not download.run_ended():
+            known_tasks += 1
+            lines.append(f"• The download run of {name(download.config.evidence_id)}")
+        for task in list(self._post_process_tasks.values()):
+            if not task.run_ended():
+                known_tasks += 1
+                lines.append(f"• The processing of the images downloaded for {name(task.config.evidence_id)}")
+        for task in list(self._case_load_tasks.values()):
+            if not task.run_ended():
+                known_tasks += 1
+                lines.append("• The loading of a case")
+        if threads:
+            loader = self._overview_loader
+            if loader is not None and not loader.wait_idle(0):
+                lines.append("• The loading of the Overview statistics")
+            if not wait_for_url_search_index_builds(0):
+                lines.append("• The build of the URL search index of an evidence")
+            if not wait_for_retiring_threads(0):
+                lines.append("• Work of an evidence tab that was told to stop and has not ended yet")
+        if self.thread_pool.activeThreadCount() > known_tasks or not lines:
+            lines.append(
+                "• Another background task (for example a timeline build or an export from the File List)"
+            )
+        return lines
+
+    def _evidence_labels(self) -> Dict[int, str]:
+        """The names of the evidences of the open case by id; empty if they cannot be read."""
+        if self.case_data is None:
+            return {}
+        try:
+            return {int(evidence["id"]): evidence.get("label") or "" for evidence in self.case_data.list_evidences()}
+        except Exception as exc:
+            self.logger.warning("Could not read the evidences of the open case: %s", exc)
+            return {}
+
+    @staticmethod
+    def _evidence_name(labels: Dict[int, str], evidence_id: int, *, start: bool = False) -> str:
+        """``evidence 'name'`` for a message (``Evidence`` with ``start``); the id if it has no name."""
+        word = "Evidence" if start else "evidence"
+        label = labels.get(int(evidence_id))
+        return f"{word} '{label}'" if label else f"{word} id={int(evidence_id)}"
 
     def _on_case_load_progress(self, percent: int, message: str, generation: int) -> None:
         """Handle progress updates from case loading task."""
@@ -1083,7 +1460,7 @@ class MainWindow(QMainWindow):
         # loop when the outermost setValue() has returned, so the case UI and
         # the message boxes are not created from in here. A counter, because
         # a second progress signal can arrive inside the first.
-        progress.setLabelText(message)
+        progress.setLabelText(plain_text(message))
         self._case_load_set_value_depth += 1
         try:
             progress.setValue(percent)
@@ -1140,9 +1517,12 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(
             self,
             "Error",
-            f"Failed to open case:\n{error}",
+            plain_text(f"Failed to open case:\n{error}"),
         )
-        self.logger.error("Case load error: %s\n%s", error, traceback_str)
+        # The traceback is a text here, not an exception
+        log_traceback_text(
+            self.logger, logging.ERROR, "Case load error: %s", error, traceback_text=traceback_str
+        )
 
     def _on_case_load_result(self, result: CaseLoadResult, generation: int) -> None:
         """Handle successful completion of case loading."""
@@ -1170,7 +1550,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to open case:\n{result.error}",
+                plain_text(f"Failed to open case:\n{result.error}"),
             )
             self.logger.error("Case load failed: %s", result.error)
             return
@@ -1180,6 +1560,9 @@ class MainWindow(QMainWindow):
 
     def _apply_loaded_case(self, result: CaseLoadResult) -> None:
         """Apply loaded case data to the UI (runs on main thread)."""
+        # Evidences removed in an earlier session of this case are not
+        # refused any more (issue #175): a new session of the case starts
+        clear_refused_evidences(result.db_path)
         self.db_manager = result.db_manager
         self.conn = self.db_manager.get_case_conn() if self.db_manager else None
         self.case_path = result.case_path
@@ -1195,7 +1578,9 @@ class MainWindow(QMainWindow):
 
         self._update_case_label(result.case_path)
         self.add_evidence_button.setEnabled(True)
+        self.add_folder_button.setEnabled(True)
         self.remove_evidence_button.setEnabled(True)
+        self.relink_image_button.setEnabled(True)
         self.validate_case_action.setEnabled(True)
         self.export_case_action.setEnabled(True)
 
@@ -1286,7 +1671,7 @@ class MainWindow(QMainWindow):
 
             # Create evidence tab with sub-tabs (immediate loading)
             evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label, defer_load=False)
-            tab_index = self.main_tabs.addTab(evidence_tab_widget, evidence_label)
+            tab_index = self.main_tabs.addTab(evidence_tab_widget, shown_text(evidence_label))
             self._evidence_tabs[evidence_id] = tab_index
 
             # Initialize extraction tab context (modular extractors)
@@ -1347,7 +1732,7 @@ class MainWindow(QMainWindow):
 
             # Create evidence tab with sub-tabs (deferred loading)
             evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label, defer_load=True)
-            tab_index = self.main_tabs.addTab(evidence_tab_widget, evidence_label)
+            tab_index = self.main_tabs.addTab(evidence_tab_widget, shown_text(evidence_label))
             self._evidence_tabs[evidence_id] = tab_index
 
             # Initialize extraction tab context (modular extractors)
@@ -1378,40 +1763,49 @@ class MainWindow(QMainWindow):
             self._refresh_counts()
 
     def _record_evidence(self, source_path: Path, partition_index: Optional[int] = None,
-                        partition_info: Optional[str] = None) -> int:
+                        partition_info: Optional[str] = None, *,
+                        label: Optional[str] = None,
+                        ewf_info_json: Optional[str] = None) -> int:
+        """
+        Record an evidence in the case database and in the case audit log.
+
+        Args:
+            source_path: The image file, or the folder of directory evidence
+            partition_index: Partition the evidence is limited to (not used
+                for new evidence)
+            partition_info: Partitions of the image as JSON
+            label: Evidence name. Default: derived from the file name of the
+                image. A folder is recorded with the name given in its form.
+            ewf_info_json: Identity record of an EWF image (issue #41)
+        """
         assert self.conn is not None
         assert self.case_db_id is not None
         utc_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        size = source_path.stat().st_size if source_path.exists() else None
+        # A folder has no size of its own (st_size is that of the directory entry)
+        size = source_path.stat().st_size if source_path.is_file() else None
 
-        # Auto-derive label from E01 filename
-        # Extract base name (strip .E01, .E02, etc. extensions)
-        from core.evidence_fs import find_ewf_segments
-        base_name = source_path.stem
-        # For multi-segment E01s, all segments use same base name
-        # Example: "4Dell Latitude CPi.E01" -> "4Dell Latitude CPi"
-        label = base_name
-        if partition_index is not None:
-            label = f"{base_name} [Partition {partition_index}]"
+        if label is None:
+            # Auto-derive label from E01 filename
+            # Extract base name (strip .E01, .E02, etc. extensions)
+            base_name = source_path.stem
+            # For multi-segment E01s, all segments use same base name
+            # Example: "4Dell Latitude CPi.E01" -> "4Dell Latitude CPi"
+            label = base_name
+            if partition_index is not None:
+                label = f"{base_name} [Partition {partition_index}]"
 
-        with self.conn:
-            cur = self.conn.execute(
-                """
-                INSERT INTO evidences(case_id, label, source_path, size, added_at_utc, read_only,
-                                     partition_index, partition_info)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-                """,
-                (
-                    self.case_db_id,
-                    label,
-                    str(source_path),
-                    size,
-                    utc_now,
-                    partition_index,
-                    partition_info,
-                ),
-            )
-        evidence_id = int(cur.lastrowid)
+        # Refuses a name whose folder another evidence of the case uses (#157)
+        evidence_id = insert_evidence(
+            self.conn,
+            case_id=self.case_db_id,
+            label=label,
+            source_path=str(source_path),
+            size=size,
+            added_at_utc=utc_now,
+            partition_index=partition_index,
+            partition_info=partition_info,
+            ewf_info_json=ewf_info_json,
+        )
         self.logger.info("Registered evidence %s (id=%s, partition=%s)",
                         source_path, evidence_id, partition_index)
 
@@ -1429,9 +1823,9 @@ class MainWindow(QMainWindow):
 
         return evidence_id
 
-    def _auto_generate_file_list(self, extraction_tab) -> bool:
+    def _auto_generate_file_list(self, extraction_tab, *, folder: bool = False) -> bool:
         """
-        Generate the file list of an E01 image that was just added.
+        Generate the file list of an E01 image or a folder that was just added.
 
         Called after evidence addition if the auto_generate_file_list config
         is enabled. Runs the File List extractor through the evidence's
@@ -1445,15 +1839,19 @@ class MainWindow(QMainWindow):
         partition, entries can be missing; issue #105) is generated, and a
         dialog names the partitions.
 
+        A folder is listed by a walk of the folder (issue #146): SleuthKit is
+        not needed, and a partial list names what could not be read.
+
         Args:
             extraction_tab: Extraction tab of the evidence (context already
                 set with set_current_case)
+            folder: True for directory evidence
 
         Returns:
             True if generation succeeded, False otherwise
         """
         from extractors.system.file_list.run_status import (
-            manifest_incomplete_text,
+            incomplete_cause_text,
             read_manifest,
         )
         from extractors.system.file_list.sleuthkit_utils import (
@@ -1462,9 +1860,8 @@ class MainWindow(QMainWindow):
             get_sleuthkit_bin,
         )
 
-        # fls is required: without it the evidence has no file list
-        fls_path = get_sleuthkit_bin("fls")
-        if not fls_path:
+        # fls is required for an image: without it the evidence has no file list
+        if not folder and not get_sleuthkit_bin("fls"):
             self.logger.warning(
                 "SleuthKit (fls) not found (bundled or PATH) - no file list generated "
                 "for the evidence that was just added. SleuthKit is required for the file list."
@@ -1479,11 +1876,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 SLEUTHKIT_REQUIRED_TITLE,
-                "No file list was generated for the evidence that was just added.\n\n"
+                plain_text("No file list was generated for the evidence that was just added.\n\n"
                 f"{SLEUTHKIT_REQUIRED_DETAILS}\n\n"
                 "Without a file list, extractors do not find files on other "
                 "partitions, and some find nothing or stop with an error. "
-                "After installing SleuthKit, run File List in the Extraction tab.",
+                "After installing SleuthKit, run File List in the Extraction tab."),
             )
             return False
 
@@ -1496,8 +1893,12 @@ class MainWindow(QMainWindow):
                 "file_list",
                 progress_title="Auto File List Generation",
                 progress_text=(
-                    "Generating file list from E01...\n"
-                    "This enables fast file discovery for all extractors."
+                    (
+                        "Listing the files of the folder...\n"
+                        if folder else
+                        "Generating file list from E01...\n"
+                    )
+                    + "This enables fast file discovery for all extractors."
                 ),
             )
             success, cancelled, error = outcome.success, outcome.cancelled, outcome.error
@@ -1517,19 +1918,24 @@ class MainWindow(QMainWindow):
                 self.logger.exception("Could not write to the evidence log")
 
         if success and partial:
-            details = manifest_incomplete_text(
-                read_manifest(output_dir) if output_dir is not None else None
-            )
-            self.logger.warning("Auto-generated file list is incomplete: %s", details or "see the evidence log")
+            manifest = read_manifest(output_dir) if output_dir is not None else None
+            if folder and manifest is None:
+                cause = "a part of the folder could not be listed"
+            else:
+                cause = incomplete_cause_text(manifest)
+            self.logger.warning("Auto-generated file list is incomplete: %s", cause)
             _show_plain_warning(
                 self,
                 FILE_LIST_INCOMPLETE_TITLE,
                 "The file list of the evidence that was just added is incomplete: "
-                "fls failed on "
-                + (details or "a partition")
+                + cause
                 + ".\n\n"
-                "Entries of that partition can be missing from the file list, and "
-                "extractors that use the file list do not find them. "
+                + (
+                    "Files of the folder can be missing from the file list, and "
+                    if folder else
+                    "Entries of that partition can be missing from the file list, and "
+                )
+                + "extractors that use the file list do not find them. "
                 "The log of the evidence has the details of this run; "
                 "Audit → Statistics shows the run as partial.",
             )
@@ -1549,9 +1955,14 @@ class MainWindow(QMainWindow):
             FILE_LIST_GENERATION_FAILED_TITLE,
             "The file list of the evidence that was just added is missing or incomplete.\n\n"
             f"{error}\n\n"
-            "Without a file list, extractors do not find files on other "
-            "partitions, and some find nothing or stop with an error. "
-            "Run File List in the Extraction tab to generate it again; "
+            + (
+                "Without a file list, extractors find nothing in the folder or "
+                "stop with an error. "
+                if folder else
+                "Without a file list, extractors do not find files on other "
+                "partitions, and some find nothing or stop with an error. "
+            )
+            + "Run File List in the Extraction tab to generate it again; "
             "the log of the evidence has the details of this run.",
         )
         return False
@@ -1574,7 +1985,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Preferences",
-                f"Failed to save settings: {exc}",
+                plain_text(f"Failed to save settings: {exc}"),
             )
 
         # Update all open evidence tabs' ImagesTab instances with new settings
@@ -1643,14 +2054,25 @@ class MainWindow(QMainWindow):
         if not files:
             return
 
+        added = 0
         for path_str in files:
             path = Path(path_str)
+
+            # The name of the evidence; asked for when the case cannot take
+            # the file name or has this image already (issue #157)
+            label = self._image_evidence_label(path)
+            if label is None:
+                continue
+            tab_title = label if label != path.stem else None
 
             # Check if E01 file - show partition selection
             is_ewf = path.suffix.lower() in {'.e01', '.e02', '.e03', '.e04', '.e05',
                                               '.e06', '.e07', '.e08', '.e09'}
 
             if is_ewf:
+                # The identity record of the image, for a later Relink Image
+                # (issue #41); read in the detection thread below
+                ewf_info_json: Optional[str] = None
                 # Discover segments and partitions in background thread.
                 # Only the partition detection is inside this try: its except
                 # branch reports a failed detection, and the evidence is then
@@ -1681,8 +2103,15 @@ class MainWindow(QMainWindow):
                             self.ewf_segments = ewf_segments
                             self.partitions = None
                             self.error = None
+                            self.identity = None
+                            self.identity_error = None
 
                         def run(self):
+                            # Read first: a failed partition detection keeps it
+                            try:
+                                self.identity = read_ewf_identity(self.ewf_segments)
+                            except Exception as e:
+                                self.identity_error = e
                             try:
                                 self.partitions = list_ewf_partitions(self.ewf_segments)
                             except Exception as e:
@@ -1697,6 +2126,14 @@ class MainWindow(QMainWindow):
                         detection_thread.wait(100)
 
                     progress.close()
+
+                    if detection_thread.identity is not None:
+                        ewf_info_json = identity_json(detection_thread.identity)
+                    else:
+                        self.logger.warning(
+                            "The image record of %s could not be read (Relink Image will compare "
+                            "less): %s", path, detection_thread.identity_error,
+                        )
 
                     # Check for errors
                     if detection_thread.error:
@@ -1721,9 +2158,12 @@ class MainWindow(QMainWindow):
 
                 # Add evidence with all partition data (None after a failed
                 # detection). No specific partition: partition_index=None.
-                evidence_id = self._record_new_evidence(path, partition_info_json)
+                evidence_id = self._record_new_evidence(
+                    path, partition_info_json, label=label, ewf_info_json=ewf_info_json
+                )
                 if evidence_id is None:
                     continue
+                added += 1
 
                 auto_file_list = self.app_config.extraction.auto_generate_file_list
                 extraction_tab = self._open_new_evidence_tab(
@@ -1734,6 +2174,7 @@ class MainWindow(QMainWindow):
                         "Extractors tab after opening the case again."
                         if auto_file_list else ""
                     ),
+                    tab_title=tab_title,
                 )
                 if extraction_tab is None:
                     continue
@@ -1751,26 +2192,223 @@ class MainWindow(QMainWindow):
                     self._auto_generate_file_list(extraction_tab)
             else:
                 # Non-E01 file - add directly
-                evidence_id = self._record_new_evidence(path, None)
+                evidence_id = self._record_new_evidence(path, None, label=label)
                 if evidence_id is None:
                     continue
-                self._open_new_evidence_tab(evidence_id, path)
+                added += 1
+                self._open_new_evidence_tab(evidence_id, path, tab_title=tab_title)
 
-        self.logger.info("Added %d evidence file(s).", len(files))
+        self.logger.info("Added %d evidence file(s).", added)
 
         # Refresh Case Info tab evidence list
         if self.case_data:
             self.case_info_tab.load_evidences(self.case_data.list_evidences())
 
         # Switch to the newly added evidence tab if one was added
-        if len(files) > 0 and self.main_tabs.count() > 1:
+        if added > 0 and self.main_tabs.count() > 1:
             self.main_tabs.setCurrentIndex(self.main_tabs.count() - 1)
             # Load its Overview even if the index did not change (issue #63).
             self._refresh_counts()
 
-    def _record_new_evidence(self, source_path: Path, partition_info: Optional[str]) -> Optional[int]:
+    def _add_folder_evidence_dialog(self) -> None:
         """
-        Record a selected image as a new evidence of the case.
+        Add a folder (directory evidence) to the case (issue #146).
+
+        The form gives the folder, the evidence name and whether the file
+        times of the folder are the original times. The choice about the
+        times and whether the folder could be written to are kept with the
+        evidence (its database) and in the case audit log. Then the file
+        list is made by a walk of the folder, as it is made with fls for an
+        image; the extractors read a folder through that list.
+        """
+        if not self.case_path:
+            QMessageBox.warning(
+                self,
+                "No case",
+                "Open or create a case before adding evidence.",
+            )
+            return
+
+        existing = self.case_data.list_evidences() if self.case_data else []
+        dialog = AddFolderEvidenceDialog(
+            self.case_path,
+            [evidence.get("label") or "" for evidence in existing],
+            parent=self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        folder = dialog.folder_path()
+        resolved_folder = dialog.resolved_folder()
+        label = dialog.evidence_label()
+        store_file_times = dialog.store_file_times()
+        writable = dialog.writable()
+
+        evidence_id = self._record_new_evidence(folder, None, label=label)
+        if evidence_id is None:
+            return
+
+        options_stored = self._store_folder_evidence_options(
+            evidence_id, label, folder, resolved_folder, store_file_times, writable
+        )
+        if not options_stored:
+            _show_plain_warning(
+                self,
+                "Folder Options Not Stored",
+                "The folder was added, but the choice about its file times could "
+                "not be stored with the evidence. The file list is made without "
+                "file times.\n\n"
+                "The application log has the error.",
+            )
+
+        auto_file_list = self.app_config.extraction.auto_generate_file_list
+        extraction_tab = self._open_new_evidence_tab(
+            evidence_id,
+            folder,
+            failure_note=(
+                "Its file list was not generated: run File List from its "
+                "Extractors tab after opening the case again."
+                if auto_file_list else ""
+            ),
+            tab_title=label,
+        )
+        if extraction_tab is not None:
+            self.logger.info("Added folder evidence id=%s", evidence_id)
+            if auto_file_list:
+                self._auto_generate_file_list(extraction_tab, folder=True)
+
+        # Refresh Case Info tab evidence list
+        if self.case_data:
+            self.case_info_tab.load_evidences(self.case_data.list_evidences())
+
+        if extraction_tab is not None and self.main_tabs.count() > 1:
+            self.main_tabs.setCurrentIndex(self.main_tabs.count() - 1)
+            # Load its Overview even if the index did not change (issue #63).
+            self._refresh_counts()
+
+    def _store_folder_evidence_options(
+        self,
+        evidence_id: int,
+        label: str,
+        folder: Path,
+        resolved_folder: Path,
+        store_file_times: bool,
+        writable: Optional[bool],
+    ) -> bool:
+        """
+        Keep the choices of the Add Folder form with the evidence.
+
+        They go to the evidence database, where the File List extractor
+        reads them at every run, and to the case audit log, together with
+        the folder that the given path resolves to (a link in the path can
+        be pointed elsewhere later). When the
+        database cannot be written, the audit log says that the file times
+        are not stored: without the record the extractor leaves them empty.
+
+        Returns:
+            True if the options are in the evidence database.
+        """
+        from core.database import set_folder_evidence_options
+
+        stored = False
+        try:
+            assert self.db_manager is not None
+            conn = self.db_manager.get_evidence_conn(evidence_id, label)
+            set_folder_evidence_options(
+                conn,
+                evidence_id,
+                store_file_times=store_file_times,
+                writable_when_added=writable,
+                recorded_at_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                resolved_folder=str(resolved_folder),
+            )
+            stored = True
+        except Exception:
+            self.logger.exception(
+                "Could not store the folder options of evidence id=%s", evidence_id
+            )
+
+        if hasattr(self, 'audit_logger') and self.audit_logger.case_logger:
+            try:
+                self.audit_logger.case_logger.log_folder_evidence_options(
+                    evidence_id=evidence_id,
+                    label=label,
+                    folder=str(folder),
+                    store_file_times=store_file_times and stored,
+                    writable_when_added=writable,
+                    options_stored=stored,
+                    resolved_folder=str(resolved_folder),
+                )
+            except Exception as e:
+                self.logger.warning(f"Failed to log folder options to case audit: {e}")
+        return stored
+
+    def _image_evidence_label(self, image_path: Path) -> Optional[str]:
+        """
+        The evidence name for an image that is added, or None to skip it.
+
+        An image is named after its file (``suspect.E01``: ``suspect``). The
+        name gives the folder of the evidence in the case, so it must not
+        give the folder of an evidence the case has (issue #157). When it
+        does, or when the image is already an evidence of the case, the
+        Evidence Name dialog asks for a name and proposes a free one;
+        nothing is named without asking. A file name without a letter or
+        digit (a-z, 0-9) names no folder: the dialog shows it as it is and
+        asks for a name. Cancel skips the image.
+        """
+        label = image_path.stem
+        try:
+            evidences = self.case_data.list_evidences() if self.case_data else []
+        except Exception:
+            # The write of the row compares the names again and reports it
+            self.logger.exception("Could not read the evidences of the case")
+            evidences = []
+        labels = [evidence.get("label") or "" for evidence in evidences]
+        same_image_as = next(
+            (
+                evidence.get("label") or ""
+                for evidence in evidences
+                if evidence.get("source_path")
+                and is_same_image(image_path, Path(evidence["source_path"]))
+            ),
+            None,
+        )
+        no_slug = evidence_label_slug(label) is None
+        taken_by = evidence_with_same_slug(label, labels)
+        if same_image_as is None and taken_by is None and not no_slug:
+            return label
+
+        dialog = EvidenceNameDialog(
+            image_path,
+            # No proposal is made up for a name without a letter or digit
+            label if no_slug else free_evidence_label(label, labels, max_length=MAX_LABEL_LENGTH),
+            labels,
+            taken_by=taken_by,
+            same_image_as=same_image_as,
+            no_slug=no_slug,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            self.logger.info("Image not added (no other evidence name given): %s", image_path)
+            return None
+        return dialog.evidence_label()
+
+    def _record_new_evidence(
+        self,
+        source_path: Path,
+        partition_info: Optional[str],
+        *,
+        label: Optional[str] = None,
+        ewf_info_json: Optional[str] = None,
+    ) -> Optional[int]:
+        """
+        Record a selected image or folder as a new evidence of the case.
+
+        Args:
+            source_path: The image file or the folder
+            partition_info: Partitions of the image as JSON
+            label: Evidence name (default: the file name of the image)
+            ewf_info_json: Identity record of an EWF image (issue #41)
 
         Returns:
             The evidence id, or None if recording failed (the user is told).
@@ -1780,6 +2418,8 @@ class MainWindow(QMainWindow):
                 source_path,
                 partition_index=None,
                 partition_info=partition_info,
+                label=label,
+                ewf_info_json=ewf_info_json,
             )
         except Exception as exc:
             self.logger.exception("Failed to add evidence %s", source_path)
@@ -1796,6 +2436,7 @@ class MainWindow(QMainWindow):
         source_path: Path,
         *,
         failure_note: str = "",
+        tab_title: Optional[str] = None,
     ) -> Optional[QWidget]:
         """
         Build and show the tab of an evidence that was just recorded.
@@ -1807,8 +2448,11 @@ class MainWindow(QMainWindow):
 
         Args:
             evidence_id: Id of the recorded evidence
-            source_path: Selected image (its file name is the tab title)
+            source_path: Selected image (its file name is the tab title) or
+                folder
             failure_note: Extra sentence for the failure message
+            tab_title: Tab title when it is not the file name (a folder: the
+                evidence name)
 
         Returns:
             The evidence's Extraction tab, with its context set; None if a
@@ -1825,7 +2469,7 @@ class MainWindow(QMainWindow):
             step = "building the evidence tab"
             evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label)
             step = "showing the evidence tab"
-            tab_index = self.main_tabs.addTab(evidence_tab_widget, source_path.name)
+            tab_index = self.main_tabs.addTab(evidence_tab_widget, shown_text(tab_title or source_path.name))
             self._evidence_tabs[evidence_id] = tab_index
 
             # Initialize extraction tab context (modular extractors)
@@ -1865,14 +2509,298 @@ class MainWindow(QMainWindow):
             except Exception:
                 self.logger.exception("Could not discard the tab of evidence id=%s", evidence_id)
             text = (
-                f"{source_path.name} was added to the case, but {step} failed:\n{exc}\n\n"
+                f"{tab_title or source_path.name} was added to the case, but {step} failed:\n{exc}\n\n"
                 "The evidence stays in the case. Its tab appears when the case is "
-                "opened again; do not add the image a second time."
+                f"opened again; do not add the {'folder' if tab_title else 'image'} a second time."
             )
             if failure_note:
                 text += f"\n\n{failure_note}"
             _show_plain_warning(self, "Evidence Tab Failed", text)
             return None
+
+    # Relink Image (issue #41) --------------------------------------------
+
+    def _relink_image_dialog(self) -> None:
+        """
+        Point an evidence at its image in a new place, after a check.
+
+        The dialog chooses the evidence and the image. A background task
+        compares what the case recorded about the image with the selected
+        image and computes MD5 and SHA-1 of all its media data
+        (``RelinkImageCheckTask``). The path is stored only if no compared
+        value differs (``_apply_relink``). Every refusal after the choice is
+        written to the case audit log and the evidence log.
+        """
+        if self._case_change_busy():
+            return
+        if not self.case_path or not self.case_data:
+            QMessageBox.warning(self, "No Case", "Open or create a case first.")
+            return
+        evidences = []
+        for row in self.case_data.list_evidences():
+            evidence = self.case_data.get_evidence(int(row["id"]))
+            if evidence:
+                evidences.append(evidence)
+        dialog = RelinkImageDialog(evidences, start_folder=self.case_path, parent=self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        evidence = dialog.selected_evidence()
+        image_path = dialog.selected_image()
+        if evidence is None or image_path is None:
+            return
+        self._start_relink_check(evidence, image_path)
+
+    def _start_relink_check(self, evidence: Dict[str, Any], image_path: Path) -> None:
+        """Refuse what cannot be relinked, else start the check of the image."""
+        evidence_id = int(evidence["id"])
+        old_path = evidence.get("source_path") or ""
+        if not is_first_segment(image_path):
+            self._refuse_relink(
+                evidence, image_path,
+                f"{image_path.name} is not the first segment of an EWF image (.E01).",
+            )
+            return
+        if str(image_path) == old_path:
+            QMessageBox.information(
+                self,
+                "Image Not Relinked",
+                plain_text(f"{image_path} is already the image of evidence '{evidence.get('label')}'. "
+                           "Nothing was changed."),
+            )
+            return
+        if self.case_data is not None and self.case_data.stats_cache.writes_open(evidence_id):
+            self._refuse_relink(
+                evidence, image_path,
+                "The evidence is being extracted or ingested. Cancel the run or wait until it "
+                "has ended, then relink the image again.",
+            )
+            return
+
+        task = RelinkImageCheckTask(RelinkCheckConfig(evidence=dict(evidence), image_path=image_path))
+        state = {"result": None, "error": None}
+        progress = QProgressDialog(
+            plain_text(f"Checking {image_path.name}…"), "Cancel", 0, 100, self
+        )
+        progress.setWindowTitle("Relink Image")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumWidth(500)
+        # Open until the task has ended, also after Cancel
+        keep_open_after_cancel(progress)
+        task_ref = weakref.ref(task)
+
+        def on_progress(percent: int, message: str) -> None:
+            current = task_ref()
+            if current is not None and current.is_cancelled():
+                return  # the dialog says that the cancel is on its way
+            progress.setValue(max(0, min(100, int(percent))))
+            progress.setLabelText(plain_text(message))
+
+        def on_cancel() -> None:
+            show_cancel_pending(progress, "Cancelling the check…")
+            current = task_ref()
+            if current is not None:
+                current.cancel()
+
+        def on_result(check: object) -> None:
+            state["result"] = check
+
+        def on_error(message: str, _details: str) -> None:
+            state["error"] = message
+
+        def on_finished() -> None:
+            finished_task = task_ref()
+            # A result that arrived after Cancel is not used. Read before the
+            # dialog is closed: its close event emits canceled()
+            cancelled = finished_task is not None and finished_task.is_cancelled()
+            progress.canceled.disconnect(on_cancel)
+            progress.close()
+            if finished_task is not None and finished_task in self._active_tasks:
+                self._active_tasks.remove(finished_task)
+            self._on_relink_check_ended(
+                evidence, image_path, None if cancelled else state["result"], state["error"]
+            )
+
+        progress.canceled.connect(on_cancel)
+        task.signals.progress.connect(on_progress)
+        task.signals.result.connect(on_result)
+        task.signals.error.connect(on_error)
+        task.signals.finished.connect(on_finished)
+        # Referenced until it ends, or its handlers may never run
+        self._active_tasks.append(task)
+        self.logger.info("Relink Image: checking %s for evidence id=%s", image_path, evidence_id)
+        self.thread_pool.start(task)
+        progress.show()
+
+    def _on_relink_check_ended(
+        self,
+        evidence: Dict[str, Any],
+        image_path: Path,
+        check: Optional[object],
+        error: Optional[str],
+    ) -> None:
+        """Store the new path after a check that passed, else say why not."""
+        if error is not None:
+            self._refuse_relink(evidence, image_path, f"The selected image could not be checked: {error}")
+            return
+        if not isinstance(check, RelinkCheck):
+            self._refuse_relink(evidence, image_path, "The check was cancelled.")
+            return
+        if not check.passed:
+            self._refuse_relink(evidence, image_path, check.refusal_reason(), check)
+            return
+        self._apply_relink(evidence, image_path, check)
+
+    def _apply_relink(self, evidence: Dict[str, Any], image_path: Path, check: RelinkCheck) -> None:
+        """Store the new path and the image record, log it and update the evidence tab."""
+        evidence_id = int(evidence["id"])
+        label = evidence.get("label") or f"Evidence {evidence_id:d}"
+        old_path = evidence.get("source_path") or ""
+        # A run may have started while the image was read
+        if self.case_data is None or self.conn is None:
+            self._refuse_relink(evidence, image_path, "The case was closed during the check.", check)
+            return
+        if self.case_data.stats_cache.writes_open(evidence_id):
+            self._refuse_relink(
+                evidence, image_path,
+                "An extraction or ingestion of the evidence was started during the check. "
+                "Relink the image again when it has ended.",
+                check,
+            )
+            return
+        try:
+            relink_evidence_source(
+                self.conn,
+                evidence_id,
+                old_source_path=old_path,
+                new_source_path=str(image_path),
+                ewf_info_json=identity_json(check.identity),
+            )
+        except Exception as exc:
+            self.logger.exception("Relink Image: the new path of evidence id=%s was not stored", evidence_id)
+            self._refuse_relink(evidence, image_path, f"The new path could not be stored: {exc}", check)
+            return
+
+        self.logger.info("Relink Image: evidence id=%s now uses %s (was %s)", evidence_id, image_path, old_path)
+        self._log_relink_outcome(evidence, image_path, None, check)
+        self._refresh_evidence_source(evidence_id)
+        QMessageBox.information(
+            self,
+            "Image Relinked",
+            plain_text(
+                f"Evidence '{label}' now uses\n{image_path}\n(was {old_path}).\n\n"
+                f"{relink_result_text(check)}"
+            ),
+        )
+
+    def _refuse_relink(
+        self,
+        evidence: Dict[str, Any],
+        image_path: Path,
+        reason: str,
+        check: Optional[RelinkCheck] = None,
+    ) -> None:
+        """Say why the path was not changed, and log it."""
+        evidence_id = int(evidence["id"])
+        label = evidence.get("label") or f"Evidence {evidence_id:d}"
+        old_path = evidence.get("source_path") or ""
+        self.logger.info("Relink Image: evidence id=%s not relinked to %s: %s", evidence_id, image_path, reason)
+        self._log_relink_outcome(evidence, image_path, reason, check)
+        text = f"Evidence '{label}' still uses\n{old_path}\n\n{reason}"
+        if check is not None:
+            text += f"\n\n{relink_result_text(check)}"
+        _show_plain_warning(self, "Image Not Relinked", text)
+
+    def _log_relink_outcome(
+        self,
+        evidence: Dict[str, Any],
+        image_path: Path,
+        refused_reason: Optional[str],
+        check: Optional[RelinkCheck],
+    ) -> None:
+        """
+        Write a relink (``refused_reason`` None) or a refused relink to the
+        case audit log and the evidence log. The audit entry of a relink
+        keeps the image record the evidence had before.
+        """
+        evidence_id = int(evidence["id"])
+        label = evidence.get("label") or f"Evidence {evidence_id:d}"
+        old_path = evidence.get("source_path") or ""
+        summary = check.summary() if check is not None else ""
+        details = check.details() if check is not None else None
+        case_logger = self.audit_logger.case_logger
+        if case_logger:
+            try:
+                if refused_reason is None:
+                    case_logger.log_evidence_relinked(
+                        evidence_id, label, old_path, str(image_path), summary,
+                        {**(details or {}), "old_ewf_info_json": evidence.get("ewf_info_json")},
+                    )
+                else:
+                    case_logger.log_evidence_relink_refused(
+                        evidence_id, label, old_path, str(image_path), refused_reason, summary, details
+                    )
+            except Exception as exc:
+                self.logger.warning("Could not write the relink to the case audit log: %s", exc)
+        evidence_logger = self._relink_evidence_logger(evidence_id, label)
+        if evidence_logger is not None:
+            try:
+                if refused_reason is None:
+                    evidence_logger.log_image_relinked(old_path, str(image_path), summary)
+                else:
+                    evidence_logger.log_image_relink_refused(old_path, str(image_path), refused_reason, summary)
+            except Exception as exc:
+                self.logger.warning("Could not write the relink to the log of evidence id=%s: %s", evidence_id, exc)
+
+    def _relink_evidence_logger(self, evidence_id: int, label: str):
+        """The log of the evidence, or None if it cannot be opened."""
+        if not self.db_manager:
+            return None
+        try:
+            evidence_db_path = self.db_manager.evidence_db_path(evidence_id, label, create_dirs=False)
+        except ValueError:
+            evidence_db_path = None  # no folder name, no database
+        try:
+            return self.audit_logger.get_evidence_logger(evidence_id, evidence_db_path)
+        except Exception as exc:
+            self.logger.warning("Could not open the log of evidence id=%s: %s", evidence_id, exc)
+            return None
+
+    def _refresh_evidence_source(self, evidence_id: int) -> None:
+        """Show the new path in the Case tab, let the File List check the
+        source again, and give the Extractors tab of the evidence its row
+        with the new path.
+
+        A file system it opened on the old path is dropped; the next run
+        opens the new image.
+        """
+        if self.case_data is None:
+            return
+        # The evidence list of the Case tab names the image
+        self.case_info_tab.load_evidences(self.case_data.list_evidences())
+        tab_index = self._evidence_tabs.get(evidence_id)
+        if tab_index is None:
+            return
+        evidence_tab_widget = self.main_tabs.widget(tab_index)
+        # The File List shows its export from the evidence once it finds the image
+        file_list_tab = evidence_tab_widget.property("file_list_tab") if evidence_tab_widget else None
+        if file_list_tab is not None and hasattr(file_list_tab, "evidence_source_changed"):
+            file_list_tab.evidence_source_changed()
+        extraction_tab = evidence_tab_widget.property("extraction_tab") if evidence_tab_widget else None
+        if extraction_tab is None or not hasattr(extraction_tab, "set_current_case"):
+            return
+        evidence = self.case_data.get_evidence(evidence_id)
+        if not evidence:
+            return
+        extraction_tab.set_current_case(
+            case=extraction_tab.current_case,
+            evidence=evidence,
+            evidence_fs=None,
+            db_manager=self.db_manager,
+            audit_logger=self.audit_logger,
+        )
 
     def _remove_evidence_dialog(self) -> None:
         """
@@ -1880,14 +2808,18 @@ class MainWindow(QMainWindow):
 
         Added evidence removal functionality.
 
-        This will:
-        1. Cancel any running tasks on the evidence
-        2. Close the evidence tab
+        This will (see ``_remove_evidence``):
+        1. Refuse while a write to the evidence is open; cancel the other
+           tasks on the evidence and wait for background work
+        2. Close the evidence tab and every connection to its database
         3. Delete the evidence folder (database, artifacts, downloads, thumbnails)
-        4. Delete the evidence log file
-        5. Remove the evidence record from the case database
+        4. Remove the evidence record from the case database
+        5. End the evidence log with a line about the removal and close it;
+           the log files stay
         6. Log the action to the case audit log
         """
+        if self._case_change_busy():
+            return
         if not self.case_path or not self.case_data:
             QMessageBox.warning(
                 self,
@@ -1915,11 +2847,11 @@ class MainWindow(QMainWindow):
 
             label = evidence.get("label", f"Evidence {evidence_id}")
 
-            # Check if evidence DB exists
-            if not self.db_manager or not self.db_manager.evidence_db_exists(evidence_id, label):
-                return {}
-
             try:
+                # Check if evidence DB exists (a name that gives no folder
+                # name has none: ValueError)
+                if not self.db_manager or not self.db_manager.evidence_db_exists(evidence_id, label):
+                    return {}
                 from core.database.helpers.batch import get_evidence_table_counts
                 conn = self.db_manager.get_evidence_conn(evidence_id, label)
                 return get_evidence_table_counts(conn, evidence_id)
@@ -1948,15 +2880,18 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Evidence Removed",
-                f"Evidence '{evidence_label}' has been removed successfully.",
+                plain_text(f"Evidence '{evidence_label}' has been removed successfully."),
             )
 
+        except EvidenceRemovalRefused as e:
+            self.logger.info("Evidence not removed: %s", e)
+            _show_plain_warning(self, "Evidence Not Removed", str(e))
         except Exception as e:
             self.logger.exception("Failed to remove evidence: %s", e)
             QMessageBox.critical(
                 self,
                 "Removal Failed",
-                f"Failed to remove evidence:\n\n{e}",
+                plain_text(f"Failed to remove evidence:\n\n{e}"),
             )
 
     def _remove_evidence(self, evidence_id: int, evidence_label: str) -> None:
@@ -1967,68 +2902,255 @@ class MainWindow(QMainWindow):
             evidence_id: ID of the evidence to remove
             evidence_label: Label of the evidence (for paths and logging)
 
+        The log files of the evidence (``logs/evidence_<id>.log`` and the
+        full files beside it) stay: the log gets a last line about the
+        removal and is closed. If deleting the folder or the record fails,
+        the evidence log and the case audit log get a line about the failure
+        and what was already deleted, and the evidence log stays open,
+        because the evidence is still in the case.
+
+        Before anything is deleted (issue #175): the removal is refused while
+        a write to the evidence is open; the evidence tab is closed; the id
+        is refused by every ``DatabaseManager`` of the case, so a late
+        request does not make the folder and database again; background work
+        that may still read the evidence is waited for; then every cached
+        connection to its database is closed, of all threads. An evidence
+        whose name gives no folder name has no folder: only its row goes.
+
         Raises:
+            EvidenceRemovalRefused: Nothing was deleted (a run of the
+                evidence is open, or background work did not end in time)
             Exception: If removal fails
         """
         import shutil
 
-        # 1. Cancel any running tasks and close the evidence tab
-        self._close_evidence_tab_by_id(evidence_id)
-        # Forget its cached statistics and drop a pending Overview load (#63)
-        if self._overview_loader is not None and self._overview_loader.pending_evidence_id == int(evidence_id):
-            self._overview_loader.cancel()
+        evidence_id = int(evidence_id)
+        try:
+            slug: Optional[str] = slugify_label(evidence_label, evidence_id)
+        except ValueError:
+            slug = None  # its name gives no folder name: it has no folder
+        evidence_folder = f"evidences/{slug}" if slug else None
+        # Rows of versions up to 0.5.0-beta can share the folder: their
+        # connections to it are closed too
+        sharing = self._evidences_sharing_folder(evidence_id, slug)
+
+        # 0. A run that writes to the evidence (or to another evidence of its
+        # folder) cannot be stopped safely: closing a connection that another
+        # thread uses ends the process
         if self.case_data is not None:
-            self.case_data.drop_evidence_stats(int(evidence_id))
-
-        # 2. Close any cached database connections for this evidence
-        if self.db_manager:
-            # Close evidence logger first (releases file handle)
-            if hasattr(self, 'audit_logger') and evidence_id in self.audit_logger._evidence_loggers:
-                self.audit_logger._evidence_loggers[evidence_id].close()
-                del self.audit_logger._evidence_loggers[evidence_id]
-
-            # Note: We can't selectively close just this evidence's connection
-            # but the connection will be orphaned when we delete the file
-
-        # 3. Delete the evidence folder
-        slug = slugify_label(evidence_label, evidence_id)
-        evidence_folder = self.case_path / "evidences" / slug
-        if evidence_folder.exists():
-            self.logger.info("Deleting evidence folder: %s", evidence_folder)
-            shutil.rmtree(evidence_folder)
-
-        # 4. Delete the evidence log file
-        evidence_log = self.case_path / "logs" / f"evidence_{evidence_id}.log"
-        if evidence_log.exists():
-            self.logger.info("Deleting evidence log: %s", evidence_log)
-            evidence_log.unlink()
-        # Also delete rotated logs (evidence_1.log.1, evidence_1.log.2, etc.)
-        for rotated_log in self.case_path.glob(f"logs/evidence_{evidence_id}.log.*"):
-            self.logger.info("Deleting rotated log: %s", rotated_log)
-            rotated_log.unlink()
-
-        # 5. Remove from case database (cascades to report_sections)
-        if self.conn:
-            with self.conn:
-                self.conn.execute(
-                    "DELETE FROM evidences WHERE id = ?",
-                    (evidence_id,)
+            if self.case_data.stats_cache.writes_open(evidence_id):
+                raise EvidenceRemovalRefused(
+                    f"Evidence '{evidence_label}' is being extracted or ingested. Cancel the run or "
+                    "wait until it has ended, then remove the evidence again. Nothing was changed."
                 )
-            self.logger.info("Removed evidence record from database")
+            for other_id, other_label in sharing:
+                if self.case_data.stats_cache.writes_open(other_id):
+                    raise EvidenceRemovalRefused(
+                        f"Evidence '{other_label}' uses the same evidence folder as '{evidence_label}' "
+                        "and is being extracted or ingested. Cancel the run or wait until it has ended, "
+                        "then remove the evidence again. Nothing was changed."
+                    )
 
-        # 6. Log to case audit
-        if hasattr(self, 'audit_logger') and self.audit_logger.case_logger:
-            self.audit_logger.case_logger.log_evidence_removed(evidence_id, evidence_label)
+        # 1. Stop the background work of its tab (and of the tabs of the
+        # evidences of its folder) and close the tabs
+        for tab_evidence_id in (evidence_id, *(other_id for other_id, _ in sharing)):
+            self._close_evidence_tab_by_id(tab_evidence_id)
+        # Forget its cached statistics (#63), and those of the evidences of
+        # its folder, whose database goes with it
+        if self.case_data is not None:
+            for stats_evidence_id in (evidence_id, *(other_id for other_id, _ in sharing)):
+                self.case_data.drop_evidence_stats(stats_evidence_id)
 
-        # 7. Clean up in-memory state
+        # 2. From here on a late request for its database raises instead of
+        # making the folder and the database again
+        if self.db_manager is not None:
+            self.db_manager.refuse_evidence(evidence_id)
+
+        removed = False
+        folder_deleted = False
+        step: Optional[str] = None
+        try:
+            # 3. Nothing may read it any more when its connections are closed
+            if not self._wait_for_background_work(evidence_id, REMOVAL_WAIT_MS, any_evidence=bool(sharing)):
+                self.logger.warning(
+                    "Background work did not end in time; evidence id=%s not removed", evidence_id
+                )
+                raise EvidenceRemovalRefused(
+                    f"Background work of the case is still running and may still read evidence "
+                    f"'{evidence_label}'. Nothing was deleted; the evidence is still in the case. "
+                    "Try again in a moment. Its tab was closed: close and open the case to get it back."
+                )
+
+            # 4. Close every cached connection to its database, of all threads
+            if self.db_manager is not None:
+                self.db_manager.close_evidence_connections(evidence_id, evidence_label)
+
+            # Its image or folder, for the last line of its log (read before
+            # the record is deleted)
+            source_path = None
+            if self.case_data is not None:
+                try:
+                    evidence = self.case_data.get_evidence(evidence_id)
+                    source_path = evidence.get("source_path") if evidence else None
+                except Exception as exc:
+                    self.logger.warning("Could not read the source of evidence id=%s: %s", evidence_id, exc)
+
+            # 5. Delete the evidence folder
+            step = "folder"
+            if slug:
+                folder_path = self.case_path / "evidences" / slug
+                if folder_path.exists():
+                    self.logger.info("Deleting evidence folder: %s", folder_path)
+                    shutil.rmtree(folder_path)
+                    folder_deleted = True
+
+            # 6. Remove from case database (cascades to report_sections)
+            step = "record"
+            if self.conn:
+                with self.conn:
+                    self.conn.execute(
+                        "DELETE FROM evidences WHERE id = ?",
+                        (evidence_id,)
+                    )
+                self.logger.info("Removed evidence record from database")
+            removed = True
+        except BaseException as exc:
+            # The evidence is still in the case
+            if self.db_manager is not None:
+                self.db_manager.admit_evidence(evidence_id)
+            if step is not None and isinstance(exc, Exception):
+                self._log_failed_evidence_removal(
+                    evidence_id, evidence_label, step, exc, evidence_folder, folder_deleted
+                )
+            raise
+        finally:
+            if not removed:
+                # The Overview load of the tab now shown was cancelled in step 3;
+                # an error here must not hide the error of the removal
+                try:
+                    self._refresh_counts()
+                except Exception as exc:
+                    self.logger.warning("Could not refresh the Overview: %s", exc)
+
+        # 7. End the evidence log: a last line, then the file is closed; the
+        # log files stay (audit logs are kept). The removal is done, so a
+        # failure here is only logged.
+        log_files: Optional[List[str]] = None
+        try:
+            kept = self.audit_logger.end_removed_evidence_log(
+                evidence_id, evidence_label, source_path, evidence_folder, folder_deleted
+            )
+            log_files = [f"logs/{path.name}" for path in kept]
+        except Exception as exc:
+            self.logger.warning(
+                "Could not write the last line of the log of evidence id=%s: %s", evidence_id, exc
+            )
+
+        # 8. Log to case audit
+        if self.audit_logger.case_logger:
+            self.audit_logger.case_logger.log_evidence_removed(evidence_id, evidence_label, log_files)
+
+        # 9. Clean up in-memory state
         if evidence_id in self._evidence_log_widgets:
             del self._evidence_log_widgets[evidence_id]
 
-        # 8. Refresh Case Info tab
+        # 10. Refresh Case Info tab, and the Overview of the tab now shown
+        # (its load was cancelled in step 3)
         if self.case_data:
             self.case_info_tab.load_evidences(self.case_data.list_evidences())
+        self._refresh_counts()
 
         self.logger.info("Evidence removal complete: %s (id=%d)", evidence_label, evidence_id)
+
+    def _wait_for_background_work(
+        self, evidence_id: Optional[int], timeout_ms: int, *, any_evidence: bool = False
+    ) -> bool:
+        """
+        Wait until no background work can still use the evidence (issue #175).
+
+        Covers the work that closing its tab does not end: the Overview
+        loader (its load is cancelled), the URL search index builds of the
+        evidence (of every evidence with ``any_evidence``, for evidences that
+        share its folder, and for a change of case), the threads that were
+        told to stop and are still ending (``wait_or_retire``: query threads
+        and tab workers), and the tasks of the thread pool.
+        Returns False if one of them still runs after ``timeout_ms`` in all.
+        """
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000
+
+        def remaining_ms() -> int:
+            return max(0, int((deadline - time.monotonic()) * 1000))
+
+        loader = self._overview_loader
+        if loader is not None:
+            loader.cancel()
+        done = loader is None or loader.wait_idle(remaining_ms())
+        done = done and wait_for_url_search_index_builds(
+            remaining_ms(), None if any_evidence else evidence_id
+        )
+        done = done and wait_for_retiring_threads(remaining_ms())
+        done = done and self.thread_pool.waitForDone(remaining_ms())
+        return done
+
+    def _evidences_sharing_folder(self, evidence_id: int, slug: Optional[str]) -> List[Tuple[int, str]]:
+        """
+        The other evidences of the case whose name gives the same folder
+        (rows of versions up to 0.5.0-beta), as (id, name).
+        """
+        if not slug or self.case_data is None:
+            return []
+        sharing = []
+        for evidence in self.case_data.list_evidences():
+            other_id = int(evidence["id"])
+            if other_id == evidence_id:
+                continue
+            label = evidence.get("label") or ""
+            try:
+                if slugify_label(label, other_id) == slug:
+                    sharing.append((other_id, label))
+            except ValueError:
+                continue
+        return sharing
+
+    def _log_failed_evidence_removal(
+        self,
+        evidence_id: int,
+        evidence_label: str,
+        step: str,
+        error: Exception,
+        evidence_folder: Optional[str],
+        folder_deleted: bool,
+    ) -> None:
+        """
+        Write a failed removal to the log of the evidence, which is still in
+        the case, and to the case audit log, with what was already deleted
+        (see ``removal_failure_text`` in ``core.audit_logging``).
+        """
+        if self.audit_logger.case_logger:
+            try:
+                self.audit_logger.case_logger.log_evidence_removal_failed(
+                    evidence_id, evidence_label, step, error, evidence_folder, folder_deleted
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Could not write the failed removal of evidence id=%s to the case audit log: %s",
+                    evidence_id, exc,
+                )
+        if not self.db_manager:
+            return
+        try:
+            try:
+                evidence_db_path: Optional[Path] = self.db_manager.evidence_db_path(
+                    evidence_id, evidence_label, create_dirs=False
+                )
+            except ValueError:
+                evidence_db_path = None  # no folder name, no database
+            evidence_logger = self.audit_logger.get_evidence_logger(evidence_id, evidence_db_path)
+            evidence_logger.log_removal_failed(step, error, evidence_folder, folder_deleted)
+        except Exception as exc:
+            self.logger.warning(
+                "Could not write the failed removal to the log of evidence id=%s: %s", evidence_id, exc
+            )
 
     def _close_evidence_tab_by_id(self, evidence_id: int) -> None:
         """
@@ -2301,7 +3423,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "Direct E01 Reading Unavailable",
-                    f"Could not read E01 directly: {str(exc)}\n\nPlease mount the image and select the mount point.",
+                    plain_text(f"Could not read E01 directly: {str(exc)}\n\nPlease mount the image and select the mount point."),
                 )
                 mount_dir = QFileDialog.getExistingDirectory(
                     self,
@@ -2369,7 +3491,7 @@ class MainWindow(QMainWindow):
 
     def _on_task_progress(self, percent: int, message: str) -> None:  # noqa: ARG002
         if self.progress_dialog:
-            self.progress_dialog.setLabelText(message)
+            self.progress_dialog.setLabelText(plain_text(message))
 
     def _on_url_page_size_changed(self, page_size: int) -> None:
         """Persist the URLs tab rows-per-page choice (issue #61)."""
@@ -2465,7 +3587,7 @@ class MainWindow(QMainWindow):
         are all marked stale (issue #63).
         """
         self.log_widget.append(
-            f"Extraction finished: {extractor_name}"
+            plain_text(f"Extraction finished: {extractor_name}")
         )
 
         # The run may have written to this evidence's DB (e.g. process_log)
@@ -2514,7 +3636,7 @@ class MainWindow(QMainWindow):
         """
         # Route to the specific evidence's log widget
         if hasattr(self, '_evidence_log_widgets') and evidence_id in self._evidence_log_widgets:
-            self._evidence_log_widgets[evidence_id].append(message)
+            append_log_record(self._evidence_log_widgets[evidence_id], message)
 
     def _on_download_started_from_tab(self, selected_items: list) -> None:
         """
@@ -2562,6 +3684,23 @@ class MainWindow(QMainWindow):
         # Prepare download items with database records
         urls_for_download: List[Dict[str, Any]] = []
 
+        def insert_pending_download(url: str, domain: str, filename: str, url_id: Any) -> int:
+            """A new pending row of the downloads table; 0 if it could not be written."""
+            try:
+                return self.case_data.insert_download(
+                    int(evidence_id),
+                    url=url,
+                    domain=domain,
+                    file_type=classify_file_type(filename),
+                    file_extension=get_extension(filename),
+                    url_id=url_id,
+                    status="pending",
+                    filename=filename,
+                )
+            except Exception as e:
+                self.logger.warning("Failed to insert download record: %s", e)
+                return 0
+
         for item in selected_items:
             url = item.get("url")
             if not url:
@@ -2570,25 +3709,10 @@ class MainWindow(QMainWindow):
             parsed = urlparse(url)
             domain = item.get("domain") or (parsed.hostname or "unknown")
             filename = Path(parsed.path).name or "download.bin"
-            file_type = classify_file_type(filename)
-            file_ext = get_extension(filename)
             url_id = item.get("id")  # From urls table
 
             # Insert pending download record
-            try:
-                download_id = self.case_data.insert_download(
-                    int(evidence_id),
-                    url=url,
-                    domain=domain,
-                    file_type=file_type,
-                    file_extension=file_ext,
-                    url_id=url_id,
-                    status="pending",
-                    filename=filename,
-                )
-            except Exception as e:
-                self.logger.warning("Failed to insert download record: %s", e)
-                download_id = 0
+            download_id = insert_pending_download(url, domain, filename, url_id)
 
             urls_for_download.append({
                 "url": url,
@@ -2606,7 +3730,7 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self.log_widget.append(f"Starting download of {len(urls_for_download)} items...")
+        self.log_widget.append(plain_text(f"Starting download of {len(urls_for_download)} items..."))
 
         # Show download dialog and start task (reusing existing flow)
         dialog = DownloadManagerDialog(self)
@@ -2637,17 +3761,32 @@ class MainWindow(QMainWindow):
 
         # Track successful image downloads for post-processing
         images_to_process: List[Tuple[int, int, Path]] = []  # (item_id, download_id, path)
+        runs_started = [0]
 
         def start_download() -> None:
             if self._download_task is not None:
                 return
-            dialog.info_label.setText(dialog.tr("Starting downloads…"))
+            # Read at every start: Start again can repeat a run with the
+            # box ticked or not
+            verify_tls = dialog.verify_tls
+            dialog.set_tls_failures(0)
+            dialog.clear_tls_states()
+            dialog.set_info(dialog.tr("Starting downloads…"))
             dialog.cancel_button.setText(dialog.tr("Cancel"))
             images_to_process.clear()  # Reset for new download run
 
             if self.case_path is None or self.case_db_path is None:
                 self.logger.error("Cannot start download: case_path or case_db_path is None")
                 return
+            if runs_started[0]:
+                # Start again in the same dialog: every download of this run
+                # gets a row of its own. The rows of the earlier run keep
+                # the files they recorded (a new file gets a new name).
+                for row in urls_for_download:
+                    row["download_id"] = insert_pending_download(
+                        row["url"], row["domain"], row["filename"], row.get("url_id")
+                    )
+            runs_started[0] += 1
             config = DownloadTaskConfig(
                 case_root=self.case_path,
                 case_db_path=self.case_db_path,
@@ -2655,6 +3794,7 @@ class MainWindow(QMainWindow):
                 items=urls_for_download,
                 network=network,
                 db_manager=self.db_manager,
+                verify_tls=verify_tls,
             )
             task = DownloadTask(config)
             self._download_task = task
@@ -2687,6 +3827,7 @@ class MainWindow(QMainWindow):
                     sha256=sha256,
                     content_type=content_type,
                     duration_s=duration,
+                    tls_verified=verify_tls,
                 )
 
                 # Update downloads table
@@ -2712,6 +3853,7 @@ class MainWindow(QMainWindow):
                                 sha256=sha256,
                                 content_type=content_type,
                                 duration_seconds=duration,
+                                tls_verified=verify_tls,
                             )
 
                             # Copy tags from source URL
@@ -2740,26 +3882,30 @@ class MainWindow(QMainWindow):
                                 "failed",
                                 error_message=err,
                                 duration_seconds=duration,
+                                tls_verified=verify_tls,
                             )
                     except Exception as e:
                         self.logger.warning("Failed to update download status: %s", e)
 
             task.signals.item_progress.connect(handle_progress)
             task.signals.item_finished.connect(handle_finished)
-            task.signals.result.connect(
-                lambda summary: dialog.info_label.setText(
+
+            def handle_result(summary: Dict[str, Any]) -> None:
+                dialog.set_tls_failures(sum(1 for r in summary["results"] if r.get("tls_error")))
+                dialog.set_info(
                     dialog.tr("Completed {success}/{total}").format(
                         success=sum(1 for r in summary["results"] if r["ok"]),
                         total=len(queue),
                     )
                 )
-            )
+
+            task.signals.result.connect(handle_result)
             task.signals.error.connect(self._on_task_error)
             task.signals.finished.connect(
                 lambda: self._on_download_tab_finished(evidence_tab_widget, int(evidence_id), images_to_process)
             )
             start_task(task, self.thread_pool)
-            dialog.start_button.setEnabled(False)
+            dialog.set_run_active(True)
 
         def cancel_download() -> None:
             if self._download_task:
@@ -2784,8 +3930,8 @@ class MainWindow(QMainWindow):
         Extended to accept list of image downloads for pHash/EXIF processing.
         """
         if self._download_dialog:
-            self._download_dialog.info_label.setText(self._download_dialog.tr("Downloads finished."))
-            self._download_dialog.start_button.setEnabled(True)
+            self._download_dialog.set_info(self._download_dialog.tr("Downloads finished."))
+            self._download_dialog.set_run_active(False)
             self._download_dialog.cancel_button.setText(self._download_dialog.tr("Close"))
         self._download_task = None
 
@@ -2844,7 +3990,7 @@ class MainWindow(QMainWindow):
                 processed, failed,
             )
             if self._download_dialog:
-                self._download_dialog.info_label.setText(
+                self._download_dialog.set_info(
                     self._download_dialog.tr("Post-processing complete ({processed} images)").format(
                         processed=processed
                     )
@@ -3053,7 +4199,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Rescan Complete",
-                f"Found {num_partitions} partition(s) in {source_path.name}",
+                plain_text(f"Found {num_partitions} partition(s) in {source_path.name}"),
             )
 
         except Exception as exc:
@@ -3061,7 +4207,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Rescan Failed",
-                f"Could not rescan partitions: {str(exc)}",
+                plain_text(f"Could not rescan partitions: {str(exc)}"),
             )
 
     def _on_partition_rescan_requested(self) -> None:
@@ -3186,6 +4332,8 @@ class MainWindow(QMainWindow):
 
     def _import_case(self) -> None:
         """Handle Import Case menu action."""
+        if self._case_change_busy():
+            return
         # Get cases directory (parent of current case, or base_dir if no case open)
         if self.case_path:
             cases_dir = self.case_path.parent
@@ -3193,7 +4341,8 @@ class MainWindow(QMainWindow):
             cases_dir = self.browse_dir
 
         # Show import dialog (dialog now has destination picker)
-        dialog = ImportDialog(cases_dir, self)
+        # The open case is passed so that Overwrite does not replace it
+        dialog = ImportDialog(cases_dir, self, open_case_path=self.case_path)
         if dialog.exec() == QDialog.Accepted:
             # Get import result from dialog
             result = getattr(dialog, 'import_result', None)
@@ -3215,15 +4364,20 @@ class MainWindow(QMainWindow):
                     reply = QMessageBox.question(
                         self,
                         "Open Imported Case?",
-                        f"Case '{result.imported_case_id}' imported successfully to:\n"
+                        plain_text(f"Case '{result.imported_case_id}' imported successfully to:\n"
                         f"{imported_case_folder}\n\n"
-                        f"Would you like to open it now?",
+                        f"Would you like to open it now?"),
                         QMessageBox.Yes | QMessageBox.No,
                         QMessageBox.Yes
                     )
 
                     if reply == QMessageBox.Yes:
-                        self._open_case(imported_case_folder, db_path_found)
+                        # A refused change of case keeps the import (issue #185)
+                        self._open_case(
+                            imported_case_folder, db_path_found,
+                            refused_note=f"The case was imported but not opened. Its database is:\n"
+                            f"{db_path_found}\nOpen it with Open Case later.",
+                        )
                     else:
                         self.statusBar().showMessage(
                             f"Case imported to: {imported_case_folder}", 10000
@@ -3232,7 +4386,7 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(
                         self,
                         "Import Warning",
-                        f"Case imported but no database found in:\n{imported_case_folder}"
+                        plain_text(f"Case imported but no database found in:\n{imported_case_folder}")
                     )
             else:
                 # Legacy path - result not stored or incomplete
@@ -3277,7 +4431,7 @@ class MainWindow(QMainWindow):
             return
 
         extractor_names = dialog.get_selected_extractors()
-        overwrite_mode = dialog.get_overwrite_mode()  # Returns 'overwrite', 'append', or 'skip_existing'
+        overwrite_mode = dialog.get_overwrite_mode()  # Returns 'overwrite' or 'skip_existing'
         extractor_configs = dialog.get_extractor_configs()
 
         if not extractor_names:
@@ -3316,12 +4470,20 @@ class MainWindow(QMainWindow):
         )
         self._case_wide_progress.setWindowTitle("Case-Wide Extract & Ingest")
         self._case_wide_progress.setWindowModality(Qt.WindowModal)
+        # Open until the worker has ended, also after Cancel (#177)
+        keep_open_after_cancel(self._case_wide_progress)
+        self._case_wide_cancel_requested = False
         self._case_wide_progress.canceled.connect(self._on_case_wide_cancelled)
 
         # Connect signals
         self._case_wide_worker.progress.connect(self._on_case_wide_progress)
         self._case_wide_worker.log_message.connect(self._on_case_wide_log)
         self._case_wide_worker.batch_finished.connect(self._on_case_wide_finished)
+        # A run() that ends on an error emits no batch_finished: the end of
+        # the thread closes the dialog then (#220)
+        self._case_wide_error = None
+        self._case_wide_worker.run_error.connect(self._on_case_wide_error)
+        self._case_wide_worker.finished.connect(self._on_case_wide_thread_ended)
 
         # The worker writes to every selected evidence DB: no statistics are
         # cached for them until it ends, whatever the outcome (issue #63).
@@ -3350,8 +4512,11 @@ class MainWindow(QMainWindow):
             # Re-check: setValue() calls processEvents() internally, which may
             # deliver a queued batch_finished signal that sets _case_wide_progress
             # to None before we return here.
-            if self._case_wide_progress is not None:
-                self._case_wide_progress.setLabelText(message)
+            # After Cancel the label keeps saying that the cancel is on its way
+            if self._case_wide_progress is not None and not getattr(
+                self, '_case_wide_cancel_requested', False
+            ):
+                self._case_wide_progress.setLabelText(plain_text(message))
 
     def _on_case_wide_log(self, evidence_id: int, message: str) -> None:
         """Route log message to appropriate evidence's log tab."""
@@ -3359,9 +4524,20 @@ class MainWindow(QMainWindow):
         # Note: Could route to specific evidence tab's log widget if needed
 
     def _on_case_wide_cancelled(self) -> None:
-        """Handle cancel request for case-wide operation."""
+        """
+        Handle cancel request for case-wide operation (Cancel, or a close of
+        the dialog's window): the worker passes it on to the extraction or
+        ingestion that runs, and the dialog shows until the worker has ended
+        that the cancel is on its way (#177).
+        """
         if hasattr(self, '_case_wide_worker') and self._case_wide_worker:
+            self._case_wide_cancel_requested = True
             self._case_wide_worker.cancel()
+            progress = getattr(self, '_case_wide_progress', None)
+            if progress is not None:
+                show_cancel_pending(
+                    progress, "Cancelling case-wide processing...\nWaiting for the run to stop."
+                )
 
     def _close_case_wide_stats_scopes(self) -> None:
         """Close the statistics write scopes of the case-wide run (issue #63)."""
@@ -3384,10 +4560,49 @@ class MainWindow(QMainWindow):
         # Show summary; evidences with partial runs are listed (#107)
         summary = case_wide_summary(results)
         if summary.warning:
-            QMessageBox.warning(self, summary.title, summary.text)
+            QMessageBox.warning(self, summary.title, plain_text(summary.text))
         else:
-            QMessageBox.information(self, summary.title, summary.text)
+            QMessageBox.information(self, summary.title, plain_text(summary.text))
 
+        self._refresh_after_case_wide()
+
+    def _on_case_wide_error(self, error: str) -> None:
+        """The case-wide worker ended on an error, without batch_finished (#220)."""
+        self._case_wide_error = error
+
+    def _on_case_wide_thread_ended(self) -> None:
+        """
+        The thread of the case-wide run has ended (#220).
+
+        ``batch_finished`` comes before the end of the thread, and its slot
+        has cleared the worker. If it has not, the run ended without a
+        summary: the dialog is closed and a box says that the run ended on
+        an error. The end of the thread of an earlier run changes nothing.
+        """
+        worker = getattr(self, '_case_wide_worker', None)
+        if worker is None or self.sender() is not worker:
+            return
+        error = getattr(self, '_case_wide_error', None)
+        self._close_case_wide_stats_scopes()
+        if getattr(self, '_case_wide_progress', None) is not None:
+            self._case_wide_progress.close()
+            self._case_wide_progress = None
+        self._case_wide_worker = None
+
+        QMessageBox.critical(
+            self,
+            "Case-Wide Extract & Ingest",
+            plain_text(
+                "Case-wide processing ended on an error.\n\n"
+                f"{error or 'The run ended without a summary.'}\n\n"
+                "The evidences processed before keep their results. "
+                "The application log and the evidence logs have the details."
+            ),
+        )
+        self._refresh_after_case_wide()
+
+    def _refresh_after_case_wide(self) -> None:
+        """Refresh what the case-wide run may have changed."""
         # Show the new data: the current evidence refreshes what is shown,
         # the others refresh their sub-tabs when shown (issue #63).
         processed_ids = getattr(self, '_case_wide_evidence_ids', set())
@@ -3415,17 +4630,36 @@ def main() -> int:
         print(f"SurfSifter {get_app_version()}")
         return 0
 
-    if getattr(sys, 'frozen', False):
-        # Running in a PyInstaller bundle — bundled read-only assets live in _MEIPASS
-        base_dir = Path(getattr(sys, '_MEIPASS', '.'))
-    else:
-        # Running from source
-        base_dir = Path(__file__).resolve().parents[2]
+    # The source tree, or the unpacked bundle of a build; never the start folder
+    base_dir = app_root()
 
     app = QApplication(sys.argv)
+    # A cell shows marks for characters that draw nothing; Ctrl+C copies the stored text
+    install_stored_text_copy(app)
     window = MainWindow(base_dir)
     window.show()
-    return app.exec()
+    return _end_process(app.exec())
+
+
+def _end_process(exit_code: int) -> int:
+    """
+    The exit code of the application, after its event loop has ended.
+
+    A tab worker that was told to stop and is still running (``wait_or_retire``,
+    issue #185) would be destroyed while its thread runs when Python ends,
+    and Qt then aborts the process. Such a process is ended here at once,
+    after the log is written out, without waiting for the worker.
+    """
+    if wait_for_retiring_threads(0):
+        return exit_code
+    LOGGER.warning("Tab workers are still running at exit; the process ends without waiting for them")
+    logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    os._exit(exit_code)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -24,6 +24,8 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from urllib.parse import urlparse
 
 from core.logging import get_logger
+from extractors._shared.extracted_paths import inventory_path, resolve_stored_path
+from ._ingestion import entry_inventory_path
 from core.database import (
     insert_image_with_discovery,
     insert_urls,
@@ -100,11 +102,10 @@ def find_appcache_directories(
     dir_files: Dict[str, List[Dict[str, Any]]] = {}
 
     for file_entry in files:
+        # Relative to the output folder; an absolute path of an earlier
+        # version is mapped to it (#174)
         extracted_path = file_entry.get("extracted_path", "")
-        if Path(extracted_path).is_absolute():
-            file_path = Path(extracted_path)
-        else:
-            file_path = output_dir / extracted_path
+        file_path = resolve_stored_path(extracted_path, output_dir) if extracted_path else output_dir
 
         parent_dir = str(file_path.parent)
         if parent_dir not in dir_files:
@@ -301,6 +302,7 @@ def ingest_appcache_directory(
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     manifest_data: Optional[Dict[str, Any]] = None,
     file_entries: Optional[List[Dict[str, Any]]] = None,
+    run_folder: Optional[str] = None,
 ) -> Dict[str, int]:
     """
     Parse and ingest an Application Cache directory.
@@ -359,7 +361,8 @@ def ingest_appcache_directory(
                     logical_path=file_entry.get("logical_path", ""),
                     forensic_path=file_entry.get("forensic_path"),
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    # Below the evidence folder (#174)
+                    extracted_path=entry_inventory_path(file_entry, extraction_dir),
                     extraction_status=manifest_data.get("status", "ok"),
                     extraction_timestamp_utc=extraction_timestamp,
                     extraction_tool=manifest_data.get("extraction_tool"),
@@ -374,6 +377,8 @@ def ingest_appcache_directory(
                 ep = file_entry.get("extracted_path", "")
                 if Path(ep).name == "Index" and index_inventory_id is None:
                     index_inventory_id = inventory_id
+            except sqlite3.Error:
+                raise
             except Exception as e:
                 LOGGER.warning(
                     "Failed to register inventory for %s: %s",
@@ -381,6 +386,10 @@ def ingest_appcache_directory(
                     e,
                 )
 
+    # Reading the Index and the blockfile cache: a directory that cannot be
+    # read is marked failed and named in the result's "error". Writes are
+    # not part of this, so a write error is raised to the caller.
+    entries = []
     try:
         # Step 1: Read the SQLite Index
         callbacks.on_log(f"Reading Application Cache Index: {index_path}")
@@ -389,176 +398,22 @@ def ingest_appcache_directory(
         response_id_to_entry = index_data["response_id_to_entry"]
         stats["groups"] = len(index_data["groups"])
 
-        if not response_id_to_url:
-            LOGGER.warning("Application Cache Index is empty: %s", index_path)
-            for inv_id in inventory_ids:
-                update_inventory_ingestion_status(
-                    evidence_conn, inv_id,
-                    status="no_entries",
-                    notes="Application Cache Index contains no entries",
-                )
-            return stats
-
-        callbacks.on_log(
-            f"Application Cache Index: {index_data['total_entries']} entries, "
-            f"{stats['groups']} groups"
-        )
-
-        # Step 2: Parse blockfile cache
-        entries = parse_blockfile_cache(cache_dir, warning_collector=warning_collector)
-        if not entries:
-            entries = scan_data1_orphan_entries(
-                cache_dir, warning_collector=warning_collector,
-            )
-            if entries:
-                callbacks.on_log(
-                    f"Recovered {len(entries)} orphaned entries from AppCache data_1 scan"
-                )
-
-        stats["entries"] = len(entries)
-
-        # Step 3: Also insert URLs from the SQLite Index that have NO
-        # blockfile entry.  The Index is authoritative — every Entries row
-        # represents a cached resource regardless of whether the blockfile
-        # parser recovered the data.
-        blockfile_response_ids = set()
-        if entries:
-            for entry in entries:
-                try:
-                    rid = int(entry.url)
-                    blockfile_response_ids.add(rid)
-                except (ValueError, TypeError):
-                    pass
-
-        # Insert URLs for ALL Index entries (resolved from SQLite)
-        discovered_by = f"cache_appcache:{extractor_version}:{run_id}"
-
-        # Derive forensic provenance
-        base_forensic_path: Optional[str] = None
-        base_logical_path: Optional[str] = None
-        if file_entries:
-            for fe in file_entries:
-                if fe.get("forensic_path") and not base_forensic_path:
-                    base_forensic_path = str(Path(fe["forensic_path"]).parent)
-                if fe.get("logical_path") and not base_logical_path:
-                    base_logical_path = str(Path(fe["logical_path"]).parent)
-                if base_forensic_path and base_logical_path:
-                    break
-
-        # First: insert all URLs from the SQLite Index (authoritative source)
-        for response_id, entry_info in response_id_to_entry.items():
-            url = entry_info["url"]
-            if not is_cache_url(url):
-                continue
-
-            parsed_url = urlparse(url)
-
-            # Determine timestamp from the group
-            group_time = None
-            for group in index_data["groups"]:
-                if group.get("group_id") == entry_info.get("cache_id"):
-                    group_time = group.get("last_access_time") or group.get("creation_time")
-                    break
-
-            timestamp_str = group_time.isoformat() if group_time else datetime.now(timezone.utc).isoformat()
-
-            has_body = response_id in blockfile_response_ids
-            source_path = str(index_path) if not base_forensic_path else base_forensic_path
-
-            url_record = {
-                "url": url,
-                "domain": parsed_url.netloc,
-                "scheme": parsed_url.scheme,
-                "discovered_by": discovered_by,
-                "first_seen_utc": timestamp_str,
-                "last_seen_utc": timestamp_str,
-                "source_path": source_path,
-                "notes": (
-                    f"Application Cache entry (response_id={response_id}, "
-                    f"size={entry_info.get('response_size', 0)})"
-                ),
-                "context": entry_info.get("manifest_url"),
-                "run_id": run_id,
-                "cache_key": str(response_id),
-                "cache_filename": f"response_id_{response_id}",
-                "response_code": None,
-                "content_type": None,
-                "tags": json.dumps({
-                    "cache_backend": "appcache",
-                    "response_id": response_id,
-                    "response_size": entry_info.get("response_size"),
-                    "flags": entry_info.get("flags"),
-                    "origin": entry_info.get("origin"),
-                    "manifest_url": entry_info.get("manifest_url"),
-                    "body_in_blockfile": has_body,
-                    "forensic_path": base_forensic_path,
-                    "logical_path": base_logical_path,
-                }),
-            }
-
-            try:
-                insert_urls(evidence_conn, evidence_id, [url_record])
-                stats["urls"] += 1
-                stats["records"] += 1
-            except Exception as e:
-                if "UNIQUE constraint" not in str(e):
-                    LOGGER.warning("Failed to insert AppCache URL %s: %s", url[:80], e)
-
-        # Step 4: Process blockfile entries for body data (images, HTTP headers)
-        if entries:
+        if response_id_to_url:
             callbacks.on_log(
-                f"Processing {len(entries)} blockfile entries from Application Cache"
+                f"Application Cache Index: {index_data['total_entries']} entries, "
+                f"{stats['groups']} groups"
             )
 
-            for entry in entries:
-                try:
-                    _process_appcache_blockfile_entry(
-                        evidence_conn=evidence_conn,
-                        evidence_id=evidence_id,
-                        entry=entry,
-                        cache_dir=cache_dir,
-                        extraction_dir=extraction_dir,
-                        run_id=run_id,
-                        extractor_version=extractor_version,
-                        discovered_by=discovered_by,
-                        response_id_to_url=response_id_to_url,
-                        response_id_to_entry=response_id_to_entry,
-                        warning_collector=warning_collector,
-                        stats=stats,
-                        base_forensic_path=base_forensic_path,
-                        base_logical_path=base_logical_path,
-                    )
-                except Exception as e:
-                    LOGGER.warning(
-                        "Failed to process AppCache blockfile entry %s: %s",
-                        entry.url[:50], e,
-                    )
-
-        # Update inventory status
-        summary_note = (
-            f"Application Cache: {stats['groups']} groups, "
-            f"{index_data['total_entries']} index entries, "
-            f"{stats['entries']} blockfile entries, "
-            f"{stats['urls']} URLs, {stats['images']} images"
-        )
-        for inv_id in inventory_ids:
-            if inv_id == index_inventory_id:
-                update_inventory_ingestion_status(
-                    evidence_conn, inv_id,
-                    status="ok",
-                    urls_parsed=stats["urls"],
-                    records_parsed=stats["records"],
-                    notes=summary_note,
+            # Step 2: Parse blockfile cache
+            entries = parse_blockfile_cache(cache_dir, warning_collector=warning_collector)
+            if not entries:
+                entries = scan_data1_orphan_entries(
+                    cache_dir, warning_collector=warning_collector,
                 )
-            else:
-                update_inventory_ingestion_status(
-                    evidence_conn, inv_id,
-                    status="ok",
-                    urls_parsed=0,
-                    records_parsed=0,
-                    notes=summary_note,
-                )
-
+                if entries:
+                    callbacks.on_log(
+                        f"Recovered {len(entries)} orphaned entries from AppCache data_1 scan"
+                    )
     except Exception as e:
         LOGGER.error(
             "Failed to parse Application Cache %s: %s",
@@ -569,6 +424,161 @@ def ingest_appcache_directory(
                 evidence_conn, inv_id,
                 status="failed",
                 notes=f"Application Cache parsing failed: {e}",
+            )
+        stats["error"] = f"Application Cache parsing failed: {e}"
+        return stats
+
+    if not response_id_to_url:
+        LOGGER.warning("Application Cache Index is empty: %s", index_path)
+        for inv_id in inventory_ids:
+            update_inventory_ingestion_status(
+                evidence_conn, inv_id,
+                status="no_entries",
+                notes="Application Cache Index contains no entries",
+            )
+        return stats
+
+    stats["entries"] = len(entries)
+
+    # Step 3: Also insert URLs from the SQLite Index that have NO
+    # blockfile entry.  The Index is authoritative — every Entries row
+    # represents a cached resource regardless of whether the blockfile
+    # parser recovered the data.
+    blockfile_response_ids = set()
+    if entries:
+        for entry in entries:
+            try:
+                rid = int(entry.url)
+                blockfile_response_ids.add(rid)
+            except (ValueError, TypeError):
+                pass
+
+    # Insert URLs for ALL Index entries (resolved from SQLite)
+    discovered_by = f"cache_appcache:{extractor_version}:{run_id}"
+
+    # Derive forensic provenance
+    base_forensic_path: Optional[str] = None
+    base_logical_path: Optional[str] = None
+    if file_entries:
+        for fe in file_entries:
+            if fe.get("forensic_path") and not base_forensic_path:
+                base_forensic_path = str(Path(fe["forensic_path"]).parent)
+            if fe.get("logical_path") and not base_logical_path:
+                base_logical_path = str(Path(fe["logical_path"]).parent)
+            if base_forensic_path and base_logical_path:
+                break
+
+    # First: insert all URLs from the SQLite Index (authoritative source)
+    for response_id, entry_info in response_id_to_entry.items():
+        url = entry_info["url"]
+        if not is_cache_url(url):
+            continue
+
+        parsed_url = urlparse(url)
+
+        # Determine timestamp from the group
+        group_time = None
+        for group in index_data["groups"]:
+            if group.get("group_id") == entry_info.get("cache_id"):
+                group_time = group.get("last_access_time") or group.get("creation_time")
+                break
+
+        timestamp_str = group_time.isoformat() if group_time else datetime.now(timezone.utc).isoformat()
+
+        has_body = response_id in blockfile_response_ids
+        source_path = inventory_path(index_path, extraction_dir) if not base_forensic_path else base_forensic_path
+
+        url_record = {
+            "url": url,
+            "domain": parsed_url.netloc,
+            "scheme": parsed_url.scheme,
+            "discovered_by": discovered_by,
+            "first_seen_utc": timestamp_str,
+            "last_seen_utc": timestamp_str,
+            "source_path": source_path,
+            "notes": (
+                f"Application Cache entry (response_id={response_id}, "
+                f"size={entry_info.get('response_size', 0)})"
+            ),
+            "context": entry_info.get("manifest_url"),
+            "run_id": run_id,
+            "cache_key": str(response_id),
+            "cache_filename": f"response_id_{response_id}",
+            "response_code": None,
+            "content_type": None,
+            "tags": json.dumps({
+                "cache_backend": "appcache",
+                "response_id": response_id,
+                "response_size": entry_info.get("response_size"),
+                "flags": entry_info.get("flags"),
+                "origin": entry_info.get("origin"),
+                "manifest_url": entry_info.get("manifest_url"),
+                "body_in_blockfile": has_body,
+                "forensic_path": base_forensic_path,
+                "logical_path": base_logical_path,
+            }),
+        }
+
+        insert_urls(evidence_conn, evidence_id, [url_record])
+        stats["urls"] += 1
+        stats["records"] += 1
+
+    # Step 4: Process blockfile entries for body data (images, HTTP headers)
+    if entries:
+        callbacks.on_log(
+            f"Processing {len(entries)} blockfile entries from Application Cache"
+        )
+
+        for entry in entries:
+            try:
+                _process_appcache_blockfile_entry(
+                    evidence_conn=evidence_conn,
+                    evidence_id=evidence_id,
+                    entry=entry,
+                    cache_dir=cache_dir,
+                    extraction_dir=extraction_dir,
+                    run_id=run_id,
+                    run_folder=run_folder,
+                    extractor_version=extractor_version,
+                    discovered_by=discovered_by,
+                    response_id_to_url=response_id_to_url,
+                    response_id_to_entry=response_id_to_entry,
+                    warning_collector=warning_collector,
+                    stats=stats,
+                    base_forensic_path=base_forensic_path,
+                    base_logical_path=base_logical_path,
+                )
+            except sqlite3.Error:
+                raise
+            except Exception as e:
+                LOGGER.warning(
+                    "Failed to process AppCache blockfile entry %s: %s",
+                    entry.url[:50], e,
+                )
+
+    # Update inventory status
+    summary_note = (
+        f"Application Cache: {stats['groups']} groups, "
+        f"{index_data['total_entries']} index entries, "
+        f"{stats['entries']} blockfile entries, "
+        f"{stats['urls']} URLs, {stats['images']} images"
+    )
+    for inv_id in inventory_ids:
+        if inv_id == index_inventory_id:
+            update_inventory_ingestion_status(
+                evidence_conn, inv_id,
+                status="ok",
+                urls_parsed=stats["urls"],
+                records_parsed=stats["records"],
+                notes=summary_note,
+            )
+        else:
+            update_inventory_ingestion_status(
+                evidence_conn, inv_id,
+                status="ok",
+                urls_parsed=0,
+                records_parsed=0,
+                notes=summary_note,
             )
 
     return stats
@@ -589,6 +599,7 @@ def _process_appcache_blockfile_entry(
     stats: Dict[str, int],
     base_forensic_path: Optional[str] = None,
     base_logical_path: Optional[str] = None,
+    run_folder: Optional[str] = None,
 ) -> None:
     """
     Process a single blockfile entry from an Application Cache.
@@ -632,7 +643,7 @@ def _process_appcache_blockfile_entry(
                 stream1_data,
                 content_encoding,
                 warning_collector=warning_collector,
-                source_file=str(cache_dir / entry.source_file),
+                source_file=inventory_path(cache_dir / entry.source_file, extraction_dir),
             )
 
             if body and len(body) >= 8:
@@ -643,7 +654,7 @@ def _process_appcache_blockfile_entry(
                         fmt=fmt,
                         entry=entry,
                         extraction_dir=extraction_dir,
-                        run_id=run_id,
+                        run_id=run_folder or run_id,
                     )
 
                     if image_info:
@@ -727,6 +738,7 @@ def _insert_appcache_image(
         insert_image_with_discovery(
             evidence_conn, evidence_id, image_data, discovery_data
         )
-    except Exception as e:
+    except sqlite3.IntegrityError as e:
+        # The same picture of this source is already there
         if "UNIQUE constraint" not in str(e):
-            LOGGER.warning("Failed to insert AppCache image: %s", e)
+            raise

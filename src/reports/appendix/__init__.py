@@ -11,7 +11,9 @@ from .file_list import AppendixFileListModule
 from .image_list import AppendixImageListModule
 from .jump_lists import AppendixJumpListsModule
 from .search_terms import AppendixSearchTermsModule
+from .site_engagement import AppendixSiteEngagementModule
 from .site_permissions import AppendixSitePermissionsModule
+from .tooling_manifest import AppendixToolingManifestModule
 from .url_list import AppendixUrlListModule
 from .web_storage import AppendixWebStorageModule
 
@@ -29,7 +31,9 @@ __all__ = [
     "AppendixImageListModule",
     "AppendixJumpListsModule",
     "AppendixSearchTermsModule",
+    "AppendixSiteEngagementModule",
     "AppendixSitePermissionsModule",
+    "AppendixToolingManifestModule",
     "AppendixUrlListModule",
     "AppendixWebStorageModule",
 ]

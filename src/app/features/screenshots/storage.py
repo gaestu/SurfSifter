@@ -8,7 +8,6 @@ Initial implementation for investigator screenshot documentation.
 from __future__ import annotations
 
 import hashlib
-import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,8 +16,9 @@ from typing import Optional
 from PySide6.QtGui import QPixmap
 
 from core.database.manager import slugify_label
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 __all__ = [
     "ScreenshotMetadata",

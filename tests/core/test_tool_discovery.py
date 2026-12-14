@@ -52,9 +52,9 @@ def test_discover_tools_explicit_overrides_take_precedence(tmp_path, monkeypatch
     assert tools["bulk_extractor"].path == explicit_path
 
 
-def test_tool_candidates_include_firejail():
-    """firejail should be discoverable in the lightweight discovery path."""
-    assert "firejail" in TOOL_CANDIDATES
+def test_tool_candidates_are_the_tools_of_the_carvers():
+    """firejail, ewfmount and fusermount are found with tool_registry.find_tool (#169)."""
+    assert set(TOOL_CANDIDATES) == {"bulk_extractor", "swiftbeaver", "foremost", "scalpel"}
 
 
 

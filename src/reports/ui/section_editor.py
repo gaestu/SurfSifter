@@ -8,7 +8,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QComboBox,
-    QLabel,
     QLineEdit,
     QTextEdit,
     QPushButton,
@@ -22,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QFont, QTextCharFormat, QTextCursor, QAction, QTextListFormat
 from PySide6.QtCore import Qt, Signal
+from app.common.gui_text import STORED_TEXT_ROLE, PlainLabel, shown_text
 
 from .module_picker import ModulePickerDialog
 from .small_screens import ScreenLimitedDialog, WheelGuard
@@ -89,7 +89,7 @@ class SectionEditorDialog(ScreenLimitedDialog):
 
         # Optional reusable text blocks selector
         text_block_layout = QHBoxLayout()
-        text_block_label = QLabel("From Text Block:")
+        text_block_label = PlainLabel("From Text Block:")
         text_block_label.setFixedWidth(95)
         text_block_layout.addWidget(text_block_label)
 
@@ -99,7 +99,7 @@ class SectionEditorDialog(ScreenLimitedDialog):
             title = str(block.get("title", "")).strip()
             if not title:
                 continue
-            self._text_block_combo.addItem(title, block)
+            self._text_block_combo.addItem(shown_text(title), block)
         self._text_block_combo.currentIndexChanged.connect(self._on_text_block_selected)
         self._text_block_combo.setEnabled(bool(self._text_blocks))
         text_block_layout.addWidget(self._text_block_combo)
@@ -107,7 +107,7 @@ class SectionEditorDialog(ScreenLimitedDialog):
 
         # Title section
         title_layout = QHBoxLayout()
-        title_label = QLabel("Title:")
+        title_label = PlainLabel("Title:")
         title_label.setFixedWidth(60)
         title_layout.addWidget(title_label)
 
@@ -117,7 +117,7 @@ class SectionEditorDialog(ScreenLimitedDialog):
         layout.addLayout(title_layout)
 
         # Content section with formatting toolbar
-        content_label = QLabel("Content (optional):")
+        content_label = PlainLabel("Content (optional):")
         layout.addWidget(content_label)
 
         # Rich text editor (create BEFORE toolbar so toolbar can connect signals)
@@ -217,7 +217,10 @@ class SectionEditorDialog(ScreenLimitedDialog):
                 name = f"❓ {module_id}"
                 summary = "(unknown module)"
 
-            item = QListWidgetItem(f"{name}\n    {summary}")
+            # Two lines written here, each value with its marks; Ctrl+C
+            # copies the two lines as stored
+            item = QListWidgetItem(f"{shown_text(name)}\n    {shown_text(summary)}")
+            item.setData(STORED_TEXT_ROLE, f"{name}\n    {summary}")
             item.setData(Qt.UserRole, i)  # Store index
             self._modules_list.addItem(item)
 

@@ -39,19 +39,6 @@ LOG_NAMES = (
 )
 
 
-class TskPartitionFS(PartitionFS):
-    """Accepts an absolute glob, as ``PyEwfTskFS`` does.
-
-    The extractor globs the numbered logs and the reserved journal files next
-    to the database path of the file list, which ``fls`` writes with a leading
-    ``/``. ``PyEwfTskFS`` skips the empty first segment; ``MountedFS`` matches
-    relative paths only, so without this the test would not see these files.
-    """
-
-    def iter_paths(self, glob_pattern: str):
-        return super().iter_paths(glob_pattern.lstrip("/"))
-
-
 @pytest.fixture
 def config(case_context, evidence_db):
     return {
@@ -75,16 +62,19 @@ def path_hash(path: str) -> str:
 def run(extractor_registry, evidence_db, case_context, config, tmp_path, monkeypatch, folders):
     """Extract; ``folders`` is a list of (partition, folder, tag)."""
     roots = make_partition_roots(tmp_path)
-    patch_open_ewf_partition(monkeypatch, roots, fs_class=TskPartitionFS)
+    patch_open_ewf_partition(monkeypatch, roots)
     for partition, folder, tag in folders:
         write_webcache_folder(roots[partition], folder, tag)
-        add_to_file_list(
-            evidence_db, case_context.evidence_id, f"/{folder}/WebCacheV01.dat", partition
-        )
+        # The database and its logs are in the file list: the logs are looked
+        # up there (#163)
+        for name in ("WebCacheV01.dat",) + LOG_NAMES:
+            add_to_file_list(
+                evidence_db, case_context.evidence_id, f"/{folder}/{name}", partition
+            )
     extractor = extractor_registry.get("ie_webcache")
     output_dir = tmp_path / "output"
     ok = extractor.run_extraction(
-        TskPartitionFS(roots[1], 1, EWF_PATHS), output_dir, config, mock_callbacks()
+        PartitionFS(roots[1], 1, EWF_PATHS), output_dir, config, mock_callbacks()
     )
     assert ok
     manifest = json.loads((output_dir / "manifest.json").read_text())
@@ -104,7 +94,8 @@ def assert_manifest_matches_output(manifest: dict, output_dir: Path, folders) ->
 
     # ... whose content is the one recorded for it
     for entry in files:
-        content = Path(entry["extracted_path"]).read_bytes()
+        # The path is relative to the output folder (#174)
+        content = (output_dir / entry["extracted_path"]).read_bytes()
         assert hashlib.md5(content).hexdigest() == entry["md5"], entry["extracted_path"]
         assert hashlib.sha256(content).hexdigest() == entry["sha256"], entry["extracted_path"]
         assert len(content) == entry["size_bytes"]
@@ -120,7 +111,7 @@ def assert_manifest_matches_output(manifest: dict, output_dir: Path, folders) ->
         prefix = f"p{partition}_A_{path_hash('/' + folder + '/WebCacheV01.dat')}_"
         assert Path(entry["extracted_path"]).name == prefix + name
         expected = f"database {tag}" if name == "WebCacheV01.dat" else f"{name} {tag}"
-        assert Path(entry["extracted_path"]).read_bytes() == expected.encode()
+        assert (output_dir / entry["extracted_path"]).read_bytes() == expected.encode()
 
 
 def test_same_user_on_two_partitions(
@@ -230,3 +221,49 @@ def test_ingestion_of_one_database_opens_that_database(
 
     assert FakeWebCacheReader.opened == [database]
     callbacks.on_error.assert_not_called()
+
+
+# -- the folder of the database is not a pattern -------------------------------
+#
+# The numbered logs and the reserved journal files were searched next to the
+# database with a pattern that starts with its folder. A "*", "?" or "[" in a
+# folder name was read as a wildcard: the logs of another user's database were
+# copied as logs of this one, or (with "[") its own were not found. Since #163
+# they are looked up in the file list, and the folder is compared as text.
+
+def user_webcache_dir(user: str) -> str:
+    return f"Users/{user}/AppData/Local/Microsoft/Windows/WebCache"
+
+
+@pytest.mark.parametrize(
+    "user, other_user",
+    [("A*", "AB"), ("A?", "AB"), ("A[BC]", "AB"), ("A [x]", "A x")],
+)
+def test_logs_are_taken_from_the_folder_of_their_database_only(
+    extractor_registry, evidence_db, case_context, config, tmp_path, monkeypatch, user, other_user
+):
+    folders = [
+        (1, user_webcache_dir(user), "user with the character"),
+        (1, user_webcache_dir(other_user), "other user"),
+    ]
+
+    manifest, output_dir = run(
+        extractor_registry, evidence_db, case_context, config, tmp_path, monkeypatch, folders
+    )
+
+    # Every file of both folders once, with the path as the file list gives
+    # it, the logs as the database (#163) ...
+    copied = Counter(entry["logical_path"] for entry in manifest["files"])
+    assert copied == Counter(
+        f"/{folder}/{name}" for _, folder, _ in folders for name in ("WebCacheV01.dat",) + LOG_NAMES
+    )
+    # ... and recorded for the user whose folder it is in
+    for entry in manifest["files"]:
+        assert entry["user"] == entry["logical_path"].split("/")[2]
+    # Each copy holds the content of the file it is recorded for
+    for entry in manifest["files"]:
+        folder = str(Path(entry["logical_path"]).parent).lstrip("/")
+        tag = next(tag for _, f, tag in folders if f == folder)
+        name = Path(entry["logical_path"]).name
+        content = f"database {tag}" if name == "WebCacheV01.dat" else f"{name} {tag}"
+        assert (output_dir / entry["extracted_path"]).read_bytes() == content.encode()

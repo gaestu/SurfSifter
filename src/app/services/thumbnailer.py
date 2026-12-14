@@ -4,6 +4,7 @@ import hashlib
 import re
 import threading
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -33,6 +34,61 @@ _UNSIZED_NAME = re.compile(_KEY_PATTERN + r"\.jpg")
 # Minimum valid JPEG size (header + minimal data)
 _MIN_VALID_THUMB_SIZE = 100  # bytes
 MAX_SVG_FILE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MiB
+
+# Why make_thumbnail made no thumbnail (ThumbnailOutcome.failure)
+# The image file was not found: opening or reading it gave "no such file"
+# (or a part of its path is not a folder)
+SOURCE_MISSING = "source_missing"
+# Opening or reading the image file failed with another error of the
+# operating system (no permission, an input/output error, a folder)
+SOURCE_NOT_READ = "source_not_read"
+# The image file is there, but no picture could be made of it (for example
+# a format that cannot be decoded, a cut-off file, a picture over the pixel
+# limit of Pillow or of a mode the thumbnail cannot be made from, an SVG
+# file over the size limit). A cut-off file counts here only when Pillow
+# does not load the part that is there: ImageFile.LOAD_TRUNCATED_IMAGES is
+# off, or too little of the file is there. The setting holds for the whole
+# process, and WeasyPrint switches it on when it is imported.
+NOT_A_PICTURE = "not_a_picture"
+# The picture was made, but writing the thumbnail file to the cache folder failed
+NOT_WRITTEN = "not_written"
+# No thumbnail for another reason: a size that is not usable, SVG support
+# that cannot be loaded, a thumbnail file that came out empty, an error that
+# is none of the above
+NOT_MADE = "not_made"
+
+
+@dataclass(frozen=True)
+class ThumbnailOutcome:
+    """What make_thumbnail did: the thumbnail file, or why there is none."""
+
+    path: Optional[Path]
+    failure: Optional[str] = None
+    # The text of the error of the operating system, where there is one
+    error: str = ""
+
+
+def _error_text(exc: BaseException) -> str:
+    """The error of the operating system without the path ("Permission denied")."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    return str(exc)
+
+
+def _source_failure(exc: BaseException) -> ThumbnailOutcome:
+    """Why no picture was made of the image file, from the error of opening and decoding it."""
+    if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return ThumbnailOutcome(None, SOURCE_MISSING, _error_text(exc))
+    # Pillow reports a format it does not know as an OSError without an
+    # error number, and so a cut-off file and a decoder error while
+    # ImageFile.LOAD_TRUNCATED_IMAGES is off; an error of the operating
+    # system has one. With the setting on (WeasyPrint switches it on for the
+    # process when it is imported), Pillow raises no decoder error, a
+    # cut-off file raises only when it ends before its picture data begins,
+    # and the part that could not be decoded is filled with one colour.
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return ThumbnailOutcome(None, SOURCE_NOT_READ, _error_text(exc))
+    return ThumbnailOutcome(None, NOT_A_PICTURE)
 
 
 def _normalized_size(size: Tuple[int, int]) -> Tuple[int, int]:
@@ -65,6 +121,22 @@ def ensure_thumbnail(
     """
     Generate or retrieve a cached thumbnail for an image.
 
+    Returns the path of the thumbnail file, or None if there is none;
+    ``make_thumbnail`` also says why there is none.
+    """
+    return make_thumbnail(image_path, cache_dir, size, remove_unsized=remove_unsized).path
+
+
+def make_thumbnail(
+    image_path: Path,
+    cache_dir: Path,
+    size: Tuple[int, int] = (200, 200),
+    *,
+    remove_unsized: bool = False,
+) -> ThumbnailOutcome:
+    """
+    Generate or retrieve a cached thumbnail for an image, and say why there is none.
+
     The cache keeps one file per image and requested size
     (``thumbnail_cache_path``), so a thumbnail is only reused for the size it
     was made for.
@@ -80,17 +152,21 @@ def ensure_thumbnail(
             be deleted.
 
     Returns:
-        Path to the thumbnail file, or None if generation failed.
+        The path of the thumbnail file; or no path and the failure
+        (``SOURCE_MISSING``, ``SOURCE_NOT_READ``, ``NOT_A_PICTURE``,
+        ``NOT_WRITTEN``, ``NOT_MADE``) with the text of the error, where
+        there is one.
 
-    Returns None on failure instead of creating empty placeholder.
+    Makes no empty placeholder file on failure.
     Also validates existing thumbnails aren't empty/corrupted.
+    An error while the cache folder is made is raised.
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
     try:
         size = _normalized_size(size)
     except (TypeError, ValueError, IndexError):
         # Not a usable size (for example a damaged settings value)
-        return None
+        return ThumbnailOutcome(None, NOT_MADE)
     thumb_path = thumbnail_cache_path(image_path, cache_dir, size)
 
     # Check for valid cached thumbnail
@@ -101,7 +177,7 @@ def ensure_thumbnail(
             if stat.st_mtime >= image_path.stat().st_mtime and stat.st_size >= _MIN_VALID_THUMB_SIZE:
                 # No file was added, so the folder needs no pruning
                 _touch_cache(thumb_path, cache_dir, size)
-                return thumb_path
+                return ThumbnailOutcome(thumb_path)
             # Cached thumbnail is invalid (empty/stale) - regenerate
             thumb_path.unlink(missing_ok=True)
         except OSError:
@@ -109,57 +185,69 @@ def ensure_thumbnail(
             pass
 
     try:
-        generated = False
         if image_path.suffix.lower() == ".svg":
-            generated = _render_svg_thumbnail(image_path, thumb_path, size)
+            failure = _render_svg_thumbnail(image_path, thumb_path, size)
         else:
             ensure_pillow_heif_registered()
-            with Image.open(image_path) as img:
-                img.thumbnail(size)
-                img.convert("RGB").save(thumb_path, format="JPEG")
-            generated = True
+            # The picture is made first and written after: an error of the
+            # first step is one of the image file, of the second one of the
+            # cache folder
+            try:
+                with Image.open(image_path) as img:
+                    img.thumbnail(size)
+                    thumbnail = img.convert("RGB")
+            except Exception as exc:
+                failure = _source_failure(exc)
+            else:
+                try:
+                    thumbnail.save(thumb_path, format="JPEG")
+                    failure = None
+                except Exception as exc:
+                    failure = ThumbnailOutcome(None, NOT_WRITTEN, _error_text(exc))
 
-        if not generated:
+        if failure is not None:
             thumb_path.unlink(missing_ok=True)
-            return None
+            return failure
 
         # Verify the generated thumbnail is valid
         if thumb_path.exists() and thumb_path.stat().st_size >= _MIN_VALID_THUMB_SIZE:
             _touch_cache(thumb_path, cache_dir, size)
             _prune_disk(cache_dir, size, remove_unsized=remove_unsized)
-            return thumb_path
+            return ThumbnailOutcome(thumb_path)
         # Generated file too small/empty - remove it
         thumb_path.unlink(missing_ok=True)
-        return None
-    except Exception:
-        # Image processing failed (unsupported format, corrupted file, etc.)
-        # Don't cache the failure - return None so placeholder icon is used
+        return ThumbnailOutcome(None, NOT_MADE)
+    except Exception as exc:
+        # Don't cache the failure, so the caller can show a placeholder
         thumb_path.unlink(missing_ok=True)
-        return None
+        return ThumbnailOutcome(None, NOT_MADE, _error_text(exc))
 
 
-def _render_svg_thumbnail(image_path: Path, thumb_path: Path, size: Tuple[int, int]) -> bool:
+def _render_svg_thumbnail(
+    image_path: Path, thumb_path: Path, size: Tuple[int, int]
+) -> Optional[ThumbnailOutcome]:
+    """Write the thumbnail of an SVG file; None if it was written, else why not."""
     try:
         if image_path.stat().st_size > MAX_SVG_FILE_SIZE_BYTES:
-            return False
-    except OSError:
-        return False
+            return ThumbnailOutcome(None, NOT_A_PICTURE)
+    except OSError as exc:
+        return _source_failure(exc)
 
     try:
         from PySide6.QtCore import QRectF, QSize
         from PySide6.QtGui import QImage, QPainter
         from PySide6.QtSvg import QSvgRenderer
     except Exception:
-        return False
+        return ThumbnailOutcome(None, NOT_MADE)
 
     try:
         svg_data = image_path.read_bytes()
-    except OSError:
-        return False
+    except OSError as exc:
+        return _source_failure(exc)
 
     renderer = QSvgRenderer(svg_data)
     if not renderer.isValid():
-        return False
+        return ThumbnailOutcome(None, NOT_A_PICTURE)
 
     target_width = max(1, int(size[0]))
     target_height = max(1, int(size[1]))
@@ -170,7 +258,7 @@ def _render_svg_thumbnail(image_path: Path, thumb_path: Path, size: Tuple[int, i
     painter = QPainter(target)
     if not painter.isActive():
         painter.end()
-        return False
+        return ThumbnailOutcome(None, NOT_MADE)
 
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -197,7 +285,9 @@ def _render_svg_thumbnail(image_path: Path, thumb_path: Path, size: Tuple[int, i
         renderer.render(painter, target_rect)
     finally:
         painter.end()
-    return target.save(str(thumb_path), "JPEG")
+    if target.save(str(thumb_path), "JPEG"):
+        return None
+    return ThumbnailOutcome(None, NOT_WRITTEN)
 
 
 def _touch_cache(thumb_path: Path, cache_dir: Path, size: Tuple[int, int]) -> None:

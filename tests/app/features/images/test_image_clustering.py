@@ -451,3 +451,56 @@ def test_cluster_members_have_distance(case_with_clusterable_images: tuple[CaseD
     # Find the representative member
     rep_member = next((m for m in cluster["members"] if m["hamming_distance"] == 0), None)
     assert rep_member is not None
+
+
+@pytest.mark.skipif(not IMAGEHASH_AVAILABLE, reason="imagehash not available")
+def test_hashes_that_are_not_valid_are_reported_in_one_line(
+    case_with_clusterable_images: tuple[CaseDataAccess, int, Path], caplog
+) -> None:
+    """
+    One line with a count for the stored hashes that are not 16 hex digits,
+    not a line per pair, and not the text of the hashes (it is database text).
+    """
+    import logging
+
+    case_data, evidence_id, _images_dir = case_with_clusterable_images
+    phashes = [
+        "ffffffffffffffff", "fffffffffffffffe", "0000000000000000",
+        "zz\n2026-12-06T10:00:00Z INFO forged", "ffff", "not a hash <b>",
+    ]
+    records = [
+        {"rel_path": f"images/h_{i}.jpg", "filename": f"h_{i}.jpg", "phash": phash, "discovered_by": "test"}
+        for i, phash in enumerate(phashes)
+    ]
+    evidence_conn = case_data.db_manager.get_evidence_conn(evidence_id, "EV-CLUSTER")
+    insert_images(evidence_conn, evidence_id, records)
+    evidence_conn.commit()
+
+    with caplog.at_level(logging.DEBUG):
+        clusters = cluster_images(case_data, evidence_id, threshold=10)
+
+    assert sum(cluster["count"] for cluster in clusters) == len(phashes)
+    messages = [record.getMessage() for record in caplog.records if "hash" in record.getMessage().lower()]
+    assert messages == ["Clusters: 3 of 6 images have a perceptual hash that is not 16 hex digits"]
+    assert not any("forged" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.skipif(not IMAGEHASH_AVAILABLE, reason="imagehash not available")
+def test_no_line_when_every_hash_is_valid(
+    case_with_clusterable_images: tuple[CaseDataAccess, int, Path], caplog
+) -> None:
+    import logging
+
+    case_data, evidence_id, _images_dir = case_with_clusterable_images
+    records = [
+        {"rel_path": f"images/v_{i}.jpg", "filename": f"v_{i}.jpg", "phash": phash, "discovered_by": "test"}
+        for i, phash in enumerate(["ffffffffffffffff", "0000000000000000"])
+    ]
+    evidence_conn = case_data.db_manager.get_evidence_conn(evidence_id, "EV-CLUSTER")
+    insert_images(evidence_conn, evidence_id, records)
+    evidence_conn.commit()
+
+    with caplog.at_level(logging.DEBUG):
+        cluster_images(case_data, evidence_id, threshold=10)
+
+    assert not any("perceptual hash" in record.getMessage() for record in caplog.records)

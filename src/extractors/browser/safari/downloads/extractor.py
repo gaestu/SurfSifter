@@ -11,18 +11,23 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     record_skipped_partition,
     open_listed_partition,
     PartitionUnavailable,
@@ -33,14 +38,13 @@ from .._patterns import get_patterns, extract_user_from_path
 from .._parsers import parse_downloads, get_download_stats
 
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
-    delete_browser_inventory_by_run,
-    delete_browser_downloads_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.safari.downloads")
 
@@ -54,6 +58,9 @@ class SafariDownloadsExtractor(BaseExtractor):
     Note: Safari only stores completed downloads in Downloads.plist.
     Unlike Chromium, there's no tracking of in-progress or failed downloads.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_downloads", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -89,48 +96,6 @@ class SafariDownloadsExtractor(BaseExtractor):
         """No configuration options."""
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction results."""
-        manifest_path = output_dir / "manifest.json"
-
-        if manifest_path.exists():
-            try:
-                data = json.loads(manifest_path.read_text())
-                file_count = len(data.get("files", []))
-                parsed = data.get("parsed_counts", {})
-                downloads = parsed.get("downloads", 0)
-                total_bytes = parsed.get("total_bytes", 0)
-
-                # Format bytes
-                if total_bytes > 1024 * 1024 * 1024:
-                    size_str = f"{total_bytes / (1024**3):.1f} GB"
-                elif total_bytes > 1024 * 1024:
-                    size_str = f"{total_bytes / (1024**2):.1f} MB"
-                elif total_bytes > 1024:
-                    size_str = f"{total_bytes / 1024:.1f} KB"
-                else:
-                    size_str = f"{total_bytes} B"
-
-                status_text = (
-                    f"Safari Downloads (EXPERIMENTAL)\n"
-                    f"Files: {file_count}\n"
-                    f"Downloads: {downloads}\n"
-                    f"Total Size: {size_str}\n"
-                    f"Run ID: {data.get('run_id', 'N/A')}"
-                )
-            except Exception:
-                status_text = "Safari Downloads - Error reading manifest"
-        else:
-            status_text = "Safari Downloads (EXPERIMENTAL)\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(
         self,
         case_root: Path,
@@ -150,7 +115,7 @@ class SafariDownloadsExtractor(BaseExtractor):
         """Extract Safari Downloads.plist files from evidence."""
         from core.statistics_collector import StatisticsCollector
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
 
@@ -188,8 +153,8 @@ class SafariDownloadsExtractor(BaseExtractor):
                 artifact_names=["downloads"],
                 callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Safari downloads files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -209,6 +174,8 @@ class SafariDownloadsExtractor(BaseExtractor):
             callbacks.on_step(f"Extracting {total_discovered} Safari downloads files")
 
             multi = len(files_by_partition) > 1
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(files_dir, own_names=["manifest.json"])
 
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
@@ -228,6 +195,9 @@ class SafariDownloadsExtractor(BaseExtractor):
                                 file_info = self._extract_file(
                                     fs_to_use, path_str, files_dir, run_id,
                                     partition_index=partition_idx if multi else None,
+                                    output_names=output_names,
+                                    # Relative to the output folder, not the run folder (#174)
+                                    stored_base=output_dir,
                                 )
                                 if file_info:
                                     file_info["partition_index"] = partition_idx
@@ -295,10 +265,20 @@ class SafariDownloadsExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data.get("run_id", "unknown")
-        # The run id falls back to "unknown": delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("downloads",))
-        delete_browser_downloads_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (f.get("local_path") for f in manifest_data.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"downloads": 0, "total_bytes": 0}
+
         evidence_label = config.get("evidence_label", "")
 
         collector = StatisticsCollector.get_instance()
@@ -326,14 +306,19 @@ class SafariDownloadsExtractor(BaseExtractor):
 
         discovered_by = self.metadata.name
 
+        failed_files = 0
         for file_info in files:
+            if callbacks.is_cancelled():
+                break
             local_path = file_info.get("local_path")
             source_path = file_info.get("source_path", "")
 
             if not local_path:
                 continue
 
-            local_path = Path(local_path)
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            local_path = resolve_stored_path(local_path, output_dir)
             if not local_path.exists():
                 continue
 
@@ -348,7 +333,7 @@ class SafariDownloadsExtractor(BaseExtractor):
                 browser="safari",
                 artifact_type="downloads",
                 run_id=run_id,
-                extracted_path=str(local_path),
+                extracted_path=inventory_path(local_path, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc", ""),
                 logical_path=source_path,
@@ -360,6 +345,9 @@ class SafariDownloadsExtractor(BaseExtractor):
                 file_md5=file_info.get("md5"),
                 file_sha256=file_info.get("sha256"),
             )
+
+            # What this file adds; a file that fails adds nothing
+            kept = (len(all_records), len(url_records), total_downloads, total_bytes)
 
             try:
                 from urllib.parse import urlparse
@@ -414,7 +402,11 @@ class SafariDownloadsExtractor(BaseExtractor):
 
             except Exception as e:
                 LOGGER.error("Failed to parse %s: %s", local_path, e)
-                callbacks.on_log(f"Parse error: {e}", "error")
+                callbacks.on_error(f"Failed to parse {local_path.name}", str(e))
+                failed_files += 1
+                del all_records[kept[0]:]
+                del url_records[kept[1]:]
+                total_downloads, total_bytes = kept[2], kept[3]
                 if collector:
                     collector.report_failed(evidence_id, self.metadata.name, files=1)
                 if "inventory_id" in locals():
@@ -425,6 +417,10 @@ class SafariDownloadsExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
+        if callbacks.is_cancelled():
+            return {"downloads": 0, "total_bytes": 0}
+
+        # A write error ends the ingestion: it is rolled back
         inserted = 0
         if all_records:
             callbacks.on_step("Inserting download records")
@@ -434,12 +430,9 @@ class SafariDownloadsExtractor(BaseExtractor):
 
         # Cross-post URLs to unified urls table for analysis
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                evidence_conn.commit()
-                LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post download URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            evidence_conn.commit()
+            LOGGER.debug("Cross-posted %d download URLs to urls table", len(url_records))
 
         manifest_data["parsed_counts"] = {
             "downloads": total_downloads,
@@ -457,13 +450,7 @@ class SafariDownloadsExtractor(BaseExtractor):
             status = "success" if inserted > 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
-        return {"downloads": total_downloads, "total_bytes": total_bytes}
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
+        return {"downloads": total_downloads, "total_bytes": total_bytes, "failed_files": failed_files}
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context safely."""
@@ -490,6 +477,8 @@ class SafariDownloadsExtractor(BaseExtractor):
         output_dir: Path,
         run_id: str,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
+        stored_base: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """Extract a single file from evidence."""
         content = evidence_fs.read_file(path_str)
@@ -499,18 +488,22 @@ class SafariDownloadsExtractor(BaseExtractor):
         # Path hash prevents collisions when same user exists in different locations
         path_hash = hashlib.sha256(path_str.encode()).hexdigest()[:8]
         if partition_index is not None:
-            safe_name = f"safari_{user}_p{partition_index}_{path_hash}_{original_name}"
+            local_name = f"safari_{user}_p{partition_index}_{path_hash}_{original_name}"
         else:
-            safe_name = f"safari_{user}_{path_hash}_{original_name}"
+            local_name = f"safari_{user}_{path_hash}_{original_name}"
 
-        dest_path = output_dir / safe_name
+        # The hash is short: a second path that gets the same name (in this
+        # run, ``output_names``) gets a numbered copy
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(local_name, 200), path_str)
         dest_path.write_bytes(content)
 
         md5 = hashlib.md5(content).hexdigest()
         sha256 = hashlib.sha256(content).hexdigest()
 
         return {
-            "local_path": str(dest_path),
+            "local_path": stored_path(dest_path, stored_base or output_dir),
             "source_path": path_str,
             "artifact_type": "downloads",
             "browser": "safari",

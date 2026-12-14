@@ -27,10 +27,10 @@ from extractors.browser.chromium.cache.blockfile import BLOCKFILE_INDEX_MAGIC
 class TestCacheDirId:
     """Tests for the cache_dir_id helper function."""
 
-    def test_returns_8char_hex(self):
-        """Should return an 8-character lowercase hex string."""
+    def test_returns_32char_hex(self):
+        """Should return a 32-character lowercase hex string."""
         result = cache_dir_id("Users/PC/AppData/Local/Cache")
-        assert len(result) == 8
+        assert len(result) == 32
         assert all(c in "0123456789abcdef" for c in result)
 
     def test_deterministic(self):
@@ -39,7 +39,7 @@ class TestCacheDirId:
         assert cache_dir_id(path) == cache_dir_id(path)
 
     def test_different_paths_different_ids(self):
-        """Different source paths should (overwhelmingly) produce different IDs."""
+        """Different source paths produce different IDs."""
         id1 = cache_dir_id("Application/cache")
         id2 = cache_dir_id("Users/PC/AppData/Local/EBWebView/Default/Cache/Cache_Data")
         assert id1 != id2
@@ -47,19 +47,25 @@ class TestCacheDirId:
     def test_empty_path(self):
         """Empty string should still produce a valid ID."""
         result = cache_dir_id("")
-        assert len(result) == 8
+        assert len(result) == 32
         assert all(c in "0123456789abcdef" for c in result)
 
     def test_unicode_path(self):
         """Unicode characters in the path should not raise."""
         result = cache_dir_id("Users/Ünïcödé/Cache")
-        assert len(result) == 8
+        assert len(result) == 32
 
-    def test_matches_md5_prefix(self):
-        """Should be the first 8 chars of MD5 hex digest."""
+    def test_matches_sha256_prefix(self):
+        """Should be the first 32 chars of the SHA-256 hex digest."""
+        path = "some/cache/path"
+        expected = hashlib.sha256(path.encode("utf-8")).hexdigest()[:32]
+        assert cache_dir_id(path) == expected
+
+    def test_short_id_is_the_one_of_earlier_versions(self):
+        """A resumed run of an earlier version keeps its folder names: 8 chars of MD5."""
         path = "some/cache/path"
         expected = hashlib.md5(path.encode("utf-8")).hexdigest()[:8]
-        assert cache_dir_id(path) == expected
+        assert cache_dir_id(path, short=True) == expected
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,8 @@
 """Web Storage container with nested subtabs."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QLabel, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
+from app.common.gui_text import RichLabel, markup
 
 from app.features.browser_inventory._base import SubtabContext
 from app.features.browser_inventory.web_storage.stored_sites import StoredSitesSubtab
@@ -24,14 +25,14 @@ class WebStorageContainer(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        desc_label = QLabel(
+        desc_label = RichLabel(markup(
             "<b>Web Storage:</b> Data stored by websites in your browser using LocalStorage, "
             "SessionStorage, and IndexedDB APIs. The Overview shows per-site summaries; "
             "Storage Keys shows LocalStorage/SessionStorage key-value pairs; "
             "IndexedDB shows structured database entries; "
             "Auth Tokens shows authentication tokens; "
             "Identifiers shows user/device/tracking IDs extracted from storage."
-        )
+        ))
         desc_label.setWordWrap(True)
         desc_label.setStyleSheet(
             "QLabel { padding: 4px; background-color: #f0f0f0; "

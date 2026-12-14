@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from core.logging import get_logger
 
 from ._schemas import KNOWN_COLUMNS_BY_TABLE, KNOWN_TABLES, RELEVANT_TABLE_PATTERNS
@@ -27,7 +28,9 @@ class SafariIconRecord:
 def get_favicons_db_tables(db_path: Path) -> set[str]:
     """Return the table names present in Favicons.db."""
     try:
-        conn = sqlite3.connect(str(db_path))
+        # Read-only: an open that may write would move the -wal into the
+        # copy and delete it (#151)
+        conn = open_copy_readonly(db_path)
         try:
             rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             return {str(r[0]) for r in rows}
@@ -40,7 +43,9 @@ def get_favicons_db_tables(db_path: Path) -> set[str]:
 def get_favicons_db_columns(db_path: Path, table_name: str) -> set[str]:
     """Return column names for a table in Favicons.db."""
     try:
-        conn = sqlite3.connect(str(db_path))
+        # Read-only: an open that may write would move the -wal into the
+        # copy and delete it (#151)
+        conn = open_copy_readonly(db_path)
         try:
             rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
             return {str(r[1]) for r in rows}
@@ -70,7 +75,9 @@ def parse_favicons_db(
         return icons, mappings
 
     try:
-        conn = sqlite3.connect(str(db_path))
+        # Read-only: an open that may write would move the -wal into the
+        # copy and delete it (#151)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error as exc:
         LOGGER.debug("Unable to open Favicons.db: %s", exc)

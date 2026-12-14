@@ -31,16 +31,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -55,26 +60,26 @@ from ...._shared.file_list_discovery import (
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ._patterns import (
-    TOR_DATA_ROOTS,
     TOR_ARTIFACT_PATTERNS,
     get_all_tor_patterns,
+    get_tor_data_like_patterns,
+    in_tor_data_folder,
     classify_tor_file,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import parse_torrc, parse_state_file, parse_cached_file
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
 from core.database.helpers.browser_config import (
     insert_browser_configs,
     insert_tor_states,
-    delete_browser_config_by_run,
-    delete_tor_state_by_run,
 )
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.tor_state")
 
@@ -92,6 +97,14 @@ class FirefoxTorStateExtractor(BaseExtractor):
     Supports multi-partition discovery for finding Tor Browser
     installed across different partitions (dual-boot, portable installs).
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_config",
+        "tor_state",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = ["tor"]
 
@@ -122,29 +135,8 @@ class FirefoxTorStateExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return config widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            partitions = data.get("partitions_with_artifacts", [])
-            partition_info = f", {len(partitions)} partitions" if len(partitions) > 1 else ""
-            status_text = f"Tor State\nFiles: {file_count}{partition_info}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Tor State\nNo extraction yet"
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -173,7 +165,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Tor state extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -250,6 +242,8 @@ class FirefoxTorStateExtractor(BaseExtractor):
             # it. A partition that cannot be read is skipped (#79, #90).
             file_index = 0
             cancelled = False
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_idx in sorted(files_by_partition):
                 files = files_by_partition[partition_idx]
                 if not files:
@@ -271,7 +265,8 @@ class FirefoxTorStateExtractor(BaseExtractor):
                                     f"Copying {file_info['file_type']} (partition {partition_idx})",
                                 )
                                 extracted_file = self._extract_file(
-                                    partition_fs, file_info, output_dir, callbacks
+                                    partition_fs, file_info, output_dir, callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -359,6 +354,24 @@ class FirefoxTorStateExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"files": 0, "config_records": 0, "state_records": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -376,9 +389,6 @@ class FirefoxTorStateExtractor(BaseExtractor):
                 stats.report_ingested(evidence_id, self.metadata.name, records=0, files=0)
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"files": 0, "config_records": 0, "state_records": 0}
-
-        # Clear previous run data
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
 
         total_files = 0
         total_config_records = 0
@@ -399,14 +409,19 @@ class FirefoxTorStateExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry.get('file_type')}")
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                file_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser="tor",
                     artifact_type="tor_state",
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    extracted_path=inventory_path(file_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry.get("logical_path", ""),
@@ -421,33 +436,32 @@ class FirefoxTorStateExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                file_path = Path(file_entry["extracted_path"])
-                if not file_path.is_absolute():
-                    file_path = output_dir / file_path
-
                 records_parsed = 0
                 notes = None
                 file_type = file_entry.get("file_type")
                 source_path = file_entry.get("logical_path", "")
 
-                # Parse based on file type
+                # Parse based on file type; an error takes back the rows of the file
+                summary: Dict[str, Any] = {}
                 if file_type == "torrc":
-                    config_records, notes_dict = self._ingest_torrc(
-                        file_path, source_path, file_entry, run_id, evidence_id, evidence_conn,
-                        warning_collector=warning_collector,
-                    )
+                    with file_unit(evidence_conn) as unit_conn:
+                        config_records, summary = self._ingest_torrc(
+                            file_path, source_path, file_entry, run_id, evidence_id, unit_conn,
+                            warning_collector=warning_collector,
+                        )
                     total_config_records += config_records
                     records_parsed = config_records
-                    notes = json.dumps(notes_dict, sort_keys=True)
+                    notes = json.dumps(summary, sort_keys=True)
 
                 elif file_type == "state":
-                    state_records, notes_dict = self._ingest_state_file(
-                        file_path, source_path, file_entry, run_id, evidence_id, evidence_conn,
-                        warning_collector=warning_collector,
-                    )
+                    with file_unit(evidence_conn) as unit_conn:
+                        state_records, summary = self._ingest_state_file(
+                            file_path, source_path, file_entry, run_id, evidence_id, unit_conn,
+                            warning_collector=warning_collector,
+                        )
                     total_state_records += state_records
                     records_parsed = state_records
-                    notes = json.dumps(notes_dict, sort_keys=True)
+                    notes = json.dumps(summary, sort_keys=True)
 
                 elif file_type == "cached":
                     # Basic cached file analysis
@@ -455,7 +469,12 @@ class FirefoxTorStateExtractor(BaseExtractor):
                         file_path, source_path, file_type,
                         warning_collector=warning_collector,
                     )
-                    notes = json.dumps(parsed.get("summary", {}), sort_keys=True)
+                    summary = parsed.get("summary", {})
+                    notes = json.dumps(summary, sort_keys=True)
+
+                # The parsers name a file they could not read in the summary
+                if summary.get("error"):
+                    callbacks.on_error(f"Could not read {source_path or file_path.name}", str(summary["error"]))
 
                 update_inventory_ingestion_status(
                     evidence_conn,
@@ -472,7 +491,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if "inventory_id" in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -502,12 +521,6 @@ class FirefoxTorStateExtractor(BaseExtractor):
     # Helper Methods
     # -------------------------------------------------------------------------
 
-    def _generate_run_id(self) -> str:
-        """Generate run ID: tor_state_{timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"tor_state_{timestamp}_{unique_id}"
-
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
         try:
@@ -534,17 +547,6 @@ class FirefoxTorStateExtractor(BaseExtractor):
         except ImportError:
             pytsk_version = "unknown"
         return f"pytsk3:{pytsk_version}"
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear data from a previous run with the same run_id."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = 0
-        deleted += delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_tor_state_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
     def _discover_files_multi_partition(
         self,
@@ -576,16 +578,12 @@ class FirefoxTorStateExtractor(BaseExtractor):
         # match everything). Instead, add dedicated path patterns that
         # constrain matches to the correct subdirectories.
         filename_patterns = []
-        nested_path_patterns = []
+        nested_subdirs = []
         for artifact in TOR_ARTIFACT_PATTERNS:
             if "/" in artifact:
-                # Nested pattern like "pt_state/*" or "keys/*"
-                # Add path-based matching for each root
-                subdir = artifact.split("/")[0]  # "pt_state" or "keys"
-                for root in TOR_DATA_ROOTS:
-                    nested_path_patterns.append(
-                        f"%{root.replace('*', '%')}/{subdir}/%"
-                    )
+                # Nested pattern like "pt_state/*" or "keys/*": path-based
+                # matching below each root
+                nested_subdirs.append(artifact.split("/")[0])  # "pt_state" or "keys"
             elif "*" in artifact:
                 # Glob pattern like "cached-*"
                 filename_patterns.append(artifact)
@@ -593,40 +591,59 @@ class FirefoxTorStateExtractor(BaseExtractor):
                 # Exact filename like "torrc", "state", "geoip"
                 filename_patterns.append(artifact)
 
-        # Build path patterns from TOR_DATA_ROOTS
-        path_patterns = [f"%{root.replace('*', '%')}%" for root in TOR_DATA_ROOTS]
+        # The Tor data folders, wherever the bundle lies (#170). The LIKE
+        # patterns find more than these folders; in_tor_data_folder() keeps
+        # the paths in which a root starts the path or follows a "/".
 
         # For nested patterns, we do a separate discovery call with
         # only path constraints (no filename patterns)
         all_nested_results = []
-        if nested_path_patterns:
+        if nested_subdirs:
             nested_result = discover_from_file_list(
                 evidence_conn,
                 evidence_id,
-                path_patterns=nested_path_patterns,
+                path_patterns=[
+                    pattern for subdir in nested_subdirs for pattern in get_tor_data_like_patterns(subdir)
+                ],
+                path_patterns_are_like=True,
             )
-            if not nested_result.is_empty:
-                for partition_idx, matches in nested_result.matches_by_partition.items():
-                    all_nested_results.extend(
-                        (partition_idx, m) for m in matches
-                    )
+            for partition_idx, matches in nested_result.matches_by_partition.items():
+                all_nested_results.extend(
+                    (partition_idx, m) for m in matches
+                    if any(in_tor_data_folder(m.file_path, subdir) for subdir in nested_subdirs)
+                )
 
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=filename_patterns,
-            path_patterns=path_patterns,
+            path_patterns=get_tor_data_like_patterns(),
+            path_patterns_are_like=True,
         )
 
-        LOGGER.info("discover_from_file_list: %s", result.get_partition_summary())
+        matches_by_partition = {
+            partition_idx: [m for m in matches if in_tor_data_folder(m.file_path)]
+            for partition_idx, matches in result.matches_by_partition.items()
+        }
 
-        if result.is_empty and not all_nested_results:
+        # The matches of the file name query that are taken, in the form of
+        # get_partition_summary(); the keys/pt_state files are logged one by
+        # one below
+        kept = {idx: found for idx, found in sorted(matches_by_partition.items()) if found}
+        kept_total = sum(len(found) for found in kept.values())
+        summary = (
+            f"{kept_total} matches ({', '.join(f'partition {idx}: {len(found)}' for idx, found in kept.items())})"
+            if kept_total else "No matches found"
+        )
+        LOGGER.info("discover_from_file_list: %s", summary)
+
+        if not any(matches_by_partition.values()) and not all_nested_results:
             callbacks.on_log("No Tor files found via file_list discovery", "info")
             return files_by_partition
 
         # Process matches by partition
         seen_paths = set()
-        for partition_idx, matches in result.matches_by_partition.items():
+        for partition_idx, matches in matches_by_partition.items():
             partition_files = []
             for match in matches:
                 # The same path on another partition is another file (#90)
@@ -685,13 +702,16 @@ class FirefoxTorStateExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict[str, Any],
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
         """
         Copy file from evidence to workspace with collision-safe naming.
 
         Filename format: tor_{type}_p{partition}_{hash}_{name}
-        The mini-hash ensures uniqueness for same-named files in different locations.
+        The mini-hash keeps same-named files in different locations apart;
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
         """
         try:
             source_path = file_info["logical_path"]
@@ -703,7 +723,9 @@ class FirefoxTorStateExtractor(BaseExtractor):
             original_name = Path(source_path).name
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             filename = f"tor_{safe_type}_p{partition_index}_{path_hash}_{original_name}"
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -725,7 +747,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "logical_path": source_path,
                 "browser": "tor",
                 "profile": "tor_data",

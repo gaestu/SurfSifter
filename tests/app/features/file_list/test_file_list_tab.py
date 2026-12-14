@@ -215,3 +215,27 @@ class TestFileListHelpers:
         assert normalize_path("C:\\Users\\test\\file.txt") == "C:/Users/test/file.txt"
         assert normalize_path("/unix/path/file.txt") == "/unix/path/file.txt"
         assert normalize_path("mixed\\path/file.txt") == "mixed/path/file.txt"
+
+
+class TestMatchProgressSender:
+    """Only the matching worker of the tab moves the progress dialog (#202)."""
+
+    @pytest.mark.parametrize("sender, updated", [("worker", True), (None, True), ("other", False)])
+    def test_progress_updates_the_dialog_only_for_the_worker_of_the_tab(self, sender, updated):
+        from app.features.file_list.tab import FileListTab
+
+        worker, other = object(), object()
+        tab = FileListTab.__new__(FileListTab)
+        tab.match_worker = worker
+        tab.progress_dialog = MagicMock()
+        # None: a direct call, without a signal. QObject.sender() needs the
+        # __init__ this stand-in tab did not have
+        tab.sender = lambda: {"worker": worker, "other": other, None: None}[sender]
+
+        tab._update_match_progress(1, 4)
+
+        if updated:
+            tab.progress_dialog.setValue.assert_called_once_with(25)
+        else:
+            tab.progress_dialog.setValue.assert_not_called()
+            tab.progress_dialog.setLabelText.assert_not_called()

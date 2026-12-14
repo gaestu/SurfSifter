@@ -31,6 +31,7 @@ from core.database.helpers.extracted_files import (
     insert_extracted_files_batch,
     delete_extracted_files_by_run,
 )
+from core.database.helpers.transactions import commits_held
 from extractors._shared.path_utils import normalize_evidence_path
 
 LOGGER = get_logger("extractors._shared.extracted_files_audit")
@@ -132,6 +133,7 @@ def record_browser_files(
                 "metadata_json": _build_browser_metadata_json(file_info),
             }
             extracted_records.append(record)
+            extracted_records.extend(_companion_records(file_info, source_path))
 
         # Deduplicate by (source_path, dest_filename, partition) within the
         # same run: the same path on two partitions is two files (#115)
@@ -175,12 +177,7 @@ def record_browser_files(
         return count
 
     except Exception as exc:
-        callbacks.on_log(
-            f"Failed to record extracted files: {exc}",
-            level="warning"
-        )
-        LOGGER.warning("Failed to record extracted files: %s", exc, exc_info=True)
-        return 0
+        return _audit_write_failed(evidence_conn, callbacks, exc)
 
 
 def record_carved_files(
@@ -287,12 +284,60 @@ def record_carved_files(
         return count
 
     except Exception as exc:
-        callbacks.on_log(
-            f"Failed to record extracted files: {exc}",
-            level="warning"
-        )
-        LOGGER.warning("Failed to record extracted files: %s", exc, exc_info=True)
-        return 0
+        return _audit_write_failed(evidence_conn, callbacks, exc)
+
+
+def _audit_write_failed(evidence_conn, callbacks, exc: Exception) -> int:
+    """
+    The audit rows could not be written.
+
+    In an extraction this is a warning, as before. Inside an ingestion (its
+    commits are held, #155) the half-written unit is taken back and the
+    failure is reported, so that the ingestion does not end as a success
+    with its list of files missing.
+    """
+    LOGGER.warning("Failed to record extracted files: %s", exc, exc_info=True)
+    if commits_held(evidence_conn):
+        evidence_conn.rollback()
+        callbacks.on_error("The list of extracted files could not be written", str(exc))
+    else:
+        callbacks.on_log(f"Failed to record extracted files: {exc}", level="warning")
+    return 0
+
+
+def _companion_records(file_info: Dict[str, Any], database_path: str) -> List[Dict[str, Any]]:
+    """
+    One audit record per ``-wal``, ``-journal`` and ``-shm`` of a database
+    (``companion_files`` of its manifest entry, #151): a copied one with its
+    path, size and hashes, a failed one with its error, as for the database.
+    """
+    records = []
+    for companion in file_info.get("companion_files") or []:
+        if not isinstance(companion, dict) or not companion.get("logical_path"):
+            continue
+        source_path = companion["logical_path"]
+        extracted_path = companion.get("extracted_path") or ""
+        name = Path(extracted_path).name if extracted_path else Path(source_path).name
+        records.append({
+            "dest_rel_path": Path(extracted_path).name if extracted_path else "",
+            "dest_filename": name,
+            "source_path": normalize_evidence_path(source_path),
+            "source_inode": None,
+            "partition_index": file_info.get("partition_index"),
+            "source_offset_bytes": None,
+            "source_block_size": None,
+            "size_bytes": companion.get("size_bytes"),
+            "file_type": "SQLite " + str(companion.get("suffix") or "").lstrip("-"),
+            "md5": companion.get("md5"),
+            "sha256": companion.get("sha256"),
+            "status": companion.get("copy_status", "ok"),
+            "error_message": companion.get("error"),
+            "metadata_json": json.dumps({
+                "database": normalize_evidence_path(database_path),
+                "suffix": companion.get("suffix"),
+            }),
+        })
+    return records
 
 
 def _build_browser_metadata_json(file_info: Dict[str, Any]) -> Optional[str]:

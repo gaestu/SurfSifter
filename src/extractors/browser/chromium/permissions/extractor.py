@@ -20,19 +20,23 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     require_file_list,
     glob_to_sql_like,
@@ -45,6 +49,7 @@ from ...._shared.file_list_discovery import (
 from ...._shared.timestamps import webkit_to_datetime
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
+from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
@@ -58,16 +63,14 @@ from ._schemas import (
     KNOWN_SETTING_VALUES,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_permissions,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_permissions_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
 )
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.permissions")
 
@@ -79,6 +82,14 @@ class ChromiumPermissionsExtractor(BaseExtractor):
     Parses Preferences JSON file to extract content settings exceptions.
     Supports Chrome, Edge, Brave, Opera.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "site_permissions",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -113,29 +124,8 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Chromium Permissions\nFiles extracted: {file_count}\nRun ID: {data.get('run_id', 'N/A')}"
-        else:
-            status_text = "Chromium Permissions\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -151,7 +141,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         """Extract Chromium Preferences files from evidence."""
         callbacks.on_step("Initializing Chromium permissions extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
 
@@ -183,9 +173,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for Chromium Preferences files")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        # Filter to only Chromium browsers
-        browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # Find the Preferences files through the file list, the only source (#91)
         discovery_notes: List[str] = []
@@ -194,8 +182,8 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                 evidence_conn, evidence_id, browsers_to_search, callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Preferences files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -220,6 +208,8 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_index, files in files_by_partition.items():
                 try:
                     with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
@@ -241,6 +231,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                                     file_info,
                                     output_dir,
                                     callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -319,6 +310,19 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("extracted_path") for f in files if f.get("copy_status") != "error"), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"records": 0, "permissions": 0}
+
         # Continue statistics tracking (same run_id from manifest)
         evidence_label = config.get("evidence_label", "")
         stats = StatisticsCollector.instance()
@@ -346,9 +350,6 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             evidence_id=evidence_id,
         )
 
-        # Clear previous data for this run
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing Preferences files")
 
         try:
@@ -362,14 +363,19 @@ class ChromiumPermissionsExtractor(BaseExtractor):
 
                 callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} permissions")
 
+                inventory_id = None
                 try:
+                    # The stored path is relative to the output folder; one of an
+                    # earlier version is absolute and is mapped to it (#174)
+                    db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                     inventory_id = insert_browser_inventory(
                         evidence_conn,
                         evidence_id=evidence_id,
                         browser=file_entry["browser"],
                         artifact_type="permissions",
                         run_id=run_id,
-                        extracted_path=file_entry["extracted_path"],
+                        extracted_path=inventory_path(db_path, output_dir),
                         extraction_status="ok",
                         extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                         logical_path=file_entry["logical_path"],
@@ -383,19 +389,23 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                         file_sha256=file_entry.get("sha256"),
                     )
 
-                    db_path = Path(file_entry["extracted_path"])
-                    if not db_path.is_absolute():
-                        db_path = output_dir / db_path
-
-                    count, urls = self._parse_preferences_file(
-                        db_path,
-                        file_entry,
-                        run_id,
-                        evidence_id,
-                        evidence_conn,
-                        callbacks,
-                        warning_collector=warning_collector,
-                    )
+                    # A file that fails leaves no row
+                    with file_unit(evidence_conn) as conn:
+                        count, urls = self._parse_preferences_file(
+                            db_path,
+                            file_entry,
+                            run_id,
+                            evidence_id,
+                            conn,
+                            callbacks,
+                            warning_collector=warning_collector,
+                        )
+                        update_inventory_ingestion_status(
+                            conn,
+                            inventory_id=inventory_id,
+                            status="ok",
+                            records_parsed=count,
+                        )
 
                     total_permissions += count
 
@@ -406,19 +416,12 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                         if url and not url.startswith(("javascript:", "data:")):
                             url_records.append(url_info)
 
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="ok",
-                        records_parsed=count,
-                    )
-
                 except Exception as e:
                     error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
                     LOGGER.error(error_msg, exc_info=True)
                     callbacks.on_error(error_msg, "")
 
-                    if 'inventory_id' in locals():
+                    if inventory_id is not None:
                         update_inventory_ingestion_status(
                             evidence_conn,
                             inventory_id=inventory_id,
@@ -434,13 +437,10 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         # Cross-post URLs to unified urls table for analysis
         urls_table_count = 0
         if url_records:
-            try:
-                from core.database import insert_urls
-                insert_urls(evidence_conn, evidence_id, url_records)
-                urls_table_count = len(url_records)
-                LOGGER.debug("Cross-posted %d permission origin URLs to urls table", urls_table_count)
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post permission URLs: %s", e)
+            from core.database import insert_urls
+            insert_urls(evidence_conn, evidence_id, url_records)
+            urls_table_count = len(url_records)
+            LOGGER.debug("Cross-posted %d permission origin URLs to urls table", urls_table_count)
 
         evidence_conn.commit()
 
@@ -458,12 +458,6 @@ class ChromiumPermissionsExtractor(BaseExtractor):
     # =========================================================================
     # Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
@@ -584,9 +578,14 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy file from evidence to workspace and collect metadata."""
+        """Copy file from evidence to workspace and collect metadata.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         try:
             source_path = file_info["logical_path"]
             browser = file_info["browser"]
@@ -597,7 +596,10 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             safe_profile = profile.replace(' ', '_').replace('/', '_')
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_preferences"
-            dest_path = output_dir / filename
+            # The hash is short: two paths with the same hash get numbered copies
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -614,7 +616,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "file_type": "preferences",
@@ -645,16 +647,6 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                 "error_message": str(e),
             }
 
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear permission data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_permissions_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d permission records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
     def _parse_preferences_file(
         self,
         file_path: Path,
@@ -683,19 +675,15 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         from urllib.parse import urlparse
 
         if not file_path.exists():
-            LOGGER.warning("Preferences file not found: %s", file_path)
-            return 0, []
+            raise FileNotFoundError(f"Preferences file not found: {file_path}")
 
-        try:
-            prefs = json.loads(file_path.read_text(encoding='utf-8', errors='replace'))
-        except Exception as e:
-            LOGGER.error("Failed to parse Preferences: %s", e)
-            return 0, []
+        # A file that cannot be read is reported by the caller
+        prefs = json.loads(file_path.read_text(encoding='utf-8', errors='replace'))
 
         browser = file_entry["browser"]
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         profile = file_entry.get("profile", "Default")
-        source_file = file_entry.get("logical_path", str(file_path))
+        source_file = file_entry.get("logical_path", file_path.name)
 
         records = []
         url_list = []

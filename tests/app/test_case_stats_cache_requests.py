@@ -131,9 +131,10 @@ def test_end_writes_invalidates_values_cached_before_begin(traced_case):
 
 @pytest.mark.parametrize("fail", [False, True], ids=["success", "helper_raises"])
 def test_deduplication_invalidates_shared_stats_in_every_outcome(traced_case, monkeypatch, fail):
-    """Regression: a failing dedup has already committed process_log rows (and
-    possibly partial changes), so it must invalidate like a successful one."""
+    """Regression: a failing dedup has already committed its process_log row,
+    so it must invalidate like a successful one."""
     import core.database.helpers as helpers
+    from app.data import UrlDeduplicationFailed
 
     case, (first, second, _third), statements = traced_case
     evidence_id = case.evidence_ids[0]
@@ -145,7 +146,7 @@ def test_deduplication_invalidates_shared_stats_in_every_outcome(traced_case, mo
             raise RuntimeError("dedup failed")
 
         monkeypatch.setattr(helpers, "deduplicate_urls", boom)
-        with pytest.raises(RuntimeError, match="dedup failed"):
+        with pytest.raises(UrlDeduplicationFailed, match="dedup failed"):
             second.deduplicate_urls(evidence_id, sources)
     else:
         second.deduplicate_urls(evidence_id, sources)

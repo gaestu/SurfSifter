@@ -7,7 +7,8 @@ with permission risk classification and known extension matching.
 Features:
 - Extension metadata extraction from manifest.json
 - JavaScript file extraction (background scripts, content scripts, service workers)
-- Preferences JSON parsing for runtime state (enabled/disabled, install_time)
+- Secure Preferences / Preferences parsing for the state (enabled/disabled,
+  install and update time); an extension without state data is unknown
 - Permission risk classification (low/medium/high/critical)
 - Known extension reference list matching
 - All installed versions captured (installation history)
@@ -19,10 +20,14 @@ Features:
 Data Sources:
 - Extensions/{id}/{version}/manifest.json — Static extension metadata
 - Extensions/{id}/{version}/*.js — Background/content scripts for code analysis
-- Preferences JSON (extensions.settings) — Runtime state, timestamps, installation info:
-  - install_time: When extension was installed (WebKit timestamp)
-  - state: 0=disabled, 1=enabled
-  - disable_reasons: Bitmask for why disabled (user, policy, corrupted, etc.)
+- Secure Preferences and Preferences (extensions.settings) — State, timestamps,
+  installation info. Chrome and Edge on Windows and macOS keep the entry in
+  Secure Preferences, Chromium on Linux in Preferences; where both hold one,
+  that of Secure Preferences is taken (#160):
+  - first_install_time / install_time, last_update_time (WebKit timestamps)
+  - state: 1=enabled, other=disabled (older versions)
+  - disable_reasons: bitmask (older) or list of bits (newer) of why disabled;
+    an entry without state and disable_reasons is enabled
   - location: Installation source code (webstore, sideload, policy, etc.)
   - from_webstore: Boolean indicating official store installation
   - granted_permissions: Permissions actually granted at runtime
@@ -30,7 +35,7 @@ Data Sources:
 Architecture:
 - _schemas.py: Constants, known tables/fields, enum mappings
 - _discovery.py: Extension manifest discovery and parsing
-- _preferences.py: Preferences JSON parsing for runtime state
+- _preferences.py: Secure Preferences / Preferences parsing for the state
 - _scripts.py: JavaScript file extraction
 
 Refactored into multiple modules, added schema warning support,
@@ -39,18 +44,18 @@ Refactored into multiple modules, added schema warning support,
 from __future__ import annotations
 
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import stored_path
+from core.output_paths import OutputPathError
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     require_file_list,
     glob_to_sql_like,
     get_ewf_paths_from_evidence_fs,
@@ -62,8 +67,9 @@ from ...._shared.file_list_discovery import (
     record_discovery_notes,
     record_skipped_partition,
 )
-from .._patterns import CHROMIUM_BROWSERS
+from .._patterns import CHROMIUM_ARTIFACTS, CHROMIUM_BROWSERS
 from .._patterns import get_artifact_patterns
+from extractors._shared.file_unit import file_unit
 from .._embedded_discovery import (
     EmbeddedRoot,
     discover_artifacts_with_embedded_roots,
@@ -71,7 +77,6 @@ from .._embedded_discovery import (
     get_embedded_root_paths,
     skipped_root_note,
 )
-from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 
@@ -88,8 +93,13 @@ from ._schemas import (
     WEB_REQUEST_PERMISSIONS,
 )
 from ._discovery import discover_extensions
-from ._output_names import relative_output_path
-from ._preferences import parse_all_preferences, merge_preferences_data
+from ._preferences import (
+    KIND_PREFERENCES,
+    STATE_ARTIFACT,
+    STATE_FILE_NAMES,
+    merge_preferences_data,
+    parse_all_preferences,
+)
 from ._scripts import (
     extract_extension_manifest,
     extract_extension_scripts,
@@ -98,6 +108,7 @@ from ._scripts import (
 
 # Import warning support
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.extensions")
 
@@ -136,8 +147,54 @@ def _record_failed_script(
         "error": error,
     }
     if local_path:
-        entry["path"] = local_path
-        entry["local_filename"] = relative_output_path(local_path, output_dir)
+        # Relative to the output folder (#174)
+        try:
+            entry["path"] = stored_path(local_path, output_dir)
+            entry["local_filename"] = entry["path"]
+        except OutputPathError:
+            pass
+    manifest_data["files"].append(entry)
+
+
+def _record_failed_state_file(
+    manifest_data: Dict[str, Any],
+    callbacks: ExtractorCallbacks,
+    output_dir: Path,
+    failure: Dict[str, Any],
+) -> None:
+    """
+    Record a state file (Secure Preferences, Preferences) that could not be
+    read or parsed: a note and a run log warning that name the file
+    (``record_failed_copy``), and the run ends ``partial`` (#160, as the
+    scripts since #135). A file that was not copied gets a ``files`` entry
+    with ``copy_status: error`` (naming a partly written copy that could not
+    be removed); a file that was read but not parsed has its copy in the
+    files already.
+    """
+    path = failure.get("source_path")
+    name = STATE_FILE_NAMES.get(failure.get("file_kind"), STATE_FILE_NAMES[KIND_PREFERENCES])
+    record_failed_copy(
+        manifest_data, callbacks, path, failure.get("partition_index"), failure.get("error"),
+        message=f"The state of the extensions could not be taken from {name}",
+    )
+    if failure.get("copied"):
+        return
+    entry = {
+        "source_path": path,
+        "logical_path": path,
+        "partition_index": failure.get("partition_index"),
+        "type": failure.get("file_kind"),
+        "artifact_type": "chromium_preferences",
+        "copy_status": "error",
+        "error": failure.get("error"),
+    }
+    if failure.get("local_path"):
+        # Relative to the output folder (#174)
+        try:
+            entry["path"] = stored_path(failure["local_path"], output_dir)
+            entry["local_filename"] = entry["path"]
+        except OutputPathError:
+            pass
     manifest_data["files"].append(entry)
 
 
@@ -154,6 +211,12 @@ class ChromiumExtensionsExtractor(BaseExtractor):
     - Schema warning support for forensic completeness
     - All versions retained (no deduplication) for installation history
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155).
+    # The warnings of the extraction (unknown manifest keys, artifacts no
+    # extractor reads) are kept in the manifest and written again by every
+    # ingestion, so that replacing the warnings does not lose them.
+    ingestion_tables = ("browser_extensions", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -188,33 +251,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            ext_count = len(data.get("extensions", []))
-            status_text = (
-                f"Chromium Extensions\n"
-                f"Extensions found: {ext_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Chromium Extensions\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
@@ -237,7 +275,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Chromium extension extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Chromium extensions extraction (run_id=%s)", run_id)
 
         # Start statistics tracking
@@ -259,7 +297,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         manifest_data = {
             "extractor": self.metadata.name,
             "version": self.metadata.version,
-            "schema_version": "2.1.0",  # Updated schema with CSP/update_url
+            "schema_version": "2.2.0",  # Secure Preferences and state_source_path (#160)
             "run_id": run_id,
             "evidence_id": evidence_id,
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -271,7 +309,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
+        browsers_to_search = self.SUPPORTED_BROWSERS
         evidence_conn = config.get("evidence_conn")
         ewf_paths = get_ewf_paths_from_evidence_fs(evidence_fs)
 
@@ -292,8 +330,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 embedded_roots_found=embedded_roots_all,
                 callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "extension files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -306,7 +344,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             if root.partition_index not in partitions
         ])
 
-        preferences_data = {"extensions": {}, "files_parsed": []}
+        preferences_data = {"extensions": {}, "files_parsed": [], "failed_files": []}
         extensions: List[Dict[str, Any]] = []
         skipped_a_partition = False
         searched_open_filesystem = False
@@ -326,7 +364,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         else None
                     )
 
-                    callbacks.on_step("Parsing Preferences files for extension state")
+                    callbacks.on_step("Parsing Secure Preferences and Preferences for extension state")
                     pref_result = parse_all_preferences(
                         partition_fs,
                         browsers_to_search,
@@ -341,6 +379,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     # Preferences data of another (#115)
                     preferences_data["extensions"].update(pref_result.get("extensions", {}))
                     preferences_data["files_parsed"].extend(pref_result.get("files_parsed", []))
+                    preferences_data["failed_files"].extend(pref_result.get("failed_files", []))
 
                     callbacks.on_step("Scanning for browser extension manifests")
                     partition_extensions = discover_extensions(
@@ -354,7 +393,11 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         ext["partition_index"] = partition_index
                     extensions.extend(partition_extensions)
 
-                    if not pref_result.get("files_parsed") and not partition_extensions:
+                    if (
+                        not pref_result.get("files_parsed")
+                        and not pref_result.get("failed_files")
+                        and not partition_extensions
+                    ):
                         # The file list gives extension files on the
                         # partition, but none of them was found (#90)
                         missing = paths_by_partition.get(partition_index, [])
@@ -388,20 +431,42 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             manifest_data["notes"].append(note)
 
         manifest_data["preferences_files"] = list(preferences_data.get("files_parsed", []))
-        # The Preferences copies are audited like the other copies (#115)
+        # The copies of Secure Preferences and Preferences are audited like
+        # the other copies (#115, #160)
         for prefs_file in manifest_data["preferences_files"]:
-            manifest_data["files"].append({
+            # Paths of copies are relative to the output folder (#174)
+            prefs_file["dest_path"] = stored_path(prefs_file["dest_path"], output_dir)
+            file_entry = {
                 "path": prefs_file["dest_path"],
-                "local_filename": relative_output_path(prefs_file["dest_path"], output_dir),
+                "local_filename": prefs_file["dest_path"],
                 "source_path": prefs_file["source_path"],
                 "logical_path": prefs_file["source_path"],
                 "partition_index": prefs_file.get("partition_index"),
                 "size_bytes": prefs_file.get("size_bytes"),
                 "md5": prefs_file.get("md5"),
                 "sha256": prefs_file.get("sha256"),
-                "type": "preferences",
+                "type": prefs_file.get("file_kind", "preferences"),
                 "artifact_type": "chromium_preferences",
-            })
+            }
+            if prefs_file.get("parse_error"):
+                file_entry["parse_error"] = prefs_file["parse_error"]
+            manifest_data["files"].append(file_entry)
+
+        # A state file that could not be read or parsed: the state of its
+        # extensions is missing, the run is partial (#160)
+        copied_paths = {
+            (f.get("partition_index"), f.get("source_path"))
+            for f in manifest_data["preferences_files"]
+        }
+        for failure in preferences_data.get("failed_files", []):
+            failure["copied"] = (
+                (failure.get("partition_index"), failure.get("source_path")) in copied_paths
+            )
+            _record_failed_state_file(manifest_data, callbacks, output_dir, failure)
+        if stats and preferences_data.get("failed_files"):
+            stats.report_failed(
+                evidence_id, self.metadata.name, files=len(preferences_data["failed_files"])
+            )
 
         # Phase 3: Merge Preferences data with manifest data (same partition
         # and profile folder only, #115)
@@ -493,15 +558,19 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         skipped_extensions[ext_partition_index] = [ext_info.get("source_path")]
                         continue
 
+                    # Paths of copies are relative to the output folder (#174)
+                    if ext_info.get("file_path"):
+                        ext_info["file_path"] = stored_path(ext_info["file_path"], output_dir)
+                    for script in ext_info.get("extracted_scripts", []):
+                        script["local_path"] = stored_path(script["local_path"], output_dir)
+
                     manifest_data["extensions"].append(ext_info)
                     # Each file entry names the evidence path and partition of
                     # the copy, for the extracted files audit (#115)
                     if ext_info.get("file_path"):
                         manifest_data["files"].append({
                             "path": ext_info["file_path"],
-                            "local_filename": relative_output_path(
-                                ext_info["file_path"], output_dir
-                            ),
+                            "local_filename": ext_info["file_path"],
                             "source_path": ext_info.get("source_path"),
                             "logical_path": ext_info.get("source_path"),
                             "partition_index": ext_partition_index,
@@ -516,9 +585,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     for script in ext_info.get("extracted_scripts", []):
                         manifest_data["files"].append({
                             "path": script["local_path"],
-                            "local_filename": relative_output_path(
-                                script["local_path"], output_dir
-                            ),
+                            "local_filename": script["local_path"],
                             "source_path": script.get("source_path"),
                             "logical_path": script.get("source_path"),
                             "partition_index": ext_partition_index,
@@ -586,6 +653,10 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     f"Found {unsupported_count} unsupported auxiliary artifact files"
                 )
 
+        # The warnings go into the manifest: the ingestion replaces the
+        # warnings of this extractor and writes these again from there (#155)
+        manifest_data["extraction_warnings"] = warning_collector.to_dicts()
+
         # Flush warnings to database
         if evidence_conn:
             try:
@@ -641,7 +712,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         All extension versions are inserted without deduplication to preserve
         complete installation history for forensic analysis.
         """
-        from core.database import insert_extensions, delete_extensions_by_run
+        from core.database import insert_extensions
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -669,13 +740,11 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
         if not extensions:
             callbacks.on_log("No extensions to ingest", "warning")
+            self._write_warnings(evidence_conn, evidence_id, run_id, manifest_data, warning_collector, callbacks)
             if stats:
                 stats.report_ingested(evidence_id, self.metadata.name, records=0, extensions=0)
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "extensions": 0}
-
-        # Clear previous data for this run
-        delete_extensions_by_run(evidence_conn, evidence_id, run_id)
 
         # Load known extensions reference list
         known_extensions = load_known_extensions()
@@ -686,7 +755,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
         for i, ext in enumerate(extensions):
             if callbacks.is_cancelled():
-                break
+                # Nothing is written; the frame rolls back
+                return {"records": 0, "extensions": 0}
 
             callbacks.on_progress(i + 1, len(extensions), f"Processing {ext.get('name', 'unknown')}")
 
@@ -727,13 +797,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         inserted = insert_extensions(evidence_conn, evidence_id, records)
         evidence_conn.commit()
 
-        # Flush any ingestion warnings
-        try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
-            if warning_count > 0:
-                LOGGER.info("Recorded %d ingestion warnings", warning_count)
-        except Exception as e:
-            LOGGER.warning("Failed to flush ingestion warnings: %s", e)
+        self._write_warnings(evidence_conn, evidence_id, run_id, manifest_data, warning_collector, callbacks)
 
         # Report ingested counts and finish statistics tracking
         if stats:
@@ -741,6 +805,46 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             stats.finish_run(evidence_id, self.metadata.name, status="success")
 
         return {"records": inserted, "extensions": inserted}
+
+    def _write_warnings(
+        self,
+        evidence_conn,
+        evidence_id: int,
+        run_id: str,
+        manifest_data: Dict[str, Any],
+        warning_collector: ExtractionWarningCollector,
+        callbacks: ExtractorCallbacks,
+    ) -> None:
+        """
+        Write the warnings of the run: those the extraction kept in the
+        manifest and those of this ingestion.
+
+        The ingestion replaces the extractor's earlier warnings (#155), the
+        ones the extraction wrote for this run among them; they are written
+        again from the manifest. A manifest of an earlier version has none.
+        Warnings that cannot be written are reported and none of them is kept.
+        """
+        from core.database.helpers.extraction_warnings import insert_extraction_warnings
+
+        columns = (
+            "warning_type", "severity", "category", "artifact_type",
+            "source_file", "item_name", "item_value", "context_json",
+        )
+        stored = [
+            {**{column: warning.get(column) for column in columns},
+             "run_id": run_id, "extractor_name": self.metadata.name}
+            for warning in manifest_data.get("extraction_warnings") or []
+            if isinstance(warning, dict) and warning.get("warning_type") and warning.get("item_name")
+        ]
+        try:
+            with file_unit(evidence_conn) as conn:
+                warning_count = insert_extraction_warnings(conn, evidence_id, stored, commit=False) if stored else 0
+                warning_count += warning_collector.flush_to_database(conn)
+            if warning_count > 0:
+                LOGGER.info("Recorded %d warnings", warning_count)
+        except Exception as e:
+            LOGGER.warning("Failed to write the warnings: %s", e)
+            callbacks.on_error("Failed to write the warnings of the run", str(e))
 
     def _build_extension_record(
         self,
@@ -793,7 +897,9 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             "description": self._normalize_text_field(ext.get("description")),
             "author": self._normalize_text_field(ext.get("author")),
             "homepage_url": self._normalize_text_field(ext.get("homepage_url")),
-            "enabled": ext.get("enabled", 1),
+            # None (unknown) when no state file has an entry for it (#160);
+            # a manifest of an earlier version always holds a value
+            "enabled": ext.get("enabled"),
             "manifest_version": ext.get("manifest_version"),
             "permissions": json.dumps(permissions) if permissions else None,
             "host_permissions": json.dumps(host_permissions) if host_permissions else None,
@@ -809,6 +915,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             "install_location_text": INSTALL_LOCATION_MAP.get(install_location) if install_location else None,
             "from_webstore": ext.get("from_webstore"),
             "granted_permissions": self._normalize_json_text_field(ext.get("granted_permissions")),
+            # The file the state came from (#160)
+            "state_source_path": normalize_evidence_path(ext.get("state_source_path")),
             # Forensic provenance
             "run_id": run_id,
             "source_path": normalize_evidence_path(ext.get("source_path")),
@@ -945,7 +1053,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
         partitions: set[Optional[int]] = set()
         for artifact, filenames in (
-            ("preferences", ["Preferences"]),
+            # Secure Preferences and Preferences (#160)
+            (STATE_ARTIFACT, list(CHROMIUM_ARTIFACTS[STATE_ARTIFACT])),
             ("extensions", ["manifest.json"]),
         ):
             path_patterns = set()
@@ -975,12 +1084,6 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     )
 
         return sorted(partitions)
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _normalize_text_field(self, value) -> Optional[str]:
         """Normalize a value for insertion into a TEXT column."""

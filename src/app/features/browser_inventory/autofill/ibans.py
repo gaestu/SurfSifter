@@ -1,24 +1,23 @@
 """IBANs subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QTextEdit,
     QVBoxLayout,
 )
+from app.common.gui_text import PlainLabel, markup
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .ibans_model import AutofillIbansTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class IbansSubtab(BaseArtifactSubtab):
@@ -30,14 +29,14 @@ class IbansSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Source:"))
+        fl.addWidget(PlainLabel("Source:"))
         self.source_filter = QComboBox()
         self.source_filter.addItem("All", "")
         self.source_filter.addItem("Local", "local_ibans")
         self.source_filter.addItem("Masked", "masked_ibans")
         fl.addWidget(self.source_filter)
 
-        fl.addWidget(QLabel("Term:"))
+        fl.addWidget(PlainLabel("Term:"))
         self.term_filter = QLineEdit()
         self.term_filter.setPlaceholderText("Filter by nickname/prefix/suffix...")
         self.term_filter.setMaximumWidth(260)
@@ -65,8 +64,7 @@ class IbansSubtab(BaseArtifactSubtab):
         t.setColumnWidth(8, 140)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:
@@ -129,8 +127,8 @@ class IbansSubtab(BaseArtifactSubtab):
         for key, value in row_data.items():
             if value is not None:
                 label = display_names.get(key, key)
-                details.append(f"<b>{label}:</b> {value}")
-        text.setHtml("<br>".join(details))
+                details.append(markup("<b>{}:</b> {}", label, value))
+        text.setHtml(markup("<br>").join(details))
         layout.addWidget(text)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok)
         buttons.accepted.connect(dialog.accept)

@@ -41,16 +41,21 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -58,20 +63,21 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
     detect_browser_from_path,
     get_profile_root_like_patterns,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import (
     decompress_session_file,
     parse_session_data,
     collect_all_urls,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_session_windows,
@@ -79,15 +85,12 @@ from core.database import (
     insert_session_tab_histories,
     insert_closed_tabs,
     insert_session_form_datas,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_sessions_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
     insert_urls,
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.sessions")
 
@@ -112,6 +115,18 @@ class FirefoxSessionsExtractor(BaseExtractor):
     - Form data extraction
     - Schema warning support
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "closed_tabs",
+        "session_form_data",
+        "session_tab_history",
+        "session_tabs",
+        "session_windows",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -146,26 +161,8 @@ class FirefoxSessionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(parent, supported_browsers=self.SUPPORTED_BROWSERS)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Firefox Sessions\nFiles extracted: {file_count}\nRun ID: {data.get('run_id', 'N/A')}"
-        else:
-            status_text = "Firefox Sessions\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -181,7 +178,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
         """Extract Firefox session files from evidence."""
         callbacks.on_step("Initializing Firefox sessions extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -212,16 +209,15 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for Firefox session files")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # Find the session files through the file list (all partitions)
         try:
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "session files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -242,6 +238,8 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
             file_idx = 0
             cancelled = False
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             # Every file is read from the partition the file list gives for
             # it, also when all files are on one other partition. A partition
             # that cannot be read is skipped (#79, #90).
@@ -267,7 +265,10 @@ class FirefoxSessionsExtractor(BaseExtractor):
                             )
 
                             try:
-                                extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
+                                extracted = self._extract_file(
+                                    fs_to_use, file_info, output_dir, callbacks,
+                                    output_names=output_names,
+                                )
                                 manifest_data["files"].append(extracted)
                                 if extracted.get("copy_status") == "error":
                                     record_failed_copy(
@@ -345,6 +346,24 @@ class FirefoxSessionsExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"windows": 0, "tabs": 0, "history": 0, "closed_tabs": 0, "urls": 0, "form_data": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -377,15 +396,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
             "form_data": 0,
         }
 
-        # Clear previous data for this run
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d session records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing session files")
 
         for i, file_entry in enumerate(files):
@@ -398,14 +408,19 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} session")
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type="sessions",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -419,19 +434,17 @@ class FirefoxSessionsExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
-
-                counts = self._parse_session_file(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # An error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    counts = self._parse_session_file(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        unit_conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
 
                 for key in totals:
                     totals[key] += counts.get(key, 0)
@@ -449,7 +462,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -475,12 +488,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: sess_firefox_{timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"sess_firefox_{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
@@ -540,11 +547,13 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
-        # Path patterns from the profile roots of the selected browsers;
-        # Firefox ESR alone gets the roots of Firefox (#136)
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family; Firefox ESR has the roots of Firefox
+        # (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
         filename_patterns = [
             "sessionstore.jsonlz4",
@@ -648,9 +657,14 @@ class FirefoxSessionsExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy file from evidence to workspace with collision-safe naming."""
+        """Copy file from evidence to workspace with collision-safe naming.
+
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
+        """
         try:
             source_path = file_info["logical_path"]
             browser = file_info["browser"]
@@ -672,7 +686,9 @@ class FirefoxSessionsExtractor(BaseExtractor):
             else:
                 filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{file_type}"
 
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -689,7 +705,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "file_type": file_type,
@@ -737,6 +753,9 @@ class FirefoxSessionsExtractor(BaseExtractor):
         # Decompress and parse session file
         session_data = decompress_session_file(file_path, file_type, warning_collector)
 
+        if session_data is None:
+            # The file is reported by the caller; the extraction warnings say why
+            raise RuntimeError("Could not read the session file")
         if not session_data:
             LOGGER.warning("No session data parsed from %s", file_path)
             return counts
@@ -815,8 +834,4 @@ class FirefoxSessionsExtractor(BaseExtractor):
         if not form_records:
             return 0
 
-        try:
-            return insert_session_form_datas(evidence_conn, evidence_id, form_records)
-        except Exception as e:
-            LOGGER.warning("Failed to insert form data: %s", e)
-            return 0
+        return insert_session_form_datas(evidence_conn, evidence_id, form_records)

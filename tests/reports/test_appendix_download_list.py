@@ -41,7 +41,8 @@ def test_db() -> Generator[sqlite3.Connection, None, None]:
             width INTEGER,
             height INTEGER,
             file_type TEXT,
-            status TEXT
+            status TEXT,
+            tls_verified INTEGER
         );
 
         CREATE TABLE tags (
@@ -373,7 +374,7 @@ class TestAppendixDownloadListRender:
         config = {"_translations": get_translations("en")}
         html = module.render(test_db, 1, config)
         assert "appendix-download-card" in html
-        card_count = html.count('<div class="appendix-download-card">')
+        card_count = html.count('<div class="appendix-download-card" ')
         assert card_count == 5
 
     def test_render_empty_db(
@@ -388,7 +389,8 @@ class TestAppendixDownloadListRender:
                 id INTEGER PRIMARY KEY, evidence_id INTEGER, url TEXT,
                 domain TEXT, filename TEXT, dest_path TEXT, md5 TEXT,
                 sha256 TEXT, size_bytes INTEGER, completed_at_utc TEXT,
-                width INTEGER, height INTEGER, file_type TEXT, status TEXT
+                width INTEGER, height INTEGER, file_type TEXT, status TEXT,
+                tls_verified INTEGER
             );
             """
         )

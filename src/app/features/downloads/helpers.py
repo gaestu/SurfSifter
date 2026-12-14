@@ -8,14 +8,35 @@ Extracted from downloads/tab.py
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from core.database import slugify_label
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+
+def tls_state_text(tls_verified: Any) -> str:
+    """
+    Whether the run of a download verified TLS certificates (its setting),
+    as the views show it: "verified", "not verified", or "–" where it is not
+    known (a row written before #183, or a download that has not run).
+    """
+    if tls_verified is None:
+        return "–"
+    return "verified" if int(tls_verified) else "not verified"
+
+
+# The colour of the mark of a download whose run did not verify TLS
+# certificates (tls_verified = 0), and the sentence of its tooltip, in Other
+# Files and in Downloaded Images (#198)
+TLS_NOT_VERIFIED_COLOR = "#c62828"
+TLS_NOT_VERIFIED_TOOLTIP = (
+    "Downloaded without verifying the TLS certificate: the file may not "
+    "come from the host in the URL."
+)
 
 
 def get_downloads_folder(

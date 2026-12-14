@@ -4,7 +4,8 @@ Edge Legacy Reading List ingestion (#138).
 Entries are written to ``bookmarks`` and ``urls`` with their date in the UTC
 ISO 8601 form of the other bookmark extractors. An entry, file or URL batch
 that cannot be written is counted, named in the run log and ends the file or
-run ``partial``/``error``, never ``ok`` with fewer records.
+run ``partial``/``error``, never ``ok`` with fewer records. The ingestion
+reports it as an error, so it does not end ``success`` either (#155).
 """
 from __future__ import annotations
 
@@ -15,7 +16,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from core.database import EVIDENCE_MIGRATIONS_DIR, migrate
 from core.statistics_collector import StatisticsCollector
 from extractors.browser.ie_legacy.reading_list import EdgeReadingListExtractor
 from extractors.browser.ie_legacy.reading_list import extractor as reading_list_module
@@ -30,12 +30,9 @@ LOGICAL_PATH = (
 
 
 @pytest.fixture
-def evidence_conn():
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
-    yield conn
-    conn.close()
+def evidence_conn(evidence_db):
+    """An evidence database as the application opens it (evidence id 1)."""
+    return evidence_db
 
 
 @pytest.fixture
@@ -93,7 +90,8 @@ def test_entries_written_to_bookmarks_and_urls(tmp_path, evidence_conn, collecto
 
     result, callbacks = ingest(tmp_path, evidence_conn)
 
-    assert result == {"bookmarks": 2, "urls": 2}
+    assert result.status == "success"
+    assert dict(result) == {"bookmarks": 2, "urls": 2, "failed_files": 0}
     bookmarks = rows(evidence_conn, "SELECT * FROM bookmarks WHERE run_id = ? ORDER BY url")
     assert [(b["url"], b["title"], b["date_added_utc"]) for b in bookmarks] == [
         ("https://rl-a.example/page", "A", "2021-03-04T10:00:00+00:00"),
@@ -196,7 +194,10 @@ def test_failed_entry_is_counted_and_named(tmp_path, evidence_conn, collector, m
 
     result, callbacks = ingest(tmp_path, evidence_conn)
 
-    assert result == {"bookmarks": 1, "urls": 1}
+    assert dict(result) == {"bookmarks": 1, "urls": 1, "failed_files": 0}
+    # The entry that was not written is reported: the ingestion is partial
+    assert result.status == "partial"
+    assert any("1 of 2 Reading List entries not inserted" in text for text in result.missing)
     assert [r["url"] for r in rows(evidence_conn, "SELECT url FROM bookmarks WHERE run_id = ?")] == [
         "https://rl-a.example/page"
     ]
@@ -217,7 +218,7 @@ def test_failed_entry_is_counted_and_named(tmp_path, evidence_conn, collector, m
     collector.finish_run.assert_called_once_with(EVIDENCE_ID, "edge_reading_list", status="partial")
 
 
-def test_no_entry_written_ends_error(tmp_path, evidence_conn, collector, monkeypatch):
+def test_no_entry_written_keeps_the_inventory_row(tmp_path, evidence_conn, collector, monkeypatch):
     def always_fail(*args, **kwargs):
         raise TypeError("unexpected keyword argument")
 
@@ -226,7 +227,10 @@ def test_no_entry_written_ends_error(tmp_path, evidence_conn, collector, monkeyp
 
     result, callbacks = ingest(tmp_path, evidence_conn)
 
-    assert result == {"bookmarks": 0, "urls": 0}
+    assert dict(result) == {"bookmarks": 0, "urls": 0, "failed_files": 0}
+    # Reported; the inventory row of the file is kept with its status
+    assert result.status == "partial"
+    callbacks.on_error.assert_called_once()
     (inventory,) = rows(evidence_conn, "SELECT * FROM browser_cache_inventory WHERE run_id = ?")
     assert (inventory["ingestion_status"], inventory["records_parsed"]) == ("error", 0)
     assert inventory["ingestion_notes"].startswith("2 of 2 Reading List entries not inserted")
@@ -259,6 +263,7 @@ def test_unreadable_file_ends_error(tmp_path, evidence_conn, collector, monkeypa
     result, callbacks = ingest(tmp_path, evidence_conn)
 
     assert result["bookmarks"] == 2
+    assert result.status == "partial"
     inventory = {
         Path(i["extracted_path"]).name: i
         for i in rows(evidence_conn, "SELECT * FROM browser_cache_inventory WHERE run_id = ?")
@@ -270,7 +275,9 @@ def test_unreadable_file_ends_error(tmp_path, evidence_conn, collector, monkeypa
     collector.finish_run.assert_called_once_with(EVIDENCE_ID, "edge_reading_list", status="partial")
 
 
-def test_failed_urls_cross_post_is_a_warning(tmp_path, evidence_conn, collector, monkeypatch):
+def test_failed_urls_cross_post_is_reported(tmp_path, evidence_conn, collector, monkeypatch):
+    """The bookmarks are kept; the URLs that could not be written make the
+    ingestion partial (#155)."""
     def fail_urls(*args, **kwargs):
         raise sqlite3.OperationalError("database is locked")
 
@@ -279,9 +286,11 @@ def test_failed_urls_cross_post_is_a_warning(tmp_path, evidence_conn, collector,
 
     result, callbacks = ingest(tmp_path, evidence_conn)
 
-    assert result == {"bookmarks": 2, "urls": 0}
+    assert dict(result) == {"bookmarks": 2, "urls": 0, "failed_files": 0}
+    assert result.status == "partial"
     assert len(rows(evidence_conn, "SELECT id FROM bookmarks WHERE run_id = ?")) == 2
-    assert any("urls table" in text and "database is locked" in text for text in warnings(callbacks))
+    assert rows(evidence_conn, "SELECT id FROM urls WHERE run_id = ?") == []
+    assert any("urls table" in text and "database is locked" in text for text in result.missing)
     collector.finish_run.assert_called_once_with(EVIDENCE_ID, "edge_reading_list", status="partial")
 
 
@@ -303,5 +312,9 @@ def test_inventory_status_failure_does_not_stop_the_run(tmp_path, evidence_conn,
 
     assert calls == ["ok", "error", "ok"]
     assert result["bookmarks"] == 2
+    assert result.status == "partial"
+    # The rows of the file whose status could not be written are taken back
+    assert len(rows(evidence_conn, "SELECT id FROM bookmarks WHERE run_id = ?")) == 2
+    assert len(rows(evidence_conn, "SELECT id FROM urls WHERE run_id = ?")) == 2
     assert any("Browser Inventory" in text and "database is locked" in text for text in warnings(callbacks))
     collector.finish_run.assert_called_once_with(EVIDENCE_ID, "edge_reading_list", status="partial")

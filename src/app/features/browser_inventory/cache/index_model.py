@@ -7,12 +7,12 @@ cached files.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor, QFont
+from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
 from core.database.helpers.firefox_cache_index import (
@@ -20,8 +20,9 @@ from core.database.helpers.firefox_cache_index import (
     get_firefox_cache_index_entries,
     get_firefox_cache_index_stats,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CacheIndexTableModel(QAbstractTableModel):
@@ -180,6 +181,7 @@ class CacheIndexTableModel(QAbstractTableModel):
             return 0
         return len(self.COLUMNS)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
         if not index.isValid() or index.row() >= len(self._rows):
             return None

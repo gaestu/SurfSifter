@@ -1,7 +1,8 @@
 """Sessions container with nested subtabs for Open Tabs, Closed Tabs, and Form Data."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QLabel, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
+from app.common.gui_text import RichLabel, markup
 
 from app.features.browser_inventory._base import SubtabContext
 from app.features.browser_inventory.sessions.open_tabs import OpenTabsSubtab
@@ -21,13 +22,13 @@ class SessionsContainer(QWidget):
     def _setup_ui(self):
         layout = QVBoxLayout(self)
 
-        desc_label = QLabel(
+        desc_label = RichLabel(markup(
             "<b>Browser session restore data:</b> Open Tabs shows tabs that were open "
             "when the browser was last closed. Closed Tabs shows recently closed tabs "
             "recovered from session restore files. Form Data shows user-entered form field "
             "values captured in Firefox session files (forensically valuable for search "
             "queries, partial entries, and user activity)."
-        )
+        ))
         desc_label.setWordWrap(True)
         desc_label.setStyleSheet(
             "QLabel { padding: 4px; background-color: #f0f0f0; "

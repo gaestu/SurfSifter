@@ -1,7 +1,6 @@
 """Reports tab shim - integrates self-contained reports module into main app."""
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -17,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
 )
+from app.common.gui_text import plain_text
 
 from app.common.dialogs.tag_match_summary import TagMatchSummaryDialog
 from app.data import STATS_PROCESS_LOG
@@ -25,8 +25,9 @@ from reports.tag_summary_service import (
     export_tag_summary,
 )
 from reports.ui import ReportTabWidget
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess
@@ -353,16 +354,16 @@ class ReportsTab(QWidget):
                 QMessageBox.warning(
                     self,
                     "Export Tag Summary",
-                    f"{exc}\n\nCase folder: {case_folder}\n\n"
-                    "Please save the export inside the case workspace.",
+                    plain_text(f"{exc}\n\nCase folder: {case_folder}\n\n"
+                    "Please save the export inside the case workspace."),
                 )
             else:
-                QMessageBox.critical(self, "Export Tag Summary", str(exc))
+                QMessageBox.critical(self, "Export Tag Summary", plain_text(str(exc)))
             return
         self._on_process_log_written()
 
         QMessageBox.information(
             self,
             "Export Tag Summary",
-            f"Tag summary exported to:\n{result.output_path}",
+            plain_text(f"Tag summary exported to:\n{result.output_path}"),
         )

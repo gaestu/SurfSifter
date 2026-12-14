@@ -430,3 +430,212 @@ class TestDeduplicateUrls:
             "SELECT occurrence_count FROM urls WHERE evidence_id = ?", (evidence_id,)
         ).fetchone()
         assert row["occurrence_count"] == 5
+
+
+# ---------------------------------------------------------------------------
+# The run is one transaction, committed at its end (issue #211)
+# ---------------------------------------------------------------------------
+
+_ROWS_SQL = "SELECT id, url, source_path, tags, notes, occurrence_count FROM urls ORDER BY id"
+
+
+def _three_duplicate_groups(conn, evidence_id):
+    """Groups a, b and c of two rows each; the rows of b have the occurrence counts 2 and 3."""
+    for name, counts in (("a", (1, 1)), ("b", (2, 3)), ("c", (1, 1))):
+        for copy, count in enumerate(counts):
+            conn.execute(
+                "INSERT INTO urls (evidence_id, url, domain, discovered_by, source_path, occurrence_count) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (evidence_id, f"https://example.com/{name}", "example.com", "dup", f"/{name}/{copy}", count),
+            )
+    conn.commit()
+    return conn.execute(_ROWS_SQL).fetchall()
+
+
+def _committed_rows(tmp_path):
+    """The rows another connection sees: what is committed."""
+    other = sqlite3.connect(str(tmp_path / "evidence.sqlite"))
+    try:
+        return other.execute(_ROWS_SQL).fetchall()
+    finally:
+        other.close()
+
+
+def _as_tuples(rows):
+    return [tuple(row) for row in rows]
+
+
+class TestDeduplicateUrlsCommitsOnlyAtItsEnd:
+    """An error the helper raises comes before its one commit (issue #211)."""
+
+    def test_error_in_the_second_of_three_groups(self, evidence_db, evidence_id, tmp_path):
+        before = _as_tuples(_three_duplicate_groups(evidence_db, evidence_id))
+        # A real SQLite error in group b, after the row it keeps was updated
+        evidence_db.execute(
+            "CREATE TRIGGER fail_in_b BEFORE DELETE ON urls WHEN OLD.url = 'https://example.com/b' "
+            "BEGIN SELECT RAISE(ABORT, 'failure in group b'); END"
+        )
+        evidence_db.commit()
+        progress = []
+
+        with pytest.raises(sqlite3.IntegrityError, match="failure in group b"):
+            deduplicate_urls(
+                evidence_db, evidence_id, sources=["dup"],
+                progress_callback=lambda current, total: progress.append(current),
+            )
+
+        assert progress == [1, 2]
+        # Group a was merged and the row b keeps updated, in the open transaction only
+        assert evidence_db.in_transaction
+        kept_b = evidence_db.execute(
+            "SELECT occurrence_count FROM urls WHERE url = 'https://example.com/b' ORDER BY id"
+        ).fetchall()
+        assert [row[0] for row in kept_b] == [5, 3]
+        assert _as_tuples(_committed_rows(tmp_path)) == before
+
+        evidence_db.rollback()
+        assert _as_tuples(evidence_db.execute(_ROWS_SQL).fetchall()) == before
+
+    def test_error_in_the_rebuild_of_the_indexes(self, evidence_db, evidence_id, tmp_path):
+        before = _as_tuples(_three_duplicate_groups(evidence_db, evidence_id))
+        evidence_db.execute("DROP INDEX idx_urls_domain")
+        evidence_db.commit()
+
+        with pytest.raises(sqlite3.OperationalError):
+            deduplicate_urls(evidence_db, evidence_id, sources=["dup"])
+
+        assert evidence_db.in_transaction
+        assert _as_tuples(_committed_rows(tmp_path)) == before
+        evidence_db.rollback()
+        assert _as_tuples(evidence_db.execute(_ROWS_SQL).fetchall()) == before
+
+    def test_error_in_the_final_count(self, tmp_path, evidence_id):
+        count_sql = "SELECT COUNT(*) FROM urls WHERE evidence_id = ? AND discovered_by IN"
+
+        class FailingFinalCount(sqlite3.Connection):
+            counts = 0
+
+            def execute(self, sql, *args):
+                if sql.startswith(count_sql):
+                    FailingFinalCount.counts += 1
+                    if FailingFinalCount.counts == 2:
+                        raise sqlite3.OperationalError("disk I/O error")
+                return super().execute(sql, *args)
+
+        db_path = tmp_path / "evidence.sqlite"
+        setup = sqlite3.connect(str(db_path))
+        setup.execute(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY AUTOINCREMENT, evidence_id INTEGER NOT NULL, "
+            "url TEXT NOT NULL, domain TEXT, discovered_by TEXT NOT NULL, first_seen_utc TEXT, "
+            "last_seen_utc TEXT, source_path TEXT, tags TEXT, notes TEXT, occurrence_count INTEGER DEFAULT 1)"
+        )
+        for index_sql in (
+            "CREATE INDEX idx_urls_evidence ON urls(evidence_id)",
+            "CREATE INDEX idx_urls_domain ON urls(domain)",
+            "CREATE INDEX idx_urls_url ON urls(url)",
+            "CREATE INDEX idx_urls_evidence_domain ON urls(evidence_id, domain)",
+            "CREATE INDEX idx_urls_evidence_source ON urls(evidence_id, discovered_by)",
+            "CREATE INDEX idx_urls_evidence_first_seen ON urls(evidence_id, first_seen_utc DESC)",
+            "CREATE INDEX idx_urls_evidence_last_seen ON urls(evidence_id, last_seen_utc DESC)",
+        ):
+            setup.execute(index_sql)
+        before = _as_tuples(_three_duplicate_groups(setup, evidence_id))
+        setup.close()
+        conn = sqlite3.connect(str(db_path), factory=FailingFinalCount)
+        conn.row_factory = sqlite3.Row
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+                deduplicate_urls(conn, evidence_id, sources=["dup"])
+
+            assert FailingFinalCount.counts == 2
+            assert conn.in_transaction
+            assert _as_tuples(_committed_rows(tmp_path)) == before
+            conn.rollback()
+            assert _as_tuples(conn.execute(_ROWS_SQL).fetchall()) == before
+        finally:
+            conn.close()
+
+    def test_one_commit_after_the_rebuild_and_the_count(self, evidence_db, evidence_id):
+        _three_duplicate_groups(evidence_db, evidence_id)
+        statements = []
+        evidence_db.set_trace_callback(statements.append)
+
+        result = deduplicate_urls(evidence_db, evidence_id, sources=["dup"])
+
+        evidence_db.set_trace_callback(None)
+        assert result["total_after"] == 3
+        assert statements.count("COMMIT") == 1
+        assert statements[-1] == "COMMIT"
+        assert statements[-2].strip().startswith("SELECT COUNT(*) FROM urls")
+        assert any(sql.startswith("REINDEX") for sql in statements)
+
+    def test_missing_optional_indexes_do_not_end_the_transaction(self, evidence_db, evidence_id, tmp_path):
+        """The REINDEX of the two indexes that may be missing fails inside the transaction; the run is committed."""
+        _three_duplicate_groups(evidence_db, evidence_id)
+        # idx_urls_evidence_domain_nocase_first_seen is not in the fixture either
+        evidence_db.execute("DROP INDEX idx_urls_evidence_occurrence")
+        evidence_db.commit()
+
+        result = deduplicate_urls(evidence_db, evidence_id, sources=["dup"])
+
+        assert result["duplicates_removed"] == 3
+        assert not evidence_db.in_transaction
+        committed = _committed_rows(tmp_path)
+        assert [(row[1], row[2], row[5]) for row in committed] == [
+            ("https://example.com/a", "/a/0, /a/1", 2),
+            ("https://example.com/b", "/b/0, /b/1", 5),
+            ("https://example.com/c", "/c/0, /c/1", 2),
+        ]
+
+    def test_missing_optional_indexes_without_duplicates(self, evidence_db, evidence_id):
+        insert_test_urls(evidence_db, evidence_id, [
+            {"url": "https://example.com/a", "domain": "example.com", "discovered_by": "dup"},
+            {"url": "https://example.com/b", "domain": "example.com", "discovered_by": "dup"},
+        ])
+        evidence_db.execute("DROP INDEX idx_urls_evidence_occurrence")
+        evidence_db.commit()
+
+        result = deduplicate_urls(evidence_db, evidence_id, sources=["dup"])
+
+        assert result == {"total_before": 2, "total_after": 2, "duplicates_removed": 0, "unique_urls_affected": 0}
+        assert not evidence_db.in_transaction
+
+    @pytest.mark.parametrize(
+        "index", ["idx_urls_evidence_occurrence", "idx_urls_evidence_domain_nocase_first_seen"]
+    )
+    def test_an_optional_reindex_whose_error_ended_the_transaction_raises(self, tmp_path, evidence_id, index):
+        """SQLite rolls a transaction back by itself on some errors; the run must not report the merges."""
+
+        class EndingReindex(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql == f"REINDEX {index}":
+                    super().rollback()  # as SQLite does on an I/O error
+                    raise sqlite3.OperationalError("disk I/O error")
+                return super().execute(sql, *args)
+
+        db_path = tmp_path / "evidence.sqlite"
+        setup = sqlite3.connect(str(db_path))
+        setup.execute(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY AUTOINCREMENT, evidence_id INTEGER NOT NULL, "
+            "url TEXT NOT NULL, domain TEXT, discovered_by TEXT NOT NULL, first_seen_utc TEXT, "
+            "last_seen_utc TEXT, source_path TEXT, tags TEXT, notes TEXT, occurrence_count INTEGER DEFAULT 1)"
+        )
+        for name in (
+            "idx_urls_evidence", "idx_urls_domain", "idx_urls_url", "idx_urls_evidence_domain",
+            "idx_urls_evidence_source", "idx_urls_evidence_first_seen", "idx_urls_evidence_last_seen",
+            "idx_urls_evidence_occurrence", "idx_urls_evidence_domain_nocase_first_seen",
+        ):
+            setup.execute(f"CREATE INDEX {name} ON urls(evidence_id)")
+        before = _as_tuples(_three_duplicate_groups(setup, evidence_id))
+        setup.close()
+        conn = sqlite3.connect(str(db_path), factory=EndingReindex)
+        conn.row_factory = sqlite3.Row
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+                deduplicate_urls(conn, evidence_id, sources=["dup"])
+
+            assert not conn.in_transaction
+            assert _as_tuples(_committed_rows(tmp_path)) == before
+            assert _as_tuples(conn.execute(_ROWS_SQL).fetchall()) == before
+        finally:
+            conn.close()

@@ -7,12 +7,15 @@ Handles parsing and ingestion of legacy Chromium blockfile cache format.
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from urllib.parse import urlparse
 
 from core.logging import get_logger
+from extractors._shared.extracted_paths import inventory_path, resolve_stored_path
+from ._ingestion import entry_inventory_path
 from core.database import (
     insert_image_with_discovery,
     insert_urls,
@@ -59,11 +62,10 @@ def find_blockfile_directories(
     dir_files: Dict[str, List[Dict[str, Any]]] = {}
 
     for file_entry in files:
+        # Relative to the output folder; an absolute path of an earlier
+        # version is mapped to it (#174)
         extracted_path = file_entry.get("extracted_path", "")
-        if Path(extracted_path).is_absolute():
-            file_path = Path(extracted_path)
-        else:
-            file_path = output_dir / extracted_path
+        file_path = resolve_stored_path(extracted_path, output_dir) if extracted_path else output_dir
 
         parent_dir = str(file_path.parent)
         if parent_dir not in dir_files:
@@ -130,6 +132,7 @@ def ingest_blockfile_directory(
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     manifest_data: Optional[Dict[str, Any]] = None,
     file_entries: Optional[List[Dict[str, Any]]] = None,
+    run_folder: Optional[str] = None,
 ) -> Dict[str, int]:
     """
     Parse and ingest a blockfile cache directory.
@@ -182,7 +185,8 @@ def ingest_blockfile_directory(
                     logical_path=file_entry.get("logical_path", ""),
                     forensic_path=file_entry.get("forensic_path"),
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    # Below the evidence folder (#174)
+                    extracted_path=entry_inventory_path(file_entry, extraction_dir),
                     extraction_status=manifest_data.get("status", "ok"),
                     extraction_timestamp_utc=extraction_timestamp,
                     extraction_tool=manifest_data.get("extraction_tool"),
@@ -196,6 +200,8 @@ def ingest_blockfile_directory(
                 ep = file_entry.get("extracted_path", "")
                 if Path(ep).name == "index" and index_inventory_id is None:
                     index_inventory_id = inventory_id
+            except sqlite3.Error:
+                raise
             except Exception as e:
                 LOGGER.warning(
                     "Failed to register inventory for %s: %s",
@@ -231,6 +237,7 @@ def ingest_blockfile_directory(
                     cache_dir=cache_dir,
                     extraction_dir=extraction_dir,
                     run_id=run_id,
+                    run_folder=run_folder,
                     extractor_version=extractor_version,
                     warning_collector=warning_collector,
                 )
@@ -276,6 +283,7 @@ def ingest_blockfile_directory(
                     cache_dir=cache_dir,
                     extraction_dir=extraction_dir,
                     run_id=run_id,
+                    run_folder=run_folder,
                     extractor_version=extractor_version,
                     discovered_by=discovered_by,
                     warning_collector=warning_collector,
@@ -283,6 +291,8 @@ def ingest_blockfile_directory(
                     base_forensic_path=base_forensic_path,
                     base_logical_path=base_logical_path,
                 )
+            except sqlite3.Error:
+                raise
             except Exception as e:
                 LOGGER.warning("Failed to process blockfile entry %s: %s", entry.url[:50], e)
 
@@ -312,6 +322,9 @@ def ingest_blockfile_directory(
                     notes=summary_note,
                 )
 
+    except sqlite3.Error:
+        # A write error: the caller takes the directory back
+        raise
     except Exception as e:
         LOGGER.error("Failed to parse blockfile cache %s: %s", cache_dir, e, exc_info=True)
         for inv_id in inventory_ids:
@@ -320,6 +333,7 @@ def ingest_blockfile_directory(
                 status="failed",
                 notes=f"Blockfile parsing failed: {e}",
             )
+        stats["error"] = f"Blockfile parsing failed: {e}"
 
     return stats
 
@@ -337,6 +351,7 @@ def _process_blockfile_entry(
     stats: Dict[str, int],
     base_forensic_path: Optional[str] = None,
     base_logical_path: Optional[str] = None,
+    run_folder: Optional[str] = None,
 ) -> None:
     """Process a single blockfile cache entry."""
     timestamp = entry.last_used_time or entry.creation_time
@@ -360,7 +375,7 @@ def _process_blockfile_entry(
     elif base_logical_path:
         source_path = f"{base_logical_path}/{entry.source_file}"
     else:
-        source_path = str(cache_dir / entry.source_file)
+        source_path = inventory_path(cache_dir / entry.source_file, extraction_dir)
 
     # Insert URL record only for entries that carry actual URLs.
     # Opaque cache keys (SHA-256 hashes, GPU shader hashes) should not
@@ -411,7 +426,7 @@ def _process_blockfile_entry(
                 stream1_data,
                 content_encoding,
                 warning_collector=warning_collector,
-                source_file=str(cache_dir / entry.source_file),
+                source_file=inventory_path(cache_dir / entry.source_file, extraction_dir),
             )
 
             if body and len(body) >= 8:
@@ -422,7 +437,7 @@ def _process_blockfile_entry(
                         fmt=fmt,
                         entry=entry,
                         extraction_dir=extraction_dir,
-                        run_id=run_id,
+                        run_id=run_folder or run_id,
                     )
 
                     if image_info:
@@ -498,9 +513,10 @@ def _insert_blockfile_image(
         insert_image_with_discovery(
             evidence_conn, evidence_id, image_data, discovery_data
         )
-    except Exception as e:
+    except sqlite3.IntegrityError as e:
+        # The same picture of this source is already there
         if "UNIQUE constraint" not in str(e):
-            LOGGER.warning("Failed to insert image: %s", e)
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +532,7 @@ def _carve_orphan_data_files(
     extractor_version: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    run_folder: Optional[str] = None,
 ) -> int:
     """
     Scan orphan blockfile data files for images when the index has no entries.
@@ -570,7 +587,7 @@ def _carve_orphan_data_files(
                     actual_body = decompress_body(
                         body, "gzip",
                         warning_collector=warning_collector,
-                        source_file=str(f_path),
+                        source_file=inventory_path(f_path, extraction_dir),
                     )
                     if actual_body is None or len(actual_body) < 8:
                         continue
@@ -586,7 +603,7 @@ def _carve_orphan_data_files(
                 fmt=fmt,
                 entry=None,  # No entry metadata available
                 extraction_dir=extraction_dir,
-                run_id=run_id,
+                run_id=run_folder or run_id,
             )
             if not image_info:
                 continue
@@ -625,9 +642,14 @@ def _carve_orphan_data_files(
             )
             images_carved += 1
 
-        except Exception as e:
+        except sqlite3.IntegrityError as e:
+            # The same picture of this source is already there
             if "UNIQUE constraint" not in str(e):
-                LOGGER.debug("Orphan carving failed for %s: %s", f_path.name, e)
+                raise
+        except sqlite3.Error:
+            raise
+        except Exception as e:
+            LOGGER.debug("Orphan carving failed for %s: %s", f_path.name, e)
 
     if images_carved:
         LOGGER.info(

@@ -27,18 +27,26 @@ import hashlib
 import json
 import shutil
 import subprocess
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QLabel, QCheckBox, QGroupBox,
+    QWidget, QVBoxLayout, QCheckBox, QGroupBox,
     QComboBox, QHBoxLayout
 )
+from extractors._shared.gui_text import PlainLabel
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.file_unit import file_unit
+from ..._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path
+)
 from core.logging import get_logger
 from core.tool_discovery import discover_tools
 from core.subprocess_env import clean_subprocess_env
@@ -46,16 +54,20 @@ from core.database import (
     insert_urls,
     insert_browser_history_rows,
     insert_cookies,
-    delete_browser_history_by_run,
-    delete_browser_inventory_by_run,
-    delete_cookies_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
 from core.statistics_collector import StatisticsCollector
 from .sqlite_validator import identify_browser_db, BROWSER_SCHEMAS
 from .resilient_sqlite import parse_sqlite_best_effort, scan_for_urls
+from ..._shared.run_id import run_id_for
+from ..._shared.tool_calls import (
+    CANCELLED,
+    ERROR,
+    PARTIAL,
+    ToolCallLog,
+    status_of_exit,
+)
 
 LOGGER = get_logger("extractors.browser_carver")
 
@@ -67,6 +79,23 @@ DEFAULT_MAX_CARVED_FILES = 50000   # 50,000 files maximum
 INGESTED_EXTENSIONS = {'.sqlite', '.db', ''}  # Empty string = no extension (SQLite files)
 # Directories created by carving tools that we don't process
 PRUNABLE_DIRS = {'ldblog', 'sst', 'ldb'}
+
+
+def _json_settings(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The values of the run config that are JSON, for the manifest.
+
+    The config of a run in the application also holds the evidence database
+    connection and the database manager, which are no settings and cannot be
+    written as JSON: a manifest with them was never written (#126).
+    """
+    settings: Dict[str, Any] = {}
+    for key, value in config.items():
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError):
+            continue
+        settings[key] = value
+    return settings
 
 
 class BrowserCarverConfigWidget(QWidget):
@@ -81,7 +110,7 @@ class BrowserCarverConfigWidget(QWidget):
         layout = QVBoxLayout(self)
 
         # Warning label
-        warning = QLabel(
+        warning = PlainLabel(
             "⚠️ Deep scan of unallocated space.\n"
             "This operation may take several hours on large images."
         )
@@ -146,7 +175,7 @@ class BrowserCarverConfigWidget(QWidget):
         limits_group = QGroupBox("Safety Limits")
         limits_layout = QVBoxLayout(limits_group)
 
-        limits_note = QLabel(
+        limits_note = PlainLabel(
             "⚠️ Carving can generate massive output. Set caps to prevent disk exhaustion."
         )
         limits_note.setWordWrap(True)
@@ -155,7 +184,7 @@ class BrowserCarverConfigWidget(QWidget):
 
         # Max size
         size_layout = QHBoxLayout()
-        size_layout.addWidget(QLabel("Max carved output (GB):"))
+        size_layout.addWidget(PlainLabel("Max carved output (GB):"))
         from PySide6.QtWidgets import QSpinBox
         self.max_size_spin = QSpinBox()
         self.max_size_spin.setRange(1, 1000)
@@ -169,7 +198,7 @@ class BrowserCarverConfigWidget(QWidget):
 
         # Max files
         files_layout = QHBoxLayout()
-        files_layout.addWidget(QLabel("Max carved files:"))
+        files_layout.addWidget(PlainLabel("Max carved files:"))
         self.max_files_spin = QSpinBox()
         self.max_files_spin.setRange(100, 500000)
         self.max_files_spin.setValue(50000)  # 50,000 files default
@@ -206,6 +235,16 @@ class BrowserCarverExtractor(BaseExtractor):
     Uses foremost or scalpel to carve SQLite databases, then validates
     and parses browser-related files.
     """
+
+    has_configuration = True
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_history",
+        "cookies",
+        "urls",
+        "browser_cache_inventory",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -259,30 +298,6 @@ class BrowserCarverExtractor(BaseExtractor):
         }
         return BrowserCarverConfigWidget(parent, available_tools=available)
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            carved_count = data.get("carved_count", 0)
-            browser_count = len(data.get("browser_files", []))
-            status_text = (
-                f"Browser Carver (Deep Scan)\n"
-                f"Files carved: {carved_count}\n"
-                f"Browser DBs found: {browser_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Browser Carver (Deep Scan)\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
         return case_root / "evidences" / evidence_label / "browser_carver"
@@ -304,7 +319,7 @@ class BrowserCarverExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing browser carver extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
 
@@ -327,7 +342,7 @@ class BrowserCarverExtractor(BaseExtractor):
             "evidence_id": evidence_id,
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "tool": tool,
-            "config": config,
+            "config": _json_settings(config),
             "carved_count": 0,
             "browser_files": [],
             "status": "ok",
@@ -355,12 +370,24 @@ class BrowserCarverExtractor(BaseExtractor):
         max_files = config.get("max_carved_files", DEFAULT_MAX_CARVED_FILES)
         prune_non_ingested = config.get("prune_non_ingested", True)
 
+        # The process_log row of the foremost or scalpel call (#126)
+        tool_calls = ToolCallLog.for_run(
+            config,
+            evidence_id=evidence_id,
+            run_id=run_id,
+            extractor_name=self.metadata.name,
+            extractor_version=self.metadata.version,
+            run_dir=output_dir,
+        )
         success, carved_files, carve_notes = self._run_carving_tool(
             tool, image_path, carve_output, config, callbacks,
-            max_size_mb=max_size_mb, max_files=max_files
+            max_size_mb=max_size_mb, max_files=max_files,
+            tool_calls=tool_calls,
         )
 
         manifest_data["notes"].extend(carve_notes)
+        manifest_data["tool_calls"] = tool_calls.records()
+        manifest_data["notes"].extend(tool_calls.notes)
 
         # Check if run was limited (vs actual error)
         # Limited runs have "Carving terminated:" in notes, regardless of carved_files count
@@ -413,7 +440,7 @@ class BrowserCarverExtractor(BaseExtractor):
                 sha256 = hashlib.sha256(carved_file.read_bytes()).hexdigest()
 
                 browser_files.append({
-                    "path": str(carved_file),
+                    "path": stored_path(carved_file, output_dir),
                     "filename": carved_file.name,
                     "db_type": db_type,
                     "size_bytes": carved_file.stat().st_size,
@@ -486,13 +513,18 @@ class BrowserCarverExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
-        # Ingesting the run again replaces its rows (#132), also the raw URLs
-        # of a run without browser databases.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
-        delete_cookies_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
         browser_files = manifest_data.get("browser_files", [])
+
+        # A file the manifest names and that is not there stops the run
+        # and the rows of the earlier ingestion stay (#174)
+        missing = missing_files((entry.get("path") for entry in browser_files), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"urls": 0, "history": 0, "cookies": 0}
 
         # Start statistics tracking for ingestion - use run_id from manifest
         evidence_label = config.get("evidence_label", "")
@@ -523,13 +555,16 @@ class BrowserCarverExtractor(BaseExtractor):
 
         for i, file_entry in enumerate(browser_files):
             if callbacks.is_cancelled():
-                break
+                return results
 
             callbacks.on_progress(i + 1, len(browser_files), f"Parsing {file_entry['filename']}")
 
-            file_path = Path(file_entry["path"])
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            file_path = resolve_stored_path(file_entry["path"], output_dir)
             db_type = file_entry["db_type"]
 
+            inventory_id = None
             try:
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
@@ -537,7 +572,7 @@ class BrowserCarverExtractor(BaseExtractor):
                     browser="unknown",  # Carved from unallocated
                     artifact_type=db_type,
                     run_id=run_id,
-                    extracted_path=str(file_path),
+                    extracted_path=inventory_path(file_path, output_dir),
                     extraction_status="carved",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=f"[carved]/{file_entry['filename']}",
@@ -546,41 +581,48 @@ class BrowserCarverExtractor(BaseExtractor):
                     file_sha256=file_entry["sha256"],
                 )
 
-                # Parse based on DB type
-                if db_type == "history":
-                    count = self._ingest_history_db(
-                        file_path, evidence_id, run_id, discovered_by, evidence_conn, callbacks
-                    )
-                    results["history"] += count
-                    update_inventory_ingestion_status(
-                        evidence_conn, inventory_id, "ok", records_parsed=count
-                    )
+                # Parse based on DB type; a database that fails leaves no
+                # row but its inventory row (marked error below)
+                history_count = cookie_count = 0
+                with file_unit(evidence_conn) as conn:
+                    if db_type == "history":
+                        history_count = self._ingest_history_db(
+                            file_path, evidence_id, run_id, discovered_by, conn, callbacks
+                        )
+                        update_inventory_ingestion_status(
+                            conn, inventory_id, "ok", records_parsed=history_count
+                        )
 
-                elif db_type == "cookies":
-                    count = self._ingest_cookies_db(
-                        file_path, evidence_id, run_id, discovered_by, evidence_conn, callbacks
-                    )
-                    results["cookies"] += count
-                    update_inventory_ingestion_status(
-                        evidence_conn, inventory_id, "ok", records_parsed=count
-                    )
+                    elif db_type == "cookies":
+                        cookie_count = self._ingest_cookies_db(
+                            file_path, evidence_id, run_id, discovered_by, conn, callbacks
+                        )
+                        update_inventory_ingestion_status(
+                            conn, inventory_id, "ok", records_parsed=cookie_count
+                        )
 
-                elif db_type == "places":
-                    # Firefox places.sqlite - contains history and bookmarks
-                    count = self._ingest_places_db(
-                        file_path, evidence_id, run_id, discovered_by, evidence_conn, callbacks
-                    )
-                    results["history"] += count
-                    update_inventory_ingestion_status(
-                        evidence_conn, inventory_id, "ok", records_parsed=count
-                    )
+                    elif db_type == "places":
+                        # Firefox places.sqlite - contains history and bookmarks
+                        history_count = self._ingest_places_db(
+                            file_path, evidence_id, run_id, discovered_by, conn, callbacks
+                        )
+                        update_inventory_ingestion_status(
+                            conn, inventory_id, "ok", records_parsed=history_count
+                        )
 
-                else:
-                    callbacks.on_log(f"Unknown DB type: {db_type}", "warning")
+                    else:
+                        callbacks.on_log(f"Unknown DB type: {db_type}", "warning")
+
+                results["history"] += history_count
+                results["cookies"] += cookie_count
 
             except Exception as e:
                 LOGGER.error("Failed to ingest %s: %s", file_path, e, exc_info=True)
                 callbacks.on_error(f"Ingestion failed: {file_entry['filename']}", str(e))
+                if inventory_id is not None:
+                    update_inventory_ingestion_status(
+                        evidence_conn, inventory_id, "error", notes=str(e)
+                    )
 
         # Ingest raw URLs
         raw_urls_path = output_dir / "raw_urls.txt"
@@ -604,12 +646,6 @@ class BrowserCarverExtractor(BaseExtractor):
         return results
 
     # Helper Methods
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _write_manifest(self, data: dict, output_dir: Path) -> None:
         """Write manifest file."""
@@ -639,36 +675,57 @@ class BrowserCarverExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         max_size_mb: int = DEFAULT_MAX_CARVED_SIZE_MB,
-        max_files: int = DEFAULT_MAX_CARVED_FILES
+        max_files: int = DEFAULT_MAX_CARVED_FILES,
+        tool_calls: Optional[ToolCallLog] = None,
     ) -> tuple[bool, List[Path], List[str]]:
         """Run foremost or scalpel on disk image with active limit monitoring.
 
         Monitors output directory during carving and terminates the process
         if size or file count limits are exceeded.
 
+        The call is recorded by ``tool_calls`` (a process_log row, #126):
+        exit code, stderr, and ``partial`` when a limit stopped it,
+        ``cancelled`` after Cancel.
+
         Returns:
             Tuple of (success, carved_files, notes)
         """
         notes: List[str] = []
+        if tool_calls is None:
+            # Recorded only in the result of the call
+            tool_calls = ToolCallLog.records_only()
 
         # Get config file
         config_path = self._get_carving_config()
 
-        if tool == "foremost":
-            cmd = ["foremost", "-i", str(image_path), "-o", str(output_dir)]
-            if config_path:
-                cmd.extend(["-c", str(config_path)])
-        elif tool == "scalpel":
-            cmd = ["scalpel", "-c", str(config_path), "-o", str(output_dir), str(image_path)]
-            if not config_path:
-                callbacks.on_error("scalpel requires config file", "")
-                return False, [], ["scalpel requires config file"]
-        else:
+        if tool not in ("foremost", "scalpel"):
             callbacks.on_error(f"Unknown carving tool: {tool}", "")
             return False, [], [f"Unknown carving tool: {tool}"]
 
+        # The tool is started with the path it was found at, not by its name
+        # (fresh probe: the version recorded is the one that runs)
+        tool_info = discover_tools(refresh=True).get(tool)
+        if not tool_info or not tool_info.available:
+            callbacks.on_error(f"{tool} not available", "Tool not found in PATH")
+            return False, [], [f"{tool} not available"]
+        tool_path = str(tool_info.path)
+
+        if tool == "foremost":
+            cmd = [tool_path, "-i", str(image_path), "-o", str(output_dir)]
+            if config_path:
+                cmd.extend(["-c", str(config_path)])
+        else:
+            cmd = [tool_path, "-c", str(config_path), "-o", str(output_dir), str(image_path)]
+            if not config_path:
+                callbacks.on_error("scalpel requires config file", "")
+                return False, [], ["scalpel requires config file"]
+
         callbacks.on_log(f"Running: {' '.join(cmd)}", "info")
         callbacks.on_log(f"Limits: {max_size_mb} MB, {max_files} files", "info")
+
+        call = tool_calls.start(tool, cmd, path=tool_path, version=tool_info.version)
+        cancelled = False
+        process: Optional[subprocess.Popen] = None
 
         try:
             import time
@@ -732,10 +789,22 @@ class BrowserCarverExtractor(BaseExtractor):
                             process.kill()
                             process.wait()
                         notes.append("Carving cancelled by user")
+                        cancelled = True
                         break
 
             # Get any remaining output
             stdout, stderr = process.communicate()
+            stderr_text = stderr.decode("utf-8", errors="replace") if stderr else None
+            if limit_exceeded:
+                call.finish(
+                    exit_code=process.returncode, stderr=stderr_text, status=PARTIAL,
+                    details={"stopped": f"terminated: {limit_reason}"},
+                )
+            elif cancelled:
+                call.finish(
+                    exit_code=process.returncode, stderr=stderr_text, status=CANCELLED,
+                    details={"stopped": "terminated after Cancel"},
+                )
 
             # Final post-process check (catches fast runs that complete between checks)
             if not limit_exceeded and not callbacks.is_cancelled():
@@ -746,6 +815,12 @@ class BrowserCarverExtractor(BaseExtractor):
                     limit_exceeded = True
                     limit_reason = reason
                     callbacks.on_log(f"⚠️ Limit exceeded after carving completed: {reason}", "warning")
+            # The tool ended by itself: its exit code says how (a limit
+            # found after the end does not change the call)
+            call.finish(
+                exit_code=process.returncode, stderr=stderr_text,
+                status=status_of_exit(process.returncode),
+            )
 
             if limit_exceeded:
                 notes.append(f"Carving terminated: {limit_reason}")
@@ -779,10 +854,26 @@ class BrowserCarverExtractor(BaseExtractor):
 
             return True, carved_files, notes
 
-        except FileNotFoundError:
+        except FileNotFoundError as e:
+            call.finish(exit_code=None, stderr=f"{type(e).__name__}: {e}", status=ERROR)
             callbacks.on_error(f"{tool} not found", f"Install with: apt install {tool}")
             return False, [], [f"{tool} not found"]
         except Exception as e:
+            # A tool that still runs is stopped: it would write on into the
+            # output folder after the run ended
+            details = None
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                details = {"stopped": f"terminated after an error ({type(e).__name__}: {e})"}
+            call.finish(
+                exit_code=process.returncode if process is not None else None,
+                stderr=f"{type(e).__name__}: {e}", status=ERROR, details=details,
+            )
             callbacks.on_error(f"{tool} execution error", str(e))
             return False, [], [f"{tool} error: {str(e)[:200]}"]
 
@@ -920,13 +1011,18 @@ class BrowserCarverExtractor(BaseExtractor):
         evidence_conn,
         callbacks: ExtractorCallbacks
     ) -> int:
-        """Ingest raw URLs from scan."""
+        """Ingest raw URLs from scan.
+
+        A file that cannot be read or written is reported with
+        ``callbacks.on_error``; then no raw URL is ingested.
+        """
         discovered_by = f"browser_carver:raw_scan:{run_id}"
 
         try:
             urls_text = urls_path.read_text()
             urls = [u.strip() for u in urls_text.splitlines() if u.strip()]
-        except (IOError, OSError, UnicodeDecodeError):
+        except (IOError, OSError, UnicodeDecodeError) as e:
+            callbacks.on_error(f"Could not read {urls_path.name}", str(e))
             return 0
 
         records = []
@@ -945,7 +1041,13 @@ class BrowserCarverExtractor(BaseExtractor):
             })
 
         if records:
-            insert_urls(evidence_conn, evidence_id, records)
+            try:
+                with file_unit(evidence_conn) as conn:
+                    insert_urls(conn, evidence_id, records)
+            except Exception as e:
+                LOGGER.error("Failed to ingest raw URLs of %s: %s", urls_path, e)
+                callbacks.on_error(f"Ingestion failed: {urls_path.name}", str(e))
+                return 0
             callbacks.on_log(f"Ingested {len(records)} raw URLs", "info")
 
         return len(records)

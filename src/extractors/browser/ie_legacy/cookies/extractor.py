@@ -38,16 +38,22 @@ Forensic Value:
 from __future__ import annotations
 
 import json
-import uuid
-from datetime import datetime, timezone
+import sqlite3
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from .._patterns import (
     IE_BROWSERS,
     get_browser_display_name,
@@ -62,11 +68,10 @@ from .._timestamps import filetime_to_iso, filetime_to_datetime
 from core.logging import get_logger
 from core.database import (
     insert_cookie_row,
-    delete_browser_inventory_by_run,
-    delete_cookies_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.cookies")
@@ -92,6 +97,9 @@ class IECookiesExtractor(BaseExtractor):
     Note: This extractor only handles ingestion. The extraction phase
     is performed by IEWebCacheExtractor.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("cookies", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -133,32 +141,8 @@ class IECookiesExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return ESE status widget for configuration display."""
-        from ....widgets import ESEStatusWidget
-        return ESEStatusWidget(parent, show_install_hint=True)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len([f for f in data.get("files", []) if f.get("file_type") != "log"])
-            status_text = f"IE/Edge Cookies\nWebCache files: {file_count}"
-        else:
-            status_text = "IE/Edge Cookies\nNo WebCache extracted"
-
-        # Add ESE library status
-        ese_ok, ese_info = check_ese_available()
-        if not ese_ok:
-            status_text += "\n⚠️ ESE library not installed"
-
-        return QLabel(status_text, parent)
+        """No configuration options; a missing ESE library is reported by can_run_ingestion()."""
+        return None
 
     def get_output_dir(
         self,
@@ -220,10 +204,26 @@ class IECookiesExtractor(BaseExtractor):
             return {"cookies": 0}
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
-        # The WebCache extractors share this run id: delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("cookies",))
-        delete_cookies_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        run_id = manifest_data.get("run_id") or run_id_for(config)
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in manifest_data.get("files", [])
+                if (f.get("file_type") == "database" or f.get("artifact_type") == "webcache")
+                and f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"cookies": 0}
         evidence_label = config.get("evidence_label", "")
 
         # Filter to WebCache database files only
@@ -255,11 +255,13 @@ class IECookiesExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('user', 'unknown')} cookies"
             )
 
+            inventory_id = None
             try:
                 # Parse WebCache and insert cookies
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
+                # The stored path is relative to the output folder of IE
+                # WebCache; one of an earlier version is absolute and is
+                # mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not db_path.exists():
                     callbacks.on_log(f"WebCache file not found: {db_path}", "warning")
@@ -273,7 +275,7 @@ class IECookiesExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "ie"),
                     artifact_type="cookies",
                     run_id=run_id,
-                    extracted_path=str(db_path),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                     logical_path=file_entry.get("logical_path", ""),
@@ -287,22 +289,24 @@ class IECookiesExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                cookies = self._parse_and_insert_cookies(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
+                # Parse and insert records; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    cookies = self._parse_and_insert_cookies(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                    )
 
-                # Update inventory with ingestion status
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=cookies,
-                )
+                    # Update inventory with ingestion status
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=cookies,
+                    )
 
                 total_cookies += cookies
 
@@ -313,7 +317,7 @@ class IECookiesExtractor(BaseExtractor):
                 failed_files += 1
 
                 # Update inventory status on failure
-                if "inventory_id" in locals() and inventory_id:
+                if inventory_id:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -339,17 +343,11 @@ class IECookiesExtractor(BaseExtractor):
             "info"
         )
 
-        return {"cookies": total_cookies}
+        return {"cookies": total_cookies, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""
@@ -480,7 +478,14 @@ class IECookiesExtractor(BaseExtractor):
 
                         total_cookies += 1
 
+        except sqlite3.Error:
+            # A write error fails the file: the caller's unit takes its rows
+            # back and the file is marked as failed
+            raise
         except Exception as e:
+            # Take back the cookies of this file written before the error
+            # (inside the file's unit: back to its start)
+            evidence_conn.rollback()
             LOGGER.error("Failed to read WebCache %s: %s", db_path, e, exc_info=True)
             callbacks.on_error(f"ESE parse error: {e}", str(db_path))
             return 0

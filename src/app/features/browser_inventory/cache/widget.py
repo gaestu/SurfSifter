@@ -1,15 +1,12 @@
 """Cache entries subtab widget with pagination."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
@@ -17,13 +14,15 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import SubtabContext
 from .model import CacheEntriesTableModel
 from .dialog import CacheEntryDetailsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CacheSubtab(QWidget):
@@ -63,7 +62,7 @@ class CacheSubtab(QWidget):
 
                 browsers = self._model.get_available_browsers()
                 for browser in browsers:
-                    self.browser_filter.addItem(browser.capitalize(), browser)
+                    self.browser_filter.addItem(shown_text(browser.capitalize()), browser)
 
             self._model.load()
             self._update_status()
@@ -82,18 +81,18 @@ class CacheSubtab(QWidget):
         # Filter controls
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Browser:"))
+        filter_layout.addWidget(PlainLabel("Browser:"))
         self.browser_filter = QComboBox()
         self.browser_filter.addItem("All", "")
         filter_layout.addWidget(self.browser_filter)
 
-        filter_layout.addWidget(QLabel("Domain:"))
+        filter_layout.addWidget(PlainLabel("Domain:"))
         self.domain_filter = QLineEdit()
         self.domain_filter.setPlaceholderText("Filter by domain...")
         self.domain_filter.setMaximumWidth(200)
         filter_layout.addWidget(self.domain_filter)
 
-        filter_layout.addWidget(QLabel("Type:"))
+        filter_layout.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.addItem("Images", "image/")
@@ -137,19 +136,19 @@ class CacheSubtab(QWidget):
         self.next_btn.clicked.connect(self._next_page)
         pagination_layout.addWidget(self.next_btn)
 
-        pagination_layout.addWidget(QLabel("Per page:"))
+        pagination_layout.addWidget(PlainLabel("Per page:"))
         self.page_size_combo = QComboBox()
         self.page_size_combo.setFixedWidth(80)
         for size in [100, 200, 500, 1000, 2000]:
-            self.page_size_combo.addItem(str(size), userData=size)
+            self.page_size_combo.addItem(f"{size:d}", userData=size)
         self.page_size_combo.setCurrentIndex(2)  # Default 500
         self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
         pagination_layout.addWidget(self.page_size_combo)
 
-        self.page_label = QLabel("Page 1 of 1")
+        self.page_label = PlainLabel("Page 1 of 1")
         pagination_layout.addWidget(self.page_label)
 
-        pagination_layout.addWidget(QLabel("Go to:"))
+        pagination_layout.addWidget(PlainLabel("Go to:"))
         self.goto_input = QLineEdit()
         self.goto_input.setFixedWidth(50)
         self.goto_input.setPlaceholderText("#")
@@ -158,7 +157,7 @@ class CacheSubtab(QWidget):
 
         pagination_layout.addStretch()
 
-        self.status_label = QLabel("0 cache entries")
+        self.status_label = PlainLabel("0 cache entries")
         pagination_layout.addWidget(self.status_label)
 
         layout.addLayout(pagination_layout)

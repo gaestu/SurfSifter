@@ -130,13 +130,11 @@ class TestChromiumFaviconsPatterns:
         expected = {"chrome", "edge", "opera", "brave"}
         assert expected.issubset(set(CHROMIUM_BROWSERS.keys()))
 
-    def test_opera_flat_profile_no_default(self):
-        """Test Opera patterns don't include Default/ prefix (flat profile)."""
+    def test_opera_both_layouts(self):
+        """Opera patterns have Default/ and the flat layout (#210)."""
         patterns = get_patterns("opera", "favicons")
-        # Opera uses flat profile - no Default/ in paths
-        assert not any("Default/" in p for p in patterns)
-        # But should still find Favicons files
-        assert any("Favicons" in p for p in patterns)
+        assert "Users/*/AppData/Roaming/Opera Software/Opera Stable/Default/Favicons" in patterns
+        assert "Users/*/AppData/Roaming/Opera Software/Opera Stable/Favicons" in patterns
 
 
 # =============================================================================
@@ -516,28 +514,6 @@ class TestChromiumFaviconsStatistics:
 # =============================================================================
 
 
-class TestChromiumFaviconsRunId:
-    """Test run ID generation."""
-
-    def test_generate_run_id_format(self):
-        """Test run ID format."""
-        extractor = ChromiumFaviconsExtractor()
-        run_id = extractor._generate_run_id()
-
-        # Format: YYYYMMDDTHHMMSS_xxxxxxxx
-        assert "_" in run_id
-        parts = run_id.split("_")
-        assert len(parts) == 2
-        assert len(parts[0]) == 15  # YYYYMMDDTHHMMSS
-        assert len(parts[1]) == 8   # UUID first 8 chars
-
-    def test_generate_run_id_unique(self):
-        """Test run IDs are unique."""
-        extractor = ChromiumFaviconsExtractor()
-        run_ids = {extractor._generate_run_id() for _ in range(10)}
-        assert len(run_ids) == 10
-
-
 # =============================================================================
 # Same Path on Two Partitions (#112)
 # =============================================================================
@@ -617,7 +593,6 @@ class TestChromiumFaviconsSamePathOnTwoPartitions:
             "evidence_id": case_context.evidence_id,
             "evidence_label": case_context.evidence_label,
             "evidence_conn": evidence_db,
-            "browsers": ["chrome"],
         }
         ChromiumFaviconsExtractor().run_extraction(
             PartitionFS(roots[1], 1, EWF_PATHS), output_dir, config, callbacks
@@ -633,7 +608,7 @@ class TestChromiumFaviconsSamePathOnTwoPartitions:
             tmp_path, roots, evidence_db, case_context, file_name, build
         )
 
-        _, _, callbacks, manifest = self._run(tmp_path, roots, evidence_db, case_context)
+        output_dir, _, callbacks, manifest = self._run(tmp_path, roots, evidence_db, case_context)
 
         copies = sorted(
             (f for f in manifest["files"] if f["artifact_type"] == artifact_type),
@@ -643,11 +618,12 @@ class TestChromiumFaviconsSamePathOnTwoPartitions:
         assert all(f["source_path"] == source_path for f in copies)
 
         # Each copy is a file of its own, with the content of its own partition
-        local_paths = [Path(f["local_path"]) for f in copies]
+        # Paths of the copies are relative to the output folder (#174)
+        local_paths = [output_dir / f["local_path"] for f in copies]
         assert local_paths[0] != local_paths[1]
         for copy, partition_index in zip(copies, (1, 2)):
             expected = contents[partition_index]
-            assert Path(copy["local_path"]).read_bytes() == expected
+            assert (output_dir / copy["local_path"]).read_bytes() == expected
             assert copy["sha256"] == hashlib.sha256(expected).hexdigest()
             assert f"_p{partition_index}_" in Path(copy["local_path"]).name
 

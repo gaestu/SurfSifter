@@ -10,7 +10,7 @@ A cross-platform forensic workstation for analyzing browser artifacts, cached me
 
 ## Status
 
-**v0.5.0-beta** — Feature-complete core functionality, actively tested. [Download pre-built releases](https://github.com/gaestu/surfsifter/releases) or build from source.
+**v0.5.1-beta** — Feature-complete core functionality, actively tested. [Download pre-built releases](https://github.com/gaestu/surfsifter/releases) or build from source.
 
 Mostly tested on fedora and ubuntu - running on windows is still abigious :-) I recommend to use wsl on windows for running the app.
 
@@ -78,12 +78,12 @@ poetry run surfsifter
 
 # Or with pip
 pip install -e .
-python -m app.main
+surfsifter
 ```
 
 ### Getting Started
 1. **Create a case** → File menu → "Open/Create Case" → Choose empty directory
-2. **Add evidence** → Evidence tab → Add E01 image (segments auto-detected)
+2. **Add evidence** → Add Evidence → choose the E01 image (segments auto-detected), or Add Folder for a mounted image or a logical copy
 3. **Run extractors** → Extraction tab → Select desired extractors → Start
 4. **Review results** → Browse tabs (URLs, Images, Browser Inventory, Timeline)
 5. **Tag & report** → Tag findings → Generate PDF report
@@ -98,7 +98,7 @@ python -m app.main
 
 ### Browser Artifact Extraction
 
-**Chromium Family** (Chrome, Edge, Brave, Opera, Vivaldi — including beta/dev/canary/nightly):
+**Chromium Family** (Chrome, Chromium, Edge, Brave, Opera, Vivaldi, Yandex Browser, Naver Whale, Comodo Dragon, Comet — including beta/dev/canary/nightly/snapshot):
 
 - History & visits (transition types, from_visit, visit_duration)
 - Cookies (DPAPI encryption detection, SameSite attributes)
@@ -234,7 +234,6 @@ Discovered automatically on `PATH`:
 - **scalpel** — Advanced file carving
 - **bulk_extractor** — URL/email/crypto extraction
 - **swiftbeaver** — Image carving and URL extraction (native E01 support)
-- **exiftool** — EXIF metadata extraction
 - **firejail** — Browser sandboxing (security feature)
 
 Tool status visible in **Tools tab** (application GUI).
@@ -249,17 +248,16 @@ Tool status visible in **Tools tab** (application GUI).
 
 ### Testing
 ```bash
-# Fast test suite (excludes GUI/E01 tests)
-poetry run pytest -k "not gui and not e01" -q
+# Fast test suite (excludes GUI, slow and compat tests)
+poetry run pytest -n auto -m "not gui_offscreen and not gui_live and not slow and not compat" -q
 
-# GUI tests (requires display server or Xvfb)
-poetry run pytest -m gui_offscreen
-
-# Full test suite
-poetry run pytest
+# GUI tests (Qt on the offscreen platform)
+QT_QPA_PLATFORM=offscreen poetry run pytest -n auto -m gui_offscreen --override-ini addopts= -q
 ```
 
-**Note:** E01 tests may segfault due to PyEWF/PyTSK3 threading issues. Use `-k "not e01"` for CI pipelines.
+Which CI job runs which marker, and the tests that are run by hand: [tests/README.md](tests/README.md).
+
+**Note:** E01 tests may segfault due to PyEWF/PyTSK3 threading issues. No CI job runs them (`-m "not e01"`).
 
 ### Building Executables
 

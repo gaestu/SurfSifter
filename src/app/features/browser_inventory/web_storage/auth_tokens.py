@@ -1,23 +1,22 @@
 """Auth tokens subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
 )
+from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .auth_tokens_dialog import StorageTokenDetailsDialog
 from .auth_tokens_model import AuthTokensTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AuthTokensSubtab(BaseArtifactSubtab):
@@ -27,7 +26,7 @@ class AuthTokensSubtab(BaseArtifactSubtab):
         return "0 tokens"
 
     def _setup_filters(self, fl: QHBoxLayout):
-        fl.addWidget(QLabel("Type:"))
+        fl.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.addItem("JWT", "jwt")
@@ -37,7 +36,7 @@ class AuthTokensSubtab(BaseArtifactSubtab):
         self.type_filter.addItem("API Key", "api_key")
         fl.addWidget(self.type_filter)
 
-        fl.addWidget(QLabel("Risk:"))
+        fl.addWidget(PlainLabel("Risk:"))
         self.risk_filter = QComboBox()
         self.risk_filter.addItem("All", "")
         self.risk_filter.addItem("High", "high")
@@ -45,7 +44,7 @@ class AuthTokensSubtab(BaseArtifactSubtab):
         self.risk_filter.addItem("Low", "low")
         fl.addWidget(self.risk_filter)
 
-        fl.addWidget(QLabel("Origin:"))
+        fl.addWidget(PlainLabel("Origin:"))
         self.origin_filter = QLineEdit()
         self.origin_filter.setPlaceholderText("Filter by origin...")
         self.origin_filter.setMaximumWidth(200)

@@ -6,7 +6,6 @@ Extracted from downloads/tab.py
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -20,17 +19,19 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QCheckBox,
     QPushButton,
-    QLabel,
     QLineEdit,
     QComboBox,
     QMessageBox,
 )
+from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
 
 from app.data.case_data import CaseDataAccess
 from core.file_classifier import classify_file_type, FILE_TYPE_LABELS
 from app.features.downloads.workers import AvailableUrlsWorker
+from app.services.query_loader import wait_or_retire
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AvailableDownloadsPanel(QWidget):
@@ -79,7 +80,7 @@ class AvailableDownloadsPanel(QWidget):
         # Filters row
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Domain:"))
+        filter_layout.addWidget(PlainLabel("Domain:"))
         self.domain_filter = QComboBox()
         self.domain_filter.setEditable(True)
         self.domain_filter.setMinimumWidth(150)
@@ -89,7 +90,7 @@ class AvailableDownloadsPanel(QWidget):
         filter_layout.addWidget(self.domain_filter)
 
         # Tag filter
-        filter_layout.addWidget(QLabel("Tag:"))
+        filter_layout.addWidget(PlainLabel("Tag:"))
         self.tag_filter = QComboBox()
         self.tag_filter.addItem("All Tags", "")
         self.tag_filter.setMinimumWidth(100)
@@ -97,7 +98,7 @@ class AvailableDownloadsPanel(QWidget):
         filter_layout.addWidget(self.tag_filter)
 
         # Match filter
-        filter_layout.addWidget(QLabel("Match:"))
+        filter_layout.addWidget(PlainLabel("Match:"))
         self.match_filter = QComboBox()
         self.match_filter.addItem("All", "")
         self.match_filter.addItem("Matched Only", "matched")
@@ -106,7 +107,7 @@ class AvailableDownloadsPanel(QWidget):
         self.match_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.match_filter)
 
-        filter_layout.addWidget(QLabel("Search:"))
+        filter_layout.addWidget(PlainLabel("Search:"))
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Filter by URL...")
         self.search_edit.setClearButtonEnabled(True)
@@ -118,7 +119,7 @@ class AvailableDownloadsPanel(QWidget):
 
         # Type filter row (radio-like buttons)
         type_layout = QHBoxLayout()
-        type_layout.addWidget(QLabel("Type:"))
+        type_layout.addWidget(PlainLabel("Type:"))
 
         self.type_buttons: Dict[str, QPushButton] = {}
         for type_key in ["all", "image", "video", "audio", "document", "archive"]:
@@ -155,14 +156,14 @@ class AvailableDownloadsPanel(QWidget):
         self.prev_btn.clicked.connect(self._prev_page)
         page_layout.addWidget(self.prev_btn)
 
-        self.page_label = QLabel("Page 1 of 1")
+        self.page_label = PlainLabel("Page 1 of 1")
         page_layout.addWidget(self.page_label)
 
         self.next_btn = QPushButton("Next >")
         self.next_btn.clicked.connect(self._next_page)
         page_layout.addWidget(self.next_btn)
 
-        page_layout.addWidget(QLabel("Per page:"))
+        page_layout.addWidget(PlainLabel("Per page:"))
         self.page_size_combo = QComboBox()
         self.page_size_combo.addItems(["100", "250", "500", "1000"])
         self.page_size_combo.setCurrentText("500")
@@ -183,7 +184,7 @@ class AvailableDownloadsPanel(QWidget):
         self.select_none_btn.clicked.connect(self._select_none)
         selection_layout.addWidget(self.select_none_btn)
 
-        self.selected_label = QLabel("0 selected")
+        self.selected_label = PlainLabel("0 selected")
         selection_layout.addWidget(self.selected_label)
 
         selection_layout.addStretch()
@@ -196,7 +197,7 @@ class AvailableDownloadsPanel(QWidget):
         layout.addLayout(selection_layout)
 
         # Status bar
-        self.status_label = QLabel("Ready")
+        self.status_label = PlainLabel("Ready")
         layout.addWidget(self.status_label)
 
         self.download_btn.setToolTip("")
@@ -259,14 +260,7 @@ class AvailableDownloadsPanel(QWidget):
         self._pending_workers = [w for w in self._pending_workers if w.isRunning()]
 
         # Fix domain filter bug: properly detect typed vs selected values
-        domain = self.domain_filter.currentData()
-        if domain == "" or domain is None:
-            # User may have typed something in the editable combo
-            typed = self.domain_filter.currentText().strip()
-            if typed and typed != "All":
-                domain = typed
-            else:
-                domain = None
+        domain = self._domain_of_filter()
 
         # Get tag filter
         tag_filter = self.tag_filter.currentData()
@@ -349,30 +343,30 @@ class AvailableDownloadsPanel(QWidget):
             self.table.setCellWidget(row, 0, checkbox)
 
             # URL
-            url_item = QTableWidgetItem(item.get("url", ""))
-            url_item.setToolTip(item.get("url", ""))
+            url_item = shown_item(QTableWidgetItem(), item.get("url", ""))
+            url_item.setToolTip(plain_text(item.get("url", "")))
             url_item.setData(Qt.UserRole, item)  # Store full item data
             self.table.setItem(row, 1, url_item)
 
             # Domain
-            self.table.setItem(row, 2, QTableWidgetItem(item.get("domain") or ""))
+            self.table.setItem(row, 2, shown_item(QTableWidgetItem(), item.get("domain") or ""))
 
             # Type
             url = item.get("url", "")
             file_type = classify_file_type(url)
-            self.table.setItem(row, 3, QTableWidgetItem(file_type))
+            self.table.setItem(row, 3, shown_item(QTableWidgetItem(), file_type))
 
             # Source - show primary source with count if multiple
             # discovered_by is now comma-separated from GROUP_CONCAT
             sources_str = item.get("discovered_by") or ""
             source_count = item.get("source_count", 1)
-            source_item = QTableWidgetItem(self._format_sources(sources_str, source_count))
-            source_item.setToolTip(sources_str.replace(",", ", ") if sources_str else "")
+            source_item = shown_item(QTableWidgetItem(), self._format_sources(sources_str, source_count))
+            source_item.setToolTip(plain_text(sources_str.replace(",", ", ") if sources_str else ""))
             self.table.setItem(row, 4, source_item)
 
             # Status
             status = item.get("download_status") or "—"
-            self.table.setItem(row, 5, QTableWidgetItem(status))
+            self.table.setItem(row, 5, shown_item(QTableWidgetItem(), status))
 
     def _format_sources(self, sources_str: str, count: int) -> str:
         """Format sources for display.
@@ -454,7 +448,7 @@ class AvailableDownloadsPanel(QWidget):
         reply = QMessageBox.question(
             self,
             "Confirm Download",
-            f"Download {len(selected)} item(s)?\n\nAll downloads will be logged with full metadata.",
+            plain_text(f"Download {len(selected)} item(s)?\n\nAll downloads will be logged with full metadata."),
             QMessageBox.Cancel | QMessageBox.Ok,
             QMessageBox.Ok,
         )
@@ -501,6 +495,30 @@ class AvailableDownloadsPanel(QWidget):
 
     # --- Filter population ---
 
+    def _domain_of_filter(self) -> Optional[str]:
+        """
+        The domain the Domain filter filters by, or ``None`` for all.
+
+        A picked entry gives its stored domain (its data). The entries show
+        their domains with marks (issue #167), and the field completes a
+        typed start to an entry: a text of the field that is the text of an
+        entry, first as it is and then without regard to case (as the
+        completer completes it), gives that entry's stored domain. "All" is
+        no domain; any other text filters as it stands in the field.
+        """
+        combo = self.domain_filter
+        domain = combo.currentData()
+        if domain:
+            return domain
+        text = combo.currentText().strip()
+        if not text or text == "All":
+            return None
+        index = combo.findText(text, Qt.MatchFixedString | Qt.MatchCaseSensitive)
+        if index < 0:
+            index = combo.findText(text, Qt.MatchFixedString)
+        stored = combo.itemData(index) if index >= 0 else None
+        return stored if stored else text
+
     def _populate_filters(self):
         """Populate domain, tag, and match filter dropdowns.
 
@@ -522,7 +540,7 @@ class AvailableDownloadsPanel(QWidget):
                 self.domain_filter.addItem("All", "")
                 for domain in sorted(domains):
                     if domain:  # Skip empty domains
-                        self.domain_filter.addItem(domain, domain)
+                        self.domain_filter.addItem(shown_text(domain), domain)
                 # Restore selection if possible
                 if current_domain:
                     idx = self.domain_filter.findData(current_domain)
@@ -543,7 +561,7 @@ class AvailableDownloadsPanel(QWidget):
                 self.tag_filter.clear()
                 self.tag_filter.addItem("All Tags", "")
                 for tag in tags:
-                    self.tag_filter.addItem(tag["name"], tag["name"])
+                    self.tag_filter.addItem(shown_text(tag["name"]), tag["name"])
                 # Restore selection if possible
                 if current_tag:
                     idx = self.tag_filter.findData(current_tag)
@@ -563,7 +581,7 @@ class AvailableDownloadsPanel(QWidget):
                 self.match_filter.addItem("Matched Only", "matched")
                 self.match_filter.addItem("Unmatched Only", "unmatched")
                 for list_name in match_lists:
-                    self.match_filter.addItem(f"List: {list_name}", list_name)
+                    self.match_filter.addItem(shown_text(f"List: {list_name}"), list_name)
                 # Restore selection if possible
                 if current_match:
                     idx = self.match_filter.findData(current_match)
@@ -634,13 +652,14 @@ class AvailableDownloadsPanel(QWidget):
                 self._worker.error.disconnect()
             except (RuntimeError, TypeError):
                 pass
+            # The workers read through database connections: one that does
+            # not stop in time is kept until it has ended (``wait_or_retire``),
+            # not terminated, where a change of case and Remove Evidence wait
+            # for it (issue #185)
             if self._worker.isRunning():
                 self._worker.requestInterruption()
                 self._worker.quit()
-                if not self._worker.wait(2000):
-                    logger.warning("AvailableUrlsWorker did not stop in 2s, terminating")
-                    self._worker.terminate()
-                    self._worker.wait(500)
+                wait_or_retire(self._worker, 2000, "AvailableUrlsWorker")
             self._worker = None
 
         # Stop all pending workers
@@ -653,10 +672,7 @@ class AvailableDownloadsPanel(QWidget):
             if worker.isRunning():
                 worker.requestInterruption()
                 worker.quit()
-                if not worker.wait(1000):
-                    logger.warning("Pending AvailableUrlsWorker did not stop, terminating")
-                    worker.terminate()
-                    worker.wait(500)
+                wait_or_retire(worker, 1000, "Pending AvailableUrlsWorker")
         self._pending_workers.clear()
 
         logger.debug("AvailableDownloadsPanel shutdown complete")

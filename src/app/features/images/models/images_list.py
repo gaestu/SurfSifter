@@ -13,11 +13,14 @@ from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, Qt
 from PySide6.QtGui import QIcon, QPixmap
+from app.common.gui_text import plain_tooltips
 
 if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess
 
 from app.services.thumbnailer import ensure_thumbnail
+
+from .image_rows import display_name, first_path_text
 
 
 class ImagesListModel(QAbstractListModel):
@@ -81,6 +84,7 @@ class ImagesListModel(QAbstractListModel):
             return 0
         return len(self._rows)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:  # noqa: N802
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):
             return None
@@ -124,8 +128,11 @@ class ImagesListModel(QAbstractListModel):
         return None
 
     def _build_tooltip(self, row: Dict[str, Any]) -> str:
-        """Build rich tooltip with multi-source provenance info."""
-        lines = [row.get("filename", "")]
+        """Build rich tooltip with multi-source provenance info.
+
+        The first line is the name shown (issue #158).
+        """
+        lines = [display_name(row)]
 
         # Show source count and list
         source_count = row.get("source_count", 1) or 1
@@ -135,8 +142,8 @@ class ImagesListModel(QAbstractListModel):
         elif sources:
             lines.append(f"Source: {sources}")
 
-        # Show original filesystem path if available
-        fs_path = row.get("fs_path")
+        # First path on the file system and the number of further paths
+        fs_path = first_path_text(row)
         if fs_path:
             lines.append(f"📁 {fs_path}")
 

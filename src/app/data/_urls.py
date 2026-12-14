@@ -12,7 +12,6 @@ Extracted from case_data.py for modular repository pattern.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 import string
 import time
@@ -31,6 +30,7 @@ from core.database.helpers.url_search_index import (
 
 from ._base import BaseDataAccess
 from ._stats_cache import STATS_URL_MATCHES, STATS_URLS
+from core.logging import get_logger
 
 
 # Shared statistics cache categories of the cached URL filter readers (#63).
@@ -44,6 +44,39 @@ URL_MATCH_LIST_CATEGORIES = frozenset({STATS_URL_MATCHES})
 URL_ORDER_BY = "u.first_seen_utc DESC, u.id ASC"
 
 _ASCII_FOLD_TABLE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+class UrlDeduplicationCancelled(Exception):
+    """Raised by the progress callback of ``deduplicate_urls`` to stop it (issue #202).
+
+    ``deduplicate_urls`` rolls back what the run changed and records the run
+    as cancelled in the process log (or logs a warning when that row cannot
+    be finished) before it raises the exception again.
+    """
+
+
+class UrlDeduplicationFailed(Exception):
+    """A deduplication stopped on an error before its changes were committed (issue #211).
+
+    Raised by ``CaseDataAccess.deduplicate_urls`` from the error, after the
+    rollback of the run. ``str()`` is the text of the error.
+
+    Attributes:
+        error: The text of the error.
+        rollback_error: ``None`` when the rollback did not raise: no URL was
+            changed. Otherwise the text of the error of the rollback: it is
+            not known whether URLs were changed.
+    """
+
+    def __init__(self, error: str, rollback_error: Optional[str] = None) -> None:
+        super().__init__(error)
+        self.error = error
+        self.rollback_error = rollback_error
+
+    @property
+    def urls_unchanged(self) -> bool:
+        """True when the rollback did not raise, so no URL was changed."""
+        return self.rollback_error is None
 
 
 def ascii_fold(value: str) -> str:
@@ -506,7 +539,7 @@ class UrlQueryMixin(BaseDataAccess):
         Returns:
             Total count of matching URLs
         """
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         start_time = time.time()
 
         spec = self._legacy_url_filter_spec(filters, domain_like, url_like, tag_like, discovered_by, match_filter)
@@ -566,7 +599,7 @@ class UrlQueryMixin(BaseDataAccess):
         Returns:
             List of URL dictionaries in ``URL_ORDER_BY`` order
         """
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         start_time = time.time()
 
         spec = self._legacy_url_filter_spec(filters, domain_like, url_like, tag_like, discovered_by, match_filter)
@@ -635,7 +668,7 @@ class UrlQueryMixin(BaseDataAccess):
         extra_where: Tuple[str, ...] = (),
     ) -> List[Dict[str, Any]]:
         """``fetch_url_rows_after`` with additional parameterless WHERE terms."""
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         start_time = time.time()
         if limit <= 0:
             return []
@@ -769,7 +802,7 @@ class UrlQueryMixin(BaseDataAccess):
         Returns:
             UrlDomainGroupPage with up to ``page_size`` named groups
         """
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         start_time = time.time()
         page_size = max(1, query.page_size)
         where, params = build_url_filter_predicates(query.evidence_id, query.filters)
@@ -890,7 +923,7 @@ class UrlQueryMixin(BaseDataAccess):
         import json
         from core.database.helpers import create_process_log, finalize_process_log
 
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
         status = self.get_url_search_index_status(evidence_id)
         if status.state != UrlSearchIndexStatus.BUILDING or is_cancelled():
             return status
@@ -1351,9 +1384,16 @@ class UrlQueryMixin(BaseDataAccess):
         unique_by_last_seen: bool = True,
         unique_by_source: bool = False,
         progress_callback: Optional[callable] = None,
+        run_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Deduplicate URLs based on uniqueness constraints.
+
+        The run is one ``process_log`` row (task ``url_deduplication``) with
+        the run id ``run_id`` (issue #168). Its ``status`` says how it
+        ended: ``success`` (``records_ingested`` is the number of
+        duplicates removed), ``cancelled`` (no URL was changed) or
+        ``error`` (``stderr`` says whether URLs were changed).
 
         Merges duplicate rows by consolidating source_paths, aggregating
         timestamps, and merging tags.
@@ -1364,10 +1404,36 @@ class UrlQueryMixin(BaseDataAccess):
             unique_by_first_seen: Include first_seen_utc in uniqueness
             unique_by_last_seen: Include last_seen_utc in uniqueness
             unique_by_source: Include discovered_by in uniqueness
-            progress_callback: Optional callback(current, total) for progress
+            progress_callback: Optional callback(current, total) for progress;
+                it is called before each group of duplicates is merged and
+                may raise ``UrlDeduplicationCancelled`` to stop the run
+            run_id: The run id of the run, for its process_log row
 
         Returns:
-            Dict with total_before, total_after, duplicates_removed, unique_urls_affected
+            Dict with total_before, total_after, duplicates_removed,
+            unique_urls_affected and process_log_error: ``None`` when the
+            process log row of the run was finished, otherwise the text of
+            the error that kept it from being finished (a warning with the
+            numbers is logged then); the URLs are deduplicated all the same,
+            since the helper had committed (issue #211).
+
+        Raises:
+            UrlDeduplicationCancelled: The progress callback stopped the run.
+                The helper commits only at its end, so the rollback
+                takes back every URL change of the run; the process log row
+                says that it was cancelled (when that row cannot be
+                finished, a warning is logged instead).
+            UrlDeduplicationFailed: The helper raised (issue #211). The
+                rollback comes first, then the process log row: the error
+                and that no URL was changed. When the rollback raised, the
+                exception and the row say that it is not known whether URLs
+                were changed; the row is not finished when the transaction
+                of the run is still open, as that would commit it: the
+                connection is closed then, which drops the open changes
+                (when the close fails too, the warning says that the
+                transaction can still be open). When the row is not
+                finished, or cannot be finished, a warning is logged instead
+                of it.
 
         Initial implementation for URL debloating.
         """
@@ -1376,36 +1442,64 @@ class UrlQueryMixin(BaseDataAccess):
         from core.database.helpers import create_process_log, finalize_process_log
 
         with self._use_evidence_conn(evidence_id):
+            failure: Optional[UrlDeduplicationFailed] = None
             try:
-                with self._connect() as conn:
-                    # Log the operation start
-                    constraints = []
-                    if unique_by_first_seen:
-                        constraints.append("first_seen")
-                    if unique_by_last_seen:
-                        constraints.append("last_seen")
-                    if unique_by_source:
-                        constraints.append("source")
+                try:
+                    with self._connect() as conn:
+                        # Log the operation start
+                        constraints = []
+                        if unique_by_first_seen:
+                            constraints.append("first_seen")
+                        if unique_by_last_seen:
+                            constraints.append("last_seen")
+                        if unique_by_source:
+                            constraints.append("source")
 
-                    log_id = create_process_log(
-                        conn,
-                        evidence_id,
-                        task="url_deduplication",
-                        command=f"Deduplicate URLs from {', '.join(sources)} (constraints: url, {', '.join(constraints)})",
-                    )
-
-                    try:
-                        result = helper_dedupe(
+                        log_id = create_process_log(
                             conn,
                             evidence_id,
-                            sources,
-                            unique_by_first_seen=unique_by_first_seen,
-                            unique_by_last_seen=unique_by_last_seen,
-                            unique_by_source=unique_by_source,
-                            progress_callback=progress_callback,
+                            task="url_deduplication",
+                            command=f"Deduplicate URLs from {', '.join(sources)} (constraints: url, {', '.join(constraints)})",
+                            run_id=run_id,
                         )
 
-                        # Finalize log with success
+                        try:
+                            result = helper_dedupe(
+                                conn,
+                                evidence_id,
+                                sources,
+                                unique_by_first_seen=unique_by_first_seen,
+                                unique_by_last_seen=unique_by_last_seen,
+                                unique_by_source=unique_by_source,
+                                progress_callback=progress_callback,
+                            )
+                        except UrlDeduplicationCancelled:
+                            # First the rollback: finalize_process_log commits
+                            conn.rollback()
+                            try:
+                                finalize_process_log(
+                                    conn,
+                                    log_id,
+                                    exit_code=1,
+                                    stdout=None,
+                                    stderr="Cancelled; no URL was changed",
+                                    status="cancelled",
+                                )
+                            except sqlite3.Error as exc:
+                                get_logger(__name__).warning(
+                                    "URL deduplication of evidence %s cancelled; no URL was changed; "
+                                    "its process log row could not be finished: %s",
+                                    evidence_id,
+                                    exc,
+                                )
+                            raise
+                        except Exception as exc:
+                            failure = self._end_failed_url_deduplication(conn, evidence_id, log_id, exc)
+                            raise failure from exc
+
+                        # The helper has committed: the deduplication is
+                        # complete, only its process log row is left to write
+                        # (issue #211)
                         stdout = json.dumps({
                             "sources": sources,
                             "constraints": ["url"] + constraints,
@@ -1413,18 +1507,113 @@ class UrlQueryMixin(BaseDataAccess):
                             "total_after": result["total_after"],
                             "duplicates_removed": result["duplicates_removed"],
                         })
-                        finalize_process_log(conn, log_id, exit_code=0, stdout=stdout, stderr=None)
-
-                    except Exception as e:
-                        # Finalize log with error
-                        finalize_process_log(conn, log_id, exit_code=1, stdout=None, stderr=str(e))
+                        try:
+                            finalize_process_log(
+                                conn, log_id, exit_code=0, stdout=stdout, stderr=None,
+                                status="success", records_ingested=result["duplicates_removed"],
+                            )
+                        except Exception as exc:
+                            result["process_log_error"] = str(exc)
+                            get_logger(__name__).warning(
+                                "URL deduplication of evidence %s completed (%d URLs before, %d after, "
+                                "%d duplicates removed); its process log row could not be finished: %s",
+                                evidence_id,
+                                result["total_before"],
+                                result["total_after"],
+                                result["duplicates_removed"],
+                                exc,
+                            )
+                        else:
+                            result["process_log_error"] = None
+                except Exception as exc:
+                    if failure is None or exc is failure:
                         raise
+                    # Leaving the with block rolled back once more, and that
+                    # raised too: the caller gets the error of the run
+                    raise failure
                 return result
             finally:
                 # Invalidate URL-related caches for this evidence only after
                 # the final commit (on leaving the with block), so a reader
                 # cannot cache pre-commit data under the new revision. Also
-                # on failure: the process_log rows (committed by their
-                # helpers) and possibly partial changes are already written.
+                # on failure: the process_log row can be written (its helper
+                # commits it), and after a rollback that raised it is not
+                # known whether URLs were changed.
                 self.invalidate_filter_cache(evidence_id)
+
+    def _end_failed_url_deduplication(
+        self,
+        conn: sqlite3.Connection,
+        evidence_id: int,
+        log_id: int,
+        exc: Exception,
+    ) -> UrlDeduplicationFailed:
+        """Roll back a deduplication the helper stopped with ``exc`` and finish its row (issue #211).
+
+        The helper commits only at its end, so what the run changed is in the
+        open transaction. The rollback comes first, since
+        ``finalize_process_log`` commits. When the rollback raises and the
+        transaction is still open, the row is not finished and the
+        connection is closed, which drops the open changes; when the close
+        raises, a warning says that they can still be open. The connection
+        is closed because it would stay in the cache of the thread, and its
+        next write would commit them.
+        """
+        from core.database.helpers import finalize_process_log
+
+        logger = get_logger(__name__)
+        try:
+            conn.rollback()
+        except Exception as rollback_exc:
+            failure = UrlDeduplicationFailed(str(exc), str(rollback_exc))
+            try:
+                still_open = conn.in_transaction
+            except Exception:
+                still_open = True
+            if still_open:
+                # Finishing the row would commit the open transaction of the
+                # run, and so would the next write on this connection, which
+                # stays in the cache of the thread. Closing it drops the
+                # open changes (SQLite rolls back an open transaction on
+                # close); the manager opens a new connection at its next use.
+                try:
+                    conn.close()
+                except Exception as close_exc:
+                    logger.warning(
+                        "URL deduplication of evidence %s failed: %s; its rollback failed: %s; "
+                        "it is not known whether URLs were changed; its process log row was not "
+                        "finished, since that would commit the open transaction of the run; "
+                        "closing its connection failed too: %s, so that transaction can still be open on it",
+                        evidence_id,
+                        exc,
+                        rollback_exc,
+                        close_exc,
+                    )
+                else:
+                    logger.warning(
+                        "URL deduplication of evidence %s failed: %s; its rollback failed: %s; "
+                        "it is not known whether URLs were changed; its process log row was not "
+                        "finished, since that would commit the open transaction of the run; "
+                        "its connection was closed, which drops the open changes",
+                        evidence_id,
+                        exc,
+                        rollback_exc,
+                    )
+                return failure
+            stderr = f"{exc}; the rollback failed: {rollback_exc}; it is not known whether URLs were changed"
+        else:
+            failure = UrlDeduplicationFailed(str(exc))
+            stderr = f"{exc}; no URL was changed"
+        try:
+            finalize_process_log(
+                conn, log_id, exit_code=1, stdout=None, stderr=stderr, status="error"
+            )
+        except Exception as row_exc:
+            logger.warning(
+                "URL deduplication of evidence %s failed: %s; its process log row could not be finished: %s",
+                evidence_id,
+                stderr,
+                row_exc,
+            )
+        return failure
 

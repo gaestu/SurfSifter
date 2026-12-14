@@ -19,7 +19,6 @@ See Also:
 """
 from __future__ import annotations
 
-import logging
 import shlex
 import sqlite3
 import subprocess
@@ -27,9 +26,18 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 from .bodyfile_parser import BodyfileEntry, BodyfileParser
+from .table_writer import (
+    FILE_LIST_INDEXES,
+    GenerationCancelled,  # raised here; defined with the code both generators share
+    create_indexes,
+    drop_indexes,
+    ensure_unique_index,
+    insert_rows,
+)
+from .run_status import ENCRYPTION_SIGNATURE_NAMES
 from .sleuthkit_utils import (
     NO_STDERR,
     first_error_line,
@@ -38,14 +46,15 @@ from .sleuthkit_utils import (
 )
 from ..._shared.file_list_marks import REALLOC_METADATA  # "(deleted-realloc)" rows (#121)
 from ..._shared.log_text import log_safe
+from ..._shared.tool_calls import CANCELLED, ERROR, ToolCallLog, status_of_exit
 from core.evidence_fs import list_ewf_partitions, pytsk3_sleuthkit_version
 from core.subprocess_env import clean_subprocess_env
+from core.logging import get_logger
 
-try:
-    from core.logging import get_logger
-    logger = get_logger("extractors.system.file_list.sleuthkit_generator")
-except Exception:
-    logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from ..._shared.tool_calls import ToolCall
+
+logger = get_logger("extractors.system.file_list.sleuthkit_generator")
 
 
 # How the partitions of the image are detected. The partition number of a
@@ -60,33 +69,8 @@ NO_PARTITION_LISTED = "No partition of the image could be listed"
 # Partitions named in that error; the others are in the result
 _MAX_PARTITIONS_IN_ERROR = 5
 
-
-class GenerationCancelled(InterruptedError):
-    """
-    The generation was cancelled; ``result`` says how far it got.
-
-    Raised by SleuthKitFileListGenerator.generate(). The rows written before
-    the cancellation stay in the file list, so the result names every
-    detected partition, also the ones that were not listed completely.
-    """
-
-    def __init__(self, message: str, result: "GenerationResult"):
-        super().__init__(message)
-        self.result = result
-
-
-# Indexes to drop before bulk insert and recreate after
-# NOTE: idx_file_list_unique_path is NOT included because it's required for
-# INSERT OR IGNORE to work correctly. Without the unique constraint,
-# INSERT OR IGNORE won't detect duplicates and will insert them anyway.
-FILE_LIST_INDEXES = [
-    "idx_file_list_extension",
-    "idx_file_list_evidence_extension",
-    "idx_file_list_partition",
-    "idx_file_list_name",
-    "idx_file_list_path",
-    # "idx_file_list_unique_path",  # Keep this! Required for INSERT OR IGNORE
-]
+# Seconds fls has to exit after its output ended, before it is terminated
+FLS_EXIT_WAIT = 30
 
 
 @dataclass
@@ -116,6 +100,10 @@ class GenerationResult:
             ({"fls": {"path": ..., "version": ...}})
         partition_detection: How the partitions were detected
             ({"method": ..., "sleuthkit_version": ...})
+        fls_calls: The record of every fls call of the run, in the order of
+            the calls (ToolCall.record: command, partition, pass_type,
+            exit_code, status, stderr, process_log_id; issue #126)
+        notes: Why a process_log row of an fls call could not be written
     """
     success: bool
     total_files: int
@@ -128,6 +116,8 @@ class GenerationResult:
     partitions: list = field(default_factory=list)
     tools: dict = field(default_factory=dict)
     partition_detection: dict = field(default_factory=dict)
+    fls_calls: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
 
 
 class SleuthKitFileListGenerator:
@@ -164,6 +154,7 @@ class SleuthKitFileListGenerator:
         evidence_conn: sqlite3.Connection,
         evidence_id: int,
         ewf_paths: List[Path],
+        tool_calls: Optional[ToolCallLog] = None,
     ):
         """
         Initialize generator.
@@ -172,11 +163,17 @@ class SleuthKitFileListGenerator:
             evidence_conn: SQLite connection to evidence database
             evidence_id: Evidence ID for file_list records
             ewf_paths: List of EWF segment paths (E01, E02, etc.)
+            tool_calls: Records every fls call in process_log, one row per
+                pass (issue #126); None records them only in the result
         """
         self.evidence_conn = evidence_conn
         self.evidence_id = evidence_id
         self.ewf_paths = ewf_paths
         self._fls_path = get_sleuthkit_bin("fls")
+        self._fls_version: Optional[str] = None
+        # Without a log of the run the calls are only recorded in the result
+        self._tool_calls = tool_calls if tool_calls is not None else ToolCallLog.records_only()
+        self._fls_calls: List["ToolCall"] = []
         self._log_callback: Optional[Callable[[str, str], None]] = None
 
     @property
@@ -222,6 +219,7 @@ class SleuthKitFileListGenerator:
                 'block_size': p.get('block_size', 512),
                 'description': p.get('description', ''),
                 'filesystem_readable': bool(p.get('filesystem_readable', True)),
+                'encryption_type': p.get('encryption_type'),
             }
             for p in raw_partitions or []
         ]
@@ -264,6 +262,13 @@ class SleuthKitFileListGenerator:
             reason = f"the generation stopped before the partition was listed completely ({stopped or 'error'})"
         elif entries == 0:
             reasons = []
+            encryption_type = partition.get('encryption_type')
+            signature = (
+                ENCRYPTION_SIGNATURE_NAMES.get(encryption_type)
+                if isinstance(encryption_type, str) else None
+            )
+            if signature:
+                reasons.append(f"the partition has a {signature} signature")
             if not partition.get('filesystem_readable', True):
                 reasons.append("pytsk3 could not open a file system on the partition")
             if pass_errors:
@@ -284,6 +289,7 @@ class SleuthKitFileListGenerator:
             'length': partition.get('length', 0),
             'block_size': partition.get('block_size', 512),
             'filesystem_readable': bool(partition.get('filesystem_readable', True)),
+            'encryption_type': partition.get('encryption_type'),
             'entries_added': entries_added,
             'entries': entries,
             'listed': entries > 0,
@@ -365,6 +371,8 @@ class SleuthKitFileListGenerator:
         # Record the tool that runs: the fls on PATH or bundled can be
         # another version of The Sleuth Kit than the one in pytsk3.
         fls_version = get_sleuthkit_version(self._fls_path)
+        self._fls_version = fls_version
+        self._fls_calls = []
         tools = {"fls": {"path": self._fls_path, "version": fls_version}}
         partition_detection = {
             "method": PARTITION_DETECTION_METHOD,
@@ -513,6 +521,8 @@ class SleuthKitFileListGenerator:
             partitions=partition_records,
             tools=tools,
             partition_detection=partition_detection,
+            fls_calls=[call.record() for call in self._fls_calls],
+            notes=list(self._tool_calls.notes),
         )
 
         # Raise so the caller can handle the cancellation; the result says
@@ -683,11 +693,18 @@ class SleuthKitFileListGenerator:
             f"{log_safe(shlex.join(cmd), limit=2000)}"
         )
 
-        # Run fls with stderr going to /dev/null to avoid deadlock
-        # We check exit code for errors instead
+        # stderr is read by a thread of its own (no deadlock), the exit
+        # code says whether the pass failed
         process: Optional[subprocess.Popen] = None
         stderr_lines: List[str] = []
         errors: List[dict] = []
+
+        # The process_log row of this call, written before fls starts (#126)
+        call = self._tool_calls.start(
+            "fls", cmd, path=self._fls_path, version=self._fls_version,
+            details={"partition": partition_index, "pass_type": pass_type},
+        )
+        self._fls_calls.append(call)
 
         try:
             process = subprocess.Popen(
@@ -698,10 +715,15 @@ class SleuthKitFileListGenerator:
                 bufsize=1,  # Line buffered
                 env=clean_subprocess_env(),
             )
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            call.finish(exit_code=None, stderr=f"{type(exc).__name__}: {exc}", status=ERROR)
             raise RuntimeError(f"fls command not found at {self._fls_path}")
-        except PermissionError:
+        except PermissionError as exc:
+            call.finish(exit_code=None, stderr=f"{type(exc).__name__}: {exc}", status=ERROR)
             raise RuntimeError(f"Permission denied running fls at {self._fls_path}")
+        except Exception as exc:
+            call.finish(exit_code=None, stderr=f"{type(exc).__name__}: {exc}", status=ERROR)
+            raise
 
         # Start a thread to drain stderr to avoid deadlock
         # fls can write warnings/errors to stderr while outputting to stdout
@@ -716,11 +738,13 @@ class SleuthKitFileListGenerator:
         stderr_thread.start()
 
         # Track how many new rows were actually inserted into SQLite.
-        # IMPORTANT: The schema enforces a unique path per evidence+partition:
-        #   idx_file_list_unique_path (evidence_id, COALESCE(partition_index,-1), file_path)
-        # and we use INSERT OR IGNORE, so many parsed entries (especially deleted)
-        # will be ignored as duplicates. Returning inserted counts keeps UI/manifest
-        # consistent with what's actually stored in the DB.
+        # IMPORTANT: The schema enforces a unique key per row (#159):
+        #   idx_file_list_unique_entry (evidence_id, COALESCE(partition_index,-1),
+        #   file_path, COALESCE(deleted,0), COALESCE(inode,''))
+        # and we use INSERT OR IGNORE, so an entry listed again with the same
+        # key (every entry of the deleted pass, an entry already in the list
+        # from an earlier run) is ignored. Returning inserted counts keeps
+        # UI/manifest consistent with what's actually stored in the DB.
         before_count = 0
         try:
             before_count = self.evidence_conn.execute(
@@ -737,6 +761,8 @@ class SleuthKitFileListGenerator:
         )
         batch: List[BodyfileEntry] = []
         parsed_in_pass = 0
+        # How the pass was stopped before fls ended: (status, reason)
+        stopped: Optional[tuple] = None
 
         try:
             # Stream and parse fls output
@@ -764,6 +790,7 @@ class SleuthKitFileListGenerator:
 
         except InterruptedError:
             # Cancellation requested - terminate fls and re-raise
+            stopped = (CANCELLED, "terminated after Cancel")
             self._log(
                 f"fls ({pass_type}) on partition {partition_index}: terminated after Cancel",
                 "warning",
@@ -779,6 +806,7 @@ class SleuthKitFileListGenerator:
 
         except Exception as exc:
             # The finally below terminates fls; say so in the run log
+            stopped = (ERROR, f"terminated after an error ({type(exc).__name__}: {exc})")
             self._log(
                 f"fls ({pass_type}) on partition {partition_index}: terminated after an error "
                 f"({type(exc).__name__}: {log_safe(exc)})",
@@ -787,6 +815,18 @@ class SleuthKitFileListGenerator:
             raise
 
         finally:
+            if process and stopped is None:
+                # stdout ended: fls is closing; its exit code, not a
+                # terminate, says how the pass ended
+                try:
+                    process.wait(timeout=FLS_EXIT_WAIT)
+                except subprocess.TimeoutExpired:
+                    stopped = (
+                        ERROR,
+                        f"did not end within {FLS_EXIT_WAIT} s after its output ended and was stopped",
+                    )
+                except BaseException:
+                    pass
             # Ensure process is cleaned up
             if process and process.poll() is None:
                 process.terminate()
@@ -795,6 +835,16 @@ class SleuthKitFileListGenerator:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+            if stopped is not None:
+                # The row of a pass that was stopped: the exit code of the
+                # terminated fls and what it wrote to stderr until then
+                stderr_thread.join(timeout=2)
+                call.finish(
+                    exit_code=process.returncode,
+                    stderr="\n".join(stderr_lines) or None,
+                    status=stopped[0],
+                    details={"stopped": stopped[1]},
+                )
 
         # Wait for stderr thread to finish
         stderr_thread.join(timeout=2)
@@ -810,6 +860,13 @@ class SleuthKitFileListGenerator:
 
         inserted_in_pass = max(0, after_count - before_count)
         ignored_as_duplicates = max(0, parsed_in_pass - inserted_in_pass)
+
+        call.finish(
+            exit_code=process.returncode,
+            stderr="\n".join(stderr_lines) or None,
+            status=status_of_exit(process.returncode),
+            details={"entries_parsed": parsed_in_pass, "entries_added": inserted_in_pass},
+        )
 
         # Check exit code. A failed pass is reported by the caller from the
         # returned errors; a successful one is written to the run log here.
@@ -840,7 +897,8 @@ class SleuthKitFileListGenerator:
 
         if ignored_as_duplicates:
             logger.info(
-                "Partition %d (%s): %d parsed, %d inserted, %d ignored (duplicate file_path)",
+                "Partition %d (%s): %d parsed, %d inserted, %d ignored "
+                "(same path, deleted flag and metadata address)",
                 partition_index,
                 pass_type,
                 parsed_in_pass,
@@ -854,15 +912,15 @@ class SleuthKitFileListGenerator:
         """
         Insert batch of entries using executemany.
 
-        Uses INSERT OR IGNORE which means:
-        - First occurrence of a (evidence_id, partition_index, file_path) wins
-        - Since allocated files are processed before deleted files, allocated wins
-        - A deleted file with same path as an allocated file is silently skipped
-
-        This is acceptable because:
-        - The allocated version has more reliable metadata
-        - The deleted flag can be inferred from inode analysis if needed
-        - For forensic completeness, both versions would need schema changes
+        Uses INSERT OR IGNORE on the key (evidence_id, partition_index,
+        file_path, deleted, inode) (#159), which means:
+        - A live file and a deleted entry with the same path are both kept;
+          the first pass (no -d) lists both, in the order of the directories
+        - Deleted entries of one path with different metadata addresses are
+          all kept
+        - A row equal in the whole key is dropped: it names the same metadata
+          record, from which fls takes times and size. The deleted pass (-d)
+          lists again what the first pass listed, so its rows are dropped
 
         Args:
             entries: List of BodyfileEntry objects
@@ -895,67 +953,20 @@ class SleuthKitFileListGenerator:
             for e in entries
         ]
 
-        try:
-            self.evidence_conn.executemany(
-                """
-                INSERT OR IGNORE INTO file_list (
-                    evidence_id, file_path, file_name, extension,
-                    size_bytes, created_ts, modified_ts, accessed_ts,
-                    md5_hash, sha1_hash, sha256_hash, file_type,
-                    deleted, metadata, import_source, import_timestamp,
-                    partition_index, inode
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
-            self.evidence_conn.commit()
-        except sqlite3.Error as e:
-            logger.error("Batch insert failed: %s", e)
-            raise
+        # The values are in the order of table_writer.ROW_COLUMNS
+        insert_rows(self.evidence_conn, rows)
 
     def _drop_indexes(self) -> None:
         """Drop indexes for faster bulk insert (except unique constraint)."""
-        for index_name in FILE_LIST_INDEXES:
-            try:
-                self.evidence_conn.execute(f"DROP INDEX IF EXISTS {index_name}")
-            except sqlite3.Error:
-                pass  # Index may not exist
-        self.evidence_conn.commit()
-        logger.debug("Dropped file_list indexes for bulk insert (kept unique constraint)")
+        drop_indexes(self.evidence_conn)
 
     def _ensure_unique_index(self) -> None:
-        """Ensure the unique index exists before bulk insert.
-
-        This is critical for INSERT OR IGNORE to work correctly.
-        Without this index, duplicates will be inserted instead of ignored.
-        """
-        try:
-            self.evidence_conn.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_file_list_unique_path
-                ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)
-            """)
-            self.evidence_conn.commit()
-        except sqlite3.Error as e:
-            logger.warning("Could not ensure unique index (may need deduplication): %s", e)
+        """Ensure the unique index exists before bulk insert (INSERT OR IGNORE needs it)."""
+        ensure_unique_index(self.evidence_conn)
 
     def _create_indexes(self) -> None:
         """Recreate indexes after bulk insert."""
-        index_definitions = [
-            "CREATE INDEX IF NOT EXISTS idx_file_list_extension ON file_list(extension)",
-            "CREATE INDEX IF NOT EXISTS idx_file_list_evidence_extension ON file_list(evidence_id, extension)",
-            "CREATE INDEX IF NOT EXISTS idx_file_list_partition ON file_list(evidence_id, partition_index)",
-            "CREATE INDEX IF NOT EXISTS idx_file_list_name ON file_list(file_name)",
-            "CREATE INDEX IF NOT EXISTS idx_file_list_path ON file_list(file_path)",
-            # Use COALESCE to match schema definition - handles NULL partition_index correctly
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_file_list_unique_path ON file_list(evidence_id, COALESCE(partition_index, -1), file_path)",
-        ]
-        for sql in index_definitions:
-            try:
-                self.evidence_conn.execute(sql)
-            except sqlite3.Error as e:
-                logger.warning("Failed to create index: %s - %s", sql, e)
-        self.evidence_conn.commit()
-        logger.debug("Recreated file_list indexes")
+        create_indexes(self.evidence_conn)
 
     def clear_existing(self) -> int:
         """

@@ -239,3 +239,66 @@ def test_many_matches_return_full_rows(similar_case) -> None:
     assert [(r["hamming_distance"], r["id"]) for r in found] == sorted(
         (r["hamming_distance"], r["id"]) for r in found
     )
+
+
+# ---------------------------------------------------------------------------
+# find_similar_to_image: the search of the Images tab for one image (#165)
+# ---------------------------------------------------------------------------
+
+
+def test_search_for_an_image_leaves_it_out_and_counts_what_was_compared(similar_case, caplog) -> None:
+    """The image searched for is the reference, not a match; its copies are matches with distance 0."""
+    data, add = similar_case
+    [reference] = add([TARGET])
+    copy, near = add([TARGET, _flip(TARGET_INT, [5])])
+    far = add([_flip(TARGET_INT, range(20))])
+    add(["zzzz5c71d2e4b609", TARGET[:15]])  # not valid: counted, not compared
+    add([None, ""])  # no hash
+    add([TARGET], evidence_id=OTHER_EV)  # another evidence: not compared
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        search = data.find_similar_to_image(EV, reference, threshold=10)
+
+    assert search.reference["id"] == reference
+    assert search.reference["phash"] == TARGET
+    assert search.reference["display_name"] == f"{reference - 1}.jpg"
+    assert _distances(search.matches) == {copy: 0, near: 1}
+    assert far and far[0] not in _distances(search.matches)
+    # The copy, the near and the far image; the reference is not counted
+    assert (search.compared, search.not_valid, search.without_phash) == (3, 2, 2)
+    assert [record.getMessage() for record in caplog.records if record.name == LOGGER_NAME] == [
+        f"Find Similar (evidence {EV}): 2 stored perceptual hash(es) are not 16 hex digits and were not compared"
+    ]
+
+
+def test_search_for_an_image_matches_find_similar_images_without_the_image(similar_case) -> None:
+    data, add = similar_case
+    rng = random.Random(165)
+    ids = add(_flip(TARGET_INT, rng.sample(range(64), rng.randint(0, 12))) for _ in range(300))
+    [reference] = add([TARGET])
+
+    search = data.find_similar_to_image(EV, reference, threshold=8)
+
+    expected = [record for record in data.find_similar_images(EV, TARGET, threshold=8) if record["id"] != reference]
+    assert search.matches == expected
+    assert search.compared == len(ids)
+
+
+def test_search_for_an_image_whose_hash_is_not_valid_compares_nothing(similar_case) -> None:
+    data, add = similar_case
+    [reference] = add(["zzzz5c71d2e4b609"])
+    add([TARGET, None])
+
+    search = data.find_similar_to_image(EV, reference, threshold=64)
+
+    assert search.reference["phash"] == "zzzz5c71d2e4b609"
+    assert (search.matches, search.compared, search.not_valid, search.without_phash) == ([], 0, 0, 1)
+
+
+def test_search_for_an_image_that_is_not_there_gives_none(similar_case) -> None:
+    data, add = similar_case
+    add([TARGET])
+    [other] = add([TARGET], evidence_id=OTHER_EV)
+    assert data.find_similar_to_image(EV, 999_999, threshold=10) is None
+    # An image of another evidence is not taken as the reference
+    assert data.find_similar_to_image(EV, other, threshold=10) is None

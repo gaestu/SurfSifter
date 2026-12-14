@@ -6,17 +6,18 @@ Uses the stored_sites table for proper tagging support.
 """
 from __future__ import annotations
 
-import logging
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from app.common.gui_text import plain_tooltips
 
 from core.database import (
     refresh_stored_sites,
     get_stored_sites,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class StoredSitesTableModel(QAbstractTableModel):
@@ -180,6 +181,7 @@ class StoredSitesTableModel(QAbstractTableModel):
             return 0
         return len(self.COLUMNS)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for the given index and role."""
         if not index.isValid():

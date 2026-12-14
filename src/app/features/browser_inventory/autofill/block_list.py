@@ -1,23 +1,22 @@
 """Autofill Block List subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QTextEdit,
     QVBoxLayout,
 )
+from app.common.gui_text import PlainLabel, markup
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .block_list_model import AutofillBlockListModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class BlockListSubtab(BaseArtifactSubtab):
@@ -36,7 +35,7 @@ class BlockListSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Site:"))
+        fl.addWidget(PlainLabel("Site:"))
         self.site_filter = QLineEdit()
         self.site_filter.setPlaceholderText("Filter by site/domain...")
         self.site_filter.setMaximumWidth(200)
@@ -63,8 +62,7 @@ class BlockListSubtab(BaseArtifactSubtab):
         t.setColumnWidth(7, 140)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:
@@ -111,8 +109,8 @@ class BlockListSubtab(BaseArtifactSubtab):
         for key, value in row_data.items():
             if value is not None:
                 label = display_names.get(key, key)
-                details.append(f"<b>{label}:</b> {value}")
-        text.setHtml("<br>".join(details))
+                details.append(markup("<b>{}:</b> {}", label, value))
+        text.setHtml(markup("<br>").join(details))
         layout.addWidget(text)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok)
         buttons.accepted.connect(dialog.accept)

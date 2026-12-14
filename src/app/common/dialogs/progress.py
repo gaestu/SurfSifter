@@ -28,6 +28,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_item, shown_text
+from app.common.log_box import append_log_record
 
 from app.common.screen_fit import limit_to_screen
 
@@ -42,7 +44,7 @@ class EnhancedProgressDialog(QDialog):
 
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(title)
+        self.setWindowTitle(shown_text(title))
         self.setModal(True)
         self.setMinimumWidth(600)
         self.setMinimumHeight(400)
@@ -50,7 +52,7 @@ class EnhancedProgressDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Current operation
-        self.operation_label = QLabel()
+        self.operation_label = PlainLabel()
         self.operation_label.setStyleSheet("font-size: 12pt; font-weight: bold;")
         layout.addWidget(self.operation_label)
 
@@ -74,7 +76,7 @@ class EnhancedProgressDialog(QDialog):
         # Current file being processed
         current_file_group = QGroupBox("Current File")
         current_file_layout = QVBoxLayout()
-        self.file_label = QLabel("—")
+        self.file_label = PlainLabel("—")
         self.file_label.setWordWrap(True)
         self.file_label.setStyleSheet("font-family: monospace;")
         current_file_layout.addWidget(self.file_label)
@@ -85,16 +87,16 @@ class EnhancedProgressDialog(QDialog):
         stats_group = QGroupBox("Live Statistics")
         stats_layout = QFormLayout()
 
-        self.url_count_label = QLabel("0")
+        self.url_count_label = PlainLabel("0")
         stats_layout.addRow("URLs Found:", self.url_count_label)
 
-        self.image_count_label = QLabel("0")
+        self.image_count_label = PlainLabel("0")
         stats_layout.addRow("Images Found:", self.image_count_label)
 
-        self.record_count_label = QLabel("0")
+        self.record_count_label = PlainLabel("0")
         stats_layout.addRow("Records Found:", self.record_count_label)
 
-        self.error_count_label = QLabel("0")
+        self.error_count_label = PlainLabel("0")
         self.error_count_label.setStyleSheet("color: red;")
         stats_layout.addRow("Errors:", self.error_count_label)
 
@@ -105,13 +107,13 @@ class EnhancedProgressDialog(QDialog):
         perf_group = QGroupBox("Performance")
         perf_layout = QFormLayout()
 
-        self.speed_label = QLabel("—")
+        self.speed_label = PlainLabel("—")
         perf_layout.addRow("Speed:", self.speed_label)
 
-        self.elapsed_label = QLabel("00:00:00")
+        self.elapsed_label = PlainLabel("00:00:00")
         perf_layout.addRow("Elapsed:", self.elapsed_label)
 
-        self.remaining_label = QLabel("—")
+        self.remaining_label = PlainLabel("—")
         perf_layout.addRow("Remaining:", self.remaining_label)
 
         perf_group.setLayout(perf_layout)
@@ -129,7 +131,7 @@ class EnhancedProgressDialog(QDialog):
         layout.addWidget(log_group)
 
         # Status message
-        self.status_label = QLabel()
+        self.status_label = PlainLabel()
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color: gray; font-style: italic;")
         layout.addWidget(self.status_label)
@@ -248,7 +250,7 @@ class EnhancedProgressDialog(QDialog):
         Args:
             message: Log message to append
         """
-        self.log_output.append(message)
+        append_log_record(self.log_output, message)
         # Auto-scroll to bottom
         scrollbar = self.log_output.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
@@ -317,9 +319,9 @@ class EnhancedProgressDialog(QDialog):
         # Update or create item
         if step_key in self._step_items:
             item = self._step_items[step_key]
-            item.setText(display_text)
+            shown_item(item, display_text)
         else:
-            item = QListWidgetItem(display_text)
+            item = shown_item(QListWidgetItem(), display_text)
             self._step_items[step_key] = item
             self.step_list.addItem(item)
 
@@ -412,14 +414,15 @@ class ValidationDialog(QDialog):
         layout = QVBoxLayout()
 
         # Case folder
-        case_label = QLabel(f"<b>{'Case Folder'}:</b> {self.validation_report.case_folder}")
+        case_label = RichLabel(markup("<b>Case Folder:</b> {}", self.validation_report.case_folder))
         layout.addWidget(case_label)
 
         # Validation time
-        time_label = QLabel(
-            f"<b>{'Validation Time'}:</b> {self.validation_report.timestamp.strftime('%Y-%m-%d %H:%M:%S UTC')} "
-            f"({self.validation_report.duration_seconds:.3f}s)"
-        )
+        time_label = RichLabel(markup(
+            "<b>Validation Time:</b> {} ({}s)",
+            self.validation_report.timestamp.strftime('%Y-%m-%d %H:%M:%S UTC'),
+            f"{self.validation_report.duration_seconds:.3f}",
+        ))
         layout.addWidget(time_label)
 
         # Overall status with color coding
@@ -431,12 +434,15 @@ class ValidationDialog(QDialog):
         }
         color, symbol = status_colors.get(status.value, ("gray", "?"))
 
-        status_label = QLabel(
-            f"<b>{'Overall Status'}:</b> "
-            f"<span style='color: {color}; font-weight: bold; font-size: 14pt;'>"
-            f"{symbol} {status.value.upper()}"
-            f"</span>"
-        )
+        status_label = RichLabel(markup(
+            "<b>Overall Status:</b> "
+            "<span style='color: {}; font-weight: bold; font-size: 14pt;'>"
+            "{} {}"
+            "</span>",
+            color,
+            symbol,
+            status.value.upper(),
+        ))
         layout.addWidget(status_label)
 
         return layout
@@ -474,7 +480,7 @@ class ValidationDialog(QDialog):
             }
             symbol, color = status_symbols.get(result.status, ("?", Qt.gray))
 
-            status_item = QTableWidgetItem(symbol)
+            status_item = shown_item(QTableWidgetItem(), symbol)
             status_item.setTextAlignment(Qt.AlignCenter)
             status_item.setForeground(color)
             font = status_item.font()
@@ -484,11 +490,11 @@ class ValidationDialog(QDialog):
             table.setItem(row, 0, status_item)
 
             # Check name
-            check_item = QTableWidgetItem(result.check_name)
+            check_item = shown_item(QTableWidgetItem(), result.check_name)
             table.setItem(row, 1, check_item)
 
             # Message
-            message_item = QTableWidgetItem(result.message)
+            message_item = shown_item(QTableWidgetItem(), result.message)
             table.setItem(row, 2, message_item)
 
             # Store full result object for details dialog
@@ -505,13 +511,14 @@ class ValidationDialog(QDialog):
         warning_count = self.validation_report.warning_count
         error_count = self.validation_report.error_count
 
-        status_text = (
-            f"<span style='color: green;'>✓ {pass_count} passed</span> • "
-            f"<span style='color: orange;'>⚠ {warning_count} warnings</span> • "
-            f"<span style='color: red;'>✗ {error_count} errors</span>"
-        )
-
-        status_label = QLabel(status_text)
+        status_label = RichLabel(markup(
+            "<span style='color: green;'>✓ {} passed</span> • "
+            "<span style='color: orange;'>⚠ {} warnings</span> • "
+            "<span style='color: red;'>✗ {} errors</span>",
+            pass_count,
+            warning_count,
+            error_count,
+        ))
         status_label.setStyleSheet("padding: 8px; background-color: #f0f0f0; border-radius: 4px;")
 
         return status_label
@@ -529,7 +536,7 @@ class ValidationDialog(QDialog):
         layout = QVBoxLayout()
 
         # Check name
-        name_label = QLabel(f"<h3>{result.check_name}</h3>")
+        name_label = RichLabel(markup("<h3>{}</h3>", result.check_name))
         layout.addWidget(name_label)
 
         # Status
@@ -539,34 +546,38 @@ class ValidationDialog(QDialog):
             "error": ("red", "✗"),
         }
         color, symbol = status_symbols.get(result.status.value, ("gray", "?"))
-        status_label = QLabel(
-            f"<b>{'Status'}:</b> "
-            f"<span style='color: {color}; font-weight: bold;'>{symbol} {result.status.value.upper()}</span>"
-        )
+        status_label = RichLabel(markup(
+            "<b>Status:</b> "
+            "<span style='color: {}; font-weight: bold;'>{} {}</span>",
+            color,
+            symbol,
+            result.status.value.upper(),
+        ))
         layout.addWidget(status_label)
 
         # Message
-        message_label = QLabel(f"<b>{'Message'}:</b><br>{result.message}")
+        message_label = RichLabel(markup("<b>Message:</b><br>{}", result.message))
         message_label.setWordWrap(True)
         layout.addWidget(message_label)
 
         # Remediation (if available)
         if result.remediation:
-            remediation_label = QLabel(
-                f"<b>{'Remediation'}:</b><br>"
-                f"<span style='color: blue;'>{result.remediation}</span>"
-            )
+            remediation_label = RichLabel(markup(
+                "<b>Remediation:</b><br>"
+                "<span style='color: blue;'>{}</span>",
+                result.remediation,
+            ))
             remediation_label.setWordWrap(True)
             layout.addWidget(remediation_label)
 
         # Details (if available)
         if result.details:
-            details_label = QLabel(f"<b>{'Details'}:</b>")
+            details_label = RichLabel(markup("<b>Details:</b>"))
             layout.addWidget(details_label)
 
             details_text = QTextEdit()
             details_text.setReadOnly(True)
-            details_text.setPlainText(json.dumps(result.details, indent=2))
+            details_text.setPlainText(shown_text(json.dumps(result.details, indent=2), several_lines=True))
             details_text.setMaximumHeight(150)
             layout.addWidget(details_text)
 
@@ -593,7 +604,7 @@ class ValidationDialog(QDialog):
                 QMessageBox.information(
                     self,
                     "Export Successful",
-                    f"Validation report exported to:\n{file_path}",
+                    plain_text(f"Validation report exported to:\n{file_path}"),
                 )
             except Exception as exc:
                 show_error_dialog(
@@ -643,10 +654,10 @@ class ValidationDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Revalidation Complete",
-                f"Validation completed in {new_report.duration_seconds:.3f}s\n\n"
+                plain_text(f"Validation completed in {new_report.duration_seconds:.3f}s\n\n"
                 f"✓ {new_report.pass_count} passed\n"
                 f"⚠ {new_report.warning_count} warnings\n"
-                f"✗ {new_report.error_count} errors",
+                f"✗ {new_report.error_count} errors"),
             )
 
         except Exception as exc:

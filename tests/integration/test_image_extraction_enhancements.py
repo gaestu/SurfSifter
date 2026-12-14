@@ -178,21 +178,6 @@ class TestCarvingIngestionExtensions:
 class TestIndexedDBBlobExtraction:
     """Phase 3.1: Test IndexedDB blob image extraction."""
 
-    def test_browser_storage_extractor_has_image_option(self):
-        """Test browser_storage extractor has extract_images config option."""
-        from extractors.browser.chromium.storage.extractor import ChromiumStorageWidget
-        from PySide6.QtWidgets import QApplication
-
-        # Need QApplication for widgets
-        app = QApplication.instance()
-        if app is None:
-            app = QApplication([])
-
-        widget = ChromiumStorageWidget()
-        config = widget.get_config()
-
-        assert 'extract_images' in config
-
     def test_image_detection_in_blob_data(self):
         """Test image detection works on raw blob bytes."""
         from extractors.image_signatures import detect_image_type
@@ -251,36 +236,6 @@ class TestCacheStoragePatterns:
         patterns = get_browser_paths('safari', 'cache_storage')
         assert patterns is not None
         assert len(patterns) > 0
-
-    def test_cache_storage_wired_to_discovery(self):
-        """Test CacheStorage flag is passed to discovery function."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
-        import inspect
-
-        # Verify _discover_cache_directories accepts include_cache_storage parameter
-        sig = inspect.signature(CacheSimpleExtractor._discover_cache_directories)
-        params = list(sig.parameters.keys())
-
-        assert 'include_cache_storage' in params
-
-    def test_cache_storage_checkbox_exists(self):
-        """Test CacheStorage checkbox exists in config widget."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
-        from PySide6.QtWidgets import QApplication
-
-        app = QApplication.instance()
-        if app is None:
-            app = QApplication([])
-
-        extractor = CacheSimpleExtractor()
-        widget = extractor.get_config_widget(None)
-        config = extractor._get_config_from_widget()
-
-        # Should have include_cache_storage key
-        assert 'include_cache_storage' in config
-
-
-
 
 class TestZstdDecompression:
     """Phase 2.4: Test zstd decompression support."""
@@ -393,46 +348,23 @@ class TestManifestIntegration:
 class TestCacheStorageDiscovery:
     """Test two-step CacheStorage discovery (bug fix)."""
 
-    def test_cache_storage_discovery_method_exists(self):
-        """Test that _discover_cache_storage_directories method exists."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
-
-        extractor = CacheSimpleExtractor()
-        assert hasattr(extractor, '_discover_cache_storage_directories')
-
     def test_extract_profile_from_path_chrome_windows(self):
         """Test profile extraction from Chrome Windows path."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
+        from extractors.browser.chromium.cache._discovery import extract_profile_from_path
 
-        extractor = CacheSimpleExtractor()
         path = "Users/test/AppData/Local/Google/Chrome/User Data/Profile 1/Service Worker/CacheStorage/abc123/cache_id/f_00001"
 
-        profile = extractor._extract_profile_from_path(path, "chrome")
+        profile = extract_profile_from_path(path, "chrome")
         assert profile == "Profile 1"
 
     def test_extract_profile_from_path_chrome_default(self):
         """Test profile extraction from Chrome Default path."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
+        from extractors.browser.chromium.cache._discovery import extract_profile_from_path
 
-        extractor = CacheSimpleExtractor()
         path = "Users/test/AppData/Local/Google/Chrome/User Data/Default/Service Worker/CacheStorage/abc123/cache_id/f_00001"
 
-        profile = extractor._extract_profile_from_path(path, "chrome")
+        profile = extract_profile_from_path(path, "chrome")
         assert profile == "Default"
-
-    def test_discover_cache_directories_respects_disk_cache_flag(self):
-        """Test that include_disk_cache=False skips disk cache patterns."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
-
-        extractor = CacheSimpleExtractor()
-
-        # Check method signature includes both flags
-        import inspect
-        sig = inspect.signature(extractor._discover_cache_directories)
-        params = list(sig.parameters.keys())
-
-        assert 'include_disk_cache' in params
-        assert 'include_cache_storage' in params
 
     def test_cache_storage_no_recursive_patterns(self):
         """Test that CacheStorage discovery doesn't use ** recursive patterns."""
@@ -483,11 +415,9 @@ class TestCacheStorageDiscoveryBehavior:
     """Test actual behavior of CacheStorage discovery with mocked filesystem."""
 
     def test_discovery_returns_files_from_mock_fs(self):
-        """Test that _discover_cache_storage_directories returns expected file structure."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
+        """Test that discover_cache_storage_directories returns expected file structure."""
+        from extractors.browser.chromium.cache._discovery import discover_cache_storage_directories
         from unittest.mock import Mock, MagicMock
-
-        extractor = CacheSimpleExtractor()
 
         # Mock evidence filesystem
         mock_fs = Mock()
@@ -541,7 +471,7 @@ class TestCacheStorageDiscoveryBehavior:
             f"Users/*/AppData/Local/Google/Chrome/User Data/Default/Service Worker/CacheStorage/*"
         ]
 
-        result = extractor._discover_cache_storage_directories(
+        result = discover_cache_storage_directories(
             mock_fs, "chrome", patterns, mock_callbacks
         )
 
@@ -584,10 +514,8 @@ class TestCacheStorageDiscoveryBehavior:
 
     def test_origin_extraction_from_nested_path(self):
         """Test that origin dirs are correctly extracted even from nested CacheStorage paths."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
+        from extractors.browser.chromium.cache._discovery import discover_cache_storage_directories
         from unittest.mock import Mock
-
-        extractor = CacheSimpleExtractor()
 
         # Mock evidence filesystem
         mock_fs = Mock()
@@ -619,7 +547,7 @@ class TestCacheStorageDiscoveryBehavior:
 
         patterns = ["**/CacheStorage/*"]
 
-        result = extractor._discover_cache_storage_directories(
+        result = discover_cache_storage_directories(
             mock_fs, "chrome", patterns, mock_callbacks
         )
 
@@ -632,10 +560,8 @@ class TestCacheStorageDiscoveryBehavior:
 
     def test_data_star_pattern_included(self):
         """Test that data_* pattern is included for legacy blockfile support."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
+        from extractors.browser.chromium.cache._discovery import discover_cache_storage_directories
         from unittest.mock import Mock
-
-        extractor = CacheSimpleExtractor()
         mock_fs = Mock()
 
         base_path = "Users/test/Chrome/User Data/Default/Service Worker/CacheStorage"
@@ -659,7 +585,7 @@ class TestCacheStorageDiscoveryBehavior:
 
         patterns = ["Users/*/Chrome/User Data/Default/Service Worker/CacheStorage/*"]
 
-        result = extractor._discover_cache_storage_directories(
+        result = discover_cache_storage_directories(
             mock_fs, "chrome", patterns, mock_callbacks
         )
 
@@ -673,99 +599,6 @@ class TestCacheStorageDiscoveryBehavior:
             for cache_dir in result:
                 all_files.extend([f["filename"] for f in cache_dir["files"]])
             assert "data_0" in all_files, "Should find data_0 blockfile"
-
-
-class TestDiskCacheToggleBehavior:
-    """Test that include_disk_cache=False actually skips disk patterns."""
-
-    def test_disk_cache_false_skips_disk_patterns(self):
-        """Test that setting include_disk_cache=False prevents disk cache scanning."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
-        from unittest.mock import Mock, patch
-
-        extractor = CacheSimpleExtractor()
-
-        # Mock evidence filesystem
-        mock_fs = Mock()
-        scanned_patterns = []
-
-        def mock_iter_paths(pattern):
-            scanned_patterns.append(pattern)
-            return iter([])
-
-        mock_fs.iter_paths = mock_iter_paths
-
-        mock_callbacks = Mock()
-        mock_callbacks.on_log = Mock()
-
-        # Call with include_disk_cache=False
-        with patch.object(extractor, '_scan_cache_pattern') as mock_scan:
-            mock_scan.return_value = []
-
-            result = extractor._discover_cache_directories(
-                mock_fs,
-                browsers=["chrome"],
-                callbacks=mock_callbacks,
-                include_cache_storage=False,
-                include_disk_cache=False,
-            )
-
-        # _scan_cache_pattern should NOT have been called (disk cache disabled)
-        assert mock_scan.call_count == 0, \
-            "Disk cache patterns should be skipped when include_disk_cache=False"
-
-    def test_disk_cache_true_scans_disk_patterns(self):
-        """Test that setting include_disk_cache=True enables disk cache scanning."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
-        from unittest.mock import Mock, patch
-
-        extractor = CacheSimpleExtractor()
-
-        mock_fs = Mock()
-        mock_fs.iter_paths = Mock(return_value=iter([]))
-
-        mock_callbacks = Mock()
-        mock_callbacks.on_log = Mock()
-
-        # Call with include_disk_cache=True
-        with patch.object(extractor, '_scan_cache_pattern') as mock_scan:
-            mock_scan.return_value = []
-
-            result = extractor._discover_cache_directories(
-                mock_fs,
-                browsers=["chrome"],
-                callbacks=mock_callbacks,
-                include_cache_storage=False,
-                include_disk_cache=True,
-            )
-
-        # _scan_cache_pattern SHOULD have been called
-        assert mock_scan.call_count > 0, \
-            "Disk cache patterns should be scanned when include_disk_cache=True"
-
-
-class TestDiskCacheToggle:
-    """Test include_disk_cache toggle is respected (bug fix)."""
-
-    def test_config_includes_disk_cache_setting(self):
-        """Test that default config includes include_disk_cache."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
-
-        extractor = CacheSimpleExtractor()
-        config = extractor._get_config_from_widget()
-
-        assert 'include_disk_cache' in config
-        assert config['include_disk_cache'] is True  # Default should be True
-
-    def test_config_includes_cache_storage_setting(self):
-        """Test that default config includes include_cache_storage."""
-        from extractors.browser.chromium.cache.extractor import CacheSimpleExtractor
-
-        extractor = CacheSimpleExtractor()
-        config = extractor._get_config_from_widget()
-
-        assert 'include_cache_storage' in config
-        assert config['include_cache_storage'] is False  # Default should be False
 
 
 class TestImageCountAccuracy:

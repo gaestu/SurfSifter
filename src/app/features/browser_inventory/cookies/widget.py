@@ -1,18 +1,19 @@
 """Cookies subtab widget."""
 from __future__ import annotations
 
-import logging
 import sqlite3
 
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QLineEdit, QMenu
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .model import CookiesTableModel
 from .dialog import CookieDetailsDialog
 from core.database import get_cookie_by_id
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CookiesSubtab(BaseArtifactSubtab):
@@ -24,7 +25,7 @@ class CookiesSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Domain:"))
+        fl.addWidget(PlainLabel("Domain:"))
         self.domain_filter = QLineEdit()
         self.domain_filter.setPlaceholderText("Filter by domain...")
         self.domain_filter.setMaximumWidth(200)
@@ -56,8 +57,7 @@ class CookiesSubtab(BaseArtifactSubtab):
         t.setColumnWidth(12, 140)  # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:

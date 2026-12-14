@@ -47,16 +47,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     FILE_LIST_ERROR_TITLE,
     FileListError,
@@ -81,21 +86,19 @@ from .._embedded_discovery import (
 )
 from ._parsers import parse_chromium_sync
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.extraction_warnings import delete_extraction_warnings_by_run
 from core.database.helpers.sql_utils import bindable_record, bindable_value
 from core.database.helpers.sync_data import (
     insert_sync_datas,
     insert_synced_devices,
-    delete_sync_data_by_run,
-    delete_synced_devices_by_run,
 )
 from core.database.helpers.transactions import write_transaction
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.sync_data")
 
@@ -109,6 +112,14 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
     Features multi-partition support for disk images with multiple OS installs.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "sync_data",
+        "synced_devices",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -143,34 +154,8 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            accounts = data.get("accounts_found", 0)
-            devices = data.get("devices_found", 0)
-            status_text = (
-                f"Chromium Sync Data\n"
-                f"Accounts: {accounts}, Devices: {devices}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Chromium Sync Data\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -186,7 +171,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         """Extract Chromium Preferences files containing sync data."""
         callbacks.on_step("Initializing Chromium sync data extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -219,8 +204,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for Chromium Preferences files")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # Find the Preferences files through the file list, the only source (#91)
         discovery_notes: List[str] = []
@@ -266,6 +250,8 @@ class ChromiumSyncDataExtractor(BaseExtractor):
             total_accounts = 0
             total_devices = 0
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index, files in files_by_partition.items():
                 if callbacks.is_cancelled():
@@ -296,6 +282,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                                     output_dir,
                                     callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -371,15 +358,15 @@ class ChromiumSyncDataExtractor(BaseExtractor):
     ) -> Dict[str, int]:
         """Parse extracted Preferences and ingest sync data into database.
 
-        Every file is parsed first; then the rows of an earlier ingestion of
-        the run are replaced in one transaction (#134). The counts returned
-        and reported to the statistics are the rows written.
+        Every file is parsed first; then all rows are written in one
+        transaction (#134). The counts returned and reported to the
+        statistics are the rows written. A file that cannot be read is
+        reported with ``on_error``.
 
-        A cancel writes nothing, keeps the rows of an earlier ingestion and
-        returns zero counts. A failed write is rolled back, so the earlier
-        rows stay; it is reported (``on_log`` and ``on_error``), the
-        statistics are finished with ``error`` and 0 records, and the error
-        is then raised again.
+        A cancel writes nothing and returns zero counts. A failed write is
+        reported (``on_log`` and ``on_error``) and raised again: the
+        ingestion frame rolls everything back, so the rows of an earlier
+        ingestion stay, and records the outcome in the statistics.
         """
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -392,6 +379,19 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("extracted_path") for f in files if f.get("copy_status") != "error"), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"accounts": 0, "devices": 0}
+
         # Continue statistics tracking (same run_id from manifest)
         evidence_label = config.get("evidence_label", "")
         stats = StatisticsCollector.instance()
@@ -400,8 +400,6 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
         if not files:
             callbacks.on_log("No files to ingest", "warning")
-
-        include_raw = config.get("include_raw", False)
 
         # Create warning collector for schema warnings
         warning_collector = ExtractionWarningCollector(
@@ -430,16 +428,17 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} sync data")
 
-            # Inventory row of this file; _replace_run_rows writes it
+            # Inventory row of this file; _write_run_rows writes it
             inventory_entry: Optional[Dict[str, Any]] = None
 
             try:
-                extracted_path = Path(file_entry["extracted_path"])
-                if not extracted_path.is_absolute():
-                    extracted_path = output_dir / extracted_path
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not extracted_path.exists():
                     callbacks.on_log(f"Missing file: {extracted_path}", "warning")
+                    callbacks.on_error("Missing file", str(extracted_path))
                     continue
 
                 # Build the inventory row of this file
@@ -448,7 +447,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         browser=file_entry.get("browser", "unknown"),
                         artifact_type="sync_data",
                         run_id=run_id,
-                        extracted_path=str(extracted_path),
+                        extracted_path=inventory_path(extracted_path, output_dir),
                         extraction_status="ok",
                         extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                         logical_path=file_entry.get("logical_path"),
@@ -498,7 +497,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "last_sync_time": account.get("last_sync_time"),
                         "sync_enabled": 1 if account.get("sync_enabled") else 0,
                         "synced_types": json.dumps(account.get("synced_types", [])),
-                        "raw_data": json.dumps(account.get("raw_data", {})) if include_raw else None,
+                        "raw_data": None,  # the raw JSON is not stored (#162)
                         "source_path": source_path,
                         "partition_index": partition_index,
                         "run_id": run_id,
@@ -516,7 +515,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "chrome_version": device.get("chrome_version", ""),
                         "last_updated": device.get("last_updated"),
                         "sync_account_id": device.get("sync_account_id", ""),
-                        "raw_data": json.dumps(device.get("raw_data", {})) if include_raw else None,
+                        "raw_data": None,  # the raw JSON is not stored (#162)
                         "source_path": source_path,
                         "partition_index": partition_index,
                         "run_id": run_id,
@@ -530,10 +529,11 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
             except json.JSONDecodeError as e:
                 warning_collector.add_json_parse_error(
-                    filename=str(file_entry.get("extracted_path", "unknown")),
+                    filename=file_entry.get("logical_path") or "unknown",
                     error=str(e),
                 )
                 callbacks.on_log(f"JSON parse error: {e}", "error")
+                callbacks.on_error("JSON parse error", f"{file_entry.get('extracted_path')}: {e}")
                 if inventory_entry is not None:
                     inventory_entry["status"] = "error"
                     inventory_entry["notes"] = bindable_value(str(e))
@@ -541,12 +541,14 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 error_msg = f"Failed to parse {file_entry['extracted_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_log(error_msg, "error")
+                callbacks.on_error(error_msg, "")
                 if inventory_entry is not None:
                     inventory_entry["status"] = "error"
                     inventory_entry["notes"] = bindable_value(str(e))
 
         if ingestion_cancelled:
-            # Nothing was written: the rows of an earlier ingestion stay (#134)
+            # Nothing was written; the frame rolls back, the rows of an
+            # earlier ingestion stay (#134)
             callbacks.on_log(
                 "Ingestion cancelled: nothing was written; the rows of an earlier "
                 "ingestion of this run, if there are any, are kept",
@@ -562,27 +564,24 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
         callbacks.on_step("Writing sync data")
         try:
-            results = self._replace_run_rows(
-                evidence_conn, evidence_id, run_id,
+            results = self._write_run_rows(
+                evidence_conn, evidence_id,
                 inventory_entries, accounts_batch, devices_batch, warning_collector,
             )
         except Exception as exc:
-            # Rolled back: the rows of an earlier ingestion of the run stay,
-            # and no row of this ingestion was written (#134)
+            # Raised again: the frame rolls everything back, the rows of an
+            # earlier ingestion stay, and no row of this ingestion is
+            # written (#134, #155)
             LOGGER.error("Failed to write sync data of run %s: %s", run_id, exc, exc_info=True)
             message = (
                 "Writing to the database failed; nothing was written, and the rows of an "
                 "earlier ingestion of this run, if there are any, are kept: "
                 f"{log_safe(exc, EVIDENCE_TEXT_LIMIT)}"
             )
-            try:
-                # on_log also reaches the evidence log in Run All, where
-                # on_error is not recorded
-                callbacks.on_log(f"Sync data ingestion failed: {message}", "error")
-                callbacks.on_error("Sync data ingestion failed", message)
-            finally:
-                # Also when a callback fails: the run must not stay running
-                self._finish_failed_ingestion(stats, evidence_conn, evidence_id)
+            # on_log also reaches the evidence log in Run All, where
+            # on_error is not recorded
+            callbacks.on_log(f"Sync data ingestion failed: {message}", "error")
+            callbacks.on_error("Sync data ingestion failed", message)
             raise
 
         # Report the rows written and finish
@@ -601,12 +600,6 @@ class ChromiumSyncDataExtractor(BaseExtractor):
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: sync_chromium_{timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"sync_chromium_{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
@@ -636,30 +629,27 @@ class ChromiumSyncDataExtractor(BaseExtractor):
 
         return f"pytsk3:{pytsk_version}"
 
-    def _replace_run_rows(
+    def _write_run_rows(
         self,
         evidence_conn,
         evidence_id: int,
-        run_id: str,
         inventory_entries: List[Dict[str, Any]],
         accounts_batch: List[Dict[str, Any]],
         devices_batch: List[Dict[str, Any]],
         warning_collector: ExtractionWarningCollector,
     ) -> Dict[str, int]:
-        """Replace the rows of the run in one transaction (#134).
+        """Write the rows of the run in one transaction (#134).
 
-        Deletes the rows of an earlier ingestion of the run and writes the
-        inventory rows, accounts, devices and schema warnings of this one, in
-        one ``write_transaction``. On any error everything is rolled back, so
-        the earlier rows stay, and the error is passed on. No statistics are
-        written in the transaction: they share the connection and commit it.
+        Writes the inventory rows, accounts, devices and schema warnings in
+        one ``write_transaction`` (the ingestion frame has deleted the rows
+        of earlier ingestions). On any error the block is rolled back and the
+        error is passed on. No statistics are written in the transaction:
+        they share the connection and commit it.
 
         Returns:
             The number of account and device rows written
         """
         with write_transaction(evidence_conn):
-            self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
             for entry in inventory_entries:
                 inventory_id = insert_browser_inventory(
                     evidence_conn, evidence_id=evidence_id, commit=False, **entry["values"]
@@ -681,50 +671,6 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         if warning_count > 0:
             LOGGER.info("Recorded %d extraction warnings", warning_count)
         return {"accounts": accounts, "devices": devices}
-
-    def _finish_failed_ingestion(self, stats, evidence_conn, evidence_id: int) -> None:
-        """Finish the statistics of a failed ingestion: 0 records, ``error``.
-
-        The statistics are written through the evidence connection of this
-        thread and committed. If the rollback failed and the transaction of
-        the ingestion is still open, that commit would store its rows: the
-        statistics are then left as they are (#134).
-        """
-        if not stats:
-            return
-        if evidence_conn.in_transaction:
-            LOGGER.error(
-                "%s: statistics of the failed ingestion not written, its transaction "
-                "is still open after the failed rollback",
-                self.metadata.name,
-            )
-            return
-        stats.report_ingested(evidence_id, self.metadata.name, records=0, accounts=0)
-        stats.finish_run(evidence_id, self.metadata.name, status="error")
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Delete the rows of an earlier ingestion of the run.
-
-        Run-based deletion keeps the rows of other runs. Called inside the
-        transaction of ``_replace_run_rows``: nothing is committed here, and
-        an error is passed on so that the transaction is rolled back (#134).
-        """
-        inventory_deleted = delete_browser_inventory_by_run(
-            evidence_conn, evidence_id, run_id, commit=False
-        )
-        sync_deleted = delete_sync_data_by_run(evidence_conn, evidence_id, run_id, commit=False)
-        devices_deleted = delete_synced_devices_by_run(evidence_conn, evidence_id, run_id, commit=False)
-        warnings_deleted = delete_extraction_warnings_by_run(
-            evidence_conn, evidence_id, self.metadata.name, run_id, commit=False
-        )
-
-        if inventory_deleted or sync_deleted or devices_deleted or warnings_deleted:
-            LOGGER.info(
-                "Deleting previous rows of evidence %d, run %s: %d inventory, %d sync, "
-                "%d devices, %d warnings",
-                evidence_id, run_id, inventory_deleted, sync_deleted, devices_deleted,
-                warnings_deleted,
-            )
 
     def _discover_files_multi_partition(
         self,
@@ -834,11 +780,14 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """Copy file from evidence to workspace and collect metadata.
 
         Uses partition-aware filename to prevent overwrites when same
-        browser+profile exists on multiple partitions.
+        browser+profile exists on multiple partitions. The hash in the name
+        is of the content and short: ``output_names`` holds the names given
+        in this run, so two files of the evidence never get the same copy.
         """
         try:
             source_path = file_info["logical_path"]
@@ -856,7 +805,9 @@ class ChromiumSyncDataExtractor(BaseExtractor):
             part_suffix = f"_p{partition_index}" if partition_index is not None else "_p0"
             hash_suffix = md5[:8]
             filename = f"{browser}_{safe_profile}{part_suffix}_{hash_suffix}_Preferences"
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -879,7 +830,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "logical_path": source_path,

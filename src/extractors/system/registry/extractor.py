@@ -8,16 +8,20 @@ Includes StatisticsCollector integration for run tracking.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+)
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.system.registry")
 
@@ -33,6 +37,9 @@ class SystemRegistryExtractor(BaseExtractor):
     - Forensic provenance tracking
     - StatisticsCollector integration
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("os_indicators",)
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -77,59 +84,9 @@ class SystemRegistryExtractor(BaseExtractor):
         """Check if output directory has existing extraction output."""
         return (output_dir / "manifest.json").exists()
 
-    def get_config_widget(self, parent: QWidget) -> QWidget:
-        """Return configuration widget for hive selection and rules."""
-        from .ui import RegistryConfigWidget
-        return RegistryConfigWidget(parent)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction state."""
-        manifest = output_dir / "manifest.json"
-        status_text = "Registry Reader\n"
-
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                extracted_count = sum(
-                    1 for hive in data.get("extracted_hives", [])
-                    if hive.get("copy_status", "ok") == "ok"
-                )
-                run_id = data.get("run_id", "N/A")
-                timestamp = data.get("timestamp", "")
-
-                try:
-                    ts = datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M")
-                except ValueError:
-                    ts = timestamp
-
-                status_text += (
-                    f"Hives Exported: {extracted_count}\n"
-                    f"Last Run: {ts}\n"
-                    f"Run ID: {run_id}"
-                )
-            except Exception:
-                status_text += "Error reading manifest"
-        else:
-            status_text += "No extraction run yet"
-
-        # Check for ingestion summary
-        summary_path = output_dir / "ingestion_registry.json"
-        if summary_path.exists():
-            try:
-                summary = json.loads(summary_path.read_text())
-                findings = summary.get("findings_count", 0)
-                rules = summary.get("rules_matched", 0)
-                status_text += f"\n\nIngestion:\nFindings: {findings}\nRules Matched: {rules}"
-            except Exception:
-                pass
-
-        return QLabel(status_text, parent)
+    def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
+        """No options: every standard hive is exported and analysed."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -164,7 +121,7 @@ class SystemRegistryExtractor(BaseExtractor):
 
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
 
         # Start statistics tracking
         stats = StatisticsCollector.instance()
@@ -259,7 +216,7 @@ class SystemRegistryExtractor(BaseExtractor):
         evidence_id: int,
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks
-    ) -> bool:
+    ) -> Dict[str, int]:
         """
         Ingest registry findings into database (Analysis + Load).
 
@@ -286,7 +243,25 @@ class SystemRegistryExtractor(BaseExtractor):
             return False
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
+        run_id = manifest_data.get("run_id") or run_id_for(config)
+
+        # A hive the manifest names and that is not there stops the run
+        # before anything is deleted or written (#174)
+        missing = missing_files(
+            (
+                hive.get("local_path")
+                for hive in manifest_data.get("extracted_hives", [])
+                if hive.get("copy_status", "ok") == "ok"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return False
 
         # Continue statistics tracking from extraction phase (same extractor name)
         if stats:
@@ -324,11 +299,7 @@ class SystemRegistryExtractor(BaseExtractor):
         callbacks.on_step(f"Ingested {inserted} findings ({result['errors']} errors)")
         LOGGER.info("Registry ingestion complete (inserted=%d, errors=%d)", inserted, result['errors'])
 
-        return True
+        # "errors" counts what could not be analysed or written: with
+        # findings written the ingestion ends partial, without any error
+        return {"indicators": inserted, "errors": errors}
 
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        import uuid
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"

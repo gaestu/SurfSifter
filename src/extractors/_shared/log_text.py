@@ -4,6 +4,13 @@ Text from an evidence in a log line.
 Partition names, file paths and error texts come from the image. In the run
 log, the evidence log and processing.log such text must not start a new line
 or be taken for markup. manifest.json keeps the unchanged values.
+
+The writers of the logs keep every record on one line themselves
+(``core.logging.OneLineFormatter``, ``WorkerCallbacks.on_log``): they write
+each character that is not printable as an escape and cut a very long line.
+``log_safe`` is for a line from which the exact text must be readable: it
+also escapes the backslash (so an escape cannot be mistaken for text of the
+evidence), ``<``, ``>`` and ``&``, and cuts at a short limit.
 """
 from __future__ import annotations
 

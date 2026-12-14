@@ -23,16 +23,21 @@ Dependencies:
 from __future__ import annotations
 
 import json
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from .._ese_reader import (
     WebCacheReader,
     check_ese_available,
@@ -41,11 +46,10 @@ from .._timestamps import filetime_to_iso
 from core.logging import get_logger
 from core.database import (
     insert_urls,
-    delete_browser_inventory_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.cache_metadata")
@@ -62,6 +66,9 @@ class IECacheMetadataExtractor(BaseExtractor):
     Note: This extractor does NOT extract actual cached files.
     For cache file extraction, use file carving or INetCache patterns.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -97,36 +104,8 @@ class IECacheMetadataExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return ESE status widget."""
-        from ....widgets import ESEStatusWidget
-        return ESEStatusWidget(parent, show_install_hint=True)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        widget = QWidget(parent)
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len([f for f in data.get("files", []) if f.get("file_type") != "log"])
-            status_text = f"IE/Edge Cache Metadata\nWebCache files: {file_count}"
-        else:
-            status_text = "IE/Edge Cache Metadata\nNo WebCache extracted"
-
-        ese_ok, _ = check_ese_available()
-        if not ese_ok:
-            status_text += "\n⚠️ ESE library not installed"
-
-        layout.addWidget(QLabel(status_text, widget))
-        return widget
+        """No configuration options; a missing ESE library is reported by can_run_ingestion()."""
+        return None
 
     def get_output_dir(
         self,
@@ -175,10 +154,26 @@ class IECacheMetadataExtractor(BaseExtractor):
             return {"urls": 0, "cache_entries": 0}
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
-        # The WebCache extractors share this run id: delete only this extractor's rows.
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id, artifact_types=("cache_metadata",))
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
+        run_id = manifest_data.get("run_id") or run_id_for(config)
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in manifest_data.get("files", [])
+                if (f.get("file_type") == "database" or f.get("artifact_type") == "webcache")
+                and f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"urls": 0, "cache_entries": 0}
         evidence_label = config.get("evidence_label", "")
 
         webcache_files = [
@@ -209,10 +204,12 @@ class IECacheMetadataExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('user', 'unknown')} cache"
             )
 
+            inventory_id = None
             try:
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
+                # The stored path is relative to the output folder of IE
+                # WebCache; one of an earlier version is absolute and is
+                # mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not db_path.exists():
                     callbacks.on_log(f"WebCache file not found: {db_path}", "warning")
@@ -225,7 +222,7 @@ class IECacheMetadataExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "ie"),
                     artifact_type="cache_metadata",
                     run_id=run_id,
-                    extracted_path=str(db_path),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                     logical_path=file_entry.get("logical_path", ""),
@@ -237,21 +234,23 @@ class IECacheMetadataExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                entries, urls = self._parse_cache_metadata(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                )
+                # Parse and insert records; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    entries, urls = self._parse_cache_metadata(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                    )
 
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=entries,
-                )
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=entries,
+                    )
 
                 total_entries += entries
                 total_urls += urls
@@ -261,6 +260,13 @@ class IECacheMetadataExtractor(BaseExtractor):
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
+                if inventory_id:
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=str(e),
+                    )
 
         evidence_conn.commit()
 
@@ -273,17 +279,11 @@ class IECacheMetadataExtractor(BaseExtractor):
 
         callbacks.on_log(f"Ingested {total_entries} cache entries, {total_urls} URLs", "info")
 
-        return {"urls": total_urls, "cache_entries": total_entries}
+        return {"urls": total_urls, "cache_entries": total_entries, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance."""
@@ -427,12 +427,10 @@ class IECacheMetadataExtractor(BaseExtractor):
             callbacks.on_error(f"ESE parse error: {e}", str(db_path))
             return 0, 0
 
-        # Insert URLs in batch
+        # Insert URLs in batch; a write error goes to the caller, whose
+        # unit takes the rows of this file back and which reports the file
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-            except Exception as e:
-                LOGGER.error("Failed to insert URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
 
         if total_entries > 0:
             callbacks.on_log(

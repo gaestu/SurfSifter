@@ -6,12 +6,12 @@ filtering and summary statistics for the Audit tab.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
+from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
 from core.database.helpers.extraction_warnings import (
@@ -20,8 +20,9 @@ from core.database.helpers.extraction_warnings import (
     get_extraction_warnings_summary,
     get_distinct_warning_extractors,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ExtractionWarningsTableModel(QAbstractTableModel):
@@ -269,6 +270,7 @@ class ExtractionWarningsTableModel(QAbstractTableModel):
                 return self.HEADERS[section]
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for the given index and role."""
         if not index.isValid():

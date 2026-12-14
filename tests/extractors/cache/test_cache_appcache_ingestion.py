@@ -418,7 +418,8 @@ class TestIngestAppcacheDirectory:
             index_path=appcache_fixture["index_path"],
             browser="chromium_embedded",
             profile="Application",
-            extraction_dir=tmp_path / "output",
+            # The cache files lie below the output folder, as in a run (#174)
+            extraction_dir=tmp_path,
             callbacks=mock_callbacks,
             extractor_version="1.0.0",
         )
@@ -447,7 +448,8 @@ class TestIngestAppcacheDirectory:
             index_path=appcache_fixture["index_path"],
             browser="chromium_embedded",
             profile="Application",
-            extraction_dir=tmp_path / "output",
+            # The cache files lie below the output folder, as in a run (#174)
+            extraction_dir=tmp_path,
             callbacks=mock_callbacks,
             extractor_version="1.0.0",
         )
@@ -490,7 +492,8 @@ class TestIngestAppcacheDirectory:
             index_path=index_path,
             browser="chrome",
             profile="Default",
-            extraction_dir=tmp_path / "output",
+            # The cache files lie below the output folder, as in a run (#174)
+            extraction_dir=tmp_path,
             callbacks=mock_callbacks,
             extractor_version="1.0.0",
         )
@@ -506,15 +509,13 @@ class TestIngestAppcacheDirectory:
             "status": "ok",
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
         }
+        # The manifest path is relative to the output folder (#174)
         file_entries = [
             {
-                "extracted_path": str(appcache_fixture["index_path"]),
+                "extracted_path": appcache_fixture["index_path"].relative_to(tmp_path).as_posix(),
                 "logical_path": "C:/Users/test/Application Cache/Index",
             },
         ]
-        # Make the extracted_path of Index look like "Index" file name
-        # so inventory gets the correct name
-        file_entries[0]["extracted_path"] = str(appcache_fixture["index_path"])
 
         result = ingest_appcache_directory(
             evidence_conn=evidence_conn,
@@ -524,7 +525,8 @@ class TestIngestAppcacheDirectory:
             index_path=appcache_fixture["index_path"],
             browser="chromium_embedded",
             profile="Application",
-            extraction_dir=tmp_path / "output",
+            # The cache files lie below the output folder, as in a run (#174)
+            extraction_dir=tmp_path,
             callbacks=mock_callbacks,
             extractor_version="1.0.0",
             manifest_data=manifest_data,
@@ -575,7 +577,8 @@ class TestIngestAppcacheDirectory:
             index_path=index_path,
             browser="chrome",
             profile="Default",
-            extraction_dir=tmp_path / "output",
+            # The cache files lie below the output folder, as in a run (#174)
+            extraction_dir=tmp_path,
             callbacks=mock_callbacks,
             extractor_version="1.0.0",
         )
@@ -642,7 +645,7 @@ class TestAppcacheWithApplicationData:
             index_path=self.Application_APPCACHE / "Index",
             browser="chromium_embedded",
             profile="Application",
-            extraction_dir=tmp_path / "output",
+            extraction_dir=self.Application_APPCACHE.parent,
             callbacks=mock_callbacks,
             extractor_version="1.0.0",
         )

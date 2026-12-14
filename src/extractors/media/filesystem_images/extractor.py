@@ -15,6 +15,9 @@ Responsive cancellation during file reads, log accuracy fixes.
 Cancellation propagation, enable_parallel honored, audit-accurate manifests.
 Parallel extraction using multiple PyEwfTskFS instances.
 Optimized to compute hashes during copy (single pass instead of two).
+An image is opened by the metadata address of its file list row where the
+evidence file system proves that the entry is the listed file, and by its
+path otherwise; the manifest says how each image was read (#224).
 """
 
 from __future__ import annotations
@@ -27,9 +30,8 @@ from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterator, List, Optional, Set, TYPE_CHECKING
-from uuid import uuid4
 
-from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout
+from PySide6.QtWidgets import QWidget
 
 import csv
 
@@ -38,27 +40,35 @@ from ...base import BaseExtractor, ExtractorMetadata
 if TYPE_CHECKING:
     from .parallel_extractor import ExtractionTask
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
+from .utils import compute_preserved_rel_path
 from core.logging import get_logger
+from core.output_paths import contained_path, OutputNames, OutputPathError
 from core.database import DatabaseManager, find_case_database, slugify_label
 from core.database import (
     get_image_by_sha256,
     insert_image_with_discovery,
-    delete_discoveries_by_run,
     insert_extracted_files_batch,
     delete_extracted_files_by_run,
 )
+from extractors._shared.file_unit import file_unit
 from extractors._shared.carving.processor import ParallelImageProcessor
 from extractors._shared.file_list_discovery import (
-    FileListError,
     FileListQueryError,
     PartitionUnavailable,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     get_open_partition_index,
     open_listed_partition,
     record_skipped_partition,
     require_file_list,
 )
 from core.statistics_collector import StatisticsCollector
+from ..._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.filesystem_images")
 
@@ -92,13 +102,6 @@ def _file_list_rows(evidence_conn, query: str, params: List[Any]) -> Iterator[An
         raise FileListQueryError(str(exc)) from exc
 
 
-def generate_run_id() -> str:
-    """Generate unique run ID for this extraction."""
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    uid = uuid4().hex[:8]
-    return f"fs_{ts}_{uid}"
-
-
 class FilesystemImagesExtractor(BaseExtractor):
     """
     Extract images from evidence filesystem with full path context.
@@ -118,7 +121,12 @@ class FilesystemImagesExtractor(BaseExtractor):
     - Discovery manifest for debugging
     """
 
-    VERSION = "1.9.0"
+    has_configuration = True
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("image_discoveries",)
+
+    VERSION = "1.10.0"
 
     @staticmethod
     def compute_flat_rel_path(
@@ -586,7 +594,8 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         query = f"""
             SELECT file_path, file_name, extension, size_bytes, created_ts,
-                   modified_ts, accessed_ts, inode, deleted, partition_index
+                   modified_ts, accessed_ts, inode, deleted, partition_index,
+                   import_source
             FROM file_list
             WHERE evidence_id = ?
               AND COALESCE(deleted, 0) = 0
@@ -646,6 +655,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                 atime_epoch=atime_epoch,
                 ctime_epoch=None,
                 inode=inode,
+                import_source=row[10],
             )
             tasks.append(task)
             tasks_by_partition.setdefault(entry_partition, []).append(task)
@@ -685,60 +695,6 @@ class FilesystemImagesExtractor(BaseExtractor):
         from .config_widget import FilesystemImagesConfigWidget
         return FilesystemImagesConfigWidget(parent)
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        """Return widget showing current extraction status."""
-        manifest = output_dir / "manifest.json"
-
-        widget = QWidget(parent)
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                file_count = len(data.get("files", []))
-                total_bytes = data.get("total_bytes", 0)
-                run_id = data.get("run_id", "unknown")
-                extraction_time = data.get("extraction_time", "")
-
-                # Format size
-                if total_bytes >= 1024 * 1024 * 1024:
-                    size_str = f"{total_bytes / (1024 * 1024 * 1024):.2f} GB"
-                elif total_bytes >= 1024 * 1024:
-                    size_str = f"{total_bytes / (1024 * 1024):.2f} MB"
-                else:
-                    size_str = f"{total_bytes / 1024:.2f} KB"
-
-                # Ingestion stats if available
-                ingestion = data.get("ingestion", {})
-                if ingestion:
-                    inserted = ingestion.get("inserted", 0)
-                    enriched = ingestion.get("enriched", 0)
-                    errors = ingestion.get("errors", 0)
-                    ingestion_text = f"Ingested: {inserted} new, {enriched} enriched, {errors} errors"
-                else:
-                    ingestion_text = "Not ingested yet"
-
-                label = QLabel(
-                    f"✓ Extracted {file_count} images ({size_str})\n"
-                    f"Run ID: {run_id}\n"
-                    f"Time: {extraction_time}\n"
-                    f"{ingestion_text}"
-                )
-            except Exception as e:
-                label = QLabel(f"⚠ Error reading manifest: {e}")
-        else:
-            label = QLabel("No extraction output found")
-
-        layout.addWidget(label)
-        return widget
-
     def get_output_dir(
         self,
         case_root: Path,
@@ -761,8 +717,9 @@ class FilesystemImagesExtractor(BaseExtractor):
         Workflow:
         1. Query file_list table for image candidates (requires pre-populated file_list)
            - The file list is the only source; it is not generated here
-             (#123). Without one, or when it cannot be read, the run ends
-             with status ``error`` through ``abort_on_file_list_error``.
+             (#123). Without one, when it cannot be read, or on any other
+             error of the discovery, the run ends with status ``error``
+             through ``abort_on_discovery_error`` (#153).
            - A cancel during discovery ends the run with ``cancelled``.
         2. For each image (parallel extraction phase):
            - Compute MD5/SHA256 via streaming
@@ -780,11 +737,11 @@ class FilesystemImagesExtractor(BaseExtractor):
         Multiple workers each open their own pyewf handle for true parallelism.
         """
         from .parallel_extractor import ParallelExtractor, ExtractionTask, MAX_WORKERS_CAP
-        from core.evidence_fs import PyEwfTskFS
+        from core.evidence_fs import PyEwfTskFS, READ_BY_METADATA_ADDRESS, READ_BY_PATH
         from core.config import ParallelConfig
         from extractors.image_signatures import SUPPORTED_IMAGE_EXTENSIONS
 
-        run_id = generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         callbacks.on_step(f"Starting extraction (run_id: {run_id})")
@@ -944,11 +901,12 @@ class FilesystemImagesExtractor(BaseExtractor):
             # query with no matching row would otherwise end "No images found"
             if not discovery_cancelled and callbacks.is_cancelled():
                 discovery_cancelled = True
-        except FileListError as exc:
-            # No file list, a database error in a file list query, or an
-            # evidence database that cannot be opened: status error, manifest,
-            # statistics finished (#97, #123)
-            return abort_on_file_list_error(
+        except Exception as exc:
+            # No file list, a database error in a file list query, an
+            # evidence database that cannot be opened, or another error of
+            # the discovery: status error, manifest, statistics finished
+            # (#97, #123, #153)
+            return abort_on_discovery_error(
                 exc, "images", discovery_manifest(False), output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -1042,18 +1000,64 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         def failed_entry(
             task: ExtractionTask, error: Any, read_partition: Optional[int] = None,
+            read_by: Optional[str] = None,
         ) -> Dict[str, Any]:
-            return {
+            entry = {
                 "logical_path": task.fs_path,
                 **partition_fields(task, read_partition),
                 "inode": task.inode,
                 "reason": str(error),
             }
+            if read_by is not None:
+                # The image was opened; how it was read when the copy failed (#224)
+                entry["read_by"] = read_by
+            return entry
 
         # Calculate effective max_workers
         max_workers = parallel_workers or parallel_cfg.max_workers
         # Cap at system limit
         max_workers = min(max_workers, MAX_WORKERS_CAP) if max_workers else MAX_WORKERS_CAP
+
+        def listed_address(task: ExtractionTask) -> Optional[int]:
+            """Metadata address a task is read by, or None for the read by path.
+
+            Only the address of a row that ``fls`` wrote is used. A row of
+            a CSV import (older cases; the import was removed with #103) can
+            have the number of another tool in its ``inode`` column.
+
+            The address of a file list row belongs to the partition of the
+            row. A row without a partition number (-1) is read from the
+            partition that opening -1 selects, which need not be the one its
+            address was listed for: such a row is read by its path (#224).
+            """
+            if task.import_source != "fls":
+                return None
+            listed = task_partitions.get(id(task))
+            if listed is None or listed < 0:
+                return None
+            return task.inode
+
+        def read_by_counts(entries: List[Dict[str, Any]]) -> Dict[str, int]:
+            """How many of the copied images were read by which way."""
+            return {
+                READ_BY_METADATA_ADDRESS: sum(
+                    1 for entry in entries if entry.get("read_by") == READ_BY_METADATA_ADDRESS
+                ),
+                READ_BY_PATH: sum(1 for entry in entries if entry.get("read_by") == READ_BY_PATH),
+            }
+
+        def log_read_by(entries: List[Dict[str, Any]], label_suffix: str) -> None:
+            counts = read_by_counts(entries)
+            message = (
+                f"Read by metadata address: {counts[READ_BY_METADATA_ADDRESS]:,}, "
+                f"by path: {counts[READ_BY_PATH]:,}{label_suffix}"
+            )
+            callbacks.on_log(message)
+            LOGGER.info(message)
+
+        # The output names of the run: two images never get one output file,
+        # and no copy leaves the folder (shared by all partitions)
+        output_names = OutputNames(extracted_dir)
 
         def extract_task_batch(
             batch_fs,
@@ -1094,6 +1098,8 @@ class FilesystemImagesExtractor(BaseExtractor):
                     preserve_structure=preserve_structure,
                     verify_signatures=use_signatures,
                     path_prefix=path_prefix,
+                    output_names=output_names,
+                    metadata_address_of=listed_address,
                 )
 
                 def extract_progress(extracted: int, errors: int, total_bytes: int) -> None:
@@ -1143,6 +1149,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                             "atime_epoch": result.task.atime_epoch,
                             "ctime_epoch": result.task.ctime_epoch,
                             "inode": result.task.inode,
+                            "read_by": result.read_by,
                         }
                         if use_signatures:
                             entry["detected_type"] = result.detected_type
@@ -1158,7 +1165,11 @@ class FilesystemImagesExtractor(BaseExtractor):
                             f"Error: {result.task.fs_path} - {result.error}",
                             level="warning",
                         )
-                        failed.append(failed_entry(result.task, result.error, read_partition))
+                        failed.append(
+                            failed_entry(result.task, result.error, read_partition, result.read_by)
+                        )
+
+                log_read_by(files_manifest, label_suffix)
 
                 if summary.used_parallel:
                     elapsed = time.monotonic() - start_time
@@ -1210,17 +1221,21 @@ class FilesystemImagesExtractor(BaseExtractor):
                     callbacks.on_log("Extraction cancelled by user", level="warning")
                     break
 
+                read_by: Optional[str] = None  # set when the image is opened
+
                 try:
                     if preserve_structure:
-                        prefix = f"{path_prefix}/" if path_prefix else ""
-                        rel_path = f"{prefix}{task.fs_path}"
+                        rel_path = compute_preserved_rel_path(task.fs_path, path_prefix)
                     else:
                         # Use shared helper for deterministic flat naming
                         rel_path = self.compute_flat_rel_path(
                             task.fs_path, task.filename, task.inode, path_prefix
                         )
 
-                    dest_path = extracted_dir / rel_path
+                    # Reserved for this image: a second image that would get
+                    # the same file gets a numbered name
+                    dest_path = output_names.unique(rel_path, task.fs_path)
+                    rel_path = dest_path.relative_to(extracted_dir).as_posix()
                     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
                     callbacks.on_step(
@@ -1237,8 +1252,17 @@ class FilesystemImagesExtractor(BaseExtractor):
                     all_zeros = True  # Track if content is all zeros
                     zero_check_limit = 64 * 1024  # Only check first 64KB for zeros
 
+                    # By the metadata address of the file list row where the
+                    # entry is proven to be the listed file, by the path
+                    # otherwise (#224)
+                    read_by, chunks = batch_fs.open_listed_for_stream(
+                        task.fs_path,
+                        metadata_address=listed_address(task),
+                        size=task.size_bytes,
+                    )
+
                     with open(dest_path, "wb") as out_file:
-                        for chunk in batch_fs.open_for_stream(task.fs_path):
+                        for chunk in chunks:
                             if use_signatures and first_chunk:
                                 header_bytes = chunk[:32] if len(chunk) >= 32 else chunk
                                 first_chunk = False
@@ -1357,6 +1381,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                         "atime_epoch": task.atime_epoch,
                         "ctime_epoch": task.ctime_epoch,
                         "inode": task.inode,
+                        "read_by": read_by,
                     }
                     if use_signatures:
                         entry["detected_type"] = detected_type
@@ -1369,7 +1394,9 @@ class FilesystemImagesExtractor(BaseExtractor):
                     error_count += 1
                     LOGGER.warning("Error extracting %s: %s", task.fs_path, e)
                     callbacks.on_log(f"Error: {task.fs_path} - {e}", level="warning")
-                    failed.append(failed_entry(task, e, read_partition))
+                    failed.append(failed_entry(task, e, read_partition, read_by))
+
+            log_read_by(files_manifest, label_suffix)
 
             return (
                 files_manifest,
@@ -1514,6 +1541,9 @@ class FilesystemImagesExtractor(BaseExtractor):
                 "enabled": use_signatures,
                 "mismatches": signature_mismatches,
             },
+            # How the copied images were opened (#224); each entry of
+            # "files" has its own "read_by"
+            "read_by": read_by_counts(files_manifest),
             # Sparse file detection stats
             "sparse_files": {
                 "count": sparse_count,
@@ -1589,7 +1619,7 @@ class FilesystemImagesExtractor(BaseExtractor):
         1. Load manifest.json
         2. For each image:
            - Check if SHA256 exists in DB
-           - If not: process (pHash, EXIF, thumbnail), insert image + discovery
+           - If not: process (pHash, EXIF), insert image + discovery
            - If exists: add discovery record only (enrichment)
         3. Update manifest with ingestion stats
         4. Return statistics
@@ -1608,8 +1638,25 @@ class FilesystemImagesExtractor(BaseExtractor):
             callbacks.on_error("Manifest missing run_id")
             return {"inserted": 0, "enriched": 0, "errors": 0, "total": 0}
 
-        # Start statistics tracking for ingestion (may be None in tests)
         evidence_label = config.get("evidence_label", "")
+        extracted_dir = output_dir / "extracted"
+
+        # A file the manifest names and that is not there stops the run
+        # and the rows of the earlier ingestion stay (#174). ``rel_path`` is
+        # relative to the extracted folder of the output folder.
+        missing = missing_files(
+            (file_info.get("rel_path") for file_info in manifest_data.get("files", [])),
+            extracted_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"inserted": 0, "enriched": 0, "errors": 0, "total": 0}
+
+        # Start statistics tracking for ingestion (may be None in tests)
         stats = StatisticsCollector.instance()
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -1626,12 +1673,7 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         callbacks.on_step(f"Processing {total} images")
 
-        # Clean up previous run if re-ingesting
-        deleted = delete_discoveries_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            callbacks.on_log(f"Cleaned up {deleted} previous discovery records")
-
-        # Prepare image processor for pHash/EXIF/thumbnail
+        # Prepare image processor for pHash/EXIF
         from core.config import ParallelConfig
         parallel_cfg = ParallelConfig.from_environment()
         processor = ParallelImageProcessor(
@@ -1639,27 +1681,34 @@ class FilesystemImagesExtractor(BaseExtractor):
             enable_parallel=parallel_cfg.enable_parallel and total < 20000,
         )
 
-        extracted_dir = output_dir / "extracted"
-
         # Collect paths for processing, track missing files
         image_paths = []
-        missing_files = 0
+        not_found = 0
         for file_info in files:
             rel_path = file_info.get("rel_path")
             if rel_path:
-                full_path = extracted_dir / rel_path
+                try:
+                    # A path of the manifest that leaves the folder is not
+                    # read; an absolute one of an earlier version is mapped
+                    # to the folder (#174)
+                    full_path = resolve_stored_path(rel_path, extracted_dir)
+                    # A link below the folder that leads out is not read
+                    full_path = contained_path(extracted_dir, full_path.relative_to(extracted_dir).as_posix())
+                except (OutputPathError, ValueError):
+                    not_found += 1
+                    continue
                 if full_path.exists():
                     image_paths.append(full_path)
                 else:
-                    missing_files += 1
+                    not_found += 1
 
-        if missing_files > 0:
+        if not_found > 0:
             callbacks.on_log(
-                f"Warning: {missing_files} extracted files not found on disk",
+                f"Warning: {not_found} extracted files not found on disk",
                 level="warning",
             )
 
-        # Process images (pHash, EXIF, thumbnail)
+        # Process images (pHash, EXIF)
         callbacks.on_step("Computing perceptual hashes and EXIF")
         try:
             results = processor.process_images(image_paths, output_dir)
@@ -1677,6 +1726,7 @@ class FilesystemImagesExtractor(BaseExtractor):
         inserted = 0
         enriched = 0
         errors = 0
+        write_errors: List[str] = []
 
         for file_info in files:
             if callbacks.is_cancelled():
@@ -1686,7 +1736,15 @@ class FilesystemImagesExtractor(BaseExtractor):
                 return {"inserted": inserted, "enriched": enriched, "errors": errors, "total": total}
 
             rel_path = file_info.get("rel_path")
-            full_path = str(extracted_dir / rel_path) if rel_path else None
+            full_path = None
+            if rel_path:
+                try:
+                    resolved = resolve_stored_path(rel_path, extracted_dir)
+                    full_path = str(resolved)
+                    # The stored form, relative to the extracted folder (#174)
+                    rel_path = stored_path(resolved, extracted_dir)
+                except OutputPathError:
+                    pass
 
             # Get processing result
             result = result_by_path.get(full_path) if full_path else None
@@ -1726,10 +1784,12 @@ class FilesystemImagesExtractor(BaseExtractor):
                     "fs_inode": file_info.get("inode"),
                 }
 
-                # Insert or enrich
-                image_id, was_inserted = insert_image_with_discovery(
-                    evidence_conn, evidence_id, image_data, discovery_data
-                )
+                # Insert or enrich; each picture is one unit: a failed write
+                # takes back the picture and its find only
+                with file_unit(evidence_conn) as conn:
+                    image_id, was_inserted = insert_image_with_discovery(
+                        conn, evidence_id, image_data, discovery_data
+                    )
 
                 if was_inserted:
                     inserted += 1
@@ -1738,9 +1798,15 @@ class FilesystemImagesExtractor(BaseExtractor):
 
             except Exception as e:
                 errors += 1
+                write_errors.append(f"{file_info.get('fs_path') or rel_path} ({e})")
                 LOGGER.warning("Error ingesting %s: %s", file_info.get("fs_path"), e)
 
-        evidence_conn.commit()
+        if write_errors:
+            # The returned "errors" count makes the ingestion partial (#155)
+            shown = "; ".join(write_errors[:20])
+            if len(write_errors) > 20:
+                shown += f"; and {len(write_errors) - 20} more"
+            callbacks.on_error(f"{len(write_errors)} image(s) could not be written", shown)
 
         # Update manifest with ingestion stats
         manifest_data["ingestion"] = {

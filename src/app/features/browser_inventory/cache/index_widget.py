@@ -1,8 +1,6 @@
 """Firefox cache index subtab widget with filtering and pagination."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
@@ -10,7 +8,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
@@ -18,13 +15,15 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import SubtabContext
 from .index_model import CacheIndexTableModel
 from .index_dialog import CacheIndexDetailsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Content type enum → display name (matches Firefox cache2 spec)
 CONTENT_TYPE_MAP = {
@@ -91,7 +90,7 @@ class CacheIndexSubtab(QWidget):
         # ── Filter controls ──────────────────────────────────────────
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Source:"))
+        filter_layout.addWidget(PlainLabel("Source:"))
         self.source_filter = QComboBox()
         self.source_filter.addItem("All", None)
         self.source_filter.addItem("Entries", "entries")
@@ -101,11 +100,11 @@ class CacheIndexSubtab(QWidget):
         self.source_filter.setFixedWidth(100)
         filter_layout.addWidget(self.source_filter)
 
-        filter_layout.addWidget(QLabel("Content Type:"))
+        filter_layout.addWidget(PlainLabel("Content Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", None)
         for enum_val, name in CONTENT_TYPE_MAP.items():
-            self.type_filter.addItem(name, enum_val)
+            self.type_filter.addItem(shown_text(name), enum_val)
         self.type_filter.setFixedWidth(110)
         filter_layout.addWidget(self.type_filter)
 
@@ -149,19 +148,19 @@ class CacheIndexSubtab(QWidget):
         self.next_btn.clicked.connect(self._next_page)
         pagination_layout.addWidget(self.next_btn)
 
-        pagination_layout.addWidget(QLabel("Per page:"))
+        pagination_layout.addWidget(PlainLabel("Per page:"))
         self.page_size_combo = QComboBox()
         self.page_size_combo.setFixedWidth(80)
         for size in [100, 200, 500, 1000, 2000]:
-            self.page_size_combo.addItem(str(size), userData=size)
+            self.page_size_combo.addItem(f"{size:d}", userData=size)
         self.page_size_combo.setCurrentIndex(2)  # Default 500
         self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
         pagination_layout.addWidget(self.page_size_combo)
 
-        self.page_label = QLabel("Page 1 of 1")
+        self.page_label = PlainLabel("Page 1 of 1")
         pagination_layout.addWidget(self.page_label)
 
-        pagination_layout.addWidget(QLabel("Go to:"))
+        pagination_layout.addWidget(PlainLabel("Go to:"))
         self.goto_input = QLineEdit()
         self.goto_input.setFixedWidth(50)
         self.goto_input.setPlaceholderText("#")
@@ -170,7 +169,7 @@ class CacheIndexSubtab(QWidget):
 
         pagination_layout.addStretch()
 
-        self.status_label = QLabel("0 index entries")
+        self.status_label = PlainLabel("0 index entries")
         pagination_layout.addWidget(self.status_label)
 
         layout.addLayout(pagination_layout)

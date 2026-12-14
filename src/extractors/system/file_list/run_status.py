@@ -10,9 +10,18 @@ example the Microsoft reserved partition of a Windows GPT disk, which has
 no file system): there is nothing to list. Such an error is still named in
 the run log and in manifest.json, but does not make the run partial.
 
-Known gap: a BitLocker or damaged partition cannot be opened either and
-looks the same in the records, although it holds files. The status row
-therefore names every partition that is not in the file list.
+An encrypted or damaged partition that pytsk3 cannot open and that has no
+entries is treated the same, although it can hold files. When the partition
+has a BitLocker or LUKS signature (``encryption_type`` of the record, from
+core.evidence_fs), its reason and the status row name the signature. A
+damaged partition, or an encrypted one without such a signature, looks like
+a partition without a file system in the records. The status row therefore
+names every partition that is not in the file list.
+
+Directory evidence (a folder) is listed by a folder walk, not by fls. Its
+manifest.json has ``source: folder_walk`` and, in place of partitions and
+fls errors, what the walk left out (``left_out``). A folder or entry that
+could not be read, or a name that could not be stored, makes the run partial.
 """
 from __future__ import annotations
 
@@ -25,6 +34,7 @@ from ..._shared.log_text import log_safe
 
 __all__ = [
     "MANIFEST_NAME",
+    "ENCRYPTION_SIGNATURE_NAMES",
     "partitions_with_missing_entries",
     "read_manifest",
     "coverage_text",
@@ -32,9 +42,39 @@ __all__ = [
     "incomplete_text",
     "manifest_incomplete_text",
     "last_run_text",
+    "FOLDER_SOURCE",
+    "LEFT_OUT_KINDS",
+    "INCOMPLETE_KINDS",
+    "is_folder_manifest",
+    "left_out_text",
+    "folder_incomplete_text",
+    "incomplete_cause_text",
 ]
 
 MANIFEST_NAME = "manifest.json"
+
+# "source" of a manifest written by the folder walk (fls: "fls_generation")
+FOLDER_SOURCE = "folder_walk"
+
+# Kinds of entries a folder walk leaves out (MountedFS.walk_files), with
+# their text: (one, several)
+_LEFT_OUT_TEXT = {
+    "unreadable": ("folder or entry could not be read", "folders or entries could not be read"),
+    "name": ("name is not valid text and could not be stored", "names are not valid text and could not be stored"),
+    "link": ("link was not followed", "links were not followed"),
+    "special": ("special file was not listed", "special files were not listed"),
+}
+LEFT_OUT_KINDS = tuple(_LEFT_OUT_TEXT)
+
+# Kinds after which files can be missing from the list (the run is partial).
+# A link or a special file is not a file of the evidence folder to list.
+INCOMPLETE_KINDS = ("unreadable", "name")
+
+# Names of the signatures that a partition record can carry (encryption_type,
+# from core.evidence_fs.detect_volume_encryption); "none" (no signature
+# found), "unreadable" (nothing checked) and a record without the key have
+# none.
+ENCRYPTION_SIGNATURE_NAMES = {"bitlocker": "BitLocker", "luks": "LUKS"}
 
 # Partitions named in the status row and in a dialog; an image can declare
 # many partitions. The run log and manifest.json name every one.
@@ -106,11 +146,26 @@ def _name(record: dict) -> str:
     return f"{index} ({description})" if description else index
 
 
+def _signature_name(record: dict) -> Optional[str]:
+    """BitLocker or LUKS when the record has that signature, else None."""
+    value = record.get("encryption_type")
+    return ENCRYPTION_SIGNATURE_NAMES.get(value) if isinstance(value, str) else None
+
+
+def _not_listed_name(record: dict) -> str:
+    """_name() of a partition that is not listed, with its BitLocker or LUKS signature if it has one."""
+    signature = _signature_name(record)
+    if signature is None:
+        return _name(record)
+    return f"{_name(record)} [{signature} signature]"
+
+
 def coverage_text(manifest: dict, limit: Optional[int] = MAX_PARTITIONS_SHOWN) -> Optional[str]:
     """
     How many partitions are in the file list, naming the others.
 
-    Example: "4 of 5 partitions listed; not listed: 2 (Microsoft reserved partition)".
+    Example: "4 of 5 partitions listed; not listed: 2 (Microsoft reserved partition)",
+    "...; not listed: 3 (Basic data partition) [BitLocker signature]".
     At most ``limit`` partitions are named (None: all). None when the
     manifest has no partition records (written before #104).
     """
@@ -122,7 +177,7 @@ def coverage_text(manifest: dict, limit: Optional[int] = MAX_PARTITIONS_SHOWN) -
     not_listed = [record for record in records if not record.get("listed")]
     if not_listed:
         shown = not_listed if limit is None else not_listed[:limit]
-        text += "; not listed: " + ", ".join(_name(record) for record in shown)
+        text += "; not listed: " + ", ".join(_not_listed_name(record) for record in shown)
         text += _more(len(not_listed), limit)
     return text
 
@@ -177,6 +232,68 @@ def manifest_incomplete_text(
     )
 
 
+def is_folder_manifest(manifest: Optional[dict]) -> bool:
+    """True for the manifest.json of a folder walk (directory evidence)."""
+    return bool(manifest) and manifest.get("source") == FOLDER_SOURCE
+
+
+def left_out_text(
+    left_out: Optional[dict],
+    kinds: Optional[Iterable[str]] = None,
+    examples: int = 2,
+) -> str:
+    """
+    What a folder walk left out, per kind, with the first entries named.
+
+    Example: "2 folders or entries could not be read (Users/a: PermissionError:
+    Permission denied; ...); 14 links were not followed".
+    Paths and error texts come from the folder; they are escaped with
+    log_safe(). ``kinds`` limits and orders the kinds (None: all, the ones
+    that make a run partial first). Empty when nothing of them was left out.
+    """
+    if not isinstance(left_out, dict):
+        return ""
+    parts = []
+    for kind in (list(kinds) if kinds is not None else list(_LEFT_OUT_TEXT)):
+        record = left_out.get(kind)
+        if not isinstance(record, dict):
+            continue
+        count = record.get("count")
+        if not _is_index(count) or count <= 0:
+            continue
+        one, several = _LEFT_OUT_TEXT.get(kind, (f"{kind} entry left out", f"{kind} entries left out"))
+        text = f"{count:,} {one if count == 1 else several}"
+        named = []
+        for example in _list_of_dicts(record.get("examples"))[:max(0, examples)]:
+            name = log_safe(example.get("path") or "", limit=120)
+            detail = log_safe(example.get("detail") or "", limit=120)
+            if name:
+                named.append(f"{name}: {detail}" if detail and kind == "unreadable" else name)
+        if named:
+            more = "; ..." if count > len(named) else ""
+            text += f" ({'; '.join(named)}{more})"
+        parts.append(text)
+    return "; ".join(parts)
+
+
+def folder_incomplete_text(manifest: Optional[dict]) -> str:
+    """What makes a folder walk partial (unreadable entries, names not stored)."""
+    if not manifest:
+        return ""
+    return left_out_text(manifest.get("left_out"), INCOMPLETE_KINDS)
+
+
+def incomplete_cause_text(manifest: Optional[dict]) -> str:
+    """
+    Why the file list of a partial run can lack entries, as the end of a
+    sentence: "fls failed on partition 3 (...)" for an image, "2 folders or
+    entries could not be read (...)" for a folder.
+    """
+    if is_folder_manifest(manifest):
+        return folder_incomplete_text(manifest) or "a part of the folder could not be listed"
+    return "fls failed on " + (manifest_incomplete_text(manifest) or "a partition")
+
+
 def last_run_text(manifest: dict) -> Optional[str]:
     """
     The outcome of the last run when it was not ok, else None.
@@ -185,6 +302,9 @@ def last_run_text(manifest: dict) -> Optional[str]:
     "Last generation: cancelled", "Last generation: failed - <error>".
     """
     status = manifest.get("status")
+    if status == "partial" and is_folder_manifest(manifest):
+        detail = folder_incomplete_text(manifest)
+        return "Last generation: partial" + (f" - {detail}" if detail else "")
     if status == "partial":
         detail = manifest_incomplete_text(manifest)
         return "Last generation: partial" + (f" - fls failed on {detail}" if detail else "")

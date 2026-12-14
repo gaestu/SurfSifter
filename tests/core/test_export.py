@@ -545,3 +545,46 @@ class TestSQLiteCompanionFilesExclusion:
             # No file should appear more than once
             duplicates = {name: count for name, count in name_counts.items() if count > 1}
             assert not duplicates, f"Found duplicate entries in ZIP: {duplicates}"
+
+
+# ===== Logs of a removed evidence (#149) =====
+
+@pytest.mark.parametrize("export", ["create_export_package", "create_export_package_cancellable"])
+def test_the_logs_of_a_removed_evidence_are_in_the_package(case_factory, tmp_path: Path, export: str):
+    """Remove Evidence keeps the log files of the evidence, and **Audit logs** exports them."""
+    import core.export as export_module
+    from core.audit_logging import AuditLogger
+
+    ctx: CaseContext = case_factory(case_id="CASE-LOGS", evidence_label="REMOVED")
+    evidence_db = ctx.manager.evidence_db_path(ctx.evidence_id, ctx.evidence_label)
+    ctx.manager.get_evidence_conn(ctx.evidence_id, ctx.evidence_label).close()
+    audit_logger = AuditLogger()
+    audit_logger.set_case(ctx.case_dir, "CASE-LOGS", ctx.case_db_path)
+    try:
+        audit_logger.get_evidence_logger(ctx.evidence_id, evidence_db).log_message("Copying History")
+        (ctx.case_dir / "logs" / f"evidence_{ctx.evidence_id}.log.1").write_text("a full file\n", encoding="utf-8")
+        with ctx.case_conn:
+            ctx.case_conn.execute("DELETE FROM evidences WHERE id = ?", (ctx.evidence_id,))
+        kept = audit_logger.end_removed_evidence_log(
+            ctx.evidence_id, ctx.evidence_label, "/test/path", "evidences/removed", True
+        )
+    finally:
+        audit_logger.close()
+    ctx.case_conn.close()
+    ctx.manager.close_all()
+    names = [f"logs/{path.name}" for path in kept]
+    assert names == [f"logs/evidence_{ctx.evidence_id}.log.1", f"logs/evidence_{ctx.evidence_id}.log"]
+
+    dest_path = tmp_path / "exports" / "with_logs.zip"
+    options = ExportOptions(include_logs=True)
+    if export == "create_export_package":
+        result = export_module.create_export_package(ctx.case_dir, dest_path, options)
+    else:
+        result = export_module.create_export_package_cancellable(
+            ctx.case_dir, dest_path, options, cancel_check=lambda: False
+        )
+
+    assert result.success is True
+    with zipfile.ZipFile(dest_path, "r") as zipf:
+        for name in names:
+            assert zipf.read(name) == (ctx.case_dir / name).read_bytes()

@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 
 from core.logging import get_logger
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import resolve_stored_path, stored_path
+from .local_time import ExportedHive, add_utc_to_local_times
 from .parser import process_hive_file
 from .rules_util import load_registry_rules
 
@@ -54,7 +56,6 @@ def run_registry_ingestion(
     """
     extracted_hives = manifest_data.get("extracted_hives", [])
     config = config or {}
-    purge_existing = bool(config.get("purge_existing"))
 
     summary = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -62,21 +63,9 @@ def run_registry_ingestion(
         "hives_total": len(extracted_hives),
         "rules_matched": 0,
         "findings_count": 0,
-        "purged_existing": 0,
         "errors": [],
         "processed_hives": []
     }
-
-    if purge_existing:
-        try:
-            from core.database import purge_evidence_data
-            purged = purge_evidence_data(evidence_conn, evidence_id, tables=["os_indicators"])
-            summary["purged_existing"] = purged
-            callbacks.on_log(f"Purged {purged} existing registry indicators", "info")
-            LOGGER.info("Purged %d os_indicators before registry ingestion", purged)
-        except Exception as e:
-            LOGGER.warning("Failed to purge existing os_indicators: %s", e)
-            callbacks.on_log(f"Failed to purge existing indicators: {e}", "warning")
 
     if not extracted_hives:
         callbacks.on_log("No extracted hives to process", "info")
@@ -100,6 +89,10 @@ def run_registry_ingestion(
     LOGGER.info("Loaded %d registry analysis targets", len(registry_targets))
 
     all_findings = []
+    # The hives read, for the time zone of each system (#187)
+    exported_hives: list = []
+    # Hives, or targets of a hive, that could not be analysed
+    hive_errors = 0
 
     # Process each hive against all targets
     for hive_info in extracted_hives:
@@ -112,14 +105,30 @@ def run_registry_ingestion(
         # the partition was recorded (#93)
         hive_partition = hive_info.get("partition_index")
 
-        hive_full_path = output_dir / local_path
+        # The stored path is relative to the output folder; one of an
+        # earlier version is absolute and is mapped to it (#174)
+        hive_full_path = resolve_stored_path(local_path, output_dir)
         if not hive_full_path.exists():
             LOGGER.warning("Hive file not found: %s", hive_full_path)
             summary["errors"].append(f"Hive file not found: {local_path}")
+            callbacks.on_error("Hive file not found", str(local_path))
+            hive_errors += 1
             continue
 
         callbacks.on_step(f"Analyzing {hive_info.get('filename', 'hive')}")
         summary["hives_processed"] += 1
+
+        # The parser must open the exported case-workspace copy, but
+        # persisted provenance must identify the hive path and the partition
+        # inside the source evidence.
+        source_hive_path = (
+            hive_info.get("original_path")
+            or hive_info.get("source_path")
+            or stored_path(hive_full_path, output_dir)
+        )
+        exported_hives.append(
+            ExportedHive(source_hive_path, hive_partition, hive_full_path)
+        )
 
         hive_summary = {
             "filename": hive_info.get("filename"),
@@ -164,18 +173,22 @@ def run_registry_ingestion(
             if matches_target:
                 callbacks.on_log(f"Hive {hive_info.get('filename')} matches target '{target.get('name')}'", "info")
                 try:
-                    findings = process_hive_file(hive_full_path, target)
+                    # What a handler could not read in the hive (#19)
+                    problems: list = []
+                    findings = process_hive_file(hive_full_path, target, problems=problems)
+                    for problem in problems:
+                        # Reported as an error: the findings that could be
+                        # read are stored, others may be missing and the
+                        # ingestion ends partial
+                        where = source_hive_path
+                        if hive_partition is not None:
+                            where = f"{where} (partition {hive_partition})"
+                        message = f"{problem.subject} of {where}: {problem.detail}"
+                        callbacks.on_error(message)
+                        summary["errors"].append(message)
+                        hive_errors += 1
                     if findings:
-                        source_hive_path = (
-                            hive_info.get("original_path")
-                            or hive_info.get("source_path")
-                            or str(hive_full_path)
-                        )
                         for finding in findings:
-                            # The parser must open the exported case-workspace
-                            # copy, but persisted provenance must identify the
-                            # hive path and the partition inside the source
-                            # evidence.
                             finding.hive = source_hive_path
                             all_findings.append((finding, hive_partition))
                         summary["rules_matched"] += 1
@@ -188,33 +201,37 @@ def run_registry_ingestion(
                 except Exception as e:
                     LOGGER.error("Error processing hive %s with target %s: %s",
                                hive_info.get("filename"), target.get("name"), e)
-                    callbacks.on_log(f"Error processing {hive_info.get('filename')}: {e}", "error")
+                    # Reported as an error: the findings of this hive for
+                    # this target are missing, the ingestion ends partial
+                    callbacks.on_error(
+                        f"Error processing {hive_info.get('filename')} for '{target.get('name')}'", str(e)
+                    )
                     summary["errors"].append(f"Error processing {hive_info.get('filename')}: {str(e)}")
+                    hive_errors += 1
 
         summary["processed_hives"].append(hive_summary)
 
+    # Times Windows wrote in the local time of the system get their UTC
+    # from the time zone rules of the same system (#187)
+    try:
+        add_utc_to_local_times(all_findings, exported_hives)
+    except Exception as e:
+        # The findings keep their local time, marked "time zone unknown"
+        LOGGER.warning("Time zones of the local times not worked out: %s", e)
+
     inserted = 0
-    errors = 0
+    errors = hive_errors
 
     if all_findings:
         callbacks.on_log(f"Total findings to insert: {len(all_findings)}", "info")
     else:
         callbacks.on_log("No findings generated from analysis", "warning")
 
-    # Use run_id for idempotent re-ingestion when available
+    # The earlier findings of Registry Reader are deleted by the ingestion
+    # frame before this runs (extractors._shared.ingestion_frame)
     run_id = config.get("run_id") if config else None
     if not run_id:
         run_id = manifest_data.get("run_id")
-
-    if run_id:
-        try:
-            from core.database import delete_os_indicators_by_run
-            deleted = delete_os_indicators_by_run(evidence_conn, evidence_id, run_id)
-            if deleted:
-                callbacks.on_log(f"Cleaned up {deleted} previous registry indicators", "info")
-                LOGGER.info("Deleted %d os_indicators for run_id=%s", deleted, run_id)
-        except Exception as e:
-            LOGGER.warning("Failed to delete prior os_indicators for run_id=%s: %s", run_id, e)
 
     # Prepare batch insert
     records = []
@@ -249,9 +266,13 @@ def run_registry_ingestion(
             inserted = len(records)
             callbacks.on_step(f"Inserted {inserted} findings")
         except Exception as e:
+            # No finding is in the database: the frame rolls the ingestion
+            # back and the findings of an earlier ingestion stay
             LOGGER.exception("Failed to insert registry findings: %s", e)
             callbacks.on_error(f"Database insert failed: {e}")
+            evidence_conn.rollback()
             errors += len(records)
+            summary["errors"].append(f"Database insert failed: {e}")
 
     summary["findings_count"] = inserted
     save_ingestion_summary(output_dir, summary)

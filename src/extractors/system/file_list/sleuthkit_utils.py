@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import os
 import platform
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from core import executable_lookup
 from core.subprocess_env import clean_subprocess_env
 from extractors._shared.log_text import log_safe
 
@@ -77,21 +77,22 @@ def _candidate_vendor_dirs(base_dir: Optional[Path]) -> List[Path]:
     if base_dir is not None:
         return [Path(base_dir) / "vendor" / "sleuthkit"]
 
+    # Only where the binaries are put by the project itself: the unpacked
+    # bundle of a build, the source tree otherwise. Never the folder the
+    # application was started from, the folder of the executable (a build
+    # can be run from a download folder), or in a build a folder derived
+    # from this file (above the unpacked bundle is the temporary folder).
     roots: List[Path] = []
 
     if getattr(sys, "frozen", False):
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
             roots.append(Path(meipass))
-        if sys.executable:
-            roots.append(Path(sys.executable).resolve().parent)
-
-    try:
-        roots.append(Path(__file__).resolve().parents[4])
-    except IndexError:
-        roots.append(Path(__file__).resolve().parent)
-
-    roots.append(Path.cwd())
+    else:
+        try:
+            roots.append(Path(__file__).resolve().parents[4])
+        except IndexError:
+            pass
 
     seen = set()
     vendor_dirs: List[Path] = []
@@ -120,6 +121,9 @@ def get_sleuthkit_bin(name: str, base_dir: Optional[Path] = None) -> Optional[st
     """
     Find SleuthKit binary: bundled first, then system PATH.
 
+    The folder the application was started from is not searched, neither for
+    a ``vendor`` folder nor as part of the search path.
+
     Args:
         name: Binary name without extension (e.g., "fls", "icat")
         base_dir: Optional project root override for tests.
@@ -136,7 +140,7 @@ def get_sleuthkit_bin(name: str, base_dir: Optional[Path] = None) -> Optional[st
                 _ensure_executable(candidate)
                 return str(candidate)
 
-    return shutil.which(name)
+    return executable_lookup.find_executable(name)
 
 
 def get_sleuthkit_version(binary_path: str) -> Optional[str]:

@@ -26,18 +26,23 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     require_file_list,
     glob_to_sql_like,
     open_listed_partition,
@@ -50,6 +55,7 @@ from .._patterns import (
     CHROMIUM_BROWSERS,
     get_artifact_patterns,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     EmbeddedRoot,
@@ -57,9 +63,10 @@ from .._embedded_discovery import (
     discover_embedded_roots,
     EmbeddedRootPathIndex,
 )
-from ....widgets import BrowserConfigWidget
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.favicons")
 
@@ -77,6 +84,16 @@ class ChromiumFaviconsExtractor(BaseExtractor):
     - Size guardrails
     - Schema warning support
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "favicon_mappings",
+        "favicons",
+        "top_sites",
+        "urls",
+        "image_discoveries",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -111,37 +128,8 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction summary."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            files = data.get("files", [])
-            # Count by artifact type
-            favicon_db_count = sum(1 for f in files if f.get("artifact_type") == "favicons")
-            top_sites_db_count = sum(1 for f in files if f.get("artifact_type") == "top_sites")
-            status_text = (
-                f"Chromium Favicons & Top Sites\n"
-                f"Favicon DBs: {favicon_db_count}\n"
-                f"Top Sites DBs: {top_sites_db_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Chromium Favicons & Top Sites\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
@@ -161,7 +149,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Chromium favicon extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Chromium favicons extraction (run_id=%s)", run_id)
 
         # Start statistics tracking
@@ -186,7 +174,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
+        browsers_to_search = self.SUPPORTED_BROWSERS
         evidence_conn = config.get("evidence_conn")
 
         favicon_db_count = 0
@@ -234,7 +222,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             )
             manifest_data["files"].extend(top_sites_dbs)
             top_sites_db_count = len(top_sites_dbs)
-        except FileListError as exc:
+        except Exception as exc:
             # Databases copied before the error stay in the manifest, and
             # they get their audit rows like the files of a complete run
             if manifest_data["files"]:
@@ -248,7 +236,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                     manifest_data=manifest_data,
                     callbacks=callbacks,
                 )
-            return abort_on_file_list_error(
+            return abort_on_discovery_error(
                 exc, "favicon and top sites databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -303,14 +291,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         """
         Parse extracted databases and ingest into evidence database.
         """
-        from core.database import (
-            delete_extraction_warnings_by_run,
-            delete_favicon_mappings_by_run,
-            delete_favicons_by_run,
-            delete_top_sites_by_run,
-            delete_urls_by_run,
-            insert_urls,
-        )
+        from core.database import insert_urls
         from extractors._shared.extraction_warnings import ExtractionWarningCollector
         from ._parsers import parse_favicons_database, parse_top_sites_database
 
@@ -325,6 +306,23 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        named = []
+        for file_info in files:
+            named.append(file_info.get("local_path"))
+            # Paths of the journal files in a manifest of an earlier version
+            named.extend(file_info.get("journal_files") or [])
+        named.extend(companion_stored_paths(files))
+        missing = missing_files(named, output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"records": 0, "favicons": 0, "favicon_mappings": 0, "top_sites": 0}
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
@@ -345,18 +343,10 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="success")
             return {"records": 0, "favicons": 0, "favicon_mappings": 0, "top_sites": 0}
 
-        # Clear previous data for this run: its mappings first, then its
-        # favicons (whose cascade removes only mappings of this run, #131)
-        delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
-        delete_favicons_by_run(evidence_conn, evidence_id, run_id)
-        delete_top_sites_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         favicon_count = 0
         mapping_count = 0
         top_sites_count = 0
+        failed_files = 0
         url_records: List[Dict[str, Any]] = []
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
@@ -369,11 +359,16 @@ class ChromiumFaviconsExtractor(BaseExtractor):
 
                 local_path = file_info.get("local_path")
                 if not local_path:
+                    callbacks.on_error("Database not found", "the manifest names no local file")
+                    failed_files += 1
                     continue
 
-                db_path = Path(local_path)
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(local_path, output_dir)
                 if not db_path.exists():
-                    callbacks.on_log(f"Database not found: {db_path}", "warning")
+                    callbacks.on_error("Database not found", str(db_path))
+                    failed_files += 1
                     continue
 
                 browser = file_info.get("browser")
@@ -384,20 +379,22 @@ class ChromiumFaviconsExtractor(BaseExtractor):
 
                 try:
                     if artifact_type == "favicons":
-                        fc, mc, urls = parse_favicons_database(
-                            db_path=db_path,
-                            evidence_conn=evidence_conn,
-                            evidence_id=evidence_id,
-                            run_id=run_id,
-                            browser=browser,
-                            profile=profile,
-                            file_info=file_info,
-                            output_dir=output_dir,
-                            extractor_name=self.metadata.name,
-                            extractor_version=self.metadata.version,
-                            callbacks=callbacks,
-                            warning_collector=warning_collector,
-                        )
+                        # A file that fails leaves no row
+                        with file_unit(evidence_conn) as conn:
+                            fc, mc, urls = parse_favicons_database(
+                                db_path=db_path,
+                                evidence_conn=conn,
+                                evidence_id=evidence_id,
+                                run_id=run_id,
+                                browser=browser,
+                                profile=profile,
+                                file_info=file_info,
+                                output_dir=output_dir,
+                                extractor_name=self.metadata.name,
+                                extractor_version=self.metadata.version,
+                                callbacks=callbacks,
+                                warning_collector=warning_collector,
+                            )
                         favicon_count += fc
                         mapping_count += mc
 
@@ -417,20 +414,22 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                                 })
 
                     elif artifact_type == "top_sites":
-                        ts, urls = parse_top_sites_database(
-                            db_path=db_path,
-                            evidence_conn=evidence_conn,
-                            evidence_id=evidence_id,
-                            run_id=run_id,
-                            browser=browser,
-                            profile=profile,
-                            file_info=file_info,
-                            output_dir=output_dir,
-                            extractor_name=self.metadata.name,
-                            extractor_version=self.metadata.version,
-                            callbacks=callbacks,
-                            warning_collector=warning_collector,
-                        )
+                        # A file that fails leaves no row
+                        with file_unit(evidence_conn) as conn:
+                            ts, urls = parse_top_sites_database(
+                                db_path=db_path,
+                                evidence_conn=conn,
+                                evidence_id=evidence_id,
+                                run_id=run_id,
+                                browser=browser,
+                                profile=profile,
+                                file_info=file_info,
+                                output_dir=output_dir,
+                                extractor_name=self.metadata.name,
+                                extractor_version=self.metadata.version,
+                                callbacks=callbacks,
+                                warning_collector=warning_collector,
+                            )
                         top_sites_count += ts
 
                         # Collect URLs without deduplication
@@ -451,17 +450,15 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 except Exception as e:
                     error_msg = f"Failed to ingest {artifact_type} from {db_path}: {e}"
                     LOGGER.error(error_msg, exc_info=True)
-                    callbacks.on_log(error_msg, "error")
+                    callbacks.on_error(error_msg, "")
+                    failed_files += 1
 
             # Cross-post URLs to unified urls table for analysis
             urls_table_count = 0
             if url_records:
-                try:
-                    insert_urls(evidence_conn, evidence_id, url_records)
-                    urls_table_count = len(url_records)
-                    LOGGER.debug("Cross-posted %d favicon/top_sites URLs to urls table", urls_table_count)
-                except Exception as e:
-                    LOGGER.debug("Failed to cross-post favicon URLs: %s", e)
+                insert_urls(evidence_conn, evidence_id, url_records)
+                urls_table_count = len(url_records)
+                LOGGER.debug("Cross-posted %d favicon/top_sites URLs to urls table", urls_table_count)
 
             evidence_conn.commit()
 
@@ -484,17 +481,12 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             "favicon_mappings": mapping_count,
             "top_sites": top_sites_count,
             "urls_table": urls_table_count,
+            "failed_files": failed_files,
         }
 
     # =========================================================================
     # Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context."""
@@ -544,6 +536,8 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         # Keyed by partition and path: the same path on two partitions is
         # two databases, and each is copied (#112)
         copied_paths: set[tuple[int, str]] = set()
+        # The names of the copies: two databases never share one copy
+        output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
         filename_patterns = ["Favicons"] if artifact_type == "favicons" else ["Top Sites"]
 
@@ -578,7 +572,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         # Lowest partition first: the order of the manifest and of ingestion
         # does not depend on the order of the file list query (#112)
         for partition_index, matches in sorted(result.matches_by_partition.items()):
-            # The databases to copy: no journal files, selected browsers only
+            # The databases to copy: no journal files, browsers of the family only
             embedded_paths = root_paths.for_partition(partition_index)
             databases: List[tuple] = []
             for match in matches:
@@ -609,6 +603,10 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                             artifact_type,
                             callbacks,
                             partition_index=partition_index,
+                            output_names=output_names,
+                            manifest_data=manifest_data,
+                            evidence_conn=evidence_conn,
+                            evidence_id=evidence_id,
                         )
                         if file_info:
                             copied_paths.add((partition_index, path_str))
@@ -646,8 +644,19 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         artifact_type: str,
         callbacks: ExtractorCallbacks,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Optional[Dict]:
-        """Copy a single database file and its journal files."""
+        """Copy a single database file and its journal files.
+
+        ``output_names`` holds the names given by this search: two databases
+        never get the same copy. The ``-wal``, ``-journal`` and ``-shm``
+        files go beside the copy (#151); one that the file list has and that
+        cannot be copied is recorded in ``manifest_data``.
+        """
         try:
             content = evidence_fs.read_file(source_path)
 
@@ -664,29 +673,33 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             # Mini-hash of source path prevents collision when same browser/profile
             # exists under different OS users (e.g., dual-boot, multiple Windows accounts)
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
-            filename = f"{safe_browser}_{safe_profile}{partition_suffix}_{path_hash}_{original_name}"
-
-            dest_path = output_dir / filename
+            # One usable file name. The hash is short: two paths with the
+            # same hash get numbered copies.
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(
+                safe_name(
+                    f"{safe_browser}_{safe_profile}{partition_suffix}_{path_hash}_{original_name}",
+                    200,
+                ),
+                source_path,
+            )
             dest_path.write_bytes(content)
 
             # Calculate hashes
             md5 = hashlib.md5(content).hexdigest()
             sha256 = hashlib.sha256(content).hexdigest()
 
-            # Copy journal/wal files if they exist
-            journal_files = []
-            for suffix in ["-journal", "-wal", "-shm"]:
-                journal_path = source_path + suffix
-                try:
-                    journal_content = evidence_fs.read_file(journal_path)
-                    journal_dest = output_dir / (filename + suffix)
-                    journal_dest.write_bytes(journal_content)
-                    journal_files.append(str(journal_dest))
-                except Exception:
-                    pass
+            # The journal files of the database, beside its copy (#151)
+            companion_files = copy_sqlite_companions(
+                evidence_fs, source_path, dest_path, output_dir,
+                output_names=output_names, partition_index=partition_index,
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
 
             return {
-                "local_path": str(dest_path),
+                "local_path": stored_path(dest_path, output_dir),
                 "source_path": source_path,
                 "browser": browser,
                 "profile": profile,
@@ -695,7 +708,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 "md5": md5,
                 "sha256": sha256,
                 "size_bytes": len(content),
-                "journal_files": journal_files,
+                "companion_files": companion_files,
             }
 
         except Exception as e:

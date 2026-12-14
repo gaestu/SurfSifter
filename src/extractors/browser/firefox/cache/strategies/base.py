@@ -6,6 +6,7 @@ Defines the protocol/interface for extraction strategies and shared utilities.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     from extractors.browser.firefox.cache.manifest import ManifestWriter
 
 from core.logging import get_logger
+from core.output_paths import name_key, safe_name
 
 LOGGER = get_logger("extractors.cache_firefox.strategies")
 
@@ -151,6 +153,14 @@ class DiscoveredFile:
                 self.inode == other.inode)
 
 
+class UsedNames:
+    """The names given to the copies of one run, and the counter each name has reached."""
+
+    def __init__(self) -> None:
+        self.names: set = set()
+        self.next_counter: Dict[str, int] = {}
+
+
 @dataclass
 class ExtractionContext:
     """Context for extraction operations."""
@@ -164,6 +174,8 @@ class ExtractionContext:
     is_cancelled_callback: Optional[Callable[[], bool]] = None  # Link to callbacks.is_cancelled()
     compute_hash: bool = True  # Whether to compute MD5/SHA256 during extraction
     extractor_version: str = "1.12.0"  # For manifest metadata
+    # Names given to the copies in the run folder (shared by the strategies)
+    used_names: UsedNames = field(default_factory=UsedNames)
 
     # Statistics
     extracted_count: int = 0
@@ -356,6 +368,63 @@ def extract_profile_from_path(path: str) -> Optional[str]:
         return match.group(1)
 
     return None
+
+
+# What the extractor writes itself into the folder of a run. A copy of an
+# evidence file never gets one of these names: the manifest would replace
+# the copy, or the copy would replace a part of the manifest.
+RUN_FOLDER_OWN_NAMES = (
+    "manifest.json",
+    "manifest.partial.json",
+    "manifest.part-*.jsonl",
+    "carved_images",
+)
+
+
+_RUN_FOLDER_OWN_KEYS = tuple(name_key(pattern) for pattern in RUN_FOLDER_OWN_NAMES)
+
+
+def is_run_folder_name(name: str) -> bool:
+    """True for a name the extractor writes itself into the folder of a run.
+
+    Compared as file systems that ignore case compare names (``name_key``).
+    """
+    key = name_key(name)
+    return any(fnmatch.fnmatchcase(key, pattern) for pattern in _RUN_FOLDER_OWN_KEYS)
+
+
+def free_output_name(output_dir: Path, source_name: str, used_names: Optional[UsedNames] = None) -> str:
+    """
+    The name for the copy of an evidence file in the folder of a run.
+
+    The name of the evidence file, made one usable file name
+    (``core.output_paths.safe_name``; a usable name stays as it is). It gets
+    a counter (``name_1``, ``name_2``, ...) while the name
+
+    - is one the extractor writes itself (``RUN_FOLDER_OWN_NAMES``),
+    - was given to another file of this run (``used_names``), or
+    - exists in the folder.
+
+    The name is added to ``used_names``, which also keeps the counter the
+    name has reached: many files with one name do not try the lower counters
+    again. A caller with several threads holds its lock around the call.
+    """
+    base_name = safe_name(source_name, 200)
+    base_key = name_key(base_name)
+    counter = used_names.next_counter.get(base_key, 0) if used_names is not None else 0
+    while True:
+        name = f"{base_name}_{counter}" if counter else base_name
+        if not (
+            is_run_folder_name(name)
+            or (used_names is not None and name_key(name) in used_names.names)
+            or (output_dir / name).exists()
+        ):
+            break
+        counter += 1
+    if used_names is not None:
+        used_names.names.add(name_key(name))
+        used_names.next_counter[base_key] = counter + 1
+    return name
 
 
 def sanitize_filename(name: str, max_length: int = 200) -> str:

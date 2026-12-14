@@ -27,26 +27,31 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
     open_listed_partition,
     PartitionUnavailable,
     record_skipped_partition,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
@@ -54,24 +59,23 @@ from .._patterns import (
     extract_profile_from_path,
     detect_browser_from_path,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import (
     parse_history_visits,
     parse_search_queries,
     get_history_stats,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_browser_history_row,
     insert_browser_history_rows,
-    delete_browser_history_by_run,
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_search_terms import delete_search_terms_by_run, insert_search_terms
+from core.database.helpers.browser_search_terms import insert_search_terms
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.firefox.history")
@@ -94,8 +98,16 @@ class FirefoxHistoryExtractor(BaseExtractor):
     - Schema warning support for unknown tables/columns
     - StatisticsCollector integration for run tracking
     - WAL/journal file copying for SQLite recovery
-    - Browser selection config widget
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "browser_history",
+        "browser_search_terms",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -128,33 +140,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Firefox browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Firefox History\nFiles: {file_count}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Firefox History\nNo extraction yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -191,7 +178,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
         callbacks.on_step("Initializing Firefox history extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Firefox history extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -225,8 +212,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Find the history files through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox history databases")
@@ -235,8 +222,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "history databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -269,6 +256,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_history_files), "Extracting history databases")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
@@ -291,7 +280,13 @@ class FirefoxHistoryExtractor(BaseExtractor):
                                     f"Copying {file_info['browser']} history (partition {partition_index})"
                                 )
 
-                                extracted = self._extract_file(fs_to_use, file_info, output_dir, callbacks)
+                                extracted = self._extract_file(
+                                    fs_to_use, file_info, output_dir, callbacks,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
+                                )
                                 extracted["partition_index"] = partition_index
                                 manifest_data["files"].append(extracted)
                                 file_index += 1
@@ -380,14 +375,21 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
         manifest_data = json.loads(manifest_path.read_text())
         run_id = manifest_data["run_id"]
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its rows (#132).
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
-        delete_search_terms_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            [*(f.get("extracted_path") for f in files), *companion_stored_paths(files)], output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"urls": 0, "records": 0, "search_terms": 0}
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
@@ -424,7 +426,12 @@ class FirefoxHistoryExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('browser', 'unknown')} history"
             )
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 # Register in inventory
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
@@ -432,7 +439,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "unknown"),
                     artifact_type="history",
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry.get("logical_path", ""),
@@ -446,20 +453,17 @@ class FirefoxHistoryExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                # Parse and insert records
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
-
-                records, urls, search_count = self._parse_and_insert(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # Parse and insert records; an error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    records, urls, search_count = self._parse_and_insert(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        unit_conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
 
                 # Update inventory
                 update_inventory_ingestion_status(
@@ -480,7 +484,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
 
-                if "inventory_id" in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -511,12 +515,6 @@ class FirefoxHistoryExtractor(BaseExtractor):
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""
@@ -596,10 +594,11 @@ class FirefoxHistoryExtractor(BaseExtractor):
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
 
         # Firefox stores history in places.sqlite, below the profile roots
-        # of the selected browsers (#136)
+        # of the browsers searched, every browser of the family (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
-            callbacks.on_log("No Firefox family browser selected", "info")
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list
@@ -660,9 +659,21 @@ class FirefoxHistoryExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
-        """Copy file from evidence to workspace with metadata."""
+        """Copy file from evidence to workspace with metadata.
+
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
+        The ``-wal``, ``-journal`` and ``-shm`` files of a database go beside
+        its copy (#151); one that the file list has and that cannot be copied
+        is recorded in ``manifest_data``.
+        """
         source_path = file_info["logical_path"]
         browser = file_info["browser"]
         profile = file_info.get("profile") or "Unknown"
@@ -675,7 +686,9 @@ class FirefoxHistoryExtractor(BaseExtractor):
         safe_profile = profile.replace(" ", "_").replace("/", "_").replace(".", "_")
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_places.sqlite"
-        dest_path = output_dir / filename
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
         callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -693,21 +706,13 @@ class FirefoxHistoryExtractor(BaseExtractor):
         if not isinstance(fs_type, str):
             fs_type = "unknown"
 
-        # Copy companion files (WAL, journal, shm)
-        companion_files = []
-        for suffix in ["-wal", "-journal", "-shm"]:
-            companion_path = source_path + suffix
-            try:
-                companion_content = evidence_fs.read_file(companion_path)
-                companion_dest = Path(str(dest_path) + suffix)
-                companion_dest.write_bytes(companion_content)
-                companion_files.append({
-                    "suffix": suffix,
-                    "size_bytes": len(companion_content),
-                })
-                callbacks.on_log(f"Copied companion: {companion_path}", "info")
-            except Exception:
-                pass  # Companion doesn't exist
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
         return {
             "copy_status": "ok",
@@ -715,7 +720,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
             "file_size_bytes": size,
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "browser": browser,
             "profile": profile,
             "logical_path": source_path,
@@ -815,8 +820,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
                 })
 
         except Exception as e:
-            LOGGER.error("Failed to read history database %s: %s", db_path, e)
-            return 0, 0, 0
+            # The file is reported by the caller; none of its rows are kept
+            raise RuntimeError(f"Could not read the history database: {e}") from e
 
         # Batch insert to browser_history table (per-visit records)
         if records:
@@ -856,6 +861,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
                 })
         except Exception as e:
             LOGGER.warning("Failed to parse search queries from %s: %s", db_path, e)
+            callbacks.on_error(f"Could not read the search queries of {source_path or db_path.name}", str(e))
 
         # Batch insert search terms
         if search_term_records:

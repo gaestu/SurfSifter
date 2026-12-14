@@ -1,25 +1,25 @@
 """History subtab widget."""
 from __future__ import annotations
 
-import logging
 import sqlite3
 
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import HistoryDetailsDialog
 from .model import BrowserHistoryTableModel
 from core.database import get_browser_history_by_id
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class HistorySubtab(BaseArtifactSubtab):
@@ -31,12 +31,12 @@ class HistorySubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Profile:"))
+        fl.addWidget(PlainLabel("Profile:"))
         self.profile_filter = QComboBox()
         self.profile_filter.addItem("All", "")
         fl.addWidget(self.profile_filter)
 
-        fl.addWidget(QLabel("Type:"))
+        fl.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.addItem("Link", "link")

@@ -1,16 +1,16 @@
 """Extensions subtab widget."""
 from __future__ import annotations
 
-import logging
-
-from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QMenu
+from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QMenu
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import ExtensionDetailsDialog
 from .model import ExtensionsTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ExtensionsSubtab(BaseArtifactSubtab):
@@ -22,12 +22,12 @@ class ExtensionsSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Category:"))
+        fl.addWidget(PlainLabel("Category:"))
         self.category_filter = QComboBox()
         self.category_filter.addItem("All", "")
         fl.addWidget(self.category_filter)
 
-        fl.addWidget(QLabel("Risk:"))
+        fl.addWidget(PlainLabel("Risk:"))
         self.risk_filter = QComboBox()
         self.risk_filter.addItem("All", 0)
         self.risk_filter.addItem("Low (20+)", 20)
@@ -60,11 +60,10 @@ class ExtensionsSubtab(BaseArtifactSubtab):
         t.setColumnWidth(10, 70)   # Web Store
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
         for category in self._model.get_available_categories():
             display = category.replace("_", " ").title()
-            self.category_filter.addItem(display, category)
+            self.category_filter.addItem(shown_text(display), category)
 
     def _apply_filters(self):
         if self._model is None:

@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_relative_path
+from extractors._shared.output_reuse import run_manifests_by_time
 from extractors._shared.extracted_files_audit import record_browser_files
+from extractors._shared.extracted_paths import stored_path
 from extractors._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     record_skipped_partition,
     open_listed_partition,
     PartitionUnavailable,
@@ -26,6 +27,7 @@ from ....callbacks import ExtractorCallbacks
 from .._discovery import discover_safari_files
 from .._patterns import extract_user_from_path, get_patterns
 from .ingestion import CacheIngestionHandler
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.safari.cache")
 
@@ -38,6 +40,14 @@ _CACHE_STORAGE_MARKER = "/WebKit/CacheStorage/"
 
 class SafariCacheExtractor(BaseExtractor):
     """Extract Safari cache database and fsCachedData files."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "urls",
+        "image_discoveries",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -64,6 +74,10 @@ class SafariCacheExtractor(BaseExtractor):
             manifest = json.loads(manifest_path.read_text())
         except Exception as exc:
             return False, f"Failed to read manifest: {exc}"
+        if not isinstance(manifest, dict):
+            # JSON, but not an object (#214)
+            name = manifest_path.relative_to(output_dir).as_posix()
+            return False, f"Manifest {name} is not a JSON object - re-run extraction"
         status = manifest.get("status", "ok")
         # A partial run (#79: files of a partition that cannot be opened were
         # skipped) still has the files that were copied
@@ -77,36 +91,6 @@ class SafariCacheExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """No configuration options."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest_path = self._find_latest_manifest(output_dir)
-        if not manifest_path:
-            return QLabel("Safari Cache\nNo extraction run yet", parent)
-        try:
-            manifest = json.loads(manifest_path.read_text())
-            files = manifest.get("files", [])
-            cache_db_count = sum(1 for f in files if f.get("artifact_type") == "cache_db")
-            fs_count = sum(1 for f in files if f.get("artifact_type") == "fscached_data")
-            webkit_count = sum(
-                1 for f in files
-                if (f.get("artifact_type") or "").startswith("webkit_cache")
-            )
-            text = (
-                "Safari Cache\n"
-                f"Run ID: {manifest.get('run_id', 'N/A')}\n"
-                f"Cache DB Files: {cache_db_count}\n"
-                f"fsCachedData Files: {fs_count}\n"
-                f"WebKitCache Files: {webkit_count}"
-            )
-        except Exception:
-            text = "Safari Cache\nFailed to read manifest"
-        return QLabel(text, parent)
 
     def get_output_dir(
         self,
@@ -123,7 +107,7 @@ class SafariCacheExtractor(BaseExtractor):
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks,
     ) -> bool:
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         output_dir.mkdir(parents=True, exist_ok=True)
         run_dir = output_dir / run_id
@@ -152,8 +136,8 @@ class SafariCacheExtractor(BaseExtractor):
                 artifact_names=["cache"],
                 callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Safari cache files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 manifest_path=run_dir / "manifest.json",
@@ -220,9 +204,13 @@ class SafariCacheExtractor(BaseExtractor):
                     with open_listed_partition(evidence_fs, partition_idx) as fs_to_use:
                         group_dir = run_dir / f"cache_{group_id}"
                         group_dir.mkdir(parents=True, exist_ok=True)
+                        # No two files of the group in one copy
+                        group_names = OutputNames(group_dir)
                         for source_path in sorted(group_paths):
                             try:
-                                file_info = self._extract_file(fs_to_use, source_path, group_dir, run_dir)
+                                file_info = self._extract_file(
+                                    fs_to_use, source_path, group_dir, run_dir, group_names
+                                )
                             except Exception as exc:
                                 # Companion files without a file list row are
                                 # only tried; a listed file that cannot be
@@ -343,6 +331,7 @@ class SafariCacheExtractor(BaseExtractor):
         source_path: str,
         group_dir: Path,
         run_dir: Path,
+        names: Optional[OutputNames] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Copy one cache file.
@@ -358,16 +347,21 @@ class SafariCacheExtractor(BaseExtractor):
         if artifact_type is None or rel_dest is None:
             return None
 
-        dest_path = group_dir / rel_dest
+        # Every part of the path comes from the evidence: each is made one
+        # safe name, and the copy stays below the folder of its group
+        if names is None:
+            names = OutputNames(group_dir)
+        dest_path = names.unique(safe_relative_path(rel_dest.as_posix()), source_path)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         dest_path.write_bytes(content)
 
         md5 = hashlib.md5(content).hexdigest()
         sha256 = hashlib.sha256(content).hexdigest()
         user = extract_user_from_path(source_path) or "unknown"
-        extracted_path = str(dest_path.relative_to(run_dir.parent))
+        # Relative to the output folder, the folder of the runs (#174)
+        extracted_path = stored_path(dest_path, run_dir.parent)
         return {
-            "local_path": str(dest_path),
+            "local_path": extracted_path,
             "extracted_path": extracted_path,
             "source_path": source_path,
             "artifact_type": artifact_type,
@@ -412,17 +406,13 @@ class SafariCacheExtractor(BaseExtractor):
         return None, None
 
     def _find_latest_manifest(self, output_dir: Path) -> Optional[Path]:
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if manifests:
             return manifests[-1]
         fallback = output_dir / "manifest.json"
         if fallback.exists():
             return fallback
         return None
-
-    def _generate_run_id(self) -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        return f"{timestamp}_{str(uuid.uuid4())[:8]}"
 
     def _get_e01_context(self, evidence_fs) -> Dict[str, Any]:
         try:

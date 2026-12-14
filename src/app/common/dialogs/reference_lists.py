@@ -9,13 +9,13 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, shown_item, stored_text
 
 
 class ReferenceListSelectorDialog(QDialog):
@@ -36,7 +36,7 @@ class ReferenceListSelectorDialog(QDialog):
         layout = QVBoxLayout()
 
         # Instructions
-        label = QLabel("Select file lists to match against:")
+        label = PlainLabel("Select file lists to match against:")
         layout.addWidget(label)
 
         # List widget for selection
@@ -44,7 +44,7 @@ class ReferenceListSelectorDialog(QDialog):
         self.list_widget.setSelectionMode(QListWidget.MultiSelection)
 
         for name in available_filelists:
-            item = QListWidgetItem(name)
+            item = shown_item(QListWidgetItem(), name)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Unchecked)
             self.list_widget.addItem(item)
@@ -99,7 +99,7 @@ class ReferenceListSelectorDialog(QDialog):
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
             if item.checkState() == Qt.Checked:
-                selected.append(item.text())
+                selected.append(stored_text(item))
         return selected
 
 
@@ -121,7 +121,7 @@ class HashListSelectorDialog(QDialog):
         layout = QVBoxLayout()
 
         # Instructions
-        label = QLabel(
+        label = PlainLabel(
             "Select hash lists to check against all images in this evidence.\n"
             "Matched images will be marked with the hash list name."
         )
@@ -133,7 +133,7 @@ class HashListSelectorDialog(QDialog):
         self.list_widget.setSelectionMode(QListWidget.MultiSelection)
 
         for name in available_hashlists:
-            item = QListWidgetItem(name)
+            item = shown_item(QListWidgetItem(), name)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Unchecked)
             self.list_widget.addItem(item)
@@ -153,7 +153,7 @@ class HashListSelectorDialog(QDialog):
         layout.addLayout(button_layout)
 
         # Info label
-        info_label = QLabel(
+        info_label = PlainLabel(
             "ℹ️ This will check ALL images in the current evidence against selected hash lists."
         )
         info_label.setStyleSheet("color: #666; font-style: italic;")
@@ -196,5 +196,5 @@ class HashListSelectorDialog(QDialog):
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
             if item.checkState() == Qt.Checked:
-                selected.append(item.text())
+                selected.append(stored_text(item))
         return selected

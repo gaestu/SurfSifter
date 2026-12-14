@@ -47,20 +47,24 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from .snss_parser import parse_snss_data, SNSSParseResult
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     require_file_list,
     glob_to_sql_like,
@@ -80,26 +84,25 @@ from ...._shared.extraction_warnings import (
     WARNING_TYPE_VERSION_UNSUPPORTED,
 )
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_browser_display_name
+from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     EmbeddedRootPathIndex,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_session_windows,
     insert_session_tabs,
     insert_session_tab_histories,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_sessions_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
     insert_urls,
 )
 from ...._shared.path_utils import normalize_evidence_path
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.sessions")
 
@@ -114,6 +117,16 @@ class ChromiumSessionsExtractor(BaseExtractor):
     Uses proper SNSS command parsing to extract URLs (all schemes),
     titles, timestamps, and navigation metadata.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "session_tab_history",
+        "session_tabs",
+        "session_windows",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -143,7 +156,9 @@ class ChromiumSessionsExtractor(BaseExtractor):
             return False, "No manifest.json found - run extraction first"
         try:
             manifest_data = json.loads(manifest.read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            # The ingestion then ends with the error of the read (#214:
+            # also RecursionError, a manifest nested too deeply to be parsed)
             return True, ""
         if isinstance(manifest_data, dict) and manifest_data.get("status") == "error":
             reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"
@@ -159,29 +174,8 @@ class ChromiumSessionsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Chromium Sessions\nFiles extracted: {file_count}\nRun ID: {data.get('run_id', 'N/A')}"
-        else:
-            status_text = "Chromium Sessions\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -201,7 +195,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Chromium sessions extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -234,18 +228,17 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for Chromium session files")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [b for b in browsers_to_search if b in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # Find the files through the file list, the only source (#91)
         try:
             files_by_partition, discovery_notes = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        except FileListError as exc:
+        except Exception as exc:
             # No file list, or which session files exist is unknown: no
             # filesystem is searched in its place.
-            return abort_on_file_list_error(
+            return abort_on_discovery_error(
                 exc, "session files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -279,6 +272,8 @@ class ChromiumSessionsExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_session_files), "Copying session files")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
@@ -305,6 +300,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
                                     output_dir,
                                     partition_index,
                                     callbacks,
+                                    output_names=output_names,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 file_index += 1
@@ -413,6 +409,19 @@ class ChromiumSessionsExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("extracted_path") for f in files if f.get("copy_status") != "error"), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"windows": 0, "tabs": 0}
+
         if manifest_data.get("status") == "error":
             # Nothing was extracted; keep the run's error status and reason
             reason = "; ".join(manifest_data.get("notes", [])) or "extraction ended with an error"
@@ -449,15 +458,6 @@ class ChromiumSessionsExtractor(BaseExtractor):
         # Accumulator for URL records across all session files (no deduplication)
         all_url_data: List[Dict] = []
 
-        # Clear previous data for this run
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = delete_sessions_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d session records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing session files")
 
         for i, file_entry in enumerate(files):
@@ -470,14 +470,19 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} session")
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type="sessions",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -491,24 +496,23 @@ class ChromiumSessionsExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    # Try local_filename first (new format), then extracted_path
-                    local_filename = file_entry.get("local_filename")
-                    if local_filename:
-                        db_path = output_dir / local_filename
-                    else:
-                        db_path = output_dir / db_path.name
-
-                counts, file_url_data = self._parse_snss_file(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    counts, file_url_data = self._parse_snss_file(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        records_parsed=counts.get("tabs", 0),
+                    )
 
                 total_windows += counts.get("windows", 0)
                 total_tabs += counts.get("tabs", 0)
@@ -516,19 +520,12 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 # Accumulate URL data (no deduplication - all events preserved)
                 all_url_data.extend(file_url_data)
 
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=counts.get("tabs", 0),
-                )
-
             except Exception as e:
                 error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -546,12 +543,9 @@ class ChromiumSessionsExtractor(BaseExtractor):
         # Cross-post all session URLs to unified urls table
         # Each URL+timestamp is a distinct forensic event for timeline reconstruction
         if all_url_data:
-            try:
-                insert_urls(evidence_conn, evidence_id, all_url_data)
-                evidence_conn.commit()
-                LOGGER.info("Cross-posted %d session URL events to urls table", len(all_url_data))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post session URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, all_url_data)
+            evidence_conn.commit()
+            LOGGER.info("Cross-posted %d session URL events to urls table", len(all_url_data))
 
         # Report ingested counts and finish
         if stats:
@@ -567,12 +561,6 @@ class ChromiumSessionsExtractor(BaseExtractor):
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
     # ─────────────────────────────────────────────────────────────────
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: sess_chromium_{timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"sess_chromium_{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
@@ -749,13 +737,16 @@ class ChromiumSessionsExtractor(BaseExtractor):
         file_info: Dict,
         output_dir: Path,
         partition_index: int,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
         """Copy file from evidence to workspace and collect metadata.
 
         Uses a hash suffix to ensure uniqueness when multiple files have the same
         browser/profile/type combination (e.g., legacy "Current Session" files from
-        different partitions or paths).
+        different partitions or paths). The hash is of the content and short:
+        ``output_names`` holds the names given in this run, so two files of the
+        evidence never get the same copy.
         """
         try:
             source_path = file_info["logical_path"]
@@ -789,7 +780,10 @@ class ChromiumSessionsExtractor(BaseExtractor):
             # Include partition index and hash suffix for uniqueness
             hash_suffix = md5[:8]
             filename = f"{browser}_{safe_profile}_{file_type}_p{partition_index}{timestamp_suffix}_{hash_suffix}"
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
+            filename = dest_path.name
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -801,7 +795,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "local_filename": filename,
                 "browser": browser,
                 "profile": profile,
@@ -860,7 +854,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
         """
         counts = {"windows": 0, "tabs": 0}
         url_data_for_aggregation: List[Dict] = []
-        source_file = file_entry.get("logical_path", str(file_path))
+        source_file = file_entry.get("logical_path", file_path.name)
 
         try:
             data = file_path.read_bytes()
@@ -876,7 +870,8 @@ class ChromiumSessionsExtractor(BaseExtractor):
                     item_name="file_read_error",
                     item_value=str(e),
                 )
-            return counts, url_data_for_aggregation
+            # Reported by the caller as a file that could not be ingested
+            raise
 
         # Parse using the proper SNSS parser (now returns extended info)
         parse_result = parse_snss_data(data)

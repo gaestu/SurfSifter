@@ -1,22 +1,21 @@
 """Session Form Data subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
 )
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .form_data_dialog import SessionFormDataDetailsDialog
 from .form_data_model import SessionFormDataTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SessionFormDataSubtab(BaseArtifactSubtab):
@@ -35,13 +34,13 @@ class SessionFormDataSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Field:"))
+        fl.addWidget(PlainLabel("Field:"))
         self.field_filter = QLineEdit()
         self.field_filter.setPlaceholderText("Filter by field name...")
         self.field_filter.setMaximumWidth(150)
         fl.addWidget(self.field_filter)
 
-        fl.addWidget(QLabel("URL:"))
+        fl.addWidget(PlainLabel("URL:"))
         self.url_filter = QLineEdit()
         self.url_filter.setPlaceholderText("Filter by URL...")
         self.url_filter.setMaximumWidth(200)
@@ -67,8 +66,7 @@ class SessionFormDataSubtab(BaseArtifactSubtab):
         t.setColumnWidth(6, 140)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:

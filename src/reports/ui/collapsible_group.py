@@ -6,11 +6,11 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
-    QLabel,
     QFrame,
     QSizePolicy,
 )
 from PySide6.QtCore import Signal, Qt, QPropertyAnimation, QEasingCurve
+from app.common.gui_text import PlainLabel
 
 
 class CollapsibleGroupBox(QFrame):
@@ -89,13 +89,13 @@ class CollapsibleGroupBox(QFrame):
         header_layout.setSpacing(8)
 
         # Collapse indicator
-        self._indicator = QLabel("▼")
+        self._indicator = PlainLabel("▼")
         self._indicator.setFixedWidth(16)
         self._indicator.setStyleSheet("font-size: 10px; color: palette(text);")
         header_layout.addWidget(self._indicator)
 
         # Title
-        self._title_label = QLabel(self._title)
+        self._title_label = PlainLabel(self._title)
         self._title_label.setStyleSheet("font-weight: bold;")
         header_layout.addWidget(self._title_label)
 

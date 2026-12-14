@@ -5,7 +5,7 @@ Use this checklist to get a case running end-to-end.
 1. **Create a case**
    - File menu -> **Open/Create Case** -> choose an empty directory
 2. **Add evidence**
-   - Evidence tab -> **Add E01 image** (segments auto-detected)
+   - **Add Evidence** -> choose the E01 image (segments auto-detected), or **Add Folder** for a mounted image or a logical copy
 3. **Run extractors**
    - Extraction tab -> select desired extractors -> **Start**
 4. **Review results**
@@ -19,8 +19,8 @@ The **Case** tab provides an **⚡ Extract & Ingest All Selected** button that r
 
 - See the selected evidences (read-only list).
 - Pick extractors from the full registry with Select All / Select None shortcuts.
-- Configure individual extractors before running.
-- Choose an ingestion mode: **Overwrite**, **Append**, or **Skip if exists**.
+- Set the options of an extractor that has settings (**Configure Selected…**; Filesystem Images, Browser Carver, bulk_extractor, SwiftBeaver, DPAPI Decrypt). The browser extractors have none and always extract everything.
+- Choose an ingestion mode: **Overwrite** or **Skip if exists**. An ingestion replaces the rows the extractor wrote before (see Extraction → What an ingestion does with the earlier rows).
 
 Evidences are processed sequentially; progress is tracked in the main window.
 

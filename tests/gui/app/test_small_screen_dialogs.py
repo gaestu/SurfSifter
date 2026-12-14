@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import importlib
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List
@@ -14,7 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QDate, QEvent, QMargins, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QPixmap, QShowEvent, QWheelEvent
+from PySide6.QtGui import QFont, QFontMetrics, QPixmap, QShowEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from app.common.dialogs.extraction import CaseWideExtractIngestDialog
 from app.common import screen_fit
+from app.common.gui_text import markup
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import ContentScrollArea, add_dialog_body, ignore_wheel
 from app.config.settings import AppSettings
@@ -44,6 +46,15 @@ from core.tool_registry import ToolRegistry
 from extractors import ExtractorRegistry
 
 pytestmark = pytest.mark.gui_offscreen
+
+
+@pytest.fixture(autouse=True)
+def _home_of_the_test(tmp_path, monkeypatch):
+    """find_tool reads tool_paths.json below the home folder: not the real one (#169)."""
+    home = tmp_path / "home_of_the_test"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
 
 SRC = Path(__file__).resolve().parents[3] / "src"
 MAX_HEIGHT = 600
@@ -283,10 +294,14 @@ def _image_preview():
 
 
 def _similar_images():
-    from app.features.images.similar_dialog import SimilarImagesDialog
+    from app.common.dialogs.similar_images import SimilarImagesDialog, SimilarReference, similar_count_line
 
     rows = [(f"{LONG_TEXT}{number}.jpg", number % 11, "very similar") for number in range(500)]
-    return SimilarImagesDialog(rows, 10)
+    # A long name, URL and path of the reference picture do not widen the dialog
+    reference = SimilarReference(f"{LONG_TEXT}.jpg", (("URL", LONG_URL), ("Path", LONG_URL)), "ffffffffffffffff")
+    return SimilarImagesDialog(
+        rows, 10, reference=reference, count_line=similar_count_line(123_456, 7_890, 12) + " " + LONG_TEXT
+    )
 
 
 def _screenshot(width: int, height: int):
@@ -305,7 +320,9 @@ def _sandbox():
     pytest.importorskip("PySide6.QtWebEngineWidgets")
     from app.common.dialogs.sandbox_browser import SandboxBrowserDialog
 
-    return SandboxBrowserDialog("about:blank")
+    # The dialog loads only http and https addresses; this one is on the
+    # workstation and answers nothing
+    return SandboxBrowserDialog("http://127.0.0.1:9/")
 
 
 def _create_case():
@@ -331,6 +348,30 @@ def _import():
     return dialog
 
 
+def _add_folder():
+    from app.common.dialogs.add_folder_evidence import AddFolderEvidenceDialog
+
+    # A folder that can be written to: the warning is shown too
+    dialog = AddFolderEvidenceDialog(SRC / "no_case", [f"ev{index}" for index in range(30)])
+    dialog.folder_edit.setText(tempfile.gettempdir())
+    dialog.label_edit.setText("ev1")  # a name the case has: the error text is shown
+    return dialog
+
+
+def _evidence_name():
+    from app.common.dialogs.evidence_name import EvidenceNameDialog
+
+    # A long path, and a name the case has: the error text is shown
+    dialog = EvidenceNameDialog(
+        Path("/mnt") / ("long_folder_name_" * 12) / "suspect.E01",
+        "suspect_2",
+        [f"ev{index}" for index in range(30)] + ["suspect"],
+        taken_by="suspect",
+    )
+    dialog.label_edit.setText("suspect")
+    return dialog
+
+
 def _remove_evidence():
     from app.common.dialogs.remove_evidence import RemoveEvidenceDialog
 
@@ -342,13 +383,24 @@ def _remove_evidence():
     return dialog
 
 
+def _relink_image():
+    from app.common.dialogs.relink_image import RelinkImageDialog
+
+    evidences = [{"id": index, "label": f"ev{index}", "source_path": f"/path/ev{index}.E01"} for index in range(30)]
+    evidences.append({"id": 99, "label": "folder", "source_path": "/path/folder"})
+    dialog = RelinkImageDialog(evidences)
+    dialog.radio_buttons[0].click()
+    dialog.set_image_path(Path("/new/place/ev0.E01"))
+    return dialog
+
+
 def _deduplicate():
     from app.common.dialogs.deduplicate_urls import DeduplicateUrlsDialog
 
     case_data = MagicMock()
     case_data.list_url_sources.return_value = [f"source{index}" for index in range(30)]
     dialog = DeduplicateUrlsDialog(case_data, 1)
-    dialog.preview_label.setText("<br>".join(["line"] * 8))
+    dialog.preview_label.setText(markup("<br>").join(["line"] * 8))
     dialog.progress_bar.setVisible(True)
     return dialog
 
@@ -432,6 +484,7 @@ def _module_picker():
 
 
 DIALOGS: Dict[str, Callable[[], QDialog]] = {
+    "AddFolderEvidenceDialog": _add_folder,
     "AddFileListDialog": lambda: _add_list("app.common.dialogs.add_filelist", "AddFileListDialog"),
     "AddUrlListDialog": lambda: _add_list("app.common.dialogs.add_urllist", "AddUrlListDialog"),
     "BatchHashListImportDialog": lambda: _batch("BatchHashListImportDialog"),
@@ -442,6 +495,7 @@ DIALOGS: Dict[str, Callable[[], QDialog]] = {
     "CreateTagDialog": lambda: _tag_dialog("CreateTagDialog"),
     "DeduplicateUrlsDialog": _deduplicate,
     "DownloadManagerDialog": _download_manager,
+    "EvidenceNameDialog": _evidence_name,
     "ExportDialog": _export,
     "ExtractAndIngestDialog": _extract_and_ingest,
     "HashListSelectorDialog": _hash_list,
@@ -454,6 +508,7 @@ DIALOGS: Dict[str, Callable[[], QDialog]] = {
     "PurgeDataDialog": _purge,
     "ReferenceListSelectorDialog": _reference_list,
     "RelatedUrlsEmailsDialog": _related,
+    "RelinkImageDialog": _relink_image,
     "RemoveEvidenceDialog": _remove_evidence,
     "RenameTagDialog": lambda: _tag_dialog("RenameTagDialog"),
     "SandboxBrowserDialog": _sandbox,
@@ -521,7 +576,6 @@ def shown_dialogs(monkeypatch):
         return QDialog.Rejected
 
     monkeypatch.setattr(QDialog, "exec", fake_exec)
-    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args: None))  # no options
     return checked
 
 
@@ -531,7 +585,8 @@ def test_configuration_dialogs_from_the_extractors_tab(qtbot, shown_dialogs):
     extractors = ExtractorRegistry().get_all()
     for extractor in extractors:
         tab._show_config_dialog(extractor)
-    assert len(shown_dialogs) >= 40
+    # Only the extractors with a configuration have a dialog (#162)
+    assert len(shown_dialogs) == len([e for e in extractors if e.has_configuration]) == 5
     assert len(set(shown_dialogs)) == len(shown_dialogs)
 
 
@@ -541,7 +596,7 @@ def test_configuration_dialogs_from_the_case_wide_dialog(qtbot, shown_dialogs):
     for row in range(dialog.extractor_list.count()):
         dialog.extractor_list.setCurrentRow(row)
         dialog._configure_selected_extractor()
-    assert len(shown_dialogs) >= 35  # only extractors that can extract
+    assert len(shown_dialogs) == 5  # the extractors with a configuration (#162)
 
 
 def test_configuration_is_read_after_ok(qtbot, monkeypatch):
@@ -675,7 +730,6 @@ def test_configuration_dialogs_open_without_scrolling(qtbot, large_screen, monke
         return QDialog.Rejected
 
     monkeypatch.setattr(QDialog, "exec", fake_exec)
-    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args: None))  # no options
     tab = ExtractionTab(1)
     qtbot.addWidget(tab)
     for extractor in ExtractorRegistry().get_all():
@@ -686,9 +740,11 @@ def test_configuration_dialogs_open_without_scrolling(qtbot, large_screen, monke
     "name,width,height",
     [
         ("AddFileListDialog", 600, 500),
+        ("AddFolderEvidenceDialog", 640, 430),
         ("AddUrlListDialog", 600, 500),
         ("BatchHashListImportDialog", 600, 500),
         ("CaseWideExtractIngestDialog", 700, 600),
+        ("EvidenceNameDialog", 560, 260),
         ("ExtractAndIngestDialog", 800, 600),
         ("ImagePreviewDialog", 1100, 750),
         ("ModulePickerDialog", 700, 500),
@@ -711,16 +767,48 @@ def test_dialogs_without_a_fixed_size_open_at_their_size_hint(qtbot, large_scree
         assert dialog.height() == dialog.sizeHint().height(), name
 
 
-def test_remove_evidence_shows_long_source_paths(qtbot, large_screen):
+@pytest.fixture
+def application_font():
+    """Set the font of the application for one test, then put the old one back."""
+    original = QFont(QApplication.font())
+    yield QApplication.setFont
+    QApplication.setFont(original)
+
+
+@pytest.mark.parametrize("count", [1, 8], ids=["one evidence", "list scrolls"])
+@pytest.mark.parametrize("font_change", ["none", "larger", "wider"])
+def test_remove_evidence_shows_long_source_paths(qtbot, large_screen, application_font, font_change, count):
+    """Also with a larger font, and with a font whose text is wider for its height.
+
+    The width of a text compared with the height of the font differs between
+    font families, so the letter spacing makes the text wider here whatever
+    fonts the machine has.
+    """
     from app.common.dialogs.remove_evidence import RemoveEvidenceDialog
 
+    default_font = QApplication.font()
+    font = QFont(default_font)
+    if font_change == "larger":
+        font.setPointSizeF(font.pointSizeF() * 2)
+    elif font_change == "wider":
+        font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 150)
+    application_font(font)
+
     path = "/mnt/very/long/path/to/evidence/images/case-2025/4Dell_Latitude_CPi.E01"
-    dialog = RemoveEvidenceDialog([{"id": 1, "label": "ev", "source_path": path}], lambda evidence_id: {})
+    evidences = [{"id": i, "label": f"ev{i}", "source_path": path} for i in range(1, count + 1)]
+    dialog = RemoveEvidenceDialog(evidences, lambda evidence_id: {})
     qtbot.addWidget(dialog)
     dialog.show()
     _settle()
     radio = dialog.radio_buttons[1]
-    assert radio.visibleRegion().boundingRect().width() >= radio.fontMetrics().horizontalAdvance(f"    Source: {path}")
+    line = f"    Source: {path}"
+    if font_change != "none":
+        assert radio.fontMetrics().horizontalAdvance(line) > QFontMetrics(default_font).horizontalAdvance(line) * 1.4
+    area = next(area for area in dialog.findChildren(QScrollArea) if area.widget() is radio.parentWidget())
+    assert area.verticalScrollBar().isVisible() == (count > 1)
+    assert radio.visibleRegion().boundingRect().width() >= radio.fontMetrics().horizontalAdvance(line)
+    # The button also needs room for its indicator beside the text
+    assert radio.visibleRegion().boundingRect().width() >= radio.sizeHint().width()
 
 
 def test_deduplicate_keeps_result_and_warning_visible(qtbot):
@@ -1000,7 +1088,7 @@ def test_wheel_does_not_change_extractor_configuration(qtbot, monkeypatch):
         return QDialog.Rejected
 
     monkeypatch.setattr(QDialog, "exec", fake_exec)
-    # File List is not in the list: it has no configuration since #103
-    for name in ("filesystem_images", "swiftbeaver", "cache_simple", "browser_carver"):
+    # File List has no configuration since #103, Chromium Cache since #162
+    for name in ("filesystem_images", "swiftbeaver", "bulk_extractor", "browser_carver"):
         tab._show_config_dialog(ExtractorRegistry().get(name))
     assert len(wheeled) == 4 and all(wheeled)

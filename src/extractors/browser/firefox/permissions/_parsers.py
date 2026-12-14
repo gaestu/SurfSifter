@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Set, TYPE_CHECKING
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from core.logging import get_logger
 from extractors._shared.timestamps import prtime_to_datetime
 
@@ -56,6 +57,7 @@ def parse_permissions_file(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    on_error: Optional[Callable[[str, str], Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Parse Firefox permissions.sqlite and return permission records.
@@ -66,6 +68,8 @@ def parse_permissions_file(
         run_id: Current extraction run ID
         discovered_by: Extractor identification string
         warning_collector: Optional collector for schema warnings
+        on_error: Optional ``callbacks.on_error``; told when the file cannot
+            be opened or read to the end (the records read so far are returned)
 
     Returns:
         List of permission record dicts ready for database insertion
@@ -79,7 +83,7 @@ def parse_permissions_file(
     source_file = file_entry.get("logical_path", str(file_path))
 
     try:
-        conn = sqlite3.connect(f"file:{file_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(file_path)
         conn.row_factory = sqlite3.Row
     except Exception as e:
         LOGGER.error("Failed to open permissions.sqlite: %s", e)
@@ -89,6 +93,8 @@ def parse_permissions_file(
                 error=str(e),
                 artifact_type="permissions",
             )
+        if on_error:
+            on_error(f"Could not open {source_file}", str(e))
         return []
 
     records = []
@@ -233,6 +239,8 @@ def parse_permissions_file(
                 error=str(e),
                 artifact_type="permissions",
             )
+        if on_error:
+            on_error(f"Could not read {source_file} to the end", str(e))
     finally:
         try:
             conn.close()
@@ -253,6 +261,7 @@ def parse_content_prefs_file(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    on_error: Optional[Callable[[str, str], Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Parse Firefox content-prefs.sqlite and return preference records.
@@ -270,6 +279,8 @@ def parse_content_prefs_file(
         run_id: Current extraction run ID
         discovered_by: Extractor identification string
         warning_collector: Optional collector for schema warnings
+        on_error: Optional ``callbacks.on_error``; told when the file cannot
+            be opened or read to the end (the records read so far are returned)
 
     Returns:
         List of permission record dicts ready for database insertion
@@ -283,7 +294,7 @@ def parse_content_prefs_file(
     source_file = file_entry.get("logical_path", str(file_path))
 
     try:
-        conn = sqlite3.connect(f"file:{file_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(file_path)
         conn.row_factory = sqlite3.Row
     except Exception as e:
         LOGGER.error("Failed to open content-prefs.sqlite: %s", e)
@@ -293,6 +304,8 @@ def parse_content_prefs_file(
                 error=str(e),
                 artifact_type="content_prefs",
             )
+        if on_error:
+            on_error(f"Could not open {source_file}", str(e))
         return []
 
     records = []
@@ -397,6 +410,8 @@ def parse_content_prefs_file(
                 error=str(e),
                 artifact_type="content_prefs",
             )
+        if on_error:
+            on_error(f"Could not read {source_file} to the end", str(e))
     finally:
         try:
             conn.close()

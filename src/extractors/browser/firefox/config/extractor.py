@@ -5,17 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     PartitionUnavailable,
     discover_from_file_list,
     glob_to_sql_like,
@@ -26,18 +24,24 @@ from ...._shared.file_list_discovery import (
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from .._patterns import FIREFOX_BROWSERS, detect_browser_from_path, extract_profile_from_path, get_artifact_patterns
 from ._parser import parse_firefox_pref_file
 from core.database import (
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.browser_config import delete_browser_config_by_run, insert_browser_configs
+from core.database.helpers.browser_config import insert_browser_configs
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.config")
 
@@ -46,6 +50,9 @@ MAX_CONFIG_FILE_BYTES = 16 * 1024 * 1024
 
 class FirefoxConfigExtractor(BaseExtractor):
     """Extract curated Firefox prefs.js and user.js settings."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_config", "browser_cache_inventory", "extraction_warnings")
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -76,31 +83,8 @@ class FirefoxConfigExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=self.SUPPORTED_BROWSERS,
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = (
-                f"Firefox Browser Config\n"
-                f"Files extracted: {file_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Firefox Browser Config\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -119,7 +103,7 @@ class FirefoxConfigExtractor(BaseExtractor):
     ) -> bool:
         callbacks.on_step("Initializing Firefox browser config extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         evidence_conn = config.get("evidence_conn")
@@ -145,8 +129,7 @@ class FirefoxConfigExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
-        browsers_to_search = [browser for browser in browsers_to_search if browser in self.SUPPORTED_BROWSERS]
+        browsers_to_search = list(self.SUPPORTED_BROWSERS)
 
         # The file list is the only source for discovery (all partitions)
         callbacks.on_step("Scanning for Firefox config files")
@@ -157,8 +140,8 @@ class FirefoxConfigExtractor(BaseExtractor):
                 browsers_to_search,
                 callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "config files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -175,6 +158,8 @@ class FirefoxConfigExtractor(BaseExtractor):
             LOGGER.info("No Firefox config files found")
         else:
             callbacks.on_progress(0, total_files, "Copying Firefox config files")
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_index in self._sorted_partitions(files_by_partition):
                 files = self._sorted_file_entries(files_by_partition[partition_index])
                 if callbacks.is_cancelled():
@@ -201,7 +186,10 @@ class FirefoxConfigExtractor(BaseExtractor):
                                 total_files,
                                 f"Copying {file_info['browser']} {file_info['file_type']}",
                             )
-                            extracted_file = self._extract_file(partition_fs, file_info, output_dir, callbacks)
+                            extracted_file = self._extract_file(
+                                partition_fs, file_info, output_dir, callbacks,
+                                output_names=output_names,
+                            )
                             manifest_data["files"].append(extracted_file)
                             if extracted_file.get("copy_status") == "error":
                                 record_failed_copy(
@@ -264,6 +252,24 @@ class FirefoxConfigExtractor(BaseExtractor):
         files = self._sorted_file_entries(manifest_data.get("files", []))
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"records": 0, "config_records": 0}
+
         stats = StatisticsCollector.instance()
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
@@ -273,11 +279,6 @@ class FirefoxConfigExtractor(BaseExtractor):
             run_id=run_id,
             evidence_id=evidence_id,
         )
-
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_config_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
 
         total_records = 0
         buffered_records: List[Dict[str, Any]] = []
@@ -300,13 +301,17 @@ class FirefoxConfigExtractor(BaseExtractor):
                     )
                     continue
 
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type="config",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(extracted_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -319,10 +324,6 @@ class FirefoxConfigExtractor(BaseExtractor):
                     file_md5=file_entry.get("md5"),
                     file_sha256=file_entry.get("sha256"),
                 )
-
-                extracted_path = Path(file_entry["extracted_path"])
-                if not extracted_path.is_absolute():
-                    extracted_path = output_dir / extracted_path
 
                 try:
                     self._validate_config_file_size(extracted_path, file_entry)
@@ -337,6 +338,7 @@ class FirefoxConfigExtractor(BaseExtractor):
                         source_file=file_entry["logical_path"],
                         item_value=str(exc),
                     )
+                    callbacks.on_error(f"Could not read {file_entry['logical_path']}", str(exc))
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -354,6 +356,7 @@ class FirefoxConfigExtractor(BaseExtractor):
                         source_file=file_entry["logical_path"],
                         item_value=str(exc),
                     )
+                    callbacks.on_error(f"Could not read {file_entry['logical_path']}", str(exc))
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -477,7 +480,10 @@ class FirefoxConfigExtractor(BaseExtractor):
         file_info: Dict[str, Any],
         output_dir: Path,
         callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
+        # output_names holds the names given in this run: a second file that
+        # would get the same name (the hash is short) gets a numbered copy
         source_path = file_info["logical_path"]
         browser = file_info.get("browser") or "firefox"
         profile = file_info.get("profile") or "Default"
@@ -510,7 +516,9 @@ class FirefoxConfigExtractor(BaseExtractor):
             safe_profile = re.sub(r"[^A-Za-z0-9_-]", "_", str(profile))[:40] or "Default"
             path_hash = hashlib.sha256(source_path.encode("utf-8")).hexdigest()[:10]
             filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{file_type}.js"
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
             file_content = evidence_fs.read_file(source_path)
@@ -522,7 +530,7 @@ class FirefoxConfigExtractor(BaseExtractor):
                 "file_size_bytes": len(file_content),
                 "md5": hashlib.md5(file_content).hexdigest(),
                 "sha256": hashlib.sha256(file_content).hexdigest(),
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": file_info.get("profile"),
                 "file_type": file_type,
@@ -584,10 +592,6 @@ class FirefoxConfigExtractor(BaseExtractor):
         if filename == "user.js":
             return "user_js"
         return None
-
-    def _generate_run_id(self) -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        return f"{timestamp}_{str(uuid.uuid4())[:8]}"
 
     @staticmethod
     def _sorted_partitions(mapping) -> List[Optional[int]]:

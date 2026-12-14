@@ -462,12 +462,6 @@ class TestSystemMacosPlistExtractor:
         result = ext.get_output_dir(tmp_path, "test-evidence")
         assert result == tmp_path / "evidences" / "test-evidence" / "macos_plist"
 
-    def test_generate_run_id(self):
-        from extractors.system.macos_plist import SystemMacosPlistExtractor
-        ext = SystemMacosPlistExtractor()
-        run_id = ext._generate_run_id()
-        assert "_" in run_id
-        assert len(run_id) > 10
 
 
 # ---------------------------------------------------------------------------

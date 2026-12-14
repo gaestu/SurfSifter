@@ -1,8 +1,6 @@
 """Open Tabs subtab widget for session restore data."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -13,8 +11,9 @@ from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import SessionDetailsDialog
 from .model import SessionTabsTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class OpenTabsSubtab(BaseArtifactSubtab):
@@ -48,8 +47,7 @@ class OpenTabsSubtab(BaseArtifactSubtab):
         t.setColumnWidth(8, 140)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:

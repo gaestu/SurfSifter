@@ -233,6 +233,68 @@
       },
       "additionalProperties": false
     },
+    "tool_calls": {
+      "type": "array",
+      "description": "Every call of an external program of the run (the carver, ewfmount, fusermount), in the order of the calls, with the id of its process_log row (issue #126).",
+      "items": {
+        "type": "object",
+        "required": [
+          "tool",
+          "command"
+        ],
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "arguments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stderr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "process_log_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      }
+    },
     "audit": {
       "type": "object",
       "properties": {

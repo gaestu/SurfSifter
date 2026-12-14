@@ -169,7 +169,12 @@ def test_file_in_the_file_list_is_copied_without_a_search(
     assert manifest["status"] == "ok"
     assert [entry["source_path"] for entry in manifest["files"]] == ["/" + path]
     assert fs.scanned_patterns == []
-    assert fs.read_paths == ["/" + path]
+    # The -wal, -journal and -shm of a database are read by their path beside it (#151)
+    companions = (
+        ["/" + path + suffix for suffix in ("-wal", "-journal", "-shm")]
+        if path.endswith("History.db") else []
+    )
+    assert fs.read_paths == ["/" + path, *companions]
     callbacks.on_error.assert_not_called()
 
 

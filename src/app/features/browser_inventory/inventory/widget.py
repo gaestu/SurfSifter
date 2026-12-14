@@ -1,11 +1,14 @@
 """Inventory subtab widget — browser artifact files with extraction status."""
 from __future__ import annotations
 
-import logging
 import subprocess
 import sys
 from pathlib import Path
 
+from core import executable_lookup
+from core.database import slugify_label
+from core.extracted_paths import extracted_file_location
+from core.output_paths import OutputPathError
 from core.subprocess_env import clean_subprocess_env
 
 from PySide6.QtCore import Qt
@@ -14,7 +17,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -22,12 +24,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text, shown_text
 
 from app.features.browser_inventory._base import SubtabContext
 from .model import BrowserInventoryModel
 from .dialog import BrowserInventoryDetailsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class InventorySubtab(QWidget):
@@ -61,19 +65,19 @@ class InventorySubtab(QWidget):
         # Filter controls
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Browser:"))
+        filter_layout.addWidget(PlainLabel("Browser:"))
         self.browser_filter = QComboBox()
         self.browser_filter.addItem("All", "")
         self.browser_filter.currentIndexChanged.connect(self._apply_filters)
         filter_layout.addWidget(self.browser_filter)
 
-        filter_layout.addWidget(QLabel("Type:"))
+        filter_layout.addWidget(PlainLabel("Type:"))
         self.type_filter = QComboBox()
         self.type_filter.addItem("All", "")
         self.type_filter.currentIndexChanged.connect(self._apply_filters)
         filter_layout.addWidget(self.type_filter)
 
-        filter_layout.addWidget(QLabel("Status:"))
+        filter_layout.addWidget(PlainLabel("Status:"))
         self.status_filter = QComboBox()
         self.status_filter.addItem("All", "")
         self.status_filter.addItem("OK", "ok")
@@ -117,7 +121,7 @@ class InventorySubtab(QWidget):
 
         layout.addWidget(self.table_view)
 
-        self.status_label = QLabel()
+        self.status_label = PlainLabel()
         self._update_status()
         layout.addWidget(self.status_label)
 
@@ -146,12 +150,12 @@ class InventorySubtab(QWidget):
     def _populate_filters(self):
         browsers = self.model.get_available_browsers()
         for browser in browsers:
-            self.browser_filter.addItem(browser.capitalize(), browser)
+            self.browser_filter.addItem(shown_text(browser.capitalize()), browser)
 
         types = self.model.get_available_types()
         for artifact_type in types:
             display_name = artifact_type.replace("_", " ").title()
-            self.type_filter.addItem(display_name, artifact_type)
+            self.type_filter.addItem(shown_text(display_name), artifact_type)
 
     def _apply_filters(self):
         browser = self.browser_filter.currentData() or ""
@@ -209,36 +213,42 @@ class InventorySubtab(QWidget):
         if not extracted_path:
             return
 
-        evidence_label = self.model._get_evidence_label()
-        run_id = row_data.get("run_id", "")
-        artifact_type = row_data.get("artifact_type", "")
-
-        extractor_name_map = {
-            "history": "browser_history",
-            "cache_simple": "cache_simple",
-            "cache_firefox": "cache_firefox",
-        }
-        extractor_name = extractor_name_map.get(artifact_type, artifact_type)
-
-        full_path = (
-            self.ctx.case_folder / "evidences" / evidence_label
-            / extractor_name / run_id / extracted_path
+        evidence_dir = (
+            self.ctx.case_folder / "evidences"
+            / slugify_label(self.model._get_evidence_label(), self.model.evidence_id)
         )
+        try:
+            full_path = extracted_file_location(evidence_dir, extracted_path, row_data.get("run_id"))
+        except OutputPathError:
+            QMessageBox.warning(
+                self, "File Not Found",
+                plain_text(f"The stored path does not lead into the evidence folder:\n\n{extracted_path}"),
+            )
+            return
 
         if not full_path.exists():
-            QMessageBox.warning(self, "File Not Found", f"Extracted file not found:\n\n{full_path}")
+            QMessageBox.warning(self, "File Not Found", plain_text(f"Extracted file not found:\n\n{full_path}"))
+            return
+
+        if sys.platform == "win32":
+            program, arguments = "explorer", ["/select,", str(full_path)]
+        elif sys.platform == "darwin":
+            program, arguments = "open", ["-R", str(full_path)]
+        else:
+            program, arguments = "xdg-open", [str(full_path.parent)]
+
+        # Started with its full path: a bare name is also looked up in the
+        # folder the application was started from (Windows)
+        program_path = executable_lookup.find_executable(program)
+        if not program_path:
+            QMessageBox.warning(self, "Error", plain_text(f"Failed to open file browser:\n\n{program} was not found."))
             return
 
         try:
-            if sys.platform == "win32":
-                subprocess.run(["explorer", "/select,", str(full_path)], env=clean_subprocess_env())
-            elif sys.platform == "darwin":
-                subprocess.run(["open", "-R", str(full_path)], env=clean_subprocess_env())
-            else:
-                subprocess.run(["xdg-open", str(full_path.parent)], env=clean_subprocess_env())
+            subprocess.run([program_path, *arguments], env=clean_subprocess_env())
         except Exception as e:
             logger.error(f"Failed to open file browser: {e}", exc_info=True)
-            QMessageBox.warning(self, "Error", f"Failed to open file browser:\n\n{e}")
+            QMessageBox.warning(self, "Error", plain_text(f"Failed to open file browser:\n\n{e}"))
 
     def _copy_path(self, row_data: dict):
         logical_path = row_data.get("logical_path", "")

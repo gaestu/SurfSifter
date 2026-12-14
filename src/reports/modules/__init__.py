@@ -42,6 +42,7 @@ from .system_summary import SystemSummaryModule
 from .tagged_file_list import TaggedFileListModule
 from .url_activity_timeline import UrlActivityTimelineModule
 from .url_summary import UrlSummaryModule
+from .url_visit_timeline import UrlVisitTimelineModule
 from .web_storage_details import WebStorageDetailsModule
 
 __all__ = [
@@ -73,5 +74,6 @@ __all__ = [
     "TaggedFileListModule",
     "UrlActivityTimelineModule",
     "UrlSummaryModule",
+    "UrlVisitTimelineModule",
     "WebStorageDetailsModule",
 ]

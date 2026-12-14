@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageFile
 
 from app.services import thumbnailer
 from core import image_codecs
@@ -424,3 +424,189 @@ def test_size_is_normalised_in_the_file_name(tmp_path: Path) -> None:
     cache_dir = tmp_path / "thumbs"
     assert thumbnailer.thumbnail_cache_path(image_path, cache_dir, (0, 180.0)).name.endswith("_1x180.jpg")
     assert thumbnailer.thumbnail_cache_path(image_path, cache_dir).name.endswith("_200x200.jpg")
+
+
+# ---------------------------------------------------------------------------
+# Why there is no thumbnail (issue #217)
+# ---------------------------------------------------------------------------
+
+
+def test_make_thumbnail_of_a_picture_gives_its_path(tmp_path: Path) -> None:
+    image_path = tmp_path / "photo.jpg"
+    _write_photo(image_path)
+
+    outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
+
+    assert outcome.path == thumbnailer.thumbnail_cache_path(image_path, tmp_path / "thumbs")
+    assert outcome.failure is None
+
+
+def test_a_missing_file_is_missing(tmp_path: Path) -> None:
+    outcome = thumbnailer.make_thumbnail(tmp_path / "gone.jpg", tmp_path / "thumbs")
+
+    assert outcome.path is None
+    assert outcome.failure == thumbnailer.SOURCE_MISSING
+
+
+def test_a_missing_svg_file_is_missing(tmp_path: Path) -> None:
+    outcome = thumbnailer.make_thumbnail(tmp_path / "gone.svg", tmp_path / "thumbs")
+
+    assert outcome.failure == thumbnailer.SOURCE_MISSING
+
+
+def test_a_missing_file_with_a_cached_thumbnail_is_missing(tmp_path: Path) -> None:
+    image_path = tmp_path / "photo.jpg"
+    cache_dir = tmp_path / "thumbs"
+    _write_photo(image_path)
+    assert thumbnailer.ensure_thumbnail(image_path, cache_dir) is not None
+    image_path.unlink()
+
+    outcome = thumbnailer.make_thumbnail(image_path, cache_dir)
+
+    assert outcome.failure == thumbnailer.SOURCE_MISSING
+    assert not any(cache_dir.glob("*.jpg"))
+
+
+@pytest.mark.parametrize(
+    "name, content",
+    [
+        ("page.jpg", b"<!DOCTYPE html><html><body>Not found</body></html>"),
+        ("empty.png", b""),
+    ],
+)
+def test_a_file_that_is_no_picture_is_not_a_picture(tmp_path: Path, name: str, content: bytes) -> None:
+    image_path = tmp_path / name
+    image_path.write_bytes(content)
+
+    outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
+
+    assert outcome.path is None
+    assert outcome.failure == thumbnailer.NOT_A_PICTURE
+
+
+# A cut-off picture depends on one setting of Pillow for the whole process,
+# ImageFile.LOAD_TRUNCATED_IMAGES: off, it is no picture; on, Pillow decodes
+# the part that is there. WeasyPrint switches it on when it is imported, so
+# these tests set it themselves.
+
+
+def _cut_picture(tmp_path: Path, fmt: str, name: str, keep: int = 0) -> Path:
+    """A 300x200 picture cut in half, or after ``keep`` bytes."""
+    whole = tmp_path / f"whole_{name}"
+    Image.new("RGB", (300, 200), color=(10, 100, 200)).save(whole, format=fmt)
+    data = whole.read_bytes()
+    image_path = tmp_path / name
+    image_path.write_bytes(data[: keep or len(data) // 2])
+    return image_path
+
+
+@pytest.mark.parametrize("fmt, name", [("JPEG", "cut.jpg"), ("PNG", "cut.png")])
+def test_no_picture_is_made_of_a_cut_off_picture_with_the_setting_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fmt: str, name: str
+) -> None:
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", False)
+    image_path = _cut_picture(tmp_path, fmt, name)
+
+    outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
+
+    assert outcome.path is None
+    assert outcome.failure == thumbnailer.NOT_A_PICTURE
+
+
+@pytest.mark.parametrize("fmt, name", [("JPEG", "cut.jpg"), ("PNG", "cut.png")])
+def test_a_thumbnail_is_made_of_a_cut_off_picture_with_the_setting_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fmt: str, name: str
+) -> None:
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", True)
+    image_path = _cut_picture(tmp_path, fmt, name)
+
+    outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
+
+    assert outcome.path is not None and outcome.path.exists()
+    assert outcome.failure is None
+
+
+@pytest.mark.parametrize("setting", [False, True], ids=["setting_off", "setting_on"])
+@pytest.mark.parametrize("fmt, name", [("JPEG", "cut.jpg"), ("PNG", "cut.png")])
+def test_a_picture_cut_after_30_bytes_is_no_picture_with_the_setting_off_and_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fmt: str, name: str, setting: bool
+) -> None:
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", setting)
+    image_path = _cut_picture(tmp_path, fmt, name, keep=30)
+
+    outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
+
+    assert outcome.path is None
+    assert outcome.failure == thumbnailer.NOT_A_PICTURE
+
+
+def test_an_invalid_svg_file_is_not_a_picture(tmp_path: Path) -> None:
+    image_path = tmp_path / "invalid.svg"
+    image_path.write_text("<svg><g><invalid></svg", encoding="utf-8")
+
+    outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
+
+    assert outcome.failure == thumbnailer.NOT_A_PICTURE
+
+
+@pytest.mark.parametrize("name", ["locked.jpg", "locked.svg"])
+def test_a_file_that_cannot_be_read_was_not_read(tmp_path: Path, name: str) -> None:
+    image_path = tmp_path / name
+    if name.endswith(".svg"):
+        _write_svg(image_path)
+    else:
+        _write_photo(image_path)
+    os.chmod(image_path, 0)
+    try:
+        try:
+            image_path.read_bytes()
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("the file can be read without permission (a superuser)")
+        outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
+    finally:
+        os.chmod(image_path, 0o600)
+
+    assert outcome.path is None
+    assert outcome.failure == thumbnailer.SOURCE_NOT_READ
+    assert outcome.error == "Permission denied"
+
+
+def test_a_folder_in_place_of_the_file_was_not_read(tmp_path: Path) -> None:
+    image_path = tmp_path / "folder.jpg"
+    image_path.mkdir()
+
+    outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
+
+    assert outcome.failure == thumbnailer.SOURCE_NOT_READ
+
+
+def test_a_thumbnail_that_cannot_be_written_was_not_written(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import errno
+
+    image_path = tmp_path / "photo.jpg"
+    _write_photo(image_path)
+
+    def full_disk(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(thumbnailer.Image.Image, "save", full_disk)
+
+    outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
+
+    assert outcome.path is None
+    assert outcome.failure == thumbnailer.NOT_WRITTEN
+    assert outcome.error == "No space left on device"
+
+
+def test_ensure_thumbnail_gives_the_path_of_make_thumbnail(tmp_path: Path) -> None:
+    image_path = tmp_path / "photo.jpg"
+    _write_photo(image_path)
+    (tmp_path / "page.jpg").write_bytes(b"<html></html>")
+
+    assert thumbnailer.ensure_thumbnail(image_path, tmp_path / "thumbs") == thumbnailer.make_thumbnail(
+        image_path, tmp_path / "thumbs"
+    ).path
+    assert thumbnailer.ensure_thumbnail(tmp_path / "page.jpg", tmp_path / "thumbs") is None
+    assert thumbnailer.ensure_thumbnail(tmp_path / "gone.jpg", tmp_path / "thumbs") is None

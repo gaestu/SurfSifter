@@ -9,23 +9,46 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
     QDialogButtonBox,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QMessageBox,
     QRadioButton,
     QScrollArea,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
+from core.database import slugify_label
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
+
+
+class _EvidenceList(QScrollArea):
+    """Scroll area of the evidences whose preferred width has room for its
+    widest line and for a vertical scroll bar.
+
+    ``QScrollArea.sizeHint`` is at most 36 times the height of the font, and
+    a source path can be wider than that. The dialog's opening width comes
+    from its own size hint, which takes this one in, so a longer path would
+    be cut off. Room for the vertical scroll bar is added: it shows when
+    there are more evidences than fit.
+    """
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        content = self.widget()
+        if content is None:
+            return hint
+        bar = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, self)
+        width = content.sizeHint().width() + 2 * self.frameWidth() + bar
+        return QSize(max(hint.width(), width), hint.height())
 
 
 class RemoveEvidenceDialog(QDialog):
@@ -68,11 +91,12 @@ class RemoveEvidenceDialog(QDialog):
         layout = add_dialog_body(self)
 
         # Warning header
-        warning_label = QLabel(
-            "⚠️ <b>Warning:</b> Removing evidence will permanently delete all "
-            "extracted data, downloads, and logs associated with that evidence. "
-            "This action cannot be undone."
-        )
+        warning_label = RichLabel(markup(
+            "⚠️ <b>Warning:</b> Removing evidence permanently deletes its evidence "
+            "folder: the evidence database, the extracted files, the downloads and "
+            "the thumbnails. This action cannot be undone. The log files of the "
+            "evidence stay in the case folder."
+        ))
         warning_label.setWordWrap(True)
         warning_label.setStyleSheet("color: #d97000; padding: 10px; background: #fff8e6; border-radius: 4px;")
         layout.addWidget(warning_label)
@@ -82,12 +106,12 @@ class RemoveEvidenceDialog(QDialog):
         selection_layout = QVBoxLayout()
 
         if not self.evidences:
-            no_evidence_label = QLabel("No evidences available to remove.")
+            no_evidence_label = PlainLabel("No evidences available to remove.")
             no_evidence_label.setStyleSheet("color: gray; font-style: italic;")
             selection_layout.addWidget(no_evidence_label)
         else:
             # Create scroll area for many evidences
-            scroll_area = QScrollArea()
+            scroll_area = _EvidenceList()
             scroll_area.setWidgetResizable(True)
             scroll_area.setMaximumHeight(200)
 
@@ -128,7 +152,7 @@ class RemoveEvidenceDialog(QDialog):
         self.summary_group = QGroupBox("Data Summary")
         self.summary_layout = QVBoxLayout()
 
-        self.summary_label = QLabel("Select an evidence to see what will be deleted.")
+        self.summary_label = RichLabel(markup("Select an evidence to see what will be deleted."))
         self.summary_label.setStyleSheet("color: gray; font-style: italic;")
         self.summary_label.setWordWrap(True)
         self.summary_layout.addWidget(self.summary_label)
@@ -163,13 +187,13 @@ class RemoveEvidenceDialog(QDialog):
         # Get and display counts
         try:
             counts = self.get_counts_callback(ev_id)
-            self._update_summary(ev_label, counts)
+            self._update_summary(ev_label, counts, ev_id)
         except Exception as e:
-            self.summary_label.setText(f"Error loading data summary: {e}")
+            self.summary_label.setText(markup("Error loading data summary: {}", e))
             self.summary_label.setStyleSheet("color: red;")
 
-    def _update_summary(self, label: str, counts: Dict[str, int]) -> None:
-        """Update the summary label with deletion details."""
+    def _update_summary(self, label: str, counts: Dict[str, int], evidence_id: int) -> None:
+        """Update the summary label with what is deleted and what stays."""
         # Key tables to highlight
         key_tables = {
             "urls": "URLs",
@@ -183,7 +207,7 @@ class RemoveEvidenceDialog(QDialog):
             "timeline": "Timeline Events",
         }
 
-        lines = [f"<b>Evidence:</b> {label}", "", "<b>Data to be deleted:</b>"]
+        lines = [markup("<b>Evidence:</b> {}", label), "", markup("<b>Data to be deleted:</b>")]
 
         total_records = 0
         for table, display_name in key_tables.items():
@@ -205,14 +229,19 @@ class RemoveEvidenceDialog(QDialog):
             lines.append("  • No extracted data found")
 
         lines.append("")
-        lines.append("<b>Also deleted:</b>")
-        lines.append("  • Evidence database file")
-        lines.append("  • Extracted artifacts folder")
-        lines.append("  • Downloaded files")
-        lines.append("  • Thumbnails")
-        lines.append("  • Evidence log file")
+        lines.append(markup(
+            "<b>Also deleted, with the evidence folder</b> {}:",
+            f"evidences/{slugify_label(label, evidence_id)}/",
+        ))
+        lines.append("  • Evidence database, extracted files, downloaded files and thumbnails")
+        lines.append("")
+        lines.append(markup("<b>Kept:</b>"))
+        lines.append(
+            f"  • Evidence log files (logs/evidence_{evidence_id}.log and the numbered "
+            "files beside it), with a last line about the removal"
+        )
 
-        self.summary_label.setText("<br>".join(lines))
+        self.summary_label.setText(markup("<br>").join(lines))
         self.summary_label.setStyleSheet("")  # Reset style
 
     def _confirm_removal(self) -> None:
@@ -225,9 +254,11 @@ class RemoveEvidenceDialog(QDialog):
         reply = QMessageBox.warning(
             self,
             "Confirm Evidence Removal",
-            f"Are you sure you want to permanently remove:\n\n"
+            plain_text(f"Are you sure you want to permanently remove:\n\n"
             f"  {label}\n\n"
-            f"This will delete all associated data and cannot be undone.",
+            f"This deletes its evidence folder with the evidence database and the "
+            f"extracted files, and cannot be undone. The log files of the evidence "
+            f"(logs/evidence_{self.selected_evidence_id}.log) stay in the case folder."),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )

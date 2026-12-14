@@ -27,6 +27,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from extractors._shared.run_id import is_run_id
+
 import core.evidence_fs
 import extractors.system.file_list as file_list_package
 from core.evidence_fs import MountedFS
@@ -260,7 +262,7 @@ class TestDatabaseErrorInQuery:
         assert ok is False
         manifest = read_manifest(output_dir)
         assert_database_error(manifest, callbacks, error_text)
-        assert manifest["run_id"].startswith("fs_")
+        assert is_run_id(manifest["run_id"])
         assert manifest["extractor"] == "filesystem_images"
         assert manifest["was_cancelled"] is False
         assert_nothing_extracted(output_dir, manifest)

@@ -6,6 +6,11 @@ Uses multi-select filters with OR/AND mode like the file list appendix.
 When the images shown were found by Filesystem Images on more than one
 partition, each card says on which partitions (issue #122).
 
+Each card lists every source of its image with its fact: the path on the
+evidence, the URL of a cache entry, the offset of a carver (issue #158,
+``reports.image_sources``). The images are sorted by the name shown
+(``core.database.helpers.image_names``), never by the name of the copy.
+
 Performance notes:
 - Thumbnails are generated in parallel via ThreadPoolExecutor
 - Thumbnails are cached to disk under ``{case_folder}/report_thumbs/``
@@ -18,17 +23,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import logging
 import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
 from ...dates import format_datetime
+from ...image_sources import IMAGE_LIST_CARD, card_values, image_source_lines
 from ...partitions import (
     fetch_image_partitions,
     has_partition_column,
@@ -43,13 +49,15 @@ from core.image_codecs import (
     ensure_pillow_heif_registered,
     thumbnail_to_jpeg_bytes,
 )
+from core.database.helpers.image_names import image_name_sql_for
 from core.image_paths import evidence_workspace_root, resolve_case_image_path
 from core.safe_io import (
     ensure_dir_no_follow,
     write_bytes_no_follow,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 HAS_PIL = PIL_AVAILABLE
 
@@ -59,34 +67,6 @@ _MD5_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 # Number of parallel threads for thumbnail generation
 _THUMB_WORKERS = 2
-
-# Human-readable display names for extractor identifiers
-EXTRACTOR_DISPLAY_NAMES: Dict[str, str] = {
-    "bulk_extractor": "Bulk Extractor",
-    "bulk_extractor:images": "Bulk Extractor",
-    "bulk_extractor_images": "Bulk Extractor",
-    "foremost_carver": "Foremost Carver",
-    "scalpel": "Scalpel",
-    "swiftbeaver": "SwiftBeaver",
-    "image_carving": "Image Carving",
-    "filesystem_images": "Filesystem",
-    "cache_simple": "Chromium Cache",
-    "cache_blockfile": "Chromium Cache (Blockfile)",
-    "cache_firefox": "Firefox Cache",
-    "browser_storage_indexeddb": "Browser Storage (IndexedDB)",
-    "safari": "Safari",
-    "safari_cache": "Safari Cache",
-    "firefox_favicons": "Firefox Favicons",
-    "chromium_favicons": "Chromium Favicons",
-}
-
-
-def _humanize_extractor(name: str) -> str:
-    """Return a human-readable display name for an extractor identifier."""
-    if name in EXTRACTOR_DISPLAY_NAMES:
-        return EXTRACTOR_DISPLAY_NAMES[name]
-    # Fallback: title-case with underscores replaced
-    return name.replace("_", " ").title()
 
 
 class AppendixImageListModule(BaseAppendixModule):
@@ -138,7 +118,10 @@ class AppendixImageListModule(BaseAppendixModule):
                 label="Include File Path",
                 filter_type=FilterType.CHECKBOX,
                 default=False,
-                help_text="Show the file path under each image",
+                help_text=(
+                    "Show the path of the copy in the case folder under each image "
+                    "(the paths on the evidence are listed with the sources)"
+                ),
                 required=False,
             ),
             FilterField(
@@ -241,7 +224,8 @@ class AppendixImageListModule(BaseAppendixModule):
         cancelled_fn: Optional[Callable[[], bool]] = config.get("_cancelled_fn")
 
         query, params = self._build_query(
-            evidence_id, tag_filter, match_filter, filter_mode, sort_by
+            evidence_id, tag_filter, match_filter, filter_mode, sort_by,
+            name_sql=image_name_sql_for(db_conn, "i").name,
         )
 
         # ── Step 1: Load image rows from database ──────────────────────
@@ -257,7 +241,7 @@ class AppendixImageListModule(BaseAppendixModule):
                 seen_ids.add(image_id)
                 images.append(dict(row))
         except Exception as exc:
-            return f'<div class="module-error">Error loading images: {exc}</div>'
+            return f'<div class="module-error">Error loading images: {escaped_text(exc)}</div>'
 
         if progress_cb:
             progress_cb(5, f"Loaded {len(images)} images from database")
@@ -301,9 +285,11 @@ class AppendixImageListModule(BaseAppendixModule):
             partition_labels = image_partition_labels(
                 fetch_image_partitions(db_conn, image_ids), translations
             )
+            # Every source with its fact, in a fixed order (#158)
+            source_lines = image_source_lines(db_conn, evidence_id, image_ids, translations)
             for img in processed:
                 raw_sources = image_sources.get(img["id"], [])
-                img["found_by"] = [_humanize_extractor(s) for s in raw_sources]
+                img["found_by"] = source_lines.get(img["id"], [])
                 img["partition_label"] = partition_labels.get(img["id"], "")
 
                 # Use filesystem creation date when available for fs images
@@ -343,11 +329,25 @@ class AppendixImageListModule(BaseAppendixModule):
             for img in processed:
                 img["cache_keys"] = image_cache_keys.get(img["id"], [])
 
+        # A card taller than a page is lost in the PDF: the card shows what
+        # fits its budget, the rest follows the grid (#212)
+        for img in processed:
+            img.update(
+                card_values(
+                    IMAGE_LIST_CARD,
+                    img.get("found_by", []),
+                    (img.get("rel_path") or "") if include_filepath else "",
+                    img.get("urls", []),
+                    img.get("cache_keys", []),
+                    exif_lines=len(img.get("exif_display") or []),
+                )
+            )
+
         if progress_cb:
             progress_cb(80, "Rendering template")
 
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(
@@ -389,7 +389,7 @@ class AppendixImageListModule(BaseAppendixModule):
                     WHERE image_id IN ({placeholders})
                       AND cache_url IS NOT NULL
                       AND cache_url != ''
-                    ORDER BY image_id, discovered_at
+                    ORDER BY image_id, cache_url
                     """,
                     chunk,
                 )
@@ -423,7 +423,7 @@ class AppendixImageListModule(BaseAppendixModule):
                     WHERE image_id IN ({placeholders})
                       AND cache_key IS NOT NULL
                       AND cache_key != ''
-                    ORDER BY image_id, discovered_at
+                    ORDER BY image_id, cache_key
                     """,
                     chunk,
                 )
@@ -523,7 +523,9 @@ class AppendixImageListModule(BaseAppendixModule):
         match_filter: List[str],
         filter_mode: str,
         sort_by: str,
+        name_sql: str = "i.filename",
     ) -> tuple[str, list[Any]]:
+        """Query of the images; ``name_sql`` is the SQL of the name shown (#158)."""
         params: list[Any] = [evidence_id]
         conditions: list[str] = ["i.evidence_id = ?"]
 
@@ -576,20 +578,22 @@ class AppendixImageListModule(BaseAppendixModule):
 
         where_clause = " AND ".join(conditions)
 
-        # Sort order
+        # Sort order: by the name shown; the SHA-256 breaks ties, as the image id
+        # depends on the order of the ingestions
         order_map = {
-            "date_desc": "i.ts_utc DESC NULLS LAST, i.filename ASC",
-            "date_asc": "i.ts_utc ASC NULLS FIRST, i.filename ASC",
-            "filename_asc": "i.filename ASC",
-            "filename_desc": "i.filename DESC",
+            "date_desc": "i.ts_utc DESC NULLS LAST, display_name ASC, i.sha256 ASC, i.id ASC",
+            "date_asc": "i.ts_utc ASC NULLS FIRST, display_name ASC, i.sha256 ASC, i.id ASC",
+            "filename_asc": "display_name ASC, i.sha256 ASC, i.id ASC",
+            "filename_desc": "display_name DESC, i.sha256 ASC, i.id ASC",
         }
-        order = order_map.get(sort_by, "i.ts_utc DESC NULLS LAST")
+        order = order_map.get(sort_by, order_map["date_desc"])
 
         query = f"""
             SELECT DISTINCT
                 i.id,
                 i.rel_path,
                 i.filename,
+                {name_sql} AS display_name,
                 i.md5,
                 i.sha256,
                 i.ts_utc,
@@ -652,7 +656,8 @@ class AppendixImageListModule(BaseAppendixModule):
             "size_bytes": row.get("size_bytes"),
             "exif_display": exif_display,
             "thumbnail_src": thumbnail_ref,
-            "filename": row.get("filename", ""),  # kept for alt text
+            # The name shown (#158), for the alt text
+            "filename": row.get("display_name") or row.get("filename", ""),
         }
 
     # ── Thumbnail generation (parallel + cached) ──────────────────────

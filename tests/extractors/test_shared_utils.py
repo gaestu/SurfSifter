@@ -189,7 +189,7 @@ class TestSafeSQLiteConnect:
             with pytest.raises(sqlite3.OperationalError):
                 conn.execute("INSERT INTO test VALUES (2)")
 
-    def test_connect_with_copy(self, tmp_path):
+    def test_connect_with_copy(self, tmp_path, monkeypatch):
         """Test connection with copy_first option."""
         db_path = tmp_path / "test.db"
 
@@ -199,9 +199,17 @@ class TestSafeSQLiteConnect:
         conn.commit()
         conn.close()
 
+        temp_root = tmp_path / "temp"
+        temp_root.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+
         with safe_sqlite_connect(db_path, copy_first=True) as conn:
             rows = conn.execute("SELECT * FROM test").fetchall()
             assert len(rows) == 1
+            assert list(temp_root.iterdir())  # read from the copy
+
+        # The folder of the copy is removed with it
+        assert list(temp_root.iterdir()) == []
 
     def test_connect_nonexistent_file(self, tmp_path):
         """Test that FileNotFoundError is raised for missing file."""

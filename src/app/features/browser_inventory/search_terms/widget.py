@@ -1,25 +1,25 @@
 """Search terms subtab widget."""
 from __future__ import annotations
 
-import logging
 import sqlite3
 
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
 )
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common import add_sandbox_url_actions
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import SearchTermsDetailsDialog
 from .model import SearchTermsTableModel
 from core.database.helpers.browser_search_terms import get_search_term_by_id
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SearchTermsSubtab(BaseArtifactSubtab):
@@ -31,7 +31,7 @@ class SearchTermsSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Engine:"))
+        fl.addWidget(PlainLabel("Engine:"))
         self.engine_filter = QComboBox()
         self.engine_filter.addItem("All", "")
         fl.addWidget(self.engine_filter)
@@ -62,10 +62,9 @@ class SearchTermsSubtab(BaseArtifactSubtab):
 
     def _populate_filter_options(self):
         self._model.load()
-        for b in self._model.get_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_browsers())
         for engine in self._model.get_search_engines():
-            self.engine_filter.addItem(engine, engine)
+            self.engine_filter.addItem(shown_text(engine), engine)
 
     def _apply_filters(self):
         if self._model is None:

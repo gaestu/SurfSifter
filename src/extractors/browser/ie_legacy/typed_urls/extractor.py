@@ -24,20 +24,25 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
@@ -48,21 +53,35 @@ from .._patterns import (
 )
 from .._timestamps import filetime_to_iso
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
-    delete_browser_inventory_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.typed_urls")
 
 
 # TypedURLs registry key paths
+# Paths below the root of NTUSER.DAT. regipy's get_key drops the first part
+# of a path without a leading backslash, so the lookups put one in front
+# (_get_key) (#219)
 TYPED_URLS_KEY = "Software\\Microsoft\\Internet Explorer\\TypedURLs"
 TYPED_URLS_TIME_KEY = "Software\\Microsoft\\Internet Explorer\\TypedURLsTime"
+
+
+def _get_key(hive, path: str):
+    """The key at ``path`` below the root of ``hive``, or None when the hive
+    has no such key. Any other error while reading is raised."""
+    from regipy.exceptions import RegistryKeyNotFoundException
+
+    try:
+        return hive.get_key("\\" + path)
+    except RegistryKeyNotFoundException:
+        return None
 
 
 def _check_regipy_available() -> tuple[bool, Optional[str]]:
@@ -92,6 +111,9 @@ class IETypedURLsExtractor(BaseExtractor):
     4. Extract TypedURLs values (url1, url2, ...)
     5. Insert into urls table
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -132,30 +154,6 @@ class IETypedURLsExtractor(BaseExtractor):
         """No configuration options."""
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        available, version = _check_regipy_available()
-
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"IE Typed URLs\nFiles: {file_count}"
-            if not available:
-                status_text += "\n⚠️ regipy not installed"
-        else:
-            status_text = "IE Typed URLs\nNo extraction yet"
-            if not available:
-                status_text += "\n⚠️ regipy not installed"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(
         self,
         case_root: Path,
@@ -180,7 +178,7 @@ class IETypedURLsExtractor(BaseExtractor):
         callbacks.on_step("Initializing IE Typed URLs extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting IE Typed URLs extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -217,8 +215,8 @@ class IETypedURLsExtractor(BaseExtractor):
 
         try:
             count = require_file_list(evidence_conn, evidence_id)
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "NTUSER.DAT files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -229,8 +227,8 @@ class IETypedURLsExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "NTUSER.DAT files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -260,6 +258,8 @@ class IETypedURLsExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_files), "Extracting registry hives")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
@@ -283,6 +283,7 @@ class IETypedURLsExtractor(BaseExtractor):
                                 result = self._extract_file(
                                     fs_to_use, file_info, output_dir, callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
                                 )
                                 result["partition_index"] = partition_index
                                 manifest_data["files"].append(result)
@@ -371,11 +372,27 @@ class IETypedURLsExtractor(BaseExtractor):
         from regipy.registry import RegistryHive
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        run_id = manifest_data.get("run_id") or run_id_for(config)
         evidence_label = config.get("evidence_label", "")
         files = manifest_data.get("files", [])
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"urls": 0}
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -405,9 +422,9 @@ class IETypedURLsExtractor(BaseExtractor):
 
             inventory_id = None
             try:
-                hive_path = Path(file_entry["extracted_path"])
-                if not hive_path.is_absolute():
-                    hive_path = output_dir / hive_path
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                hive_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not hive_path.exists():
                     callbacks.on_log(f"File not found: {hive_path}", "warning")
@@ -421,7 +438,7 @@ class IETypedURLsExtractor(BaseExtractor):
                     browser="ie",
                     artifact_type="typed_urls",
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    extracted_path=inventory_path(hive_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                     logical_path=file_entry.get("logical_path", ""),
@@ -434,7 +451,7 @@ class IETypedURLsExtractor(BaseExtractor):
 
                 # Parse TypedURLs from registry
                 urls = self._parse_typed_urls(
-                    hive_path, file_entry, run_id, RegistryHive
+                    hive_path, file_entry, run_id, RegistryHive, callbacks
                 )
 
                 # Update inventory with ingestion status
@@ -463,6 +480,9 @@ class IETypedURLsExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
+        if callbacks.is_cancelled():
+            return {"urls": 0}
+
         # Batch insert all URL records
         if all_url_records:
             insert_urls(evidence_conn, evidence_id, all_url_records)
@@ -482,17 +502,11 @@ class IETypedURLsExtractor(BaseExtractor):
 
         callbacks.on_log(f"Ingested {total_urls} typed URLs", "info")
 
-        return {"urls": total_urls}
+        return {"urls": total_urls, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""
@@ -550,8 +564,13 @@ class IETypedURLsExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         partition_index: int = 0,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy NTUSER.DAT from evidence to workspace."""
+        """Copy NTUSER.DAT from evidence to workspace.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         source_path = file_info["logical_path"]
         user = file_info.get("user", "unknown")
 
@@ -560,10 +579,13 @@ class IETypedURLsExtractor(BaseExtractor):
         safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         filename = f"p{partition_index}_{safe_user}_{path_hash}_NTUSER.DAT"
-        dest_path = output_dir / filename
 
         # Read and write file
         file_content = evidence_fs.read_file(source_path)
+        # The hash is short: two paths with the same hash get numbered copies
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
         dest_path.write_bytes(file_content)
 
         # Calculate hashes
@@ -575,7 +597,7 @@ class IETypedURLsExtractor(BaseExtractor):
             "file_size_bytes": len(file_content),
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path.relative_to(output_dir)),
+            "extracted_path": stored_path(dest_path, output_dir),
             "logical_path": source_path,
             "user": user,
         }
@@ -585,7 +607,8 @@ class IETypedURLsExtractor(BaseExtractor):
         hive_path: Path,
         file_entry: Dict,
         run_id: str,
-        RegistryHive
+        RegistryHive,
+        callbacks: ExtractorCallbacks,
     ) -> List[Dict]:
         """
         Parse TypedURLs from NTUSER.DAT registry hive.
@@ -593,19 +616,17 @@ class IETypedURLsExtractor(BaseExtractor):
         Parses both TypedURLs (url1, url2, ...) and TypedURLsTime (url1Time, url2Time, ...)
         to correlate URLs with their individual timestamps.
 
-        Returns list of URL records for database insertion.
+        Returns list of URL records for database insertion. A hive that
+        cannot be opened raises; an error while reading the key is reported
+        through ``callbacks`` and the URLs read before it are kept.
         """
         urls = []
 
-        try:
-            hive = RegistryHive(str(hive_path))
-        except Exception as e:
-            LOGGER.warning("Failed to open registry hive %s: %s", hive_path, e)
-            return urls
+        hive = RegistryHive(str(hive_path))
 
         try:
             # Navigate to TypedURLs key
-            key = hive.get_key(TYPED_URLS_KEY)
+            key = _get_key(hive, TYPED_URLS_KEY)
             if key is None:
                 LOGGER.info("TypedURLs key not found in %s", hive_path)
                 return urls
@@ -627,7 +648,9 @@ class IETypedURLsExtractor(BaseExtractor):
             url_timestamps = self._parse_typed_urls_time(hive)
 
             # Extract url1, url2, etc.
-            for value in key.iter_values():
+            # trim_values=False: by default regipy cuts a text after 256
+            # characters (#219)
+            for value in key.iter_values(trim_values=False):
                 value_name = value.name.lower()
 
                 # TypedURLs are stored as url1, url2, url3, ...
@@ -648,6 +671,7 @@ class IETypedURLsExtractor(BaseExtractor):
 
         except Exception as e:
             LOGGER.warning("Error parsing TypedURLs from %s: %s", hive_path, e)
+            callbacks.on_error(f"Error parsing TypedURLs from {hive_path.name}", str(e))
 
         return urls
 
@@ -661,8 +685,9 @@ class IETypedURLsExtractor(BaseExtractor):
         IE stores URL typing timestamps in:
             HKCU\Software\Microsoft\Internet Explorer\TypedURLsTime
 
-        Values are named url1Time, url2Time, etc. and contain FILETIME values
-        (64-bit little-endian integers).
+        Values are named url1, url2, etc., as the values of TypedURLs they
+        belong to, and contain FILETIME values (64-bit little-endian
+        integers); a name in the form url1Time is read too (#219).
 
         Returns:
             Dict mapping URL index (1, 2, 3, ...) to ISO timestamp string
@@ -670,18 +695,24 @@ class IETypedURLsExtractor(BaseExtractor):
         url_timestamps: Dict[int, str] = {}
 
         try:
-            time_key = hive.get_key(TYPED_URLS_TIME_KEY)
+            time_key = _get_key(hive, TYPED_URLS_TIME_KEY)
             if time_key is None:
                 LOGGER.debug("TypedURLsTime key not found (may not exist on older IE)")
                 return url_timestamps
 
-            for value in time_key.iter_values():
+            # trim_values=False: the FILETIME arrives as 8 bytes, not as hex
+            # text (#219)
+            for value in time_key.iter_values(trim_values=False):
                 value_name = value.name.lower()
 
-                # TypedURLsTime values are named url1Time, url2Time, etc.
-                if value_name.startswith("url") and value_name.endswith("time"):
-                    # Extract index from "url1time" -> 1
-                    index_str = value_name[3:-4]  # Remove "url" prefix and "time" suffix
+                # TypedURLsTime values are named url1, url2, etc., the names of
+                # the TypedURLs values they belong to (#219); url1Time is read
+                # too
+                if value_name.startswith("url"):
+                    # Extract index from "url1" or "url1time" -> 1
+                    index_str = value_name[3:]  # Remove "url" prefix
+                    if index_str.endswith("time"):
+                        index_str = index_str[:-4]
                     if index_str.isdigit():
                         url_index = int(index_str)
 

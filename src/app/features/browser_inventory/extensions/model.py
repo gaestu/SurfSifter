@@ -5,16 +5,17 @@ Displays parsed browser extensions with filtering by browser and risk level.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
+from app.common.gui_text import plain_tooltips
 
 from core.database import get_extensions
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ExtensionsTableModel(QAbstractTableModel):
@@ -220,6 +221,7 @@ class ExtensionsTableModel(QAbstractTableModel):
                 return self.HEADERS[section]
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return cell data."""
         if not index.isValid():
@@ -239,6 +241,9 @@ class ExtensionsTableModel(QAbstractTableModel):
 
             # Format specific columns
             if col == self.COL_ENABLED:
+                # NULL: no state file gave the state (#160)
+                if value is None:
+                    return "Unknown"
                 return "Yes" if value else "No"
             elif col == self.COL_WEB_STORE:
                 if value is None:

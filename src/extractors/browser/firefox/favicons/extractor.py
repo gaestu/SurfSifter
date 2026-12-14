@@ -32,16 +32,22 @@ import io
 import json
 import re
 import sqlite3
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from .._patterns import (
     FIREFOX_BROWSERS,
     FIREFOX_ARTIFACTS,
@@ -49,7 +55,7 @@ from .._patterns import (
     extract_profile_from_path,
     get_profile_root_like_patterns,
 )
-from ....widgets import BrowserConfigWidget
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
@@ -57,20 +63,22 @@ from ...._shared.file_list_discovery import (
     record_failed_copy,
     record_skipped_partition,
     require_file_list,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from ._schemas import (
     KNOWN_FAVICONS_TABLES,
     FAVICONS_TABLE_PATTERNS,
 )
+from extractors._shared.file_unit import file_unit
 from ._parsers import (
     parse_favicons_database,
     parse_page_mappings,
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.phash import compute_phash, compute_phash_prefix
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.favicons")
 
@@ -94,6 +102,15 @@ class FirefoxFaviconsExtractor(BaseExtractor):
     - Icon deduplication via hashing
     - Size guardrails
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "favicon_mappings",
+        "favicons",
+        "urls",
+        "image_discoveries",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -128,30 +145,8 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget."""
-        return BrowserConfigWidget(parent, supported_browsers=self.SUPPORTED_BROWSERS)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            favicon_count = len(data.get("files", []))
-            status_text = (
-                f"Firefox Favicons\n"
-                f"Databases: {favicon_count}\n"
-                f"Run ID: {data.get('run_id', 'N/A')}"
-            )
-        else:
-            status_text = "Firefox Favicons\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory."""
@@ -172,7 +167,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Firefox favicon extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Firefox favicons extraction (run_id=%s)", run_id)
 
         # Start statistics tracking
@@ -198,7 +193,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             "notes": [],
         }
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
+        browsers_to_search = self.SUPPORTED_BROWSERS
 
         callbacks.on_step("Scanning for favicon databases")
 
@@ -207,8 +202,8 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             files_by_partition = self._discover_via_file_list(
                 evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "favicon databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -228,6 +223,11 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
+            # The names of the copies of this run: two files never share one.
+            # Ingestion writes the icons into "favicons" and "thumbnails".
+            output_names = OutputNames(
+                output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
+            )
             for partition_index, file_list in files_by_partition.items():
                 if callbacks.is_cancelled():
                     manifest_data["status"] = "cancelled"
@@ -244,7 +244,11 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
                             try:
                                 extracted = self._copy_database(
-                                    part_fs, file_info, output_dir, callbacks
+                                    part_fs, file_info, output_dir, callbacks,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 if not extracted:
                                     raise RuntimeError("the copy could not be written")
@@ -308,13 +312,6 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         Parse extracted databases and ingest into evidence database.
         """
-        from core.database import (
-            delete_extraction_warnings_by_run,
-            delete_favicon_mappings_by_run,
-            delete_favicons_by_run,
-            delete_urls_by_run,
-        )
-
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
 
@@ -326,6 +323,19 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         run_id = manifest_data["run_id"]
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            [*(f.get("local_path") for f in files), *companion_stored_paths(files)], output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"favicons": 0, "favicon_mappings": 0, "urls": 0, "images": 0}
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
@@ -350,14 +360,6 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                 collector.finish_run(evidence_id, self.metadata.name, status="success")
             return {"favicons": 0, "favicon_mappings": 0, "urls": 0, "images": 0}
 
-        # Clear previous data for this run: its mappings first, then its
-        # favicons (whose cascade removes only mappings of this run, #131)
-        delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
-        delete_favicons_by_run(evidence_conn, evidence_id, run_id)
-        # Ingesting the run again replaces its URLs and warnings too (#132).
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
         favicon_count = 0
         mapping_count = 0
         url_count = 0
@@ -374,9 +376,11 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             if not local_path:
                 continue
 
-            db_path = Path(local_path)
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            db_path = resolve_stored_path(local_path, output_dir)
             if not db_path.exists():
-                callbacks.on_log(f"Database not found: {db_path}", "warning")
+                callbacks.on_error("Database not found", str(db_path))
                 failed_files += 1
                 if collector:
                     collector.report_failed(evidence_id, self.metadata.name, files=1)
@@ -388,11 +392,13 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             callbacks.on_progress(i + 1, len(files), f"Processing {browser} favicons")
 
             try:
-                fc, mc, uc, ic = self._ingest_favicons(
-                    db_path, evidence_conn, evidence_id, run_id,
-                    browser, profile, file_info, callbacks, output_dir,
-                    warning_collector=warning_collector,
-                )
+                # An error takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    fc, mc, uc, ic = self._ingest_favicons(
+                        db_path, unit_conn, evidence_id, run_id,
+                        browser, profile, file_info, callbacks, output_dir,
+                        warning_collector=warning_collector,
+                    )
                 favicon_count += fc
                 mapping_count += mc
                 url_count += uc
@@ -401,7 +407,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             except Exception as e:
                 error_msg = f"Failed to ingest favicons from {db_path}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
-                callbacks.on_log(error_msg, "error")
+                callbacks.on_error(error_msg, "")
                 failed_files += 1
                 if collector:
                     collector.report_failed(evidence_id, self.metadata.name, files=1)
@@ -459,10 +465,13 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         """
         require_file_list(evidence_conn, evidence_id)
 
-        # Path patterns from the profile roots of the selected browsers;
-        # Firefox ESR alone gets the roots of Firefox (#136)
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family; Firefox ESR has the roots of Firefox
+        # (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list for favicons.sqlite files
@@ -524,26 +533,55 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Optional[Dict]:
         """
         Copy a single database file and its journal files.
 
         Raises the error of a file that cannot be read: the caller records
-        the failed copy (#90).
+        the failed copy (#90). The ``-wal``, ``-journal`` and ``-shm`` files
+        go beside the copy (#151); one that the file list has and that cannot
+        be copied is recorded in ``manifest_data``.
         """
         source_path = file_info["logical_path"]
         content = evidence_fs.read_file(source_path)
-        return self._copy_database_from_content(file_info, content, output_dir, callbacks)
+        if output_names is None:
+            output_names = OutputNames(
+                output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
+            )
+        result = self._copy_database_from_content(
+            file_info, content, output_dir, callbacks, output_names=output_names,
+        )
+        if result:
+            result["companion_files"] = copy_sqlite_companions(
+                evidence_fs, source_path,
+                resolve_stored_path(result["local_path"], output_dir), output_dir,
+                output_names=output_names,
+                partition_index=file_info.get("partition_index", 0),
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
+        return result
 
     def _copy_database_from_content(
         self,
         file_info: Dict,
         content: bytes,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Optional[Dict]:
-        """Copy database content to output directory with collision-safe naming."""
+        """Copy database content to output directory with collision-safe naming.
+
+        The name holds a short hash of the content: ``output_names`` holds
+        the names given in this run, and a second file that would get the
+        same name gets a numbered copy.
+        """
         try:
             source_path = file_info["logical_path"]
             browser = file_info["browser"]
@@ -563,11 +601,15 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             # Format: {browser}_{profile}_{hash}_{original_name}
             filename = f"{safe_browser}_{safe_profile}_{content_hash}_{original_name}"
 
-            dest_path = output_dir / filename
+            if output_names is None:
+                output_names = OutputNames(
+                    output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
+                )
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
             dest_path.write_bytes(content)
 
             return {
-                "local_path": str(dest_path),
+                "local_path": stored_path(dest_path, output_dir),
                 "source_path": source_path,
                 "logical_path": source_path,
                 "browser": browser,
@@ -613,131 +655,125 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         url_count = 0
         image_count = 0
 
+        source_file = file_info.get("source_path", str(db_path))
         try:
-            conn = sqlite3.connect(str(db_path))
-            conn.row_factory = sqlite3.Row
+            # Read-only: an open that may write would move the -wal into the
+            # copy and delete it (#151)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
+            try:
+                conn.row_factory = sqlite3.Row
 
-            source_file = file_info.get("source_path", str(db_path))
+                # Parse database using new parser module
+                icons, page_mappings, is_legacy = parse_favicons_database(
+                    conn, source_file, warning_collector=warning_collector
+                )
+            finally:
+                conn.close()
+        except Exception as e:
+            # The file is reported by the caller
+            LOGGER.error("Failed to parse favicons from %s: %s", db_path, e)
+            raise RuntimeError(f"Could not read the favicons database: {e}") from e
 
-            # Parse database using new parser module
-            icons, page_mappings, is_legacy = parse_favicons_database(
-                conn, source_file, warning_collector=warning_collector
+        if not icons:
+            return 0, 0, 0, 0
+
+        # Process icons
+        discovered_by = f"firefox_favicons:{self.metadata.version}"
+        collected_urls: List[Dict[str, Any]] = []
+        icon_id_map: Dict[int, int] = {}  # original_id -> favicon_id
+
+        for icon in icons:
+            # An icon already stored from this database writes no row;
+            # its pages are mapped to the existing row, but it is not
+            # counted again (#116).
+            favicon_id, inserted = insert_favicon_with_status(
+                evidence_conn, evidence_id,
+                browser=browser,
+                icon_url=icon["icon_url"],
+                profile=profile,
+                icon_type=icon["icon_type"],
+                width=icon["width"],
+                height=None,
+                icon_md5=icon["icon_md5"],
+                icon_sha256=icon["icon_sha256"],
+                run_id=run_id,
+                source_path=file_info.get("source_path"),
+                partition_index=file_info.get("partition_index"),
+                fs_type=file_info.get("fs_type"),
+                logical_path=file_info.get("source_path"),
+                forensic_path=file_info.get("source_path"),
+                notes=f"Legacy schema" if is_legacy else None,
             )
 
-            conn.close()
+            if favicon_id:
+                if inserted:
+                    favicon_count += 1
+                icon_id_map[icon["id"]] = favicon_id
 
-            if not icons:
-                return 0, 0, 0, 0
+                # Collect icon URL for batch insert
+                if icon["icon_url"]:
+                    collected_urls.append(self._make_url_record(
+                        url=icon["icon_url"],
+                        discovered_by=discovered_by,
+                        run_id=run_id,
+                        source_path=file_info.get("source_path"),
+                        context=f"favicon_icon:{browser}:{profile}",
+                    ))
 
-            # Process icons
-            discovered_by = f"firefox_favicons:{self.metadata.version}"
-            collected_urls: List[Dict[str, Any]] = []
-            icon_id_map: Dict[int, int] = {}  # original_id -> favicon_id
+                # Add large icons to images table
+                if icon["width"] and icon["width"] >= MIN_ICON_SIZE_FOR_IMAGES:
+                    image_count += self._insert_icon_as_image(
+                        evidence_conn=evidence_conn,
+                        evidence_id=evidence_id,
+                        icon_data=icon["data"],
+                        icon_sha256=icon["icon_sha256"],
+                        icon_md5=icon["icon_md5"],
+                        icon_url=icon["icon_url"],
+                        run_id=run_id,
+                        file_info=file_info,
+                        browser=browser,
+                        profile=profile,
+                        output_dir=output_dir,
+                    )
 
-            for icon in icons:
-                # An icon already stored from this database writes no row;
-                # its pages are mapped to the existing row, but it is not
-                # counted again (#116).
-                favicon_id, inserted = insert_favicon_with_status(
-                    evidence_conn, evidence_id,
-                    browser=browser,
-                    icon_url=icon["icon_url"],
-                    profile=profile,
-                    icon_type=icon["icon_type"],
-                    width=icon["width"],
-                    height=None,
-                    icon_md5=icon["icon_md5"],
-                    icon_sha256=icon["icon_sha256"],
-                    run_id=run_id,
-                    source_path=file_info.get("source_path"),
-                    partition_index=file_info.get("partition_index"),
-                    fs_type=file_info.get("fs_type"),
-                    logical_path=file_info.get("source_path"),
-                    forensic_path=file_info.get("source_path"),
-                    notes=f"Legacy schema" if is_legacy else None,
-                )
+        # Process page mappings
+        if page_mappings and icon_id_map:
+            mappings_to_insert = []
+            for mapping in page_mappings:
+                original_icon_id = mapping["icon_id"]
+                if original_icon_id in icon_id_map:
+                    mappings_to_insert.append({
+                        "favicon_id": icon_id_map[original_icon_id],
+                        "page_url": mapping["page_url"],
+                        "browser": browser,
+                        "profile": profile,
+                        "run_id": run_id,
+                    })
 
-                if favicon_id:
-                    if inserted:
-                        favicon_count += 1
-                    icon_id_map[icon["id"]] = favicon_id
-
-                    # Collect icon URL for batch insert
-                    if icon["icon_url"]:
+                    # Collect page URL for batch insert
+                    if mapping["page_url"]:
                         collected_urls.append(self._make_url_record(
-                            url=icon["icon_url"],
+                            url=mapping["page_url"],
                             discovered_by=discovered_by,
                             run_id=run_id,
                             source_path=file_info.get("source_path"),
-                            context=f"favicon_icon:{browser}:{profile}",
+                            context=f"favicon_page:{browser}:{profile}",
                         ))
 
-                    # Add large icons to images table
-                    if icon["width"] and icon["width"] >= MIN_ICON_SIZE_FOR_IMAGES:
-                        image_count += self._insert_icon_as_image(
-                            evidence_conn=evidence_conn,
-                            evidence_id=evidence_id,
-                            icon_data=icon["data"],
-                            icon_sha256=icon["icon_sha256"],
-                            icon_md5=icon["icon_md5"],
-                            icon_url=icon["icon_url"],
-                            run_id=run_id,
-                            file_info=file_info,
-                            browser=browser,
-                            profile=profile,
-                            output_dir=output_dir,
-                        )
+            if mappings_to_insert:
+                mapping_count = insert_favicon_mappings(evidence_conn, evidence_id, mappings_to_insert)
 
-            # Process page mappings
-            if page_mappings and icon_id_map:
-                mappings_to_insert = []
-                for mapping in page_mappings:
-                    original_icon_id = mapping["icon_id"]
-                    if original_icon_id in icon_id_map:
-                        mappings_to_insert.append({
-                            "favicon_id": icon_id_map[original_icon_id],
-                            "page_url": mapping["page_url"],
-                            "browser": browser,
-                            "profile": profile,
-                            "run_id": run_id,
-                        })
-
-                        # Collect page URL for batch insert
-                        if mapping["page_url"]:
-                            collected_urls.append(self._make_url_record(
-                                url=mapping["page_url"],
-                                discovered_by=discovered_by,
-                                run_id=run_id,
-                                source_path=file_info.get("source_path"),
-                                context=f"favicon_page:{browser}:{profile}",
-                            ))
-
-                if mappings_to_insert:
-                    mapping_count = insert_favicon_mappings(evidence_conn, evidence_id, mappings_to_insert)
-
-            # Batch insert all URLs
-            if collected_urls:
-                try:
-                    insert_urls(evidence_conn, evidence_id, collected_urls)
-                    url_count = len(collected_urls)
-                    LOGGER.info("Inserted %d URLs from favicons", url_count)
-                except Exception as e:
-                    LOGGER.debug("Error inserting favicon URLs: %s", e)
-
-        except Exception as e:
-            LOGGER.error("Failed to parse favicons from %s: %s", db_path, e)
+        # Batch insert all URLs
+        if collected_urls:
+            insert_urls(evidence_conn, evidence_id, collected_urls)
+            url_count = len(collected_urls)
+            LOGGER.info("Inserted %d URLs from favicons", url_count)
 
         return favicon_count, mapping_count, url_count, image_count
 
     # =========================================================================
     # Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance if available."""
@@ -871,6 +907,9 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
             return 1
 
+        except sqlite3.Error:
+            # A write error of the evidence database fails the file
+            raise
         except Exception as e:
             LOGGER.debug("Error inserting icon as image: %s", e)
             return 0

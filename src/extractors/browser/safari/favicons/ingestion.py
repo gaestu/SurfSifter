@@ -9,12 +9,6 @@ from urllib.parse import urlparse
 
 from core.database import (
     FaviconInsert,
-    delete_discoveries_by_run,
-    delete_extraction_warnings_by_run,
-    delete_favicon_mappings_by_run,
-    delete_favicons_by_run,
-    delete_urls_by_run,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_favicon_mappings,
     insert_favicon_with_status,
@@ -23,6 +17,14 @@ from core.database import (
     update_inventory_ingestion_status,
 )
 from core.logging import get_logger
+from extractors._shared.output_reuse import run_manifests_by_time
+from extractors._shared.file_unit import file_unit
+from extractors._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 from .._parsers import cocoa_to_iso
@@ -66,7 +68,6 @@ class FaviconsIngestionHandler:
             return stats
 
         manifest = json.loads(manifest_path.read_text())
-        run_dir = manifest_path.parent
         run_id = manifest.get("run_id", "")
         if not run_id:
             stats["errors"].append("Manifest missing run_id")
@@ -76,14 +77,25 @@ class FaviconsIngestionHandler:
             stats["errors"].append(f"Extraction status is {manifest.get('status')!r}, cannot ingest")
             return stats
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (f.get("local_path") for f in manifest.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.extractor_name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return stats
+
         callbacks.on_step("Initializing Safari favicons ingestion")
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.extractor_name,
             run_id=run_id,
             evidence_id=evidence_id,
         )
-
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
 
         files = manifest.get("files", [])
         if not files:
@@ -95,19 +107,21 @@ class FaviconsIngestionHandler:
 
         db_entries = [f for f in files if f.get("artifact_type") == "favicons_db"]
         for file_entry in db_entries:
-            local_path = _resolve_local_path(file_entry, run_dir)
+            if callbacks.is_cancelled():
+                return stats
+            local_path = _resolve_local_path(file_entry, output_dir)
             if not local_path or not local_path.exists():
                 continue
 
             profile = _profile_from_entry(file_entry)
-            source_path = file_entry.get("source_path") or str(local_path)
+            source_path = file_entry.get("source_path") or inventory_path(local_path, output_dir)
             inventory_id = insert_browser_inventory(
                 evidence_conn,
                 evidence_id=evidence_id,
                 browser="safari",
                 artifact_type="favicons_safari",
                 run_id=run_id,
-                extracted_path=str(local_path),
+                extracted_path=inventory_path(local_path, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
                 logical_path=source_path,
@@ -122,101 +136,112 @@ class FaviconsIngestionHandler:
             )
             stats["inventory_entries"] += 1
 
+            # What this database adds; kept only when all of it was written
+            stats_before = {key: stats[key] for key in ("favicons_inserted", "images_inserted")}
+            file_url_records: List[Dict[str, Any]] = []
+            file_mapping_records: List[Dict[str, Any]] = []
             try:
-                callbacks.on_step(f"Parsing {local_path.name}")
-                icons, page_mappings = parse_favicons_db(
-                    local_path,
-                    warning_collector=warning_collector,
-                    source_file=source_path,
-                )
-                stats["db_icons_parsed"] += len(icons)
-
-                records_parsed = 0
-                urls_parsed = 0
-                for icon in icons:
-                    parsed_file, cache_file_entry = self._find_matching_cache_file(
-                        icon=icon,
-                        profile=profile,
-                        cache_index=cache_index,
-                        run_dir=run_dir,
+                # A database that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    callbacks.on_step(f"Parsing {local_path.name}")
+                    icons, page_mappings = parse_favicons_db(
+                        local_path,
+                        warning_collector=warning_collector,
+                        source_file=source_path,
                     )
-                    favicon_id, inserted = self._insert_db_icon(
-                        evidence_conn=evidence_conn,
-                        evidence_id=evidence_id,
-                        run_id=run_id,
-                        icon=icon,
-                        profile=profile,
-                        source_path=source_path,
-                        db_file_entry=file_entry,
-                        parsed_file=parsed_file,
-                        cache_file_entry=cache_file_entry,
-                    )
-                    if not favicon_id:
-                        continue
+                    stats["db_icons_parsed"] += len(icons)
 
-                    # An icon already stored from this database writes no
-                    # row; its pages are mapped to the existing row, but it
-                    # is not counted again (#116).
-                    if inserted:
-                        stats["favicons_inserted"] += 1
-                    records_parsed += 1
-
-                    icon_url_record = _make_url_record(
-                        url=icon.icon_url,
-                        discovered_by=self.extractor_name,
-                        run_id=run_id,
-                        source_path=source_path,
-                        context=f"favicon:safari:icon:{profile}",
-                        first_seen_utc=cocoa_to_iso(icon.timestamp),
-                    )
-                    if icon_url_record:
-                        url_records.append(icon_url_record)
-                        urls_parsed += 1
-
-                    for page_url in page_mappings.get(icon.uuid, []):
-                        mapping_records.append(
-                            {
-                                "favicon_id": favicon_id,
-                                "page_url": page_url,
-                                "browser": "safari",
-                                "profile": profile,
-                                "run_id": run_id,
-                            }
+                    records_parsed = 0
+                    urls_parsed = 0
+                    for icon in icons:
+                        parsed_file, cache_file_entry = self._find_matching_cache_file(
+                            icon=icon,
+                            profile=profile,
+                            cache_index=cache_index,
+                            output_dir=output_dir,
                         )
-                        page_url_record = _make_url_record(
-                            url=page_url,
+                        favicon_id, inserted = self._insert_db_icon(
+                            evidence_conn=conn,
+                            evidence_id=evidence_id,
+                            run_id=run_id,
+                            icon=icon,
+                            profile=profile,
+                            source_path=source_path,
+                            db_file_entry=file_entry,
+                            parsed_file=parsed_file,
+                            cache_file_entry=cache_file_entry,
+                        )
+                        if not favicon_id:
+                            continue
+
+                        # An icon already stored from this database writes no
+                        # row; its pages are mapped to the existing row, but it
+                        # is not counted again (#116).
+                        if inserted:
+                            stats["favicons_inserted"] += 1
+                        records_parsed += 1
+
+                        icon_url_record = _make_url_record(
+                            url=icon.icon_url,
                             discovered_by=self.extractor_name,
                             run_id=run_id,
                             source_path=source_path,
-                            context=f"favicon:safari:page:{profile}",
+                            context=f"favicon:safari:icon:{profile}",
                             first_seen_utc=cocoa_to_iso(icon.timestamp),
                         )
-                        if page_url_record:
-                            url_records.append(page_url_record)
+                        if icon_url_record:
+                            file_url_records.append(icon_url_record)
                             urls_parsed += 1
 
-                    if parsed_file and _should_cross_post(parsed_file.width, parsed_file.height):
-                        if self._insert_icon_image(
-                            evidence_conn=evidence_conn,
-                            evidence_id=evidence_id,
-                            run_id=run_id,
-                            parsed_file=parsed_file,
-                            icon_url=icon.icon_url,
-                            profile=profile,
-                            source_path=cache_file_entry.get("source_path") if cache_file_entry else source_path,
-                            extracted_path=cache_file_entry.get("extracted_path") if cache_file_entry else None,
-                            icon_label="favicon",
-                        ):
-                            stats["images_inserted"] += 1
+                        for page_url in page_mappings.get(icon.uuid, []):
+                            file_mapping_records.append(
+                                {
+                                    "favicon_id": favicon_id,
+                                    "page_url": page_url,
+                                    "browser": "safari",
+                                    "profile": profile,
+                                    "run_id": run_id,
+                                }
+                            )
+                            page_url_record = _make_url_record(
+                                url=page_url,
+                                discovered_by=self.extractor_name,
+                                run_id=run_id,
+                                source_path=source_path,
+                                context=f"favicon:safari:page:{profile}",
+                                first_seen_utc=cocoa_to_iso(icon.timestamp),
+                            )
+                            if page_url_record:
+                                file_url_records.append(page_url_record)
+                                urls_parsed += 1
 
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    urls_parsed=urls_parsed,
-                    records_parsed=records_parsed,
-                )
+                        if parsed_file and _should_cross_post(parsed_file.width, parsed_file.height):
+                            if self._insert_icon_image(
+                                evidence_conn=conn,
+                                evidence_id=evidence_id,
+                                run_id=run_id,
+                                parsed_file=parsed_file,
+                                icon_url=icon.icon_url,
+                                profile=profile,
+                                source_path=cache_file_entry.get("source_path") if cache_file_entry else source_path,
+                                extracted_path=_image_path(cache_file_entry, parsed_file, output_dir),
+                                icon_label="favicon",
+                            ):
+                                stats["images_inserted"] += 1
+
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        urls_parsed=urls_parsed,
+                        records_parsed=records_parsed,
+                    )
+                url_records.extend(file_url_records)
+                mapping_records.extend(file_mapping_records)
             except Exception as exc:
+                # The unit took the rows of this database back; the error is
+                # counted in the result
+                stats.update(stats_before)
                 LOGGER.error("Failed to ingest %s: %s", local_path, exc, exc_info=True)
                 stats["errors"].append(f"{local_path}: {exc}")
                 update_inventory_ingestion_status(
@@ -226,12 +251,15 @@ class FaviconsIngestionHandler:
                     notes=str(exc),
                 )
 
+        if callbacks.is_cancelled():
+            return stats
+
         # Touch and template icon files are independent cache artifacts.
         stats["favicons_inserted"] += self._ingest_icon_cache_files(
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             files=files,
-            run_dir=run_dir,
+            output_dir=output_dir,
             run_id=run_id,
             icon_type=ICON_TYPE_TOUCH_ICON,
             artifact_type="touch_icon_file",
@@ -244,7 +272,7 @@ class FaviconsIngestionHandler:
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,
             files=files,
-            run_dir=run_dir,
+            output_dir=output_dir,
             run_id=run_id,
             icon_type=ICON_TYPE_MASK_ICON,
             artifact_type="template_icon_file",
@@ -254,6 +282,10 @@ class FaviconsIngestionHandler:
             url_records=url_records,
         )
 
+        if callbacks.is_cancelled():
+            return stats
+
+        # A write error from here on ends the ingestion: it is rolled back
         if mapping_records:
             stats["mappings_inserted"] = insert_favicon_mappings(
                 evidence_conn, evidence_id, mapping_records
@@ -268,30 +300,17 @@ class FaviconsIngestionHandler:
         callbacks.on_step("Safari favicons ingestion complete")
         return stats
 
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_favicon_mappings_by_run(evidence_conn, evidence_id, run_id)
-        delete_favicons_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_discoveries_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(
-            evidence_conn,
-            evidence_id,
-            self.extractor_name,
-            run_id,
-        )
-
     def _find_matching_cache_file(
         self,
         *,
         icon: SafariIconRecord,
         profile: str,
         cache_index: Dict[tuple[str, str], List[Dict[str, Any]]],
-        run_dir: Path,
+        output_dir: Path,
     ) -> tuple[Optional[ParsedIconFile], Optional[Dict[str, Any]]]:
         candidates = cache_index.get((profile, icon.uuid), [])
         for entry in candidates:
-            local = _resolve_local_path(entry, run_dir)
+            local = _resolve_local_path(entry, output_dir)
             if not local or not local.exists():
                 continue
             parsed = parse_icon_file(local, ICON_TYPE_FAVICON, icon_url=icon.icon_url)
@@ -344,7 +363,7 @@ class FaviconsIngestionHandler:
         evidence_conn,
         evidence_id: int,
         files: List[Dict[str, Any]],
-        run_dir: Path,
+        output_dir: Path,
         run_id: str,
         icon_type: int,
         artifact_type: str,
@@ -357,41 +376,69 @@ class FaviconsIngestionHandler:
         for file_entry in files:
             if file_entry.get("artifact_type") != artifact_type:
                 continue
-            local_path = _resolve_local_path(file_entry, run_dir)
+            local_path = _resolve_local_path(file_entry, output_dir)
             if not local_path or not local_path.exists():
                 continue
 
-            source_path = file_entry.get("source_path") or str(local_path)
+            source_path = file_entry.get("source_path") or inventory_path(local_path, output_dir)
             parsed = parse_icon_file(local_path, icon_type)
             if not parsed:
                 continue
 
             profile = _profile_from_entry(file_entry)
             icon_url = _source_path_to_file_url(source_path)
+            record = None
+            image_inserted = False
             try:
-                _, written = insert_favicon_with_status(
-                    evidence_conn,
-                    evidence_id=evidence_id,
-                    browser="safari",
-                    icon_url=icon_url,
-                    profile=profile,
-                    icon_md5=parsed.md5,
-                    icon_sha256=parsed.sha256,
-                    icon_type=icon_type,
-                    width=parsed.width,
-                    height=parsed.height,
-                    run_id=run_id,
-                    source_path=source_path,
-                    partition_index=file_entry.get("partition_index"),
-                    fs_type=file_entry.get("fs_type"),
-                    logical_path=source_path,
-                    forensic_path=source_path,
-                    notes=f"{icon_label} cache file",
-                )
-                # Only rows written are counted (#116)
-                if written:
-                    inserted += 1
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    _, written = insert_favicon_with_status(
+                        conn,
+                        evidence_id=evidence_id,
+                        browser="safari",
+                        icon_url=icon_url,
+                        profile=profile,
+                        icon_md5=parsed.md5,
+                        icon_sha256=parsed.sha256,
+                        icon_type=icon_type,
+                        width=parsed.width,
+                        height=parsed.height,
+                        run_id=run_id,
+                        source_path=source_path,
+                        partition_index=file_entry.get("partition_index"),
+                        fs_type=file_entry.get("fs_type"),
+                        logical_path=source_path,
+                        forensic_path=source_path,
+                        notes=f"{icon_label} cache file",
+                    )
+
+                    # Only add valid web URLs to urls table.
+                    if parsed.icon_url:
+                        record = _make_url_record(
+                            url=parsed.icon_url,
+                            discovered_by=self.extractor_name,
+                            run_id=run_id,
+                            source_path=source_path,
+                            context=f"favicon:safari:{icon_label}:{profile}",
+                        )
+
+                    if _should_cross_post(parsed.width, parsed.height):
+                        image_inserted = self._insert_icon_image(
+                            evidence_conn=conn,
+                            evidence_id=evidence_id,
+                            run_id=run_id,
+                            parsed_file=parsed,
+                            icon_url=None,
+                            profile=profile,
+                            source_path=source_path,
+                            extracted_path=_image_path(file_entry, parsed, output_dir),
+                            icon_label=icon_label,
+                        )
             except Exception as exc:
+                # The unit took the rows of this file back; the error is
+                # counted in the result
+                LOGGER.error("Failed to ingest %s: %s", local_path, exc, exc_info=True)
+                image_counter["errors"].append(f"{local_path}: {exc}")
                 warning_collector.add_warning(
                     warning_type="file_corrupt",
                     category="binary",
@@ -403,31 +450,13 @@ class FaviconsIngestionHandler:
                 )
                 continue
 
-            # Only add valid web URLs to urls table.
-            if parsed.icon_url:
-                record = _make_url_record(
-                    url=parsed.icon_url,
-                    discovered_by=self.extractor_name,
-                    run_id=run_id,
-                    source_path=source_path,
-                    context=f"favicon:safari:{icon_label}:{profile}",
-                )
-                if record:
-                    url_records.append(record)
-
-            if _should_cross_post(parsed.width, parsed.height):
-                if self._insert_icon_image(
-                    evidence_conn=evidence_conn,
-                    evidence_id=evidence_id,
-                    run_id=run_id,
-                    parsed_file=parsed,
-                    icon_url=None,
-                    profile=profile,
-                    source_path=source_path,
-                    extracted_path=file_entry.get("extracted_path"),
-                    icon_label=icon_label,
-                ):
-                    image_counter["images_inserted"] += 1
+            # Only rows written are counted (#116)
+            if written:
+                inserted += 1
+            if record:
+                url_records.append(record)
+            if image_inserted:
+                image_counter["images_inserted"] += 1
 
         return inserted
 
@@ -444,35 +473,33 @@ class FaviconsIngestionHandler:
         extracted_path: Optional[str],
         icon_label: str,
     ) -> bool:
-        try:
-            rel_path = extracted_path or f"safari_favicons/{parsed_file.sha256[:2]}/{parsed_file.path.name}"
-            image_data = {
-                "rel_path": rel_path,
-                "filename": Path(rel_path).name,
-                "md5": parsed_file.md5,
-                "sha256": parsed_file.sha256,
-                "phash": parsed_file.phash,
-                "size_bytes": parsed_file.size_bytes,
-                "notes": f"Safari {icon_label} ({profile})",
-            }
-            discovery_data = {
-                "discovered_by": self.extractor_name,
-                "run_id": run_id,
-                "extractor_version": self.extractor_version,
-                "cache_url": icon_url,
-                "cache_filename": parsed_file.path.name,
-                "source_metadata_json": {
-                    "browser": "safari",
-                    "profile": profile,
-                    "icon_label": icon_label,
-                    "source_path": source_path,
-                    "file_type": parsed_file.file_type,
-                },
-            }
-            insert_image_with_discovery(evidence_conn, evidence_id, image_data, discovery_data)
-            return True
-        except Exception:
-            return False
+        """Insert the picture of an icon and its find; a write error is raised."""
+        rel_path = extracted_path or f"safari_favicons/{parsed_file.sha256[:2]}/{parsed_file.path.name}"
+        image_data = {
+            "rel_path": rel_path,
+            "filename": Path(rel_path).name,
+            "md5": parsed_file.md5,
+            "sha256": parsed_file.sha256,
+            "phash": parsed_file.phash,
+            "size_bytes": parsed_file.size_bytes,
+            "notes": f"Safari {icon_label} ({profile})",
+        }
+        discovery_data = {
+            "discovered_by": self.extractor_name,
+            "run_id": run_id,
+            "extractor_version": self.extractor_version,
+            "cache_url": icon_url,
+            "cache_filename": parsed_file.path.name,
+            "source_metadata_json": {
+                "browser": "safari",
+                "profile": profile,
+                "icon_label": icon_label,
+                "source_path": source_path,
+                "file_type": parsed_file.file_type,
+            },
+        }
+        insert_image_with_discovery(evidence_conn, evidence_id, image_data, discovery_data)
+        return True
 
     def _build_cache_file_index(self, files: List[Dict[str, Any]]) -> Dict[tuple[str, str], List[Dict[str, Any]]]:
         """
@@ -498,7 +525,7 @@ class FaviconsIngestionHandler:
 
     @staticmethod
     def _find_latest_manifest(output_dir: Path) -> Optional[Path]:
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if manifests:
             return manifests[-1]
         fallback = output_dir / "manifest.json"
@@ -515,21 +542,31 @@ def _profile_from_entry(file_entry: Dict[str, Any]) -> str:
     return user or "Default"
 
 
-def _resolve_local_path(file_entry: Dict[str, Any], run_dir: Path) -> Optional[Path]:
+def _resolve_local_path(file_entry: Dict[str, Any], output_dir: Path) -> Optional[Path]:
+    """
+    The copy of a manifest entry, below the output folder (#174).
+
+    ``local_path`` is relative to the output folder; an absolute one of an
+    earlier version is mapped to it. A file outside the output folder is
+    never read.
+    """
     local = file_entry.get("local_path")
-    if local:
-        candidate = Path(local)
-        if candidate.exists():
-            return candidate
-    extracted = file_entry.get("extracted_path")
-    if extracted:
-        candidate = run_dir.parent / extracted
-        if candidate.exists():
-            return candidate
-        candidate = run_dir / extracted
-        if candidate.exists():
-            return candidate
-    return None
+    if not local:
+        return None
+    return resolve_stored_path(local, output_dir)
+
+
+def _image_path(
+    file_entry: Optional[Dict[str, Any]], parsed_file: ParsedIconFile, output_dir: Path,
+) -> Optional[str]:
+    """
+    The path of an icon's copy for its image row: below the evidence folder,
+    as an earlier version stored ``extracted_path`` (#174). None for an
+    entry without one.
+    """
+    if not file_entry or not file_entry.get("extracted_path"):
+        return None
+    return inventory_path(parsed_file.path, output_dir)
 
 
 def _source_path_to_file_url(source_path: str) -> str:

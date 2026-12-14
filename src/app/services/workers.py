@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 import traceback
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
@@ -22,12 +23,17 @@ from core.extraction_orchestrator import run_extraction_pipeline
 from core.database import (
     create_process_log,
     finalize_process_log,
+    get_download_dest_paths,
     insert_download_audit,
 )
 from core.database import DatabaseManager, slugify_label
-from app.services.net_download import DownloadRequest, download_items, sanitize_filename
+from core.output_paths import OutputNames, OutputPathError
+from app.services.net_download import TLS_ERROR_PREFIX, DownloadRequest, download_items, sanitize_filename
 from app.config.settings import NetworkSettings
 from app.data.case_data import CaseDataAccess
+from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
+from extractors._shared.run_check import check_failed_reason, error_text as _error_text
+from extractors._shared.run_id import new_run_id
 
 _worker_logger = get_logger("app.services.workers")
 
@@ -91,6 +97,18 @@ class BaseTask(QRunnable):
         super().__init__()
         self.signals = TaskSignals()
         self._cancelled = False
+        # Set by the pool thread as the last statement of run(), after
+        # ``finished`` was emitted (issue #185): read while the GUI thread
+        # waits for the pool and handles no ``finished`` signal
+        self._run_ended = False
+
+    def run_ended(self) -> bool:
+        """
+        True once ``run()`` has done its work and emitted ``finished`` (the
+        last statement of ``run()`` sets it), also before ``finished`` is
+        handled.
+        """
+        return self._run_ended
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -151,6 +169,7 @@ class BaseTask(QRunnable):
             self._safe_emit_result(result)
         finally:
             self._safe_emit_finished()
+            self._run_ended = True
 
     def _safe_emit_result(self, result: Any) -> None:
         """Safely emit result signal, ignoring if receiver deleted."""
@@ -201,7 +220,6 @@ class ExecutorTaskConfig:
     bulk_extractor_scanners: Optional[List[str]] = None  # Scanner list (None/[] = all, ['email'] = URLs-only)
     bulk_extractor_threads: Optional[int] = None  # Thread count (None = auto-detect)
     bulk_extractor_existing_policy: str = "overwrite"  # "overwrite" | "reuse" | "skip"
-    bulk_extractor_delete_existing: bool = False  # Whether to delete existing DB records before ingesting
 
 
 class ExecutorTask(BaseTask):
@@ -297,7 +315,6 @@ class ExecutorTask(BaseTask):
                 bulk_extractor_scanners=self.config.bulk_extractor_scanners,  #
                 bulk_extractor_threads=self.config.bulk_extractor_threads,  #
                 bulk_extractor_existing_policy=self.config.bulk_extractor_existing_policy,  #
-                bulk_extractor_delete_existing=self.config.bulk_extractor_delete_existing,  #
                 evidence_db_path=evidence_db_path,  # For bulk_extractor output location
                 log_cb=log_callback,  # Pass GUI logging callback
                 process_cb=process_callback,  # Track subprocess for cancellation
@@ -415,6 +432,51 @@ class TaskCancelled(Exception):
     """Raised when a task is cancelled cooperatively."""
 
 
+class _IngestionOutcome(tuple):
+    """
+    What ``_run_single_ingestion`` returns: the pair ``(success, message)``
+    (True kept, False failed or cancelled, None skipped), and in ``result``
+    the ``IngestionResult`` it was read from (None without one).
+    """
+
+    result: Optional[IngestionResult]
+
+    def __new__(cls, success: Optional[bool], message: str, result: Optional[IngestionResult] = None):
+        outcome = super().__new__(cls, (success, message))
+        outcome.result = result
+        return outcome
+
+
+# Said of a cancelled run whose manifest could not be made to say
+# ``cancelled`` (#177)
+_OUTPUT_UNMARKED_TEXT = (
+    "its output could not be marked as cancelled and may be reused or ingested "
+    "by a later run as if it were complete"
+)
+
+
+class _ExtractionOutcome(tuple):
+    """
+    What ``_run_single_extraction`` returns: the pair ``(success, message)``
+    (True succeeded, False failed or cancelled, None skipped), in
+    ``cancelled`` whether Cancel reached the run while it ran or before the
+    extractor was started (#177), and in ``output_unmarked`` whether the
+    manifest of a cancelled run could not be made to say ``cancelled``.
+    """
+
+    cancelled: bool
+    output_unmarked: bool
+
+    def __new__(
+        cls, success: Optional[bool], message: str, cancelled: bool = False,
+        output_unmarked: bool = False,
+    ):
+        outcome = super().__new__(cls, (success, message))
+        outcome.cancelled = cancelled
+        outcome.output_unmarked = output_unmarked
+        return outcome
+
+
 @dataclass
 class DownloadTaskConfig:
     case_root: Path
@@ -425,6 +487,9 @@ class DownloadTaskConfig:
     db_manager: Optional[DatabaseManager] = None
     evidence_label: Optional[str] = None  # Required for evidence DB connection
     caller_info: str = "download_tab"
+    # False: the run does not verify TLS certificates ("Do not verify TLS
+    # certificates" in the Download dialog); every audit row says so
+    verify_tls: bool = True
 
 
 class DownloadTask(BaseTask):
@@ -447,11 +512,14 @@ class DownloadTask(BaseTask):
         reason = (error or "").strip() or None
         lower_reason = (reason or "").lower()
 
-        if lower_reason == "cancelled":
+        if lower_reason == "cancelled" or lower_reason.startswith("cancelled;"):
             return ("cancelled", False, reason)
 
         if lower_reason.startswith("blocked content-type"):
             return ("blocked", True, reason)
+
+        if lower_reason.startswith(TLS_ERROR_PREFIX.lower()):
+            return ("error", False, reason)
 
         if status_code is not None:
             return ("failed", False, reason or f"HTTP {status_code}")
@@ -460,6 +528,28 @@ class DownloadTask(BaseTask):
             return ("failed", False, reason)
 
         return ("error", False, reason or "unknown error")
+
+    def _reserve_recorded_paths(
+        self, conn: sqlite3.Connection, output_names: OutputNames, base_dir: Path
+    ) -> None:
+        """
+        Reserve the paths that rows of earlier downloads record, also where
+        the file is gone: a row keeps pointing at the content it recorded.
+
+        A row stores its path relative to the case folder (absolute where it
+        did not lie below it), with the separator of the system that wrote
+        it. A path outside the downloads folder, or one that cannot be
+        reserved, is left out.
+        """
+        for recorded in get_download_dest_paths(conn, self.config.evidence_id):
+            # A case written on Windows has "\\" between the parts
+            path = Path(recorded.replace("\\", "/"))
+            if not path.is_absolute():
+                path = self.config.case_root / path
+            try:
+                output_names.claim(path.relative_to(base_dir).as_posix(), recorded)
+            except (ValueError, OutputPathError):
+                continue
 
     def run_task(self) -> Dict[str, Any]:
         manager = self.config.db_manager or DatabaseManager(
@@ -496,12 +586,30 @@ class DownloadTask(BaseTask):
             requests_list: List[DownloadRequest] = []
             # Map item_id to download_id for database updates
             download_id_map: Dict[int, int] = {}
+            # Host and file name come from the URL. Every download gets its
+            # own file below the downloads folder: two URLs with the same
+            # host and file name do not share one, a name that a file in the
+            # folder (on_disk) or a row of an earlier download has is not
+            # given again, and no host gets the folder of the thumbnails.
+            output_names = OutputNames(base_dir, own_names=["thumbnails"])
+            self._reserve_recorded_paths(conn, output_names, base_dir)
 
             for idx, item in enumerate(self.config.items, start=1):
                 domain = item.get("domain") or "misc"
                 domain_safe = sanitize_filename(domain)
                 filename = sanitize_filename(item.get("filename") or f"download-{idx}")
-                dest = base_dir / domain_safe / filename
+                try:
+                    dest = output_names.unique(f"{domain_safe}/{filename}", item["url"], on_disk=True)
+                except OutputPathError as exc:
+                    # No file can be written for this URL (its folder leads
+                    # out of the downloads folder): it is reported as
+                    # failed, the other downloads go on
+                    _worker_logger.warning("Download of %s not started: %s", item["url"], exc)
+                    self.signals.item_finished.emit(
+                        idx, False, "", f"Not started: {exc}", 0, "", "", 0.0,
+                        int(item.get("download_id") or 0), "",
+                    )
+                    continue
                 requests_list.append(
                     DownloadRequest(
                         item_id=idx,
@@ -527,6 +635,7 @@ class DownloadTask(BaseTask):
                 allowed_content_types=self.config.network.allowed_content_types,
                 progress_cb=progress_cb,
                 should_cancel=self.is_cancelled,
+                verify_tls=self.config.verify_tls,
             )
             ok = sum(1 for res in results if res.ok)
             for res in results:
@@ -563,16 +672,21 @@ class DownloadTask(BaseTask):
                     bytes_written=res.bytes_written,
                     content_type=res.content_type,
                     caller_info=self.config.caller_info,
+                    # What the run was set to, also for a download that
+                    # failed before a connection was made
+                    tls_verified=self.config.verify_tls,
                 )
             conn.commit()
             log_lines = []
+            tls_display = "verified" if self.config.verify_tls else "unverified"
             for res in results:
                 dest_display = str(res.dest_path) if res.dest_path else "-"
                 status_display = res.status_code if res.status_code is not None else "NA"
                 line = (
                     f"id={res.item_id} url={res.url} status={status_display} "
                     f"bytes={res.bytes_written} sha={res.sha256 or '-'} md5={res.md5 or '-'} "
-                    f"ctype={res.content_type or '-'} dur={res.duration_s:.2f}s dest={dest_display}"
+                    f"ctype={res.content_type or '-'} dur={res.duration_s:.2f}s dest={dest_display} "
+                    f"tls={tls_display}"
                 )
                 if res.error:
                     line += f" error={res.error}"
@@ -1075,19 +1189,34 @@ class ExtractAndIngestWorker(QThread):
     Signals:
         extractor_started(int, str, str): index, display_name, phase ("extract"/"ingest")
         extractor_finished(int, str, str, bool, str): index, display_name, phase, success, message
-        batch_finished(list, list, list, list, bool): succeeded, partial, skipped,
-            failed, cancelled. ``partial`` holds the display names of extractors
-            whose run ended ``partial`` (status of the last run's manifest);
-            they are not in ``succeeded`` (issue #107).
+        batch_finished(list, list, list, list, bool, list): succeeded, partial,
+            skipped, failed, cancelled, cancelled_extractors. ``partial``
+            holds the display names of extractors whose run ended
+            ``partial`` (status of the last run's manifest); they are not in
+            ``succeeded`` (issue #107). ``cancelled_extractors`` holds
+            (display name, reason) of each extractor whose extraction or
+            ingestion was cancelled while it ran, or whose extraction was
+            cancelled before it started; they are in no other list (issue
+            #177).
         log_message(str): message for logging
+        run_error(str): ``run()`` ended on an error that nothing else
+            caught; ``batch_finished`` is not emitted then (issue #220).
+
+    ``cancel()`` reaches the extraction or ingestion that is running through
+    its callbacks, and no extractor starts after it (issue #177).
+
+    An exception in one extractor's check or phase counts that extractor as
+    failed, and the batch goes on with the next one (issue #220).
 
     Moved to services/workers.py to fix dependency direction violation.
     """
 
     extractor_started = Signal(int, str, str)  # index, display_name, phase
     extractor_finished = Signal(int, str, str, bool, str)  # index, display_name, phase, success, message
-    batch_finished = Signal(list, list, list, list, bool)  # succeeded, partial, skipped, failed, cancelled
+    # succeeded, partial, skipped, failed, cancelled, cancelled_extractors
+    batch_finished = Signal(list, list, list, list, bool, list)
     log_message = Signal(str)  # log message
+    run_error = Signal(str)  # the error run() ended on; no batch_finished
 
     def __init__(
         self,
@@ -1100,9 +1229,18 @@ class ExtractAndIngestWorker(QThread):
         db_manager,
         overwrite_mode: str = 'overwrite',
         evidence_logger: Optional["EvidenceLogger"] = None,
-        parent=None
+        parent=None,
+        batch_id: Optional[str] = None,
     ):
         super().__init__(parent)
+        # The id of the batch (#168), in the command of every process_log
+        # row the batch writes; the case-wide run passes its own, so the
+        # rows of all evidences name it. Every extractor run of the batch
+        # has a run id of its own.
+        self.batch_id = batch_id
+        # The run id of each extraction of the batch, by extractor name: an
+        # ingestion of output without a run id in its manifest takes it
+        self._extraction_run_ids: Dict[str, str] = {}
         self.extractors = extractors
         self.evidence_fs = evidence_fs
         self.evidence_source_path = evidence_source_path
@@ -1113,12 +1251,71 @@ class ExtractAndIngestWorker(QThread):
         self.overwrite_mode = overwrite_mode
         self.evidence_logger = evidence_logger
         self._cancelled = False
+        # The callbacks of the extraction or ingestion that is running.
+        # cancel() is called in the GUI thread while run() sets them: the
+        # lock makes a cancel reach either them or the next ones (#177).
+        self._cancel_lock = threading.Lock()
+        self._current_callbacks = None
 
     def cancel(self):
-        """Request cancellation."""
-        self._cancelled = True
+        """
+        Request cancellation.
+
+        The extraction or ingestion that is running is told through its
+        callbacks (``is_cancelled()``); no further extractor is started.
+        """
+        with self._cancel_lock:
+            self._cancelled = True
+            if self._current_callbacks is not None:
+                self._current_callbacks.cancel()
+
+    def _track_callbacks(self, callbacks) -> None:
+        """
+        Make ``callbacks`` the ones that ``cancel()`` reaches (None: none).
+
+        A cancel that came before is passed on to them at once.
+        """
+        with self._cancel_lock:
+            self._current_callbacks = callbacks
+            if callbacks is not None and self._cancelled:
+                callbacks.cancel()
 
     def run(self):
+        """
+        Run the batch (``_run_batch``).
+
+        An error that nothing else caught ends the batch without
+        ``batch_finished``: it goes to processing.log with the traceback, to
+        the run log and the evidence log, and ``run_error`` reports it, so
+        that the dialog of the run is closed (issue #220).
+        """
+        try:
+            self._run_batch()
+        except Exception as exc:
+            text = _error_text(exc)
+            _worker_logger.exception("Extract & Ingest of %s ended on an error", self.evidence_label)
+            message = f"Extract & Ingest ended on an error: {text}"
+            self._log_to_evidence("general", message, "error")
+            self.log_message.emit(f"❌ {message}")
+            self.run_error.emit(text)
+
+    def _phase_raised(self, meta, phase: str, exc: Exception, reason: Optional[str] = None) -> str:
+        """
+        Record an exception of one extractor's check or phase (issue #220).
+
+        The traceback goes to processing.log and the reason to the evidence
+        log; the caller counts the extractor as failed, and the run log gets
+        the reason through that. Returns the reason (``reason``, else the
+        type and the text of the error). Called inside the ``except``.
+        """
+        what = phase if reason is None else f"{phase} check"
+        if reason is None:
+            reason = _error_text(exc)
+        _worker_logger.error("The %s of %s raised an error", what, meta.name, exc_info=True)
+        self._log_to_evidence(meta.name, f"{phase.capitalize()} failed: {reason}", "error")
+        return reason
+
+    def _run_batch(self):
         """Run extraction + ingestion in two phases: extract all, then ingest successes."""
         import inspect
         import json
@@ -1130,7 +1327,16 @@ class ExtractAndIngestWorker(QThread):
         partial = []
         skipped = []
         failed = []
+        # (display name, reason) of the extractors cancelled while they ran
+        # or before they started
+        cancelled_extractors = []
         evidence_slug = slugify_label(self.evidence_label, self.evidence_id)
+
+        def emit_finished() -> None:
+            self.batch_finished.emit(
+                succeeded, partial, skipped, failed,
+                self._cancelled or bool(cancelled_extractors), cancelled_extractors,
+            )
 
         def finish_ok(display_name: str, ended_partial: bool, done_message: str) -> None:
             """Put an extractor whose phases succeeded into succeeded or partial."""
@@ -1144,10 +1350,11 @@ class ExtractAndIngestWorker(QThread):
                 succeeded.append(display_name)
                 self.log_message.emit(done_message)
 
-        # Generate run_id for this batch
-        run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        self._current_run_id = run_id  # Store for helper methods
-        self.log_message.emit(f"🔄 Extract & Ingest batch started (run_id: {run_id})")
+        # The id of this batch; each extractor run gets its own run id (#168)
+        if not self.batch_id:
+            self.batch_id = new_run_id()
+        batch_id = self.batch_id
+        self.log_message.emit(f"🔄 Extract & Ingest batch started (batch id: {batch_id})")
 
         # === PHASE 1: EXTRACTION ===
         extraction_results = []  # List of (extractor, success, message, ended_partial)
@@ -1155,16 +1362,34 @@ class ExtractAndIngestWorker(QThread):
         for i, extractor in enumerate(self.extractors):
             if self._cancelled:
                 self.log_message.emit("❌ Extract & Ingest cancelled during extraction phase")
-                self.batch_finished.emit(succeeded, partial, skipped, failed, self._cancelled)
+                emit_finished()
                 return
 
             meta = extractor.metadata
             self.log_message.emit(f"🔄 Extracting {meta.display_name} ({i+1}/{len(self.extractors)})")
 
             self.extractor_started.emit(i, meta.name, "extract")
-            extract_success, extract_msg = self._run_single_extraction(extractor, evidence_slug, run_id)
+            try:
+                outcome = self._run_single_extraction(extractor, evidence_slug, batch_id)
+            except Exception as exc:
+                # Counted as failed; the batch goes on (#220)
+                outcome = _ExtractionOutcome(False, self._phase_raised(meta, "extraction", exc))
+            finally:
+                self._track_callbacks(None)
+            extract_success, extract_msg = outcome
 
-            if extract_success is None:
+            if outcome.cancelled:
+                # Stopped by Cancel, or not started: not failed; its
+                # process_log row says cancelled, and so does the manifest of
+                # a run that had started, unless it could not be marked (#177)
+                reason = "Extraction cancelled"
+                if outcome.output_unmarked:
+                    reason += f"; {_OUTPUT_UNMARKED_TEXT}"
+                cancelled_extractors.append((meta.display_name, reason))
+                self.log_message.emit(f"❌ Extraction cancelled for {meta.display_name} - {extract_msg}")
+                self.extractor_finished.emit(i, meta.name, "extract", False, extract_msg)
+                extraction_results.append((extractor, False, extract_msg, False))
+            elif extract_success is None:
                 # Extraction skipped
                 skipped.append((meta.display_name, f"Extraction: {extract_msg}"))
                 self.log_message.emit(f"⚠️ Skipped {meta.display_name} - {extract_msg}")
@@ -1192,11 +1417,11 @@ class ExtractAndIngestWorker(QThread):
         # Check cancellation before ingestion phase
         if self._cancelled:
             self.log_message.emit("❌ Extract & Ingest cancelled after extraction phase")
-            self.batch_finished.emit(succeeded, partial, skipped, failed, self._cancelled)
+            emit_finished()
             return
 
         # === PHASE 2: INGESTION ===
-        self.log_message.emit(f"📥 Starting ingestion phase (run_id: {run_id})")
+        self.log_message.emit(f"📥 Starting ingestion phase (batch id: {batch_id})")
 
         ingest_index = 0
         for i, (extractor, extract_success, extract_msg, ended_partial) in enumerate(extraction_results):
@@ -1219,7 +1444,15 @@ class ExtractAndIngestWorker(QThread):
             self.log_message.emit(f"📥 Ingesting {meta.display_name} ({ingest_index+1}/{len([e for e, s, _, _ in extraction_results if s is True and e.metadata.can_ingest])})")
             self.extractor_started.emit(i, meta.name, "ingest")
 
-            ingest_success, ingest_msg = self._run_single_ingestion(extractor, evidence_slug, run_id)
+            try:
+                outcome = self._run_single_ingestion(extractor, evidence_slug, batch_id)
+            except Exception as exc:
+                # Counted as failed; the batch goes on (#220)
+                outcome = _IngestionOutcome(False, self._phase_raised(meta, "ingestion", exc))
+            finally:
+                self._track_callbacks(None)
+            ingest_success, ingest_msg = outcome
+            ingest_status = getattr(getattr(outcome, "result", None), "status", None)
 
             if ingest_success is None:
                 # Ingestion skipped (but extraction succeeded)
@@ -1235,19 +1468,40 @@ class ExtractAndIngestWorker(QThread):
                     skipped.append((meta.display_name, f"Ingestion: {ingest_msg}"))
                     self.log_message.emit(f"⚠️ Ingestion skipped for {meta.display_name} - {ingest_msg}")
                     self.extractor_finished.emit(i, meta.name, "ingest", False, ingest_msg)
+            elif ingest_status == "cancelled":
+                # Rolled back: the database holds what it held before. The
+                # batch ends as cancelled; the extractor is listed as cancelled.
+                cancelled_extractors.append(
+                    (meta.display_name, "Ingestion cancelled; the database was not changed")
+                )
+                self.log_message.emit(
+                    f"❌ Ingestion cancelled for {meta.display_name} - the database was not changed, "
+                    "the rows of an earlier ingestion stay"
+                )
+                self.extractor_finished.emit(i, meta.name, "ingest", False, ingest_msg)
             elif not ingest_success:
                 # Ingestion failed
                 failed.append((meta.display_name, f"Ingestion failed: {ingest_msg}"))
                 self.log_message.emit(f"❌ Ingestion failed for {meta.display_name} - {ingest_msg}")
                 self.extractor_finished.emit(i, meta.name, "ingest", False, ingest_msg)
+            elif ingest_status == "partial":
+                # Kept what could be read; the log names what is missing
+                partial.append(meta.display_name)
+                self.log_message.emit(
+                    f"⚠️ Completed {meta.display_name} with status 'partial' "
+                    f"(not everything was ingested: {outcome.result.short_reason()})"
+                )
+                self._log_ingestion_changes(outcome)
+                self.extractor_finished.emit(i, meta.name, "ingest", True, "")
             else:
                 # Both phases succeeded
                 finish_ok(meta.display_name, ended_partial, f"✅ Completed {meta.display_name}")
+                self._log_ingestion_changes(outcome)
                 self.extractor_finished.emit(i, meta.name, "ingest", True, "")
 
             ingest_index += 1
 
-        self.batch_finished.emit(succeeded, partial, skipped, failed, self._cancelled)
+        emit_finished()
 
     def _last_run_ended_partial(self, extractor, evidence_slug: str) -> bool:
         """
@@ -1273,13 +1527,48 @@ class ExtractAndIngestWorker(QThread):
             )
             return False
 
-    def _run_single_extraction(self, extractor, evidence_slug: str, run_id: str) -> tuple:
+    def _make_callbacks(self, extractor_name: str):
+        """
+        Callbacks for the extraction and for the ingestion of an extractor.
+
+        Both phases build them here, so that they are wired alike (#154):
+        ``WorkerCallbacks`` writes a message (``on_log``) and an error
+        (``on_error``) to the evidence log, and the signals bring them to the
+        log box of the run, each once.
+        """
+        from extractors.workers import WorkerCallbacks
+
+        callbacks = WorkerCallbacks(
+            evidence_logger=self.evidence_logger,
+            extractor_name=extractor_name
+        )
+        callbacks.log_message.connect(
+            lambda msg, level: self.log_message.emit(f"[{extractor_name}] {msg}")
+        )
+        # Also connect error signal to make errors visible in batch runs
+        callbacks.error.connect(
+            lambda err, details: self.log_message.emit(
+                f"[{extractor_name}] ❌ {err}: {details}" if details else f"[{extractor_name}] ❌ {err}"
+            )
+        )
+        return callbacks
+
+    def _run_single_extraction(self, extractor, evidence_slug: str, batch_id: str) -> tuple:
         """
         Run extraction phase for a single extractor.
 
+        The run gets a run id of its own (#168), passed in
+        ``config["run_id"]``; reused output keeps the run id of its
+        manifest. The process_log row names the batch in its command. A run
+        that the check refuses, or whose check fails, gets a row too.
+
         Returns:
+            An ``_ExtractionOutcome``:
             (True, "") - Success
             (False, error_message) - Failed
+            (False, message) with ``cancelled`` - Cancel reached the run
+                (#177); the extractor is not started if Cancel came before
+                it. See ``_end_cancelled_extraction``.
             (None, reason) - Skipped
         """
         import inspect
@@ -1287,8 +1576,13 @@ class ExtractAndIngestWorker(QThread):
         import shutil
         import time
         from core.logging import get_logger
-        from extractors._shared.output_reuse import has_reusable_output, not_reused_message
-        from extractors.workers import WorkerCallbacks
+        from extractors._shared.output_reuse import (
+            ReuseDecision,
+            check_failed_message,
+            last_run_manifest,
+            output_reuse_decision,
+        )
+        from extractors.workers import extraction_outcome, extraction_records, ingestion_run_id
 
         logger = get_logger("app.services.workers")
         meta = extractor.metadata
@@ -1300,37 +1594,96 @@ class ExtractAndIngestWorker(QThread):
         can_run_sig = inspect.signature(extractor.can_run_extraction)
         can_run_params = list(can_run_sig.parameters.keys())
 
-        if 'evidence_source_path' in can_run_params:
-            can_run, reason = extractor.can_run_extraction(self.evidence_source_path)
-        else:
-            can_run, reason = extractor.can_run_extraction(self.evidence_fs)
+        try:
+            if 'evidence_source_path' in can_run_params:
+                can_run, reason = extractor.can_run_extraction(self.evidence_source_path)
+            else:
+                can_run, reason = extractor.can_run_extraction(self.evidence_fs)
+        except Exception as exc:
+            # Failed, not skipped: the check did not answer (#220)
+            reason = self._phase_raised(meta, "extraction", exc, check_failed_reason(exc))
+            self._log_not_run(meta.name, reason, status="error")
+            return _ExtractionOutcome(False, reason)
 
         if not can_run:
-            return (None, reason)
+            # Refused: recorded with its reason (#168)
+            self._log_not_run(meta.name, reason)
+            return _ExtractionOutcome(None, reason)
 
         # Get config and inject standard params
         config = getattr(extractor, '_config', {}).copy()
         config['evidence_id'] = self.evidence_id
         config['evidence_label'] = self.evidence_label
-        config['run_id'] = run_id
         config['db_manager'] = self.db_manager  # For extractors that need DB access
 
         # Get output directory
         output_dir = extractor.get_output_dir(self.workspace_dir, evidence_slug)
 
-        # Log extraction start and track timing
+        start_time = time.time()
+
+        # Smart output reuse: only delete if we need to re-extract. The check
+        # also takes the manifest of the run folder whose name sorts last (#191);
+        # output of a run that ended with error or cancelled is never reused
+        # (#96).
+        should_extract = True
+        # Set when output that is not reused could not be deleted: the run
+        # then fails instead of extracting next to files of the earlier run
+        cleanup_error = None
+        if output_dir.exists():
+            try:
+                decision = output_reuse_decision(extractor, output_dir)
+            except Exception as e:
+                logger.warning(f"Failed to check existing output for {meta.name}: {e}")
+                decision = ReuseDecision(False, check_failed_message(e))
+            if decision.reuse:
+                # Reuse existing output (skip extraction, still log to process_log)
+                should_extract = False
+                logger.info(f"Reusing existing output for {meta.name}")
+            else:
+                # An empty folder held no output: its deletion is not logged
+                try:
+                    holds_output = any(output_dir.iterdir())
+                except OSError:
+                    holds_output = True
+                try:
+                    shutil.rmtree(output_dir)
+                except Exception as e:
+                    logger.warning(f"Failed to remove existing output for {meta.name}: {e}")
+                    try:
+                        shutil.rmtree(output_dir)
+                    except Exception:
+                        pass
+                    if output_dir.exists():
+                        cleanup_error = f"The output of the last run could not be deleted: {e}"
+                        self._log_output_not_reused(meta.name, cleanup_error, level="error")
+                if cleanup_error is None and holds_output:
+                    self._log_output_not_reused(
+                        meta.name,
+                        f"{decision.reason}; the output folder was deleted with everything in it, to extract again",
+                        level=decision.level,
+                    )
+
+        # The run id of this extractor run (#168); reused output keeps the
+        # one of its manifest
+        run_id = new_run_id() if should_extract else ingestion_run_id(extractor, output_dir)
+        config['run_id'] = run_id
+        self._extraction_run_ids[meta.name] = run_id
+
+        # Log extraction start
         process_log_id = None
         fallback_conn = None  # Used if evidence_logger is unavailable
-        if self.evidence_logger and run_id:
+        command = self._batch_command(reused=not should_extract)
+        if self.evidence_logger:
             try:
                 process_log_id = self.evidence_logger.log_extraction_start(
                     extractor=meta.name,
                     run_id=run_id,
+                    command=command,
                     config=config
                 )
             except Exception as e:
                 logger.warning(f"Failed to log extraction start: {e}")
-        elif run_id and self.db_manager:
+        elif self.db_manager:
             try:
                 from core.audit_logging import create_process_log_enhanced
                 fallback_conn = self.db_manager.get_evidence_conn(
@@ -1341,7 +1694,7 @@ class ExtractAndIngestWorker(QThread):
                     fallback_conn,
                     self.evidence_id,
                     task=f"extract:{meta.name}",
-                    command=None,
+                    command=command,
                     run_id=run_id,
                     extractor_name=meta.name,
                     log_file_path=None,
@@ -1350,57 +1703,13 @@ class ExtractAndIngestWorker(QThread):
             except Exception as e:
                 logger.warning(f"Failed to log extraction start (fallback): {e}")
 
-        start_time = time.time()
-
-        # Smart output reuse: only delete if we need to re-extract. Output of
-        # a run that ended with error or cancelled is never reused (#96).
-        should_extract = True
-        # Set when output that is not reused could not be deleted: the run
-        # then fails instead of extracting next to files of the earlier run
-        cleanup_error = None
-        not_reused = None
-        if output_dir.exists():
-            try:
-                manifest_path = output_dir / "manifest.json"
-                if manifest_path.exists() and has_reusable_output(extractor, output_dir):
-                    # Reuse existing output (skip extraction, still log to process_log)
-                    should_extract = False
-                    logger.info(f"Reusing existing output for {meta.name}")
-                else:
-                    not_reused = not_reused_message(output_dir)
-                    shutil.rmtree(output_dir)
-                    if not_reused:
-                        self._log_output_not_reused(
-                            meta.name, f"{not_reused}; it was deleted and the extractor runs again"
-                        )
-                    logger.info(f"Removing incomplete output for {meta.name}")
-            except Exception as e:
-                logger.warning(f"Failed to check/remove existing output for {meta.name}: {e}")
-                try:
-                    shutil.rmtree(output_dir)
-                except Exception:
-                    pass
-                if output_dir.exists():
-                    cleanup_error = f"The output of the last run could not be deleted: {e}"
-                    self._log_output_not_reused(meta.name, cleanup_error, level="error")
-                elif not_reused:
-                    # Deleted by the second attempt
-                    self._log_output_not_reused(
-                        meta.name, f"{not_reused}; it was deleted and the extractor runs again"
-                    )
-
-        # Create callbacks
-        callbacks = WorkerCallbacks(
-            evidence_logger=self.evidence_logger,
-            extractor_name=meta.name
-        )
-        callbacks.log_message.connect(
-            lambda msg, level: self.log_message.emit(f"[{meta.name}] {msg}")
-        )
-        # Also connect error signal to make errors visible in batch runs
-        callbacks.error.connect(
-            lambda err, details: self.log_message.emit(f"[{meta.name}] ❌ {err}: {details}" if details else f"[{meta.name}] ❌ {err}")
-        )
+        callbacks = self._make_callbacks(meta.name)
+        # Cancel reaches this run from here on; a cancel that came before
+        # is passed on at once (#177)
+        self._track_callbacks(callbacks)
+        # When the extractor was started (for the statistics run it starts);
+        # None while it was not
+        started_at = None
 
         evidence_conn = None
         try:
@@ -1445,10 +1754,11 @@ class ExtractAndIngestWorker(QThread):
                     # wrote it, so a later ingestion cannot show success for a
                     # partial extraction (issue #102).
                     reused_status = "ok"
-                    # Read manifest to get discovered counts
-                    manifest_path = output_dir / "manifest.json"
-                    if manifest_path.exists():
-                        try:
+                    # Read the manifest that last_run_manifest finds (also in
+                    # a run folder, #191) to get discovered counts
+                    try:
+                        manifest_path = last_run_manifest(output_dir)
+                        if manifest_path is not None:
                             with open(manifest_path) as f:
                                 manifest_data = json.load(f)
                             manifest_status = manifest_data.get("status")
@@ -1463,91 +1773,123 @@ class ExtractAndIngestWorker(QThread):
                             hives = manifest_data.get('extracted_hives', 0)
                             if hives:
                                 stats.report_discovered(self.evidence_id, meta.name, hives=hives)
-                        except Exception as e:
-                            logger.debug(f"Could not read manifest for stats: {e}")
+                    except Exception as e:
+                        logger.debug(f"Could not read manifest for stats: {e}")
                     stats.finish_run(self.evidence_id, meta.name, reused_status)
+            elif callbacks.is_cancelled():
+                # Cancel came while the run was prepared: the extractor is
+                # not started (an extractor that does not ask is_cancelled()
+                # would run to its end)
+                return self._end_cancelled_extraction(
+                    meta, output_dir, run_id, process_log_id, fallback_conn,
+                    time.time() - start_time, started_at,
+                )
             else:
                 output_dir.mkdir(parents=True, exist_ok=True)
+                started_at = datetime.now()
                 success = extractor.run_extraction(**kwargs)
                 elapsed_sec = time.time() - start_time
 
-            # Count records from manifest if available
-            records_extracted = 0
-            if success:
-                try:
-                    manifest_path = output_dir / "manifest.json"
-                    if manifest_path.exists():
-                        with open(manifest_path) as f:
-                            manifest_data = json.load(f)
-                            records_extracted = manifest_data.get('record_count', 0)
-                except Exception:
-                    pass
+            if started_at is not None and callbacks.is_cancelled():
+                # Whatever the extractor returned: Cancel reached it while it ran
+                return self._end_cancelled_extraction(
+                    meta, output_dir, run_id, process_log_id, fallback_conn,
+                    elapsed_sec, started_at,
+                )
+
+            # The count and the status of this run (#168): what the run
+            # reported to the statistics, and the status of its manifest
+            records_extracted = extraction_records(self.evidence_id, meta.name, run_id)
+            status, failure_reason = extraction_outcome(success, output_dir, callbacks)
+            failed = status not in ("success", "partial")
 
             # Log extraction result to process_log for card updates
-            if self.evidence_logger and run_id:
+            if self.evidence_logger:
                 try:
                     self.evidence_logger.log_extraction_result(
                         extractor=meta.name,
                         run_id=run_id,
                         records=records_extracted,
-                        errors=0 if success else 1,
+                        errors=1 if failed else 0,
                         elapsed_sec=elapsed_sec,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status=status,
+                        reason=failure_reason,
                     )
                 except Exception as e:
                     logger.warning(f"Failed to log extraction result: {e}")
-            elif process_log_id and fallback_conn and run_id:
+            elif process_log_id and fallback_conn:
                 try:
                     from core.audit_logging import finalize_process_log_enhanced
                     finalize_process_log_enhanced(
                         fallback_conn,
                         process_log_id,
-                        exit_code=0 if success else 1,
+                        exit_code=1 if failed else 0,
+                        stderr=failure_reason,
                         records_extracted=records_extracted,
-                        records_ingested=0,
+                        records_ingested=None,
                         warnings_json=None,
+                        status=status,
                     )
                     fallback_conn.commit()
                 except Exception as e:
                     logger.warning(f"Failed to finalize extraction (fallback): {e}")
 
             if success:
-                return (True, "")
+                return _ExtractionOutcome(True, "")
             else:
-                return (False, "Extraction returned failure")
+                return _ExtractionOutcome(False, "Extraction returned failure")
 
         except Exception as e:
-            logger.exception(f"Extraction error for {meta.name}")
             elapsed_sec = time.time() - start_time
+            if started_at is not None and callbacks.is_cancelled():
+                # An extractor that ends with an error after a cancel: still
+                # cancelled; the error goes to processing.log here (with the
+                # traceback) and through _end_cancelled_extraction to the
+                # evidence log, the process_log row, the manifest and the run log
+                logger.warning(
+                    "Extraction of %s ended with an error after the cancel: %s",
+                    meta.name, e, exc_info=True,
+                )
+                return self._end_cancelled_extraction(
+                    meta, output_dir, run_id, process_log_id, fallback_conn,
+                    elapsed_sec, started_at, error=str(e) or type(e).__name__,
+                )
+            logger.exception(f"Extraction error for {meta.name}")
 
             # Log failed extraction
-            if self.evidence_logger and run_id:
+            records_extracted = extraction_records(self.evidence_id, meta.name, run_id)
+            if self.evidence_logger:
                 try:
                     self.evidence_logger.log_extraction_result(
                         extractor=meta.name,
                         run_id=run_id,
-                        records=0,
+                        records=records_extracted,
                         errors=1,
                         elapsed_sec=elapsed_sec,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status="error",
+                        reason=str(e) or type(e).__name__,
                     )
                 except Exception as ex:
                     logger.warning(f"Failed to log extraction error: {ex}")
-            elif process_log_id and fallback_conn and run_id:
+            elif process_log_id and fallback_conn:
                 try:
                     from core.audit_logging import finalize_process_log_enhanced
                     finalize_process_log_enhanced(
                         fallback_conn,
                         process_log_id,
                         exit_code=1,
-                        records_extracted=0,
-                        records_ingested=0,
-                        warnings_json=str(e),
+                        stderr=str(e) or type(e).__name__,
+                        records_extracted=records_extracted,
+                        records_ingested=None,
+                        warnings_json=None,
+                        status="error",
                     )
                     fallback_conn.commit()
                 except Exception as ex:
                     logger.warning(f"Failed to finalize extraction error (fallback): {ex}")
-            return (False, str(e))
+            return _ExtractionOutcome(False, str(e))
         finally:
             # Always close evidence_conn if we created one
             if evidence_conn is not None:
@@ -1561,32 +1903,236 @@ class ExtractAndIngestWorker(QThread):
                 except Exception:
                     pass
 
-    def _run_single_ingestion(self, extractor, evidence_slug: str, run_id: str) -> tuple:
+    def _end_cancelled_extraction(
+        self, meta, output_dir: Path, run_id: str, process_log_id, fallback_conn,
+        elapsed_sec: float, started_at: Optional[datetime], error: Optional[str] = None,
+    ) -> "_ExtractionOutcome":
+        """
+        Record an extraction that Cancel reached (#177).
+
+        The process_log row gets the status ``cancelled``. If the extractor
+        was started (``started_at``), the manifest of its run says
+        ``cancelled`` (``mark_run_cancelled``; the output folder was emptied
+        before the run, so it holds only this run's output), and the
+        extraction of a statistics run it started is recorded as
+        ``cancelled`` (``StatisticsCollector.cancel_extraction``).
+
+        ``error``: the error the extractor ended with after the cancel. It
+        goes to the evidence log, to ``stderr`` of the process_log row, to
+        a note in the manifest and to the returned message.
+
+        If the manifest cannot be marked, the evidence log and the run log
+        say that the output may be reused or ingested by a later run, and
+        the outcome has ``output_unmarked``.
+        """
+        from extractors._shared.output_reuse import mark_run_cancelled
+
+        if error:
+            self._log_to_evidence(
+                meta.name, f"Extraction ended with an error after the cancel: {error}", "warning"
+            )
+
+        from extractors.workers import extraction_records
+
+        records_extracted = extraction_records(self.evidence_id, meta.name, run_id)
+        if self.evidence_logger:
+            try:
+                self.evidence_logger.log_extraction_result(
+                    extractor=meta.name,
+                    run_id=run_id,
+                    records=records_extracted,
+                    errors=1,
+                    elapsed_sec=elapsed_sec,
+                    process_log_id=process_log_id,
+                    status="cancelled",
+                    reason=error,
+                )
+            except Exception as e:
+                _worker_logger.warning("Failed to log the cancelled extraction of %s: %s", meta.name, e)
+        elif process_log_id and fallback_conn:
+            try:
+                from core.audit_logging import finalize_process_log_enhanced
+                finalize_process_log_enhanced(
+                    fallback_conn,
+                    process_log_id,
+                    exit_code=1,
+                    stderr=error or None,
+                    records_extracted=records_extracted,
+                    records_ingested=None,
+                    warnings_json=None,
+                    status="cancelled",
+                )
+                fallback_conn.commit()
+            except Exception as e:
+                _worker_logger.warning(
+                    "Failed to finalize the cancelled extraction of %s (fallback): %s", meta.name, e
+                )
+
+        if started_at is None:
+            return _ExtractionOutcome(False, "it was not started", cancelled=True)
+
+        output_unmarked = False
+        try:
+            mark = mark_run_cancelled(
+                output_dir,
+                "The run was cancelled while this extraction ran",
+                extractor_name=meta.name,
+                run_id=run_id,
+                error=error,
+            )
+        except Exception as e:
+            output_unmarked = True
+            _worker_logger.warning(
+                "Could not mark the output of %s as cancelled: %s", meta.name, e, exc_info=True
+            )
+            text = (
+                f"The output of the cancelled run could not be marked as cancelled ({e}): "
+                "it may be reused or ingested by a later run as if it were complete"
+            )
+            self._log_to_evidence(meta.name, text, "error")
+            self.log_message.emit(f"[{meta.name}] ⚠️ {text}")
+        else:
+            if mark.action == "rewritten":
+                self._log_to_evidence(
+                    meta.name,
+                    "The manifest of the cancelled run now says 'cancelled' "
+                    f"(status written by the extractor: {mark.written_status!r})",
+                    "warning",
+                )
+            elif mark.action == "replaced_unreadable":
+                self._log_to_evidence(
+                    meta.name,
+                    "The manifest of the cancelled run could not be read; it was kept as "
+                    f"{mark.unreadable_copy.name} and a manifest that says 'cancelled' "
+                    "was written in its place",
+                    "warning",
+                )
+            elif mark.action == "written":
+                self._log_to_evidence(
+                    meta.name,
+                    "The cancelled run left no manifest.json; a manifest.json that says "
+                    "'cancelled' was written to the output folder",
+                    "info",
+                )
+            if error:
+                self._log_to_evidence(
+                    meta.name,
+                    "The error was added to the notes of the manifest of the cancelled run",
+                    "info",
+                )
+
+        try:
+            from core.statistics_collector import StatisticsCollector
+            stats = StatisticsCollector.instance()
+            run_stats = stats.get_stats(self.evidence_id, meta.name) if stats else None
+            if (
+                run_stats is not None
+                and run_stats.started_at is not None
+                and run_stats.started_at >= started_at
+            ):
+                # Only a statistics run this extraction started
+                stats.cancel_extraction(self.evidence_id, meta.name)
+        except Exception as e:
+            _worker_logger.warning("Could not record the statistics of %s as cancelled: %s", meta.name, e)
+
+        parts = []
+        if error:
+            parts.append(f"it ended with an error after the cancel: {error}")
+        parts.append(_OUTPUT_UNMARKED_TEXT if output_unmarked else "its output is not reused or ingested")
+        return _ExtractionOutcome(
+            False, "; ".join(parts), cancelled=True, output_unmarked=output_unmarked,
+        )
+
+    def _batch_command(self, *, reused: bool = False) -> str:
+        """The ``command`` of a process_log row of this batch (#168)."""
+        command = f"batch_id={self.batch_id}"
+        if reused:
+            command += "; the output of the run was reused, not extracted again"
+        return command
+
+    def _log_not_run(
+        self, extractor_name: str, reason: str, *, status: str = "skipped",
+        run_id: Optional[str] = None,
+    ) -> None:
+        """
+        Write the process_log row of a step that did not run (#168): refused
+        (``skipped``) or with a check that failed (``error``; the caller
+        has written the error to the evidence log).
+
+        ``run_id``: the run the step belonged to (an ingestion: the run of
+        the output); a new id when it has none.
+        """
+        if not self.evidence_logger:
+            return
+        try:
+            # A failed check is in the evidence log already (_phase_raised)
+            self.evidence_logger.log_not_run(
+                extractor_name, run_id or new_run_id(), reason,
+                status=status, command=self._batch_command(), log=status != "error",
+            )
+        except Exception as exc:
+            _worker_logger.warning(
+                "Failed to record in process_log that %s did not run: %s", extractor_name, exc
+            )
+
+    def _log_to_evidence(self, extractor_name: str, message: str, level: str) -> None:
+        """Write ``message`` to the evidence log, if there is one."""
+        if not self.evidence_logger:
+            return
+        try:
+            self.evidence_logger.log_message(message, level=level, extractor=extractor_name)
+        except Exception as exc:
+            _worker_logger.warning("Failed to write to the evidence log for %s: %s", extractor_name, exc)
+
+    def _log_ingestion_changes(self, outcome) -> None:
+        """Say in the log box what a kept ingestion did to earlier rows, tags and pictures."""
+        result = getattr(outcome, "result", None)
+        if result is None:
+            return
+        for line in result.change_lines():
+            self.log_message.emit(f"    {line}")
+
+    def _run_single_ingestion(self, extractor, evidence_slug: str, batch_id: str) -> tuple:
         """
         Run ingestion phase for a single extractor.
+
+        The ingestion belongs to the run whose output it reads (#168): its
+        process_log row and its rows take the run id of that output's
+        manifest (the id of this batch's extraction if the manifest has
+        none). An ingestion that is refused, or whose check fails, gets a
+        row too.
 
         Args:
             extractor: Extractor instance
             evidence_slug: Evidence slug for output directory
-            run_id: Run ID for this batch operation
+            batch_id: The id of this batch, in the command of the row
 
         Returns:
-            (True, "") - Success
-            (False, error_message) - Failed
+            An ``_IngestionOutcome``: a pair as below, with the
+            ``IngestionResult`` of the ingestion in ``result`` (None when
+            the ingestion did not run or the worker itself failed).
+
+            (True, "") - Kept: ``result.status`` is ``success`` or ``partial``
+            (False, error_message) - Failed or cancelled, nothing changed;
+                the message is the reason of the result (for a stand-in
+                without one: the error it reported with ``on_error``, ""
+                if none)
             (None, reason) - Skipped
         """
         import inspect
         import time
         from core.logging import get_logger
         from extractors._shared.output_reuse import unusable_output_message, unusable_run_status
-        from extractors.workers import WorkerCallbacks
+        from extractors.workers import ingestion_run_id
 
         logger = get_logger("app.services.workers")
         meta = extractor.metadata
+        ingest_name = f"{meta.name}:ingest"
         evidence_conn = None
 
         # Get output directory
         output_dir = extractor.get_output_dir(self.workspace_dir, evidence_slug)
+        run_id = ingestion_run_id(extractor, output_dir, self._extraction_run_ids.get(meta.name))
 
         # Output of a run that ended with error or cancelled is not ingested
         # (#96); some extractors report success for a cancelled run. The
@@ -1594,23 +2140,35 @@ class ExtractAndIngestWorker(QThread):
         # "already exists", and the run's reason is already in this run's log.
         unusable_status = unusable_run_status(output_dir)
         if unusable_status:
-            return (None, unusable_output_message(meta.display_name, unusable_status))
+            reason = unusable_output_message(meta.display_name, unusable_status)
+            self._log_not_run(ingest_name, reason, run_id=run_id)
+            return (None, reason)
 
         # Check if can run ingestion
         can_run_sig = inspect.signature(extractor.can_run_ingestion)
         can_run_params = list(can_run_sig.parameters.keys())
 
         if 'output_dir' in can_run_params:
-            can_run, reason = extractor.can_run_ingestion(output_dir)
+            try:
+                can_run, reason = extractor.can_run_ingestion(output_dir)
+            except Exception as exc:
+                # Failed, not skipped: the check did not answer (#220)
+                reason = self._phase_raised(meta, "ingestion", exc, check_failed_reason(exc))
+                self._log_not_run(ingest_name, reason, status="error", run_id=run_id)
+                return _IngestionOutcome(False, reason)
         else:
             # Fallback: check if has output
             try:
                 can_run = extractor.has_existing_output(output_dir)
                 reason = "No output to ingest" if not can_run else ""
             except Exception as e:
-                return (False, f"Failed to check output: {e}")
+                reason = f"Failed to check output: {e}"
+                self._log_not_run(ingest_name, reason, status="error", run_id=run_id)
+                return (False, reason)
 
         if not can_run:
+            # Refused: recorded with its reason (#168)
+            self._log_not_run(ingest_name, reason, run_id=run_id)
             return (None, reason)
 
         # Check if should skip based on mode
@@ -1625,31 +2183,28 @@ class ExtractAndIngestWorker(QThread):
                 evidence_conn = None
 
                 if has_data:
-                    return (None, "Data already exists (skip mode)")
+                    reason = "Data already exists (skip mode)"
+                    self._log_not_run(ingest_name, reason, run_id=run_id)
+                    return (None, reason)
             except Exception as e:
                 logger.warning(f"Failed to check existing data: {e}")
                 if evidence_conn:
                     evidence_conn.close()
                     evidence_conn = None
 
-        # Get config and add overwrite_mode + run_id + evidence context
+        # Get config and add run_id + evidence context. The mode is not
+        # passed on: every ingestion replaces the extractor's earlier rows
         config = dict(getattr(extractor, '_config', {}))
-        config['overwrite_mode'] = self.overwrite_mode
         config['run_id'] = run_id
         config['evidence_id'] = self.evidence_id
         config['evidence_label'] = self.evidence_label
 
-        # Create callbacks
-        callbacks = WorkerCallbacks()
-        callbacks.log_message.connect(
-            lambda msg, level: self.log_message.emit(f"[{meta.name}] {msg}")
-        )
-
-        # Add evidence logger if available
-        if self.evidence_logger:
-            callbacks.on_log = lambda msg, level="info": self.evidence_logger.log_message(
-                msg, level=level, extractor=meta.name
-            )
+        # Wired as for the extraction (#154): a message and an error of the
+        # ingestion reach the evidence log and the log box of the run
+        callbacks = self._make_callbacks(meta.name)
+        # Cancel reaches the ingestion from here on; the ingestion frame
+        # then rolls it back (#155, #177)
+        self._track_callbacks(callbacks)
 
         start_time = time.time()
         evidence_conn = None
@@ -1663,17 +2218,18 @@ class ExtractAndIngestWorker(QThread):
             )
 
             # Now we can log ingestion start (database exists with process_log table)
-            if self.evidence_logger and run_id:
+            if self.evidence_logger:
                 try:
                     process_log_id = self.evidence_logger.log_extraction_start(
-                        extractor=f"{meta.name}:ingest",
+                        extractor=ingest_name,
                         run_id=run_id,
+                        command=self._batch_command(),
                         config=config
                     )
                 except Exception as e:
                     logger.warning(f"Failed to log ingestion start: {e}")
 
-            success = extractor.run_ingestion(
+            raw = extractor.run_ingestion(
                 output_dir=output_dir,
                 evidence_conn=evidence_conn,
                 evidence_id=self.evidence_id,
@@ -1682,18 +2238,11 @@ class ExtractAndIngestWorker(QThread):
             )
             elapsed_sec = time.time() - start_time
 
-            # Count ingested records - check manifest or DB
-            records_ingested = 0
-            if success:
-                try:
-                    manifest_path = output_dir / "manifest.json"
-                    if manifest_path.exists():
-                        import json
-                        with open(manifest_path) as f:
-                            manifest_data = json.load(f)
-                            records_ingested = manifest_data.get('record_count', 0)
-                except Exception:
-                    pass
+            # Status, records and reason come from the result (#155): every
+            # extractor returns an IngestionResult. None is what a stand-in
+            # without a result returns; run() reads it as skipped.
+            result = None if raw is None else as_ingestion_result(raw)
+            kept = result is not None and result.ok
 
             # Log ingestion result to process_log for card updates
             if self.evidence_logger and run_id:
@@ -1701,18 +2250,50 @@ class ExtractAndIngestWorker(QThread):
                     self.evidence_logger.log_ingestion_complete(
                         extractor=f"{meta.name}:ingest",
                         run_id=run_id,
-                        records_ingested=records_ingested,
-                        errors=0 if success else 1,
+                        records_ingested=result.records if kept else 0,
+                        errors=0 if kept else 1,
                         elapsed_sec=elapsed_sec,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status=result.status if result is not None else "error",
+                        reason=result.stored_reason() if result is not None else None,
                     )
                 except Exception as e:
                     logger.warning(f"Failed to log ingestion result: {e}")
 
-            return (success, "")
+            if result is None:
+                # Not a reported error as the reason: run() searches skip
+                # reasons for "already exists"
+                return _IngestionOutcome(None, "")
+            if result.status == "cancelled":
+                return _IngestionOutcome(False, "Cancelled; the database was not changed", result)
+            if not result.ok:
+                # A failed ingestion names its reason: the one of the result,
+                # or for a stand-in the error it reported (#154)
+                if isinstance(raw, IngestionResult):
+                    reason = result.short_reason()
+                else:
+                    reason = callbacks.reported_error()
+                return _IngestionOutcome(False, reason, result)
+            return _IngestionOutcome(True, "", result)
         except Exception as e:
             logger.exception(f"Ingestion failed for {meta.name}")
             elapsed_sec = time.time() - start_time
+
+            # Worked out before the report below: it names what the
+            # ingestion reported itself when the exception has no text
+            text = str(e)
+            message = text or callbacks.reported_error() or type(e).__name__
+            # The reason goes to the evidence log and the log box as a
+            # reported error does (#154), unless the ingestion reported it
+            # already; the traceback is in processing.log (logger.exception)
+            already_reported = callbacks.has_reported(text) if text else bool(callbacks.reported_error())
+            if not already_reported:
+                try:
+                    callbacks.on_error(
+                        "Ingestion failed", f"{type(e).__name__}: {text}" if text else type(e).__name__
+                    )
+                except Exception as ex:
+                    logger.warning(f"Failed to report ingestion error: {ex}")
 
             # Log failed ingestion
             if self.evidence_logger and run_id:
@@ -1723,11 +2304,13 @@ class ExtractAndIngestWorker(QThread):
                         records_ingested=0,
                         errors=1,
                         elapsed_sec=elapsed_sec,
-                        process_log_id=process_log_id
+                        process_log_id=process_log_id,
+                        status="error",
+                        reason=message,
                     )
                 except Exception as ex:
                     logger.warning(f"Failed to log ingestion error: {ex}")
-            return (False, str(e))
+            return _IngestionOutcome(False, message)
         finally:
             if evidence_conn:
                 try:
@@ -1738,8 +2321,9 @@ class ExtractAndIngestWorker(QThread):
     def _log_output_not_reused(self, extractor_name: str, message: str, level: str = "warning") -> None:
         """
         Write to the run log and the evidence log what happened to the output
-        of the last run when it was not reused (#96): that it was deleted, or
-        that it could not be deleted.
+        of the last run when it was not reused (#96): that it was deleted,
+        with the reason of ``output_reuse_decision`` (#191), or that it could
+        not be deleted.
         """
         self.log_message.emit(f"[{extractor_name}] {message}")
         if self.evidence_logger:
@@ -1819,10 +2403,24 @@ class CaseWideExtractAndIngestWorker(QThread):
         evidence_finished(int, str, bool, str): evidence_id, label, success, message
         progress(int, int, str): current_phase, total_phases, message
         batch_finished(dict): Summary {succeeded: [], partial: [], failed: [],
-            skipped: [], run_id: str}; ``partial`` holds the evidences without
-            failed extractors in which at least one extractor ended ``partial``
-            (issue #107)
+            skipped: [], cancelled: [], run_cancelled: bool, run_id: str};
+            ``partial`` holds the evidences without failed extractors in
+            which at least one extractor ended ``partial`` (issue #107);
+            ``cancelled`` holds the evidence whose run was cancelled: an
+            entry with ``evidence_id``, ``label``, ``cancelled`` (the
+            (display name, reason) of its extractors that were cancelled
+            while they ran or before they started), and ``succeeded``,
+            ``partial``, ``failed`` and ``skipped`` as the sub-worker
+            reported them; ``run_cancelled`` says whether the run was
+            cancelled, also between two evidences (issue #177). An entry
+            under ``failed`` has ``error`` when the run of its evidence
+            ended on an error (issue #220).
         log_message(int, str): evidence_id, message
+        run_error(str): ``run()`` ended on an error that nothing else
+            caught; ``batch_finished`` is not emitted then (issue #220).
+
+    An evidence whose run ended on an error counts as failed, and the run
+    goes on with the next evidence (issue #220).
     """
 
     evidence_started = Signal(int, str)  # evidence_id, label
@@ -1830,6 +2428,7 @@ class CaseWideExtractAndIngestWorker(QThread):
     progress = Signal(int, int, str)  # current_phase, total_phases, message
     batch_finished = Signal(dict)  # Summary dict
     log_message = Signal(int, str)  # evidence_id, message
+    run_error = Signal(str)  # the error run() ended on; no batch_finished
 
     def __init__(
         self,
@@ -1839,7 +2438,7 @@ class CaseWideExtractAndIngestWorker(QThread):
         case_data: CaseDataAccess,
         case_path: Path,
         db_manager: DatabaseManager,
-        overwrite_mode: str = 'overwrite',  # 'overwrite', 'append', 'skip_existing'
+        overwrite_mode: str = 'overwrite',  # 'overwrite' or 'skip_existing'
         audit_logger: Optional["AuditLogger"] = None,
         parent=None
     ):
@@ -1854,16 +2453,38 @@ class CaseWideExtractAndIngestWorker(QThread):
         self.audit_logger = audit_logger
         self._cancelled = False
         self._current_sub_worker = None
+        # cancel() (GUI thread) reaches the sub-worker of the evidence or,
+        # if it comes before that one is set, run() passes it on (#177)
+        self._cancel_lock = threading.Lock()
         self._progress_current = 0
         self._progress_total = 0
 
     def cancel(self):
         """Request cancellation - also cancels current sub-worker."""
-        self._cancelled = True
-        if self._current_sub_worker:
-            self._current_sub_worker.cancel()
+        with self._cancel_lock:
+            self._cancelled = True
+            sub_worker = self._current_sub_worker
+        if sub_worker:
+            sub_worker.cancel()
 
     def run(self):
+        """
+        Run extraction + ingestion for all evidences (``_run_evidences``).
+
+        An error that nothing else caught ends the run without
+        ``batch_finished``: it goes to processing.log with the traceback, and
+        ``run_error`` reports it, so that the dialog of the run is closed
+        (issue #220).
+        """
+        try:
+            self._run_evidences()
+        except Exception as exc:
+            text = _error_text(exc)
+            _worker_logger.exception("Case-wide extract & ingest ended on an error")
+            self.log_message.emit(0, f"❌ Case-wide processing ended on an error: {text}")
+            self.run_error.emit(text)
+
+    def _run_evidences(self):
         """Run extraction + ingestion for all evidences."""
         from core.logging import get_logger
         from extractors import ExtractorRegistry
@@ -1872,7 +2493,9 @@ class CaseWideExtractAndIngestWorker(QThread):
 
         logger = get_logger("app.workers.case_wide")
         registry = ExtractorRegistry()
-        run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        # The batch id of the case-wide run: the process_log rows of every
+        # evidence name it; each extractor run has a run id of its own (#168)
+        run_id = new_run_id()
 
         # Resolve extractor names once and compute total phases
         resolved_names = []
@@ -1891,6 +2514,7 @@ class CaseWideExtractAndIngestWorker(QThread):
             'partial': [],
             'failed': [],
             'skipped': [],
+            'cancelled': [],
             'run_id': run_id
         }
 
@@ -1964,7 +2588,7 @@ class CaseWideExtractAndIngestWorker(QThread):
             # Create sub-worker for this evidence (reuses existing ExtractAndIngestWorker)
             source_path = Path(evidence.get('source_path', ''))
 
-            self._current_sub_worker = ExtractAndIngestWorker(
+            sub_worker = ExtractAndIngestWorker(
                 extractors=extractors,
                 evidence_fs=evidence_fs,
                 evidence_source_path=source_path,
@@ -1974,8 +2598,15 @@ class CaseWideExtractAndIngestWorker(QThread):
                 db_manager=self.db_manager,
                 overwrite_mode=self.overwrite_mode,
                 evidence_logger=evidence_logger,
-                parent=None  # No parent - we manage lifecycle
+                parent=None,  # No parent - we manage lifecycle
+                batch_id=run_id,
             )
+            with self._cancel_lock:
+                self._current_sub_worker = sub_worker
+                cancelled_before = self._cancelled
+            if cancelled_before:
+                # Cancel came while the evidence was prepared: no extractor starts
+                sub_worker.cancel()
 
             sub_results = {
                 "succeeded": [],
@@ -1983,6 +2614,9 @@ class CaseWideExtractAndIngestWorker(QThread):
                 "failed": [],
                 "skipped": [],
                 "cancelled": False,
+                "cancelled_extractors": [],
+                # The error the run of the evidence ended on (#220)
+                "error": None,
             }
 
             # Connect sub-worker signals for logging, progress, and results
@@ -2005,17 +2639,24 @@ class CaseWideExtractAndIngestWorker(QThread):
                 )
             )
 
-            # batch_finished(list succeeded, list partial, list skipped, list failed, bool cancelled)
+            # batch_finished(list succeeded, list partial, list skipped, list failed,
+            #                bool cancelled, list cancelled_extractors)
             # succeeded/partial: list of display_name strings
-            # skipped/failed: list of (display_name, reason) tuples
+            # skipped/failed/cancelled_extractors: list of (display_name, reason) tuples
             self._current_sub_worker.batch_finished.connect(
-                lambda succ, part, skip, fail, cancel: sub_results.update({
+                lambda succ, part, skip, fail, cancel, cancelled_extractors: sub_results.update({
                     "succeeded": succ,  # List of display_name strings
                     "partial": part,    # List of display_name strings
                     "skipped": skip,    # List of (display_name, reason) tuples
                     "failed": fail,     # List of (display_name, reason) tuples
                     "cancelled": cancel,
+                    "cancelled_extractors": cancelled_extractors,
                 })
+            )
+
+            # Without batch_finished: the evidence counts as failed (#220)
+            self._current_sub_worker.run_error.connect(
+                lambda text: sub_results.update({"error": text})
             )
 
             # Run sub-worker synchronously (we're already in a thread)
@@ -2024,10 +2665,17 @@ class CaseWideExtractAndIngestWorker(QThread):
 
             # Collect results from sub-worker (accurate evidence-level status)
             if self._cancelled or sub_results["cancelled"]:
-                results['skipped'].append({
+                # Not skipped: the summary counts it as cancelled, names the
+                # extractors that were cancelled while they ran or before
+                # they started, and lists its partial runs (#177)
+                results['cancelled'].append({
                     'evidence_id': evidence_id,
                     'label': evidence_label,
-                    'reason': 'Cancelled'
+                    'cancelled': sub_results["cancelled_extractors"],
+                    'succeeded': sub_results["succeeded"],
+                    'partial': sub_results["partial"],
+                    'failed': sub_results["failed"],
+                    'skipped': sub_results["skipped"],
                 })
                 self.evidence_finished.emit(evidence_id, evidence_label, False, "Cancelled")
                 self._unmount_evidence(evidence_fs)
@@ -2043,7 +2691,10 @@ class CaseWideExtractAndIngestWorker(QThread):
 
         logger.info(f"Case-wide processing complete: {len(results['succeeded'])} succeeded, "
                    f"{len(results['partial'])} partial, "
-                   f"{len(results['failed'])} failed, {len(results['skipped'])} skipped")
+                   f"{len(results['failed'])} failed, {len(results['skipped'])} skipped, "
+                   f"{len(results['cancelled'])} cancelled")
+        # Also True for a cancel that came between two evidences
+        results['run_cancelled'] = self._cancelled or bool(results['cancelled'])
         self.batch_finished.emit(results)
 
     def _add_evidence_result(
@@ -2056,6 +2707,7 @@ class CaseWideExtractAndIngestWorker(QThread):
         """
         Group one evidence that was not cancelled by the outcome of its extractors.
 
+        - its run ended on an error (``error``) -> ``failed`` (issue #220)
         - an extractor failed -> ``failed``
         - else an extractor ended ``partial`` -> ``partial`` (issue #107)
         - else an extractor succeeded -> ``succeeded``
@@ -2068,8 +2720,24 @@ class CaseWideExtractAndIngestWorker(QThread):
         partial = sub_results.get("partial", [])
         failed = sub_results.get("failed", [])
         skipped = sub_results.get("skipped", [])
+        error = sub_results.get("error")
 
-        if failed:
+        if error:
+            # The run of the evidence ended without reporting its
+            # extractors; the error is in its evidence log (#220)
+            results['failed'].append({
+                'evidence_id': evidence_id,
+                'label': evidence_label,
+                'succeeded': succeeded,
+                'partial': partial,
+                'failed': failed,
+                'skipped': skipped,
+                'error': error,
+            })
+            self.evidence_finished.emit(
+                evidence_id, evidence_label, False, f"The run ended on an error: {error}"
+            )
+        elif failed:
             results['failed'].append({
                 'evidence_id': evidence_id,
                 'label': evidence_label,

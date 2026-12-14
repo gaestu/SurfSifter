@@ -7,9 +7,9 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -41,7 +41,7 @@ class StorageIdentifierDetailsDialog(QDialog):
 
         # Identifier type header with styling
         id_type = self.row_data.get("identifier_type", "unknown")
-        type_label = QLabel(f"<b>{id_type.replace('_', ' ').title()}</b>")
+        type_label = RichLabel(markup("<b>{}</b>", id_type.replace('_', ' ').title()))
         type_label.setStyleSheet("font-size: 14px; padding: 4px;")
         layout.addWidget(type_label)
 
@@ -50,60 +50,60 @@ class StorageIdentifierDetailsDialog(QDialog):
 
         # Identifier info
         name = self.row_data.get("identifier_name") or "N/A"
-        form.addRow("Identifier Name:", QLabel(name))
+        form.addRow("Identifier Name:", PlainLabel(name))
 
         value = self.row_data.get("identifier_value") or ""
-        value_label = QLabel(value)
+        value_label = PlainLabel(value)
         value_label.setWordWrap(True)
         value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("Identifier Value:", value_label)
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Source info
         origin = self.row_data.get("origin") or "N/A"
-        origin_label = QLabel(origin)
+        origin_label = PlainLabel(origin)
         origin_label.setWordWrap(True)
         form.addRow("Origin:", origin_label)
 
         storage_key = self.row_data.get("storage_key") or "N/A"
-        key_label = QLabel(storage_key)
+        key_label = PlainLabel(storage_key)
         key_label.setWordWrap(True)
         form.addRow("Storage Key:", key_label)
 
         storage_type = self.row_data.get("storage_type") or "N/A"
-        form.addRow("Storage Type:", QLabel(storage_type.replace("_", " ").title()))
+        form.addRow("Storage Type:", PlainLabel(storage_type.replace("_", " ").title()))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Browser info
         browser = self.row_data.get("browser", "N/A")
-        form.addRow("Browser:", QLabel(browser.capitalize() if browser else "N/A"))
+        form.addRow("Browser:", PlainLabel(browser.capitalize() if browser else "N/A"))
 
         profile = self.row_data.get("profile") or "N/A"
-        form.addRow("Profile:", QLabel(profile))
+        form.addRow("Profile:", PlainLabel(profile))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Timestamps
         first_seen = self.row_data.get("first_seen_utc") or "N/A"
-        form.addRow("First Seen:", QLabel(str(first_seen)))
+        form.addRow("First Seen:", PlainLabel(str(first_seen)))
 
         last_seen = self.row_data.get("last_seen_utc") or "N/A"
-        form.addRow("Last Seen:", QLabel(str(last_seen)))
+        form.addRow("Last Seen:", PlainLabel(str(last_seen)))
 
-        form.addRow("", QLabel(""))  # Spacer
+        form.addRow("", PlainLabel(""))  # Spacer
 
         # Source path and partition
         source_path = self.row_data.get("source_path") or "N/A"
-        source_label = QLabel(source_path)
+        source_label = PlainLabel(source_path)
         source_label.setWordWrap(True)
         source_label.setStyleSheet("color: gray; font-size: 10px;")
         form.addRow("Source Path:", source_label)
 
         partition = self.row_data.get("partition_index")
         if partition is not None:
-            form.addRow("Partition:", QLabel(str(partition)))
+            form.addRow("Partition:", PlainLabel(str(partition)))
 
         layout.addLayout(form)
         layout.addStretch()

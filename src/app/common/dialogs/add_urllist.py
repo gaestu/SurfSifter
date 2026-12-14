@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QRadioButton,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
@@ -81,7 +81,7 @@ class AddUrlListDialog(QDialog):
         layout = add_dialog_body(self)
 
         # Info label
-        info_label = QLabel(
+        info_label = PlainLabel(
             "Configure metadata for the URL list. "
             "All fields are required."
         )
@@ -145,7 +145,7 @@ class AddUrlListDialog(QDialog):
         layout.addWidget(pattern_group)
 
         # Pattern preview
-        preview_label = QLabel(
+        preview_label = PlainLabel(
             f"Pattern Preview ({len(self.patterns)} patterns found):"
         )
         layout.addWidget(preview_label)
@@ -159,7 +159,7 @@ class AddUrlListDialog(QDialog):
         preview_text = "\n".join(preview_patterns)
         if len(self.patterns) > 15:
             preview_text += f"\n... and {len(self.patterns) - 15} more patterns"
-        self.preview_text.setPlainText(preview_text)
+        self.preview_text.setPlainText(shown_text(preview_text, several_lines=True))
 
         layout.addWidget(self.preview_text)
 

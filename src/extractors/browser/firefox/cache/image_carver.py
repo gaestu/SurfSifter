@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple, Any
 
 from core.logging import get_logger
+from core.output_paths import safe_name
 from core.phash import compute_phash
 from ....image_signatures import detect_image_type as unified_detect_image_type
 
@@ -174,9 +175,21 @@ def save_carved_image(
     images_dir = run_dir / "carved_images"
     images_dir.mkdir(exist_ok=True)
 
-    # Save with cache filename + detected extension
-    dest_path = images_dir / f"{cache_filename}{ext}"
-    dest_path.write_bytes(body)
+    # Save with cache filename + detected extension. Two cache entries can
+    # have the same file name (the same URL in two profiles): an image with
+    # other content gets a number, the same content is written once. A run
+    # that is ingested again gets the same names.
+    base_name = safe_name(cache_filename, 200)
+    number = 1
+    while True:
+        name = f"{base_name}{ext}" if number == 1 else f"{base_name}_{number}{ext}"
+        dest_path = images_dir / name
+        if not dest_path.exists():
+            dest_path.write_bytes(body)
+            break
+        if dest_path.is_file() and dest_path.stat().st_size == len(body) and dest_path.read_bytes() == body:
+            break
+        number += 1
 
     # Compute hashes
     md5, sha256 = compute_hashes(body)

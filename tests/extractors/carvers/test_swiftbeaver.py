@@ -14,7 +14,7 @@ from extractors.carvers.swiftbeaver.extractor import (
     CARVED_DIR,
     CARVED_FILES_JSONL,
     STRING_ARTEFACTS_JSONL,
-    RUN_SUMMARY_JSONL,
+    parse_log_line,
 )
 
 
@@ -54,6 +54,33 @@ def run_dir(tmp_path):
     metadata.mkdir(parents=True)
     carved.mkdir(parents=True)
     return rd
+
+
+def _log_line(message: str, level: str = "INFO") -> str:
+    """A line as SwiftBeaver writes it with --log-format json."""
+    return json.dumps({
+        "timestamp": "2026-12-14T11:56:09.219082Z",
+        "level": level,
+        "fields": {"message": message},
+        "target": "swiftbeaver",
+    }) + "\n"
+
+
+def _run_with_output(extractor, callbacks, tmp_path, lines):
+    """Run the extraction with ``lines`` as the output of SwiftBeaver."""
+    evidence = tmp_path / "evidence.E01"
+    evidence.touch()
+    config = {"num_workers": 2, "output_reuse_policy": "overwrite", "evidence_id": 1}
+    with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
+         patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
+        mock_stats.instance.return_value = None
+        mock_process = Mock()
+        mock_process.stdout = iter(lines)
+        mock_process.stderr = Mock()
+        mock_process.stderr.read.return_value = ""
+        mock_process.wait.return_value = 0
+        mock_popen.return_value = mock_process
+        assert extractor.run_extraction(evidence, tmp_path / "output", config, callbacks) is True
 
 
 def _write_jsonl(path: Path, entries: list[dict]):
@@ -194,6 +221,39 @@ class TestFindLatestRunDir:
 # ---------------------------------------------------------------------------
 
 
+class TestParseLogLine:
+    def test_message_and_level_of_a_record(self):
+        assert parse_log_line(_log_line("EWF reader handles: 4")) == ("info", "EWF reader handles: 4")
+        assert parse_log_line(_log_line("slow", level="WARN")) == ("warning", "slow")
+        assert parse_log_line(_log_line("failed", level="ERROR")) == ("error", "failed")
+        assert parse_log_line(_log_line("detail", level="TRACE")) == ("debug", "detail")
+
+    def test_unknown_or_missing_level_is_info(self):
+        assert parse_log_line(json.dumps({"fields": {"message": "m"}})) == ("info", "m")
+        assert parse_log_line(json.dumps({"level": 3, "fields": {"message": "m"}})) == ("info", "m")
+        assert parse_log_line(json.dumps({"level": "exception", "fields": {"message": "m"}})) == ("info", "m")
+
+    def test_message_at_the_top_of_a_record(self):
+        assert parse_log_line(json.dumps({"level": "INFO", "message": "m"})) == ("info", "m")
+
+    @pytest.mark.parametrize("line", [
+        "plain text",
+        "12345",
+        '"a string"',
+        "[1, 2]",
+        "null",
+        '{"level": "INFO"}',
+        '{"level": "INFO", "fields": {"message": 5}}',
+        '{"level": "INFO", "fields": "text"}',
+    ])
+    def test_a_line_that_is_no_record_is_kept_at_debug(self, line):
+        assert parse_log_line(line + "\n") == ("debug", line)
+
+    @pytest.mark.parametrize("line", ["", "\n", "   \n"])
+    def test_an_empty_line_is_dropped(self, line):
+        assert parse_log_line(line) is None
+
+
 class TestGetOutputDir:
     def test_output_dir_path(self, extractor, tmp_path):
         result = extractor.get_output_dir(tmp_path, "my_evidence")
@@ -220,15 +280,15 @@ class TestRunExtraction:
             "evidence_id": 1,
         }
 
-        with patch("extractors.carvers.swiftbeaver.extractor.subprocess.Popen") as mock_popen, \
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
              patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
             mock_stats.instance.return_value = None  # Disable stats
 
             mock_process = Mock()
             # Simulate progress output
             progress_lines = [
-                json.dumps({"progress_percent": 50.0, "message": "Processing..."}) + "\n",
-                json.dumps({"progress_percent": 100.0, "message": "Done"}) + "\n",
+                _log_line("progress 50.0% scanned=50/100 hits=1 files=1 rate=1.00MiB/s eta=1s errs=[carve:0 meta:0 sql:0]"),
+                _log_line("SwiftBeaver run finished"),
             ]
             mock_process.stdout = iter(progress_lines)
             mock_process.stderr = Mock()
@@ -247,6 +307,43 @@ class TestRunExtraction:
             assert "--scan-strings" in cmd
             assert "--scan-urls" in cmd
 
+    def test_log_and_progress_of_the_run_are_reported(self, extractor, mock_tools, mock_callbacks, tmp_path):
+        """The lines are those of SwiftBeaver 0.6.7 with --log-format json:
+        the message is under ``fields``, the progress is a message."""
+        progress = "progress {}% scanned=1/2 hits=766 files=48 rate=98.77MiB/s eta={} errs=[carve:0 meta:0 sql:0]"
+        lines = [
+            _log_line("starting run_id=20261214T115609Z_0d0d5aff input=test.raw"),
+            _log_line(progress.format("0.4", "950s")),
+            _log_line(progress.format("0.9", "940s")),
+            _log_line(progress.format("1.3", "930s")),
+            _log_line("carve failed at offset 4096", level="WARN"),
+            _log_line(progress.format("101.4", "N/A")),
+            "not a record\n",
+            "\n",
+            "12345\n",
+        ]
+
+        _run_with_output(extractor, mock_callbacks, tmp_path, lines)
+
+        assert [call.args for call in mock_callbacks.on_progress.call_args_list] == [
+            (0, 100, "Processing... 0.4%"),
+            (0, 100, "Processing... 0.9%"),
+            (1, 100, "Processing... 1.3%"),
+            (100, 100, "Processing... 100.0%"),
+        ]
+        logged = [call.args for call in mock_callbacks.on_log.call_args_list]
+        from_the_tool = logged[logged.index(("starting run_id=20261214T115609Z_0d0d5aff input=test.raw", "info")):]
+        # One log line per whole percent: 0.9% is not logged after 0.4%
+        assert from_the_tool[:7] == [
+            ("starting run_id=20261214T115609Z_0d0d5aff input=test.raw", "info"),
+            (progress.format("0.4", "950s"), "info"),
+            (progress.format("1.3", "930s"), "info"),
+            ("carve failed at offset 4096", "warning"),
+            (progress.format("101.4", "N/A"), "info"),
+            ("not a record", "debug"),
+            ("12345", "debug"),
+        ]
+
     def test_extraction_without_urls(self, extractor, mock_tools, mock_callbacks, tmp_path):
         output_dir = tmp_path / "output"
         evidence = tmp_path / "evidence.E01"
@@ -259,7 +356,7 @@ class TestRunExtraction:
             "evidence_id": 1,
         }
 
-        with patch("extractors.carvers.swiftbeaver.extractor.subprocess.Popen") as mock_popen, \
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
              patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
             mock_stats.instance.return_value = None
 
@@ -311,7 +408,7 @@ class TestRunExtraction:
             "num_workers": 1,
         }
 
-        with patch("extractors.carvers.swiftbeaver.extractor.subprocess.Popen") as mock_popen, \
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
              patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
             mock_stats.instance.return_value = None
 
@@ -339,7 +436,7 @@ class TestRunExtraction:
 
         mock_callbacks.is_cancelled.return_value = True
 
-        with patch("extractors.carvers.swiftbeaver.extractor.subprocess.Popen") as mock_popen, \
+        with patch("extractors._shared.tool_calls.subprocess.Popen") as mock_popen, \
              patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
             mock_stats.instance.return_value = None
 
@@ -459,10 +556,8 @@ class TestJsonlParsing:
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
              patch("extractors.carvers.swiftbeaver.extractor.ingest_with_enrichment") as mock_ingest, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             mock_processor_inst = MockProcessor.return_value
             mock_processor_inst.process_images.return_value = [mock_result]
             mock_ingest.return_value = (1, True)
@@ -514,10 +609,8 @@ class TestJsonlParsing:
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
              patch("extractors.carvers.swiftbeaver.extractor.ingest_with_enrichment") as mock_ingest, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             mock_processor_inst = MockProcessor.return_value
             mock_processor_inst.process_images.return_value = [mock_result1, mock_result2]
             mock_ingest.return_value = (1, True)
@@ -549,7 +642,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 2
 
             count = extractor._ingest_urls(
@@ -576,7 +669,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 1
 
             count = extractor._ingest_urls(
@@ -598,7 +691,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 1
 
             count = extractor._ingest_urls(
@@ -619,7 +712,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 1000
 
             extractor._ingest_urls(
@@ -652,7 +745,7 @@ class TestUrlIngestion:
 
         mock_conn = Mock()
 
-        with patch("extractors.carvers.swiftbeaver.extractor.insert_urls") as mock_insert:
+        with patch.object(extractor, "_insert_url_batch") as mock_insert:
             mock_insert.return_value = 1
 
             extractor._ingest_urls(
@@ -700,10 +793,8 @@ class TestImageIngestion:
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
              patch("extractors.carvers.swiftbeaver.extractor.ingest_with_enrichment") as mock_ingest, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             MockProcessor.return_value.process_images.return_value = [mock_result]
             mock_ingest.return_value = (1, True)
 
@@ -741,10 +832,8 @@ class TestImageIngestion:
         mock_conn.cursor.return_value.fetchone.return_value = (0,)
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             MockProcessor.return_value.process_images.return_value = []
 
             stats = extractor._ingest_carved_images(
@@ -783,10 +872,8 @@ class TestImageIngestion:
         mock_conn.cursor.return_value.fetchone.return_value = (0,)
 
         with patch("extractors.carvers.swiftbeaver.extractor.ParallelImageProcessor") as MockProcessor, \
-             patch("extractors.carvers.swiftbeaver.extractor.delete_discoveries_by_run") as mock_delete, \
              patch("extractors.carvers.swiftbeaver.extractor.validate_image_carving_manifest"), \
              patch("extractors.carvers.swiftbeaver.extractor.record_carved_files"):
-            mock_delete.return_value = 0
             MockProcessor.return_value.process_images.return_value = []
 
             stats = extractor._ingest_carved_images(
@@ -827,27 +914,26 @@ class TestRunIngestion:
             assert result == {}
             mock_callbacks.on_error.assert_called_once()
 
-    def test_ingestion_cancel_mode(self, extractor, mock_callbacks, run_dir, tmp_path):
-        """Test that overwrite_mode=cancel stops ingestion."""
-        # Create a JSONL to pass can_run checks
+    def test_a_cancel_stops_the_ingestion(self, extractor, mock_callbacks, run_dir, tmp_path):
+        """A cancel stops the ingestion before the process log; the frame
+        rolls back and the result is ``cancelled`` (#155)."""
         _write_jsonl(run_dir / METADATA_DIR / CARVED_FILES_JSONL, [{"file_path": "x"}])
+        mock_callbacks.is_cancelled.return_value = True
 
         mock_conn = Mock()
-        cursor_mock = Mock()
-        cursor_mock.fetchone.return_value = (5,)  # Existing data found
-        mock_conn.cursor.return_value = cursor_mock
-
         config = {
             "evidence_id": 1,
             "evidence_label": "test",
-            "overwrite_mode": "cancel",
         }
 
-        with patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
+        with patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats, \
+             patch("extractors.carvers.swiftbeaver.extractor.insert_process_log") as mock_log:
             mock_stats.instance.return_value = None
 
             result = extractor.run_ingestion(tmp_path, mock_conn, 1, config, mock_callbacks)
-            assert result == {}
+
+        assert result.status == "cancelled"
+        mock_log.assert_not_called()
 
     def test_ingestion_writes_process_log(self, extractor, mock_callbacks, run_dir, tmp_path):
         """Verify process_log entry is written during ingestion."""
@@ -877,65 +963,10 @@ class TestRunIngestion:
             # Last call should be the ingestion log
             last_call_kwargs = mock_log.call_args_list[-1][1]
             assert last_call_kwargs["tool_name"] == "swiftbeaver"
-            assert last_call_kwargs["extractor_name"] == "swiftbeaver"
+            # Not taken for the extraction (#168)
+            assert last_call_kwargs["extractor_name"] == "swiftbeaver:ingest_summary"
+            assert "record_count" not in last_call_kwargs
             assert last_call_kwargs["exit_code"] == 0
-
-
-# ---------------------------------------------------------------------------
-# _check_existing_data and _delete tests
-# ---------------------------------------------------------------------------
-
-
-class TestExistingDataManagement:
-    def test_check_existing_data(self, extractor):
-        mock_conn = Mock()
-        cursor = Mock()
-        cursor.fetchone.side_effect = [(3,), (5,)]
-        mock_conn.cursor.return_value = cursor
-
-        counts = extractor._check_existing_data(mock_conn, 1)
-        assert counts["url"] == 3
-        assert counts["images"] == 5
-
-    def test_check_no_existing_data(self, extractor):
-        mock_conn = Mock()
-        cursor = Mock()
-        cursor.fetchone.side_effect = [(0,), (0,)]
-        mock_conn.cursor.return_value = cursor
-
-        counts = extractor._check_existing_data(mock_conn, 1)
-        assert len(counts) == 0  # Empty dict when all counts are 0
-
-    def test_delete_data(self, extractor):
-        mock_conn = Mock()
-        cursor = Mock()
-        mock_conn.cursor.return_value = cursor
-
-        extractor._delete_swiftbeaver_data(mock_conn, 1)
-
-        # Two DELETE calls + commit
-        assert cursor.execute.call_count == 2
-        mock_conn.commit.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# _generate_run_id tests
-# ---------------------------------------------------------------------------
-
-
-class TestGenerateRunId:
-    def test_format(self, extractor):
-        run_id = extractor._generate_run_id()
-        # Format: YYYYMMDD_HHMMSS_<8-hex-chars>
-        parts = run_id.split("_")
-        assert len(parts) == 3
-        assert len(parts[0]) == 8  # YYYYMMDD
-        assert len(parts[1]) == 6  # HHMMSS
-        assert len(parts[2]) == 8  # UUID hex
-
-    def test_uniqueness(self, extractor):
-        ids = {extractor._generate_run_id() for _ in range(10)}
-        assert len(ids) == 10
 
 
 # ---------------------------------------------------------------------------

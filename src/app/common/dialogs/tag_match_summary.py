@@ -8,7 +8,6 @@ at a glance what has been tagged and matched before building a report.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -17,18 +16,19 @@ from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, plain_text, shown_item
 
 from app.common.constants import ARTIFACT_DISPLAY_NAMES
 from core.database.helpers.tags import get_tag_artifact_summary, get_match_summary
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class TagMatchSummaryDialog(QDialog):
@@ -63,7 +63,7 @@ class TagMatchSummaryDialog(QDialog):
 
         # Header row (title + refresh button)
         header = QHBoxLayout()
-        title_label = QLabel("Overview of tagged artifacts and reference-list matches.")
+        title_label = PlainLabel("Overview of tagged artifacts and reference-list matches.")
         title_label.setStyleSheet("color: palette(mid);")
         header.addWidget(title_label)
         header.addStretch()
@@ -75,7 +75,7 @@ class TagMatchSummaryDialog(QDialog):
         layout.addLayout(header)
 
         # ── Tags tree ──
-        tags_label = QLabel("Tags")
+        tags_label = PlainLabel("Tags")
         tags_label.setStyleSheet("font-weight: 600; font-size: 10pt;")
         layout.addWidget(tags_label)
 
@@ -89,7 +89,7 @@ class TagMatchSummaryDialog(QDialog):
         layout.addWidget(self._tag_tree, stretch=1)
 
         # ── Matches tree ──
-        matches_label = QLabel("Reference-List Matches")
+        matches_label = PlainLabel("Reference-List Matches")
         matches_label.setStyleSheet("font-weight: 600; font-size: 10pt;")
         layout.addWidget(matches_label)
 
@@ -106,12 +106,12 @@ class TagMatchSummaryDialog(QDialog):
         layout.addWidget(self._match_tree, stretch=1)
 
         # Empty-state labels (shown when no data)
-        self._tag_empty = QLabel("No tagged artifacts.")
+        self._tag_empty = PlainLabel("No tagged artifacts.")
         self._tag_empty.setStyleSheet("color: palette(mid); font-style: italic;")
         self._tag_empty.setAlignment(Qt.AlignCenter)
         self._tag_empty.setVisible(False)
 
-        self._match_empty = QLabel("No reference-list matches.")
+        self._match_empty = PlainLabel("No reference-list matches.")
         self._match_empty.setStyleSheet("color: palette(mid); font-style: italic;")
         self._match_empty.setAlignment(Qt.AlignCenter)
         self._match_empty.setVisible(False)
@@ -199,15 +199,15 @@ class TagMatchSummaryDialog(QDialog):
 
         for tag_name, children in tags.items():
             total = tag_totals[tag_name]
-            parent_item = QTreeWidgetItem([tag_name, str(total)])
-            parent_item.setToolTip(0, f"Tag: {tag_name} ({total} total associations)")
+            parent_item = shown_item(QTreeWidgetItem(), tag_name, str(total))
+            parent_item.setToolTip(0, plain_text(f"Tag: {tag_name} ({total} total associations)"))
             for child in children:
                 display = ARTIFACT_DISPLAY_NAMES.get(
                     child["artifact_type"], child["artifact_type"]
                 )
                 # Pluralise simple names when count > 1
                 label = f"{display}s" if child["count"] != 1 else display
-                child_item = QTreeWidgetItem([label, str(child["count"])])
+                child_item = shown_item(QTreeWidgetItem(), label, str(child["count"]))
                 parent_item.addChild(child_item)
             self._tag_tree.addTopLevelItem(parent_item)
 
@@ -244,10 +244,11 @@ class TagMatchSummaryDialog(QDialog):
         self._match_empty.setVisible(False)
 
         for row in rows:
-            item = QTreeWidgetItem([
+            item = shown_item(
+                QTreeWidgetItem(),
                 row["list_name"],
                 str(row["url_count"]),
                 str(row["image_count"]),
                 str(row["file_count"]),
-            ])
+            )
             self._match_tree.addTopLevelItem(item)

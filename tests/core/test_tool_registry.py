@@ -59,7 +59,7 @@ def test_discover_all_tools(registry):
 
 def test_discover_executable_tool_found(registry):
     """Test discovering executable tool that exists on PATH."""
-    with patch('shutil.which', return_value="/usr/bin/bulk_extractor"):
+    with patch('core.executable_lookup.find_executable', return_value="/usr/bin/bulk_extractor"):
         with patch('subprocess.run') as mock_run:
             mock_run.return_value = Mock(
                 stdout="bulk_extractor 1.6.0",
@@ -78,7 +78,7 @@ def test_discover_executable_tool_found(registry):
 
 def test_discover_executable_tool_missing(registry):
     """Test discovering executable tool that doesn't exist."""
-    with patch('shutil.which', return_value=None):
+    with patch('core.executable_lookup.find_executable', return_value=None):
         tool_info = registry.discover_tool("foremost")
 
         assert tool_info.name == "foremost"
@@ -139,7 +139,7 @@ def test_version_comparison(registry):
 
 def test_version_below_minimum(registry):
     """Test detecting version below minimum requirement."""
-    with patch('shutil.which', return_value="/usr/bin/bulk_extractor"):
+    with patch('core.executable_lookup.find_executable', return_value="/usr/bin/bulk_extractor"):
         with patch('subprocess.run') as mock_run:
             mock_run.return_value = Mock(
                 stdout="bulk_extractor 1.5.0",
@@ -286,7 +286,7 @@ def test_version_check_timeout(registry):
     """Test handling version check timeout."""
     import subprocess
 
-    with patch('shutil.which', return_value="/usr/bin/bulk_extractor"):
+    with patch('core.executable_lookup.find_executable', return_value="/usr/bin/bulk_extractor"):
         with patch('subprocess.run', side_effect=subprocess.TimeoutExpired("cmd", 5)):
             tool_info = registry.discover_tool("bulk_extractor")
 
@@ -296,7 +296,7 @@ def test_version_check_timeout(registry):
 
 def test_custom_path_takes_precedence(registry):
     """Test that custom path takes precedence over PATH."""
-    custom_path = Path("/custom/bulk_extractor")
+    custom_path = Path("/custom/bulk_extractor").absolute()  # with a drive on Windows
     registry._custom_paths["bulk_extractor"] = custom_path
 
     with patch.object(Path, 'exists', return_value=True):
@@ -310,8 +310,8 @@ def test_custom_path_takes_precedence(registry):
             tool_info = registry.discover_tool("bulk_extractor")
 
             assert tool_info.path == custom_path
-            # shutil.which should NOT be called
-            with patch('shutil.which') as mock_which:
+            # The search path should NOT be asked
+            with patch('core.executable_lookup.find_executable') as mock_which:
                 registry.discover_tool("bulk_extractor")
                 # which() should not be called since custom path exists
                 # (it might still be called once in the actual implementation,

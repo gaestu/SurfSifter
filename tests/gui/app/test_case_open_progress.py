@@ -496,14 +496,18 @@ class _RecordingDialog:
     ids=["file_list_match", "images_hash_check"],
 )
 def test_similar_progress_handlers_set_the_label_before_the_value(handler, attribute, label) -> None:
+    def tab(**attributes):
+        # A direct call: no sender (issue #202)
+        return SimpleNamespace(sender=lambda: None, **attributes)
+
     dialog = _RecordingDialog()
-    handler(SimpleNamespace(**{attribute: dialog}), 1, 4)
+    handler(tab(**{attribute: dialog}), 1, 4)
     assert dialog.calls == [("label", label), ("value", 25)]
 
     # No total: nothing to show
-    handler(SimpleNamespace(**{attribute: dialog}), 1, 0)
+    handler(tab(**{attribute: dialog}), 1, 0)
     assert len(dialog.calls) == 2
 
     # The dialog is gone (shutdown) or was never created
-    handler(SimpleNamespace(**{attribute: None}), 1, 4)
-    handler(SimpleNamespace(), 1, 4)
+    handler(tab(**{attribute: None}), 1, 4)
+    handler(tab(), 1, 4)

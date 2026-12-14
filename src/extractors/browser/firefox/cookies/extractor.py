@@ -26,24 +26,30 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
     open_listed_partition,
     PartitionUnavailable,
     record_skipped_partition,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
 )
 from .._patterns import (
     get_browser_display_name,
@@ -53,6 +59,7 @@ from .._patterns import (
     get_profile_root_like_patterns,
     is_tor_browser_path,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     parse_cookies,
     get_cookie_stats,
@@ -71,14 +78,13 @@ from extractors._shared.extraction_warnings import (
     track_unknown_values,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_cookie_row,
-    delete_browser_inventory_by_run,
-    delete_extraction_warnings_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
-from core.database.helpers.cookies import delete_cookies_by_run
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.firefox.cookies")
@@ -101,8 +107,10 @@ class FirefoxCookiesExtractor(BaseExtractor):
     - Schema warning support
     - StatisticsCollector integration for run tracking
     - WAL/journal file copying for SQLite recovery
-    - Browser selection config widget
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("cookies", "browser_cache_inventory", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -135,33 +143,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget filtered to Firefox browsers only.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Firefox Cookies\nFiles: {file_count}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Firefox Cookies\nNo extraction yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -192,7 +175,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
         callbacks.on_step("Initializing Firefox cookies extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Firefox cookies extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -226,8 +209,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
 
         # Find the cookies files through the file list (all partitions)
         callbacks.on_step("Scanning for Firefox cookies databases")
@@ -238,8 +221,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, browsers, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "cookie databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -271,6 +254,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
                 if not partition_files:
@@ -295,6 +280,10 @@ class FirefoxCookiesExtractor(BaseExtractor):
                                 extracted = self._extract_file(
                                     fs_to_use, file_info, output_dir, callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted)
 
@@ -379,6 +368,19 @@ class FirefoxCookiesExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            [*(f.get("extracted_path") for f in files), *companion_stored_paths(files)], output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"cookies": 0, "records": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -390,9 +392,6 @@ class FirefoxCookiesExtractor(BaseExtractor):
         collector = self._get_statistics_collector()
         if collector:
             collector.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
-
-        # Clear previous run data to prevent duplicates
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
 
         if not files:
             callbacks.on_log("No files to ingest", "warning")
@@ -415,7 +414,12 @@ class FirefoxCookiesExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('browser', 'unknown')} cookies"
             )
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 # Register in inventory
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
@@ -423,7 +427,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "unknown"),
                     artifact_type="cookies",
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry.get("logical_path", ""),
@@ -437,20 +441,18 @@ class FirefoxCookiesExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                # Parse and insert records with schema warnings
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
-
-                records = self._parse_and_insert(
-                    db_path,
-                    file_entry,
-                    run_id,
-                    evidence_id,
-                    evidence_conn,
-                    callbacks,
-                    warning_collector=warning_collector,
-                )
+                # Parse and insert records with schema warnings; an error
+                # takes back the rows of the file
+                with file_unit(evidence_conn) as unit_conn:
+                    records = self._parse_and_insert(
+                        db_path,
+                        file_entry,
+                        run_id,
+                        evidence_id,
+                        unit_conn,
+                        callbacks,
+                        warning_collector=warning_collector,
+                    )
 
                 # Update inventory
                 update_inventory_ingestion_status(
@@ -469,14 +471,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
 
-                # Record file corruption in warnings
-                warning_collector.add_file_corrupt(
-                    filename=str(file_entry.get('extracted_path', 'unknown')),
-                    error=str(e),
-                    artifact_type="cookies",
-                )
-
-                if "inventory_id" in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
@@ -492,6 +487,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
                 callbacks.on_log(f"Schema warnings: {warning_count} items detected")
         except Exception as e:
             LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Could not write the extraction warnings", str(e))
 
         evidence_conn.commit()
 
@@ -508,12 +504,6 @@ class FirefoxCookiesExtractor(BaseExtractor):
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""
@@ -559,22 +549,6 @@ class FirefoxCookiesExtractor(BaseExtractor):
 
         return ";".join(versions)
 
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """
-        Clear cookies data from a previous run with same run_id.
-
-        Ensures idempotent re-ingestion without duplicate records.
-        """
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        try:
-            deleted = delete_cookies_by_run(evidence_conn, evidence_id, run_id)
-            if deleted > 0:
-                LOGGER.info("Cleared %d cookies from previous run %s", deleted, run_id)
-        except Exception as e:
-            LOGGER.debug("No previous run data to delete: %s", e)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
     def _discover_files_multi_partition(
         self,
         evidence_conn,
@@ -588,9 +562,12 @@ class FirefoxCookiesExtractor(BaseExtractor):
         Returns:
             Dict mapping partition_index -> list of file info dicts
         """
-        # Path patterns from the profile roots of the selected browsers (#136)
+        # Path patterns from the profile roots of the browsers searched,
+        # every browser of the family (#136, #162)
         path_patterns = get_profile_root_like_patterns(browsers)
         if not path_patterns:
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
             return {}
 
         # Query file_list
@@ -683,12 +660,18 @@ class FirefoxCookiesExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
         """
         Copy file from evidence to workspace with metadata.
 
         Uses partition index and path hash in filename to prevent overwrites
         when same browser/profile exists on multiple partitions.
+        ``output_names`` holds the names given in this run: a second file
+        that would get the same name (the hash is short) gets a numbered copy.
         """
         source_path = file_info["logical_path"]
         browser = file_info["browser"]
@@ -700,7 +683,9 @@ class FirefoxCookiesExtractor(BaseExtractor):
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         partition_suffix = f"_p{partition_index}" if partition_index is not None else ""
         filename = f"{browser}_{safe_profile}{partition_suffix}_{path_hash}_cookies.sqlite"
-        dest_path = output_dir / filename
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
         callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -713,21 +698,13 @@ class FirefoxCookiesExtractor(BaseExtractor):
         sha256 = hashlib.sha256(file_content).hexdigest()
         size = len(file_content)
 
-        # Copy companion files (WAL, journal, shm)
-        companion_files = []
-        for suffix in ["-wal", "-journal", "-shm"]:
-            companion_path = source_path + suffix
-            try:
-                companion_content = evidence_fs.read_file(companion_path)
-                companion_dest = Path(str(dest_path) + suffix)
-                companion_dest.write_bytes(companion_content)
-                companion_files.append({
-                    "suffix": suffix,
-                    "size_bytes": len(companion_content),
-                })
-                callbacks.on_log(f"Copied companion: {companion_path}", "info")
-            except Exception:
-                pass  # Companion doesn't exist
+        # The journal files of the database, beside its copy (#151)
+        companion_files = copy_sqlite_companions(
+            evidence_fs, source_path, dest_path, output_dir,
+            output_names=output_names, partition_index=partition_index,
+            manifest_data=manifest_data, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=evidence_id,
+        )
 
         return {
             "copy_status": "ok",
@@ -735,7 +712,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
             "file_size_bytes": size,
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "browser": browser,
             "profile": profile,
             "logical_path": source_path,
@@ -790,53 +767,61 @@ class FirefoxCookiesExtractor(BaseExtractor):
         found_origin_attr_keys = set()
 
         try:
-            for cookie in parse_cookies(db_path):
-                # Track sameSite values for warning detection
-                if cookie.samesite_raw is not None:
-                    found_samesite_values.add(cookie.samesite_raw)
-
-                # Track originAttributes keys for warning detection
-                if cookie.origin_attributes:
-                    found_origin_attr_keys.update(
-                        self._extract_origin_attr_keys(cookie.origin_attributes)
-                    )
-
-                insert_cookie_row(
-                    evidence_conn,
-                    evidence_id=evidence_id,
-                    browser=browser,
-                    name=cookie.name,
-                    domain=cookie.domain,
-                    profile=profile,
-                    value=cookie.value,
-                    path=cookie.path,
-                    expires_utc=cookie.expires_utc,
-                    is_secure=cookie.is_secure,
-                    is_httponly=cookie.is_httponly,
-                    samesite=cookie.samesite,
-                    samesite_raw=cookie.samesite_raw,
-                    creation_utc=cookie.creation_utc,
-                    last_access_utc=cookie.last_access_utc,
-                    encrypted=0,  # Firefox cookies are never encrypted
-                    # Firefox originAttributes
-                    origin_attributes=cookie.origin_attributes,
-                    user_context_id=cookie.user_context_id,
-                    private_browsing_id=cookie.private_browsing_id,
-                    first_party_domain=cookie.first_party_domain,
-                    partition_key=cookie.partition_key,
-                    run_id=run_id,
-                    source_path=source_path,
-                    discovered_by=discovered_by,
-                    partition_index=file_entry.get("partition_index"),
-                    fs_type=file_entry.get("fs_type"),
-                    logical_path=file_entry.get("logical_path"),
-                    forensic_path=file_entry.get("forensic_path"),
-                )
-                count += 1
-
+            cookies = list(parse_cookies(db_path))
         except Exception as e:
             LOGGER.error("Failed to read cookies database %s: %s", db_path, e)
-            return 0
+            if warning_collector:
+                warning_collector.add_file_corrupt(
+                    filename=str(file_entry.get('extracted_path', 'unknown')),
+                    error=str(e),
+                    artifact_type="cookies",
+                )
+            # The file is reported by the caller
+            raise RuntimeError(f"Could not read the cookies database: {e}") from e
+
+        for cookie in cookies:
+            # Track sameSite values for warning detection
+            if cookie.samesite_raw is not None:
+                found_samesite_values.add(cookie.samesite_raw)
+
+            # Track originAttributes keys for warning detection
+            if cookie.origin_attributes:
+                found_origin_attr_keys.update(
+                    self._extract_origin_attr_keys(cookie.origin_attributes)
+                )
+
+            insert_cookie_row(
+                evidence_conn,
+                evidence_id=evidence_id,
+                browser=browser,
+                name=cookie.name,
+                domain=cookie.domain,
+                profile=profile,
+                value=cookie.value,
+                path=cookie.path,
+                expires_utc=cookie.expires_utc,
+                is_secure=cookie.is_secure,
+                is_httponly=cookie.is_httponly,
+                samesite=cookie.samesite,
+                samesite_raw=cookie.samesite_raw,
+                creation_utc=cookie.creation_utc,
+                last_access_utc=cookie.last_access_utc,
+                encrypted=0,  # Firefox cookies are never encrypted
+                # Firefox originAttributes
+                origin_attributes=cookie.origin_attributes,
+                user_context_id=cookie.user_context_id,
+                private_browsing_id=cookie.private_browsing_id,
+                first_party_domain=cookie.first_party_domain,
+                partition_key=cookie.partition_key,
+                run_id=run_id,
+                source_path=source_path,
+                discovered_by=discovered_by,
+                partition_index=file_entry.get("partition_index"),
+                fs_type=file_entry.get("fs_type"),
+                logical_path=file_entry.get("logical_path"),
+                forensic_path=file_entry.get("forensic_path"),
+            )
+            count += 1
 
         # Report unknown sameSite values
         if warning_collector and found_samesite_values:
@@ -883,7 +868,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
             warning_collector: Collector for schema warnings
         """
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path)
             conn.row_factory = sqlite3.Row
         except sqlite3.Error as e:
             LOGGER.debug("Cannot open %s for schema check: %s", db_path, e)

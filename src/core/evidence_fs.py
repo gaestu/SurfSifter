@@ -5,14 +5,58 @@ import io
 import os
 import re
 import stat as stat_module
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Iterator, List, Optional
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .logging import get_logger
 
 LOGGER = get_logger("core.evidence_fs")
+
+# How a file of the file list was read (``EvidenceFS.open_listed_for_stream``).
+# The values are written to manifests.
+READ_BY_METADATA_ADDRESS = "metadata_address"
+READ_BY_PATH = "path"
+
+_GLOB_WILDCARDS = re.compile(r"([*?\[])")
+# One level of a pattern in which every wildcard character is escaped
+_ESCAPED_ONLY = re.compile(r"(?:[^*?\[]|\[[*?\[]\])*")
+_ESCAPED_WILDCARD = re.compile(r"\[([*?\[])\]")
+
+
+def escape_glob(text: str) -> str:
+    """
+    A path as a pattern of ``iter_paths`` that matches only that path.
+
+    ``*``, ``?`` and ``[`` are wildcards in a pattern, and a file or folder
+    name can hold them (``[`` on every file system, ``*`` and ``?`` on all but
+    NTFS and FAT). A path that was read from the evidence goes through this
+    function before it becomes part of a pattern::
+
+        fs.iter_paths(f"{escape_glob(folder)}/*.log")
+
+    Each of the three characters is put in brackets (``[*]``), which every
+    ``iter_paths`` reads as that one character. A folder level that holds no
+    other wildcard is then looked up like a level without any: ``MountedFS``
+    compares it as the host does, ``PyEwfTskFS`` takes the name as written
+    and, only if there is none, one name that differs in case. (``PyEwfTskFS``
+    does so in its search level by level, which every pattern with a ``/``
+    and without ``**`` gets; its walk of the whole file system compares
+    without case.)
+    """
+    return _GLOB_WILDCARDS.sub(r"[\1]", text)
+
+
+def _unescape_glob_level(level: str) -> Optional[str]:
+    """
+    The name that one level of a pattern stands for, or None if the level
+    holds a wildcard that is not escaped.
+    """
+    if _ESCAPED_ONLY.fullmatch(level) is None:
+        return None
+    return _ESCAPED_WILDCARD.sub(r"\1", level)
 
 
 @dataclass
@@ -101,6 +145,114 @@ def pytsk3_sleuthkit_version() -> Optional[str]:
         return None
 
 
+# Signatures of BitLocker and LUKS volumes, read from the first 512 bytes of
+# a volume by detect_volume_encryption().
+_VOLUME_HEADER_SIZE = 512
+# BitLocker: "-FVE-FS-" at offset 3 (Windows Vista, Windows 7 and later,
+# Used Disk Space Only).
+_BITLOCKER_SIGNATURE = b"-FVE-FS-"
+# BitLocker To Go on a FAT volume: OEM id "MSWIN4.1" at offset 3 and the
+# BitLocker identifier GUID 4967d63b-2e29-4ad8-8399-f6a339e3d001 at offset
+# 424, in the byte order in which it is stored (as libbde compares it).
+_BITLOCKER_TO_GO_OEM_ID = b"MSWIN4.1"
+_BITLOCKER_TO_GO_IDENTIFIER_OFFSET = 424
+_BITLOCKER_IDENTIFIER = bytes((
+    0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A,
+    0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01,
+))
+# LUKS1 and LUKS2: magic "LUKS\xba\xbe" at offset 0 (primary header).
+_LUKS_MAGIC = b"LUKS\xba\xbe"
+
+
+def detect_volume_encryption(handle: Any, partition_offset: int) -> str:
+    """
+    Look for the signature of a BitLocker or LUKS volume at a partition offset.
+
+    Reads the first 512 bytes of the volume through the open pyewf handle
+    (``seek`` and ``read``); nothing is written. Returns:
+
+    - ``"bitlocker"``: bytes 3-10 are ``-FVE-FS-`` (BitLocker volume header
+      of Windows Vista, Windows 7 and later), or the volume header is that
+      of BitLocker To Go on a FAT volume: bytes 3-10 are ``MSWIN4.1`` and
+      bytes 424-439 are the BitLocker identifier GUID
+      4967d63b-2e29-4ad8-8399-f6a339e3d001. ``MSWIN4.1`` alone is the OEM id
+      of an ordinary FAT32 volume and gives ``"none"``.
+      Source: libbde, "BitLocker Drive Encryption (BDE) format
+      specification" (Joachim Metz), section "Volume header", and the check
+      of the identifier in ``libbde/libbde_volume_header.c``.
+    - ``"luks"``: bytes 0-5 are ``LUKS\\xba\\xbe``. Source: "LUKS1 On-Disk
+      Format Specification" 1.2.3 (``LUKS_MAGIC``) and "LUKS2 On-Disk Format
+      Specification" 1.1.5 (``MAGIC_1ST``, the primary header), cryptsetup.
+    - ``"none"``: the 512 bytes were read and hold no BitLocker or LUKS
+      signature. This does not mean that the volume is not encrypted:
+      encryption of another kind is not checked.
+    - ``"unreadable"``: the 512 bytes could not be read, so nothing was
+      checked: the read raised an error or gave fewer than 512 bytes (pyewf
+      gives 0 bytes without an error at an offset past the end of the
+      media, for example for a partition that the partition table places
+      past the end of a truncated image). A debug log line says which.
+
+    A signature shows the header of such a volume, not that its data is
+    encrypted now. The function never raises, so the detection never makes
+    the listing of the partitions fail.
+    """
+    try:
+        handle.seek(partition_offset)
+        header = handle.read(_VOLUME_HEADER_SIZE)
+    except Exception as exc:
+        LOGGER.debug(
+            "Encryption check at offset %d: the volume header could not be read: %s",
+            partition_offset, exc,
+        )
+        return "unreadable"
+    if not isinstance(header, (bytes, bytearray)) or len(header) < _VOLUME_HEADER_SIZE:
+        LOGGER.debug(
+            "Encryption check at offset %d: short read of the volume header (%s bytes)",
+            partition_offset,
+            len(header) if isinstance(header, (bytes, bytearray)) else "no",
+        )
+        return "unreadable"
+    header = bytes(header)
+    if header[3:11] == _BITLOCKER_SIGNATURE:
+        return "bitlocker"
+    if (
+        header[3:11] == _BITLOCKER_TO_GO_OEM_ID
+        and header[
+            _BITLOCKER_TO_GO_IDENTIFIER_OFFSET:_BITLOCKER_TO_GO_IDENTIFIER_OFFSET + 16
+        ] == _BITLOCKER_IDENTIFIER
+    ):
+        return "bitlocker"
+    if header[0:6] == _LUKS_MAGIC:
+        return "luks"
+    return "none"
+
+
+# What the error names when a partition of a partition table could not be
+# opened and has a signature (PyEwfTskFS)
+_SIGNATURE_PARTITION_TEXT = {
+    "bitlocker": "The partition has a BitLocker signature. "
+                 "SurfSifter cannot decrypt BitLocker volumes.",
+    "luks": "The partition has a LUKS signature. "
+            "SurfSifter cannot decrypt LUKS volumes.",
+}
+
+
+def open_ewf_handle(ewf_paths: Sequence[Path]) -> Any:
+    """
+    Open an EWF image read-only with pyewf and return the handle.
+
+    For reading the image as a whole (its stored hashes, header values and
+    media data, ``core.ewf_identity``); the caller closes the handle.
+    """
+    try:
+        import pyewf  # type: ignore
+    except ModuleNotFoundError as exc:  # pragma: no cover - dependency guard
+        raise RuntimeError("Reading an EWF image requires pyewf.") from exc
+    handle = pyewf.handle()
+    handle.open([str(path) for path in ewf_paths])
+    return handle
+
+
 def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
     """
     List all partitions in an E01 image with metadata.
@@ -115,6 +267,7 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
             'block_size': 512,  # sector/block size in bytes
             'description': 'NTFS',
             'filesystem_readable': True,
+            'encryption_type': 'none',
             'root_file_count': 42
         },
         ...
@@ -122,6 +275,15 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
 
     Note: block_size is detected from volume info (typically 512 or 4096).
     For direct filesystems (no partition table), block_size comes from FS_Info.
+
+    encryption_type is the result of detect_volume_encryption() at the
+    offset of the partition ("bitlocker", "luks", "none" or "unreadable";
+    "none" means that the header was read and no signature was found,
+    "unreadable" that the header could not be read and nothing was
+    checked). Every partition is checked, also one
+    whose file system pytsk3 could open, and the one entry of an image
+    without a partition table (offset 0). Partition info stored before this
+    key existed has no encryption_type.
     """
     try:
         import pyewf  # type: ignore
@@ -153,6 +315,7 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
             except Exception:
                 pass
 
+            encryption_type = detect_volume_encryption(handle, 0)
             handle.close()
             return [{
                 'index': 0,
@@ -162,6 +325,7 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
                 'block_size': fs_block_size,
                 'description': 'Direct Filesystem',
                 'filesystem_readable': True,
+                'encryption_type': encryption_type,
                 'root_file_count': None
             }]
 
@@ -205,6 +369,7 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
                 'block_size': volume_block_size,
                 'description': desc,
                 'filesystem_readable': fs_readable,
+                'encryption_type': detect_volume_encryption(handle, offset),
                 'root_file_count': root_count
             })
             partition_index += 1
@@ -288,7 +453,12 @@ class EvidenceFS(ABC):
 
     @abstractmethod
     def iter_paths(self, glob_pattern: str) -> Iterator[str]:
-        """Yield normalized paths that match the provided glob pattern."""
+        """
+        Yield normalized paths that match the provided glob pattern.
+
+        A path from the evidence that is part of the pattern is passed
+        through ``escape_glob`` first.
+        """
 
     @abstractmethod
     def open_for_read(self, path: str) -> BinaryIO:
@@ -354,6 +524,41 @@ class EvidenceFS(ABC):
             FileNotFoundError: If path does not exist or is not a file
         """
 
+    def open_listed_for_stream(
+        self,
+        path: str,
+        *,
+        metadata_address: Optional[int] = None,
+        size: Optional[int] = None,
+        chunk_size: int = 65536,
+    ) -> Tuple[str, Iterator[bytes]]:
+        """
+        Read a file of the file list in chunks, and say how it was read.
+
+        The file list gives the metadata address of a file (on NTFS the
+        number of its MFT entry). An implementation that can open a file by
+        that address does so, because resolving a path reads every folder on
+        it (#224); it must first make sure that the entry at the address is
+        the listed file, and reads by path when it is not.
+
+        This implementation reads by path.
+
+        Args:
+            path: File path in evidence
+            metadata_address: Metadata address of the file list row, for the
+                partition this file system was opened for; None if the row
+                has none or its partition is not known
+            size: Size of the file list row in bytes
+            chunk_size: Bytes per chunk (default 64KB)
+
+        Returns:
+            ``(read_by, chunks)``: ``READ_BY_METADATA_ADDRESS`` or
+            ``READ_BY_PATH``, and the chunks of the file content. An error of
+            the read by path is raised while the chunks are read, as by
+            ``open_for_stream``.
+        """
+        return READ_BY_PATH, self.open_for_stream(path, chunk_size)
+
     @property
     def has_fast_stat_walk(self) -> bool:
         """Return True if iter_all_files_with_stat is optimized in this implementation."""
@@ -392,7 +597,7 @@ class EvidenceFS(ABC):
         """
         # Default fallback - subclasses should override for efficiency
         normalized = dir_path.strip("/")
-        pattern = f"{normalized}/**/*"
+        pattern = f"{escape_glob(normalized)}/**/*"
         for path in self.iter_paths(pattern):
             yield path
 
@@ -537,10 +742,14 @@ class PyEwfTskFS(EvidenceFS):
         try:
             return self._pytsk3.FS_Info(self._img_info, offset=offset)
         except OSError as exc:
+            cause = _SIGNATURE_PARTITION_TEXT.get(
+                detect_volume_encryption(self._handle, offset),
+                "The partition may be encrypted, corrupted, or in an unsupported format.",
+            )
             raise RuntimeError(
                 f"Unable to open filesystem on partition {selected.addr} "
                 f"at offset {offset}: {exc}\n"
-                "The partition may be encrypted, corrupted, or in an unsupported format."
+                f"{cause}"
             ) from exc
 
     @property
@@ -837,10 +1046,15 @@ class PyEwfTskFS(EvidenceFS):
             is_last_part = (i == len(parts) - 1)
             next_paths = []
 
-            for base_path in current_paths:
-                # Check for any wildcard characters
-                is_wildcard = any(c in part for c in ['*', '?', '['])
+            # A level whose wildcard characters are all escaped (a folder
+            # name from the evidence, see escape_glob) names one folder: it
+            # is looked up by its name like a level without wildcards
+            literal_name = _unescape_glob_level(part)
+            is_wildcard = literal_name is None
+            if not is_wildcard:
+                part = literal_name
 
+            for base_path in current_paths:
                 if is_wildcard:
                     # Expand wildcard at current level
                     try:
@@ -1044,7 +1258,11 @@ class PyEwfTskFS(EvidenceFS):
         if meta is None or meta.size is None:
             raise FileNotFoundError(f"Unable to determine size for {path}")
 
-        size = meta.size
+        yield from self._stream_entry(file_obj, meta.size, chunk_size)
+
+    @staticmethod
+    def _stream_entry(file_obj: Any, size: int, chunk_size: int) -> Iterator[bytes]:
+        """Yield the content of an opened file (its default data) in chunks."""
         offset = 0
         while offset < size:
             read_size = min(chunk_size, size - offset)
@@ -1053,6 +1271,132 @@ class PyEwfTskFS(EvidenceFS):
                 break
             yield chunk
             offset += len(chunk)
+
+    def open_listed_for_stream(
+        self,
+        path: str,
+        *,
+        metadata_address: Optional[int] = None,
+        size: Optional[int] = None,
+        chunk_size: int = 65536,
+    ) -> Tuple[str, Iterator[bytes]]:
+        """
+        Read a file of the file list in chunks, by its metadata address
+        where the entry at that address is proven to be the listed file.
+
+        ``open_for_stream`` resolves the path, and for that The Sleuth Kit
+        reads every folder on it in full and keeps nothing between two
+        calls. A file below a folder with tens of thousands of entries
+        (``Windows/WinSxS``) then takes seconds to open (#224). The entry of
+        a metadata address is opened without reading a folder.
+
+        The address is used only if all of these hold; otherwise the file is
+        read by its path, as ``open_for_stream`` reads it:
+
+        - the address is an integer above 0 (0 is ``$MFT`` on NTFS, #119);
+        - the file system is NTFS (another file system keeps no name in the
+          entry, so the last check is not possible there);
+        - the entry is a regular file and allocated;
+        - its size is ``size``, the size of the file list row;
+        - one of the names in its ``$FILE_NAME`` attributes is the file name
+          of ``path``. A row of an alternate data stream (``name:stream``)
+          does not pass.
+
+        Where the path names exactly one file, both ways read the default
+        data of the same entry, so the content is the same. They differ
+        where two names of one folder differ only in case (a folder that is
+        case sensitive, as WSL makes them) or a name is in a folder twice:
+        The Sleuth Kit resolves a path without regard to case and takes the
+        first entry, so the read by path gives both rows the content of one
+        file; the read by address gives each row the content of its own
+        entry.
+
+        An error while the entry is opened or checked leads to the read by
+        path too; the first such error of this file system is logged as a
+        warning, the others at debug level.
+
+        Returns:
+            ``(read_by, chunks)``, see ``EvidenceFS.open_listed_for_stream``.
+        """
+        file_obj = self._open_listed_entry(path, metadata_address, size)
+        if file_obj is None:
+            return READ_BY_PATH, self.open_for_stream(path, chunk_size)
+        return READ_BY_METADATA_ADDRESS, self._stream_entry(file_obj, size, chunk_size)
+
+    def _open_listed_entry(
+        self, path: str, metadata_address: Optional[int], size: Optional[int],
+    ) -> Optional[Any]:
+        """The entry at a metadata address if it is the listed file, else None."""
+        for value in (metadata_address, size):
+            if not isinstance(value, int) or isinstance(value, bool):
+                return None
+        if metadata_address <= 0 or size < 0:
+            return None
+        name = self._normalize(path).rsplit("/", 1)[-1]
+        if not name:
+            return None
+        try:
+            pytsk3 = self._pytsk3
+            if int(self._fs.info.ftype) != int(pytsk3.TSK_FS_TYPE_NTFS):
+                return None
+            file_obj = self._fs.open_meta(inode=metadata_address)
+            meta = file_obj.info.meta
+            if meta is None:
+                return None
+            if int(meta.type) != int(pytsk3.TSK_FS_META_TYPE_REG):
+                return None
+            if not int(meta.flags) & int(pytsk3.TSK_FS_META_FLAG_ALLOC):
+                return None
+            if meta.size != size:
+                return None
+            if name not in self._ntfs_entry_names(file_obj):
+                return None
+        except Exception as exc:
+            # Not an error of the read: the file is read by its path. The
+            # first one is a warning, so that a fault which sends every file
+            # to the read by path does not stay unseen.
+            log = LOGGER.debug if getattr(self, "_listed_entry_error_logged", False) else LOGGER.warning
+            self._listed_entry_error_logged = True
+            log(
+                "Metadata address %s could not be opened or checked, reading by path: %s",
+                metadata_address, exc,
+            )
+            return None
+        return file_obj
+
+    def _ntfs_entry_names(self, file_obj: Any) -> Set[str]:
+        """
+        The names in the ``$FILE_NAME`` attributes of an NTFS entry.
+
+        An entry has one attribute per name: the long name, the short (8.3)
+        name, and one per hard link. The attribute is resident, so reading
+        it reads nothing further from the image.
+
+        Layout of the attribute: 64 bytes (parent, times, sizes, flags),
+        the length of the name in characters (1 byte), its namespace
+        (1 byte), the name in UTF-16LE.
+        Source: libfsntfs, "New Technologies File System (NTFS)" format
+        specification, the file name attribute; checked against the entries
+        of an image made by ``mkntfs`` and ``ntfscp``.
+        """
+        names: Set[str] = set()
+        file_name_type = int(self._pytsk3.TSK_FS_ATTR_TYPE_NTFS_FNAME)
+        for attribute in file_obj:
+            info = attribute.info
+            if int(info.type) != file_name_type:
+                continue
+            # At most 66 bytes and 255 characters of two bytes
+            raw = file_obj.read_random(0, min(info.size, 576), info.type, info.id)
+            if len(raw) < 66:
+                continue
+            encoded = raw[66:66 + 2 * raw[64]]
+            if len(encoded) != 2 * raw[64]:
+                continue
+            try:
+                names.add(encoded.decode("utf-16-le"))
+            except UnicodeDecodeError:
+                continue
+        return names
 
     def _walk(self, path: str) -> Iterator[str]:
         """
@@ -1207,6 +1551,104 @@ class PyEwfTskFS(EvidenceFS):
         self.close()
 
 
+# Reparse tag of a Windows junction and of a volume mount point
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+
+def resolved_folder_path(folder: "os.PathLike[str] | str") -> str:
+    """
+    A folder with every link in its path resolved.
+
+    Only the path is resolved; nothing is read, and a folder that does not
+    exist gives no error. Used when a folder is added as evidence and for
+    every later run on it, so that the two can be compared.
+    """
+    return str(Path(os.path.realpath(folder)))
+
+
+# The mount table of Linux, as the running process sees it
+_MOUNT_TABLE = "/proc/mounts"
+_MOUNT_TABLE_ESCAPE = re.compile(rb"\\([0-3][0-7]{2})")
+
+
+def _mount_table_text(field: bytes) -> str:
+    """
+    One field of a line of ``/proc/mounts`` as text.
+
+    The kernel writes a space, a tab, a line break and a backslash in a
+    path of that file as an octal escape (``\\040`` for a space); these are
+    decoded. Bytes that are not valid in the file system encoding are
+    decoded as ``os.fsdecode`` does it, like the paths of ``os.path``.
+    """
+    return os.fsdecode(
+        _MOUNT_TABLE_ESCAPE.sub(lambda match: bytes([int(match.group(1), 8)]), field)
+    )
+
+
+def on_read_only_file_system(folder: "os.PathLike[str] | str") -> Optional[bool]:
+    """
+    True if the file system that holds the folder is mounted read-only,
+    False if it is not, None if the operating system does not say.
+
+    Asked of the folder itself: a file system that is mounted below it can
+    differ. Nothing is read from or written to the folder.
+    """
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            volume = ctypes.create_unicode_buffer(1024)
+            if not kernel32.GetVolumePathNameW(str(folder), volume, len(volume)):
+                return None
+            flags = wintypes.DWORD(0)
+            if not kernel32.GetVolumeInformationW(
+                volume.value, None, 0, None, None, ctypes.byref(flags), None, 0
+            ):
+                return None
+            return bool(flags.value & 0x00080000)  # FILE_READ_ONLY_VOLUME
+        return bool(os.statvfs(folder).f_flag & os.ST_RDONLY)
+    except Exception:
+        return None
+
+
+def _is_link_entry(entry: "os.DirEntry[str]") -> bool:
+    """
+    True for a directory entry that is a link: a symbolic link or a Windows
+    junction (also a volume mount point, which is a junction).
+
+    ``DirEntry.is_junction`` exists from Python 3.12. Before that, a junction
+    looks like a folder; there the reparse tag of the entry is compared, as
+    ``is_junction`` does it. Other reparse points (for example a folder of a
+    cloud drive) are folders in both cases.
+    """
+    if entry.is_symlink():
+        return True
+    is_junction = getattr(entry, "is_junction", None)
+    if is_junction is not None:
+        return bool(is_junction())
+    if not entry.is_dir(follow_symlinks=False):
+        return False
+    # Only Windows reports a reparse tag
+    tag = getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0)
+    return tag == _IO_REPARSE_TAG_MOUNT_POINT
+
+
+def _entry_stat(entry: "os.DirEntry[str]") -> os.stat_result:
+    """
+    Metadata of the file itself (no link is followed, no file is opened for
+    reading).
+
+    On Windows the size and times of a directory entry come from the
+    directory listing, which can be out of date for a file with several
+    names or an open file; there the file is asked itself.
+    """
+    if sys.platform == "win32":
+        return os.stat(entry.path, follow_symlinks=False)
+    return entry.stat(follow_symlinks=False)
+
+
 class MountedFS(EvidenceFS):
     """Evidence filesystem wrapper for a locally mounted read-only path."""
 
@@ -1214,13 +1656,34 @@ class MountedFS(EvidenceFS):
         if not mount_point.exists():
             raise FileNotFoundError(f"Mount point {mount_point} does not exist.")
         self.mount_point = mount_point
+        self._fs_type: Optional[str] = None
         LOGGER.info("MountedFS bound to %s", mount_point)
 
     def iter_paths(self, glob_pattern: str) -> Iterator[str]:
         LOGGER.debug("MountedFS iterating for pattern %s", glob_pattern)
+        # A leading slash means the root of the mounted evidence, as in
+        # ``PyEwfTskFS`` and in ``_resolve_under_mount``: the file list gives
+        # every path with it, and patterns are built from those paths
+        relative_pattern = glob_pattern.lstrip("/")
+        # As in ``PyEwfTskFS``: a pattern with "/" and without "**" is matched
+        # level by level, so "*" stays inside one folder name
+        # ("Extensions/*/*/manifest.json" does not take a manifest.json
+        # further down). Any other pattern is matched against the whole path.
+        # The choice is made on the pattern as given: "/V01*.log" has a "/"
+        # and names files in the root only.
+        levels: Optional[List[str]] = None
+        if "/" in glob_pattern and "**" not in glob_pattern:
+            levels = [level for level in relative_pattern.split("/") if level]
         for path in self.mount_point.rglob("*"):
             rel = path.relative_to(self.mount_point).as_posix()
-            if fnmatch.fnmatch(rel, glob_pattern):
+            if levels is None:
+                if fnmatch.fnmatch(rel, relative_pattern):
+                    yield rel
+                continue
+            names = rel.split("/")
+            if len(names) == len(levels) and all(
+                fnmatch.fnmatch(name, level) for name, level in zip(names, levels)
+            ):
                 yield rel
 
     def open_for_read(self, path: str) -> BinaryIO:
@@ -1254,25 +1717,31 @@ class MountedFS(EvidenceFS):
     @property
     def fs_type(self) -> str:
         """
-        Return filesystem type (best-effort detection).
+        The type of the file system when the evidence folder is a mount
+        point itself, ``mounted_dir`` otherwise.
 
-        For mounted directories, attempts to detect from mount info or filesystem.
-        Week 0 infrastructure requirement for.
-
-        Returns:
-            Filesystem type string or "mounted_dir" if not detectable
+        On Linux the evidence folder is resolved and compared as text with
+        the mount points that ``/proc/mounts`` names; the mount points of the
+        table are not resolved or accessed. If the table names the folder more
+        than once, the first line counts. On other systems, and when the
+        table cannot be read, the value is ``mounted_dir``. The value is
+        found at the first call and kept for the life of the object.
         """
-        # For mounted directories, try to detect from mount info
-        # This is best-effort and may return "mounted_dir"
+        if self._fs_type is None:
+            self._fs_type = self._find_fs_type()
+        return self._fs_type
+
+    def _find_fs_type(self) -> str:
         try:
-            # Try to read filesystem type from /proc/mounts (Linux)
             import platform
             if platform.system() == "Linux":
-                with open("/proc/mounts", "r") as f:
-                    for line in f:
-                        parts = line.split()
-                        if len(parts) >= 3 and Path(parts[1]).resolve() == self.mount_point.resolve():
-                            fs_type = parts[2]
+                folder = resolved_folder_path(self.mount_point)
+                with open(_MOUNT_TABLE, "rb") as table:
+                    for line in table:
+                        # The fields are separated by one space each
+                        parts = line.rstrip(b"\n").split(b" ")
+                        if len(parts) >= 3 and _mount_table_text(parts[1]) == folder:
+                            fs_type = _mount_table_text(parts[2])
                             LOGGER.debug("Detected mounted filesystem type: %s", fs_type)
                             return fs_type
         except Exception as e:
@@ -1342,6 +1811,120 @@ class MountedFS(EvidenceFS):
                 rel_path = os.path.relpath(full_path, self.mount_point)
                 # Normalize separators to forward slashes
                 yield rel_path.replace(os.sep, "/")
+
+    def resolved_mount_point(self) -> str:
+        """
+        The evidence folder with every link in its path resolved.
+
+        A link in the path can be pointed elsewhere; this names the folder
+        that is read now. Only the path is resolved, nothing is read.
+        """
+        return resolved_folder_path(self.mount_point)
+
+    def on_read_only_file_system(self) -> Optional[bool]:
+        """
+        True if the file system that holds the evidence folder is mounted
+        read-only, False if it is not, None if that is not known.
+
+        On a file system that is not read-only, the operating system can
+        update access times when folders and files are read.
+        """
+        return on_read_only_file_system(self.mount_point)
+
+    def walk_files(
+        self,
+        on_left_out: Optional[Callable[[str, str, str], None]] = None,
+        on_folder: Optional[Callable[[str], None]] = None,
+    ) -> Iterator[Tuple[str, EvidenceFileStat]]:
+        """
+        Walk the whole folder and yield every regular file with its metadata.
+
+        This is what the file list of directory evidence is made from. The
+        walk only reads directory entries and file metadata; no file is
+        opened.
+
+        - No link is followed, neither a symbolic link nor a Windows
+          junction, to a file or to a folder: a link can point outside the
+          evidence folder, and a link to a folder can make a loop.
+        - A file system that is mounted below the folder is walked as a part
+          of it.
+        - Only regular files are yielded. FIFOs, sockets and device nodes
+          are left out.
+        - The order is fixed: the files of a folder in name order, then its
+          folders in name order, each walked completely before the next.
+
+        Args:
+            on_left_out: Called as ``on_left_out(path, kind, detail)`` for
+                everything the walk leaves out. ``path`` is relative to the
+                evidence folder with ``/`` between the parts; ``kind`` is
+                one of ``link``, ``special``, ``unreadable`` (a folder or an
+                entry that could not be read; ``detail`` has the error) and
+                ``name`` (a name that is not valid text and cannot be stored;
+                ``path`` then has the invalid bytes escaped).
+            on_folder: Called as ``on_folder(path)`` before a folder is
+                read (``""`` for the evidence folder itself). It can raise
+                to stop the walk, for example on cancel.
+
+        Yields:
+            ``(path, stat)``: the path relative to the evidence folder with
+            ``/`` between the parts and no leading ``/``, and the metadata of
+            the file itself. ``crtime_epoch`` is None where the platform
+            reports no creation time.
+        """
+        def left_out(path: str, kind: str, detail: str = "") -> None:
+            if on_left_out is not None:
+                on_left_out(path, kind, detail)
+
+        # (path relative to the evidence folder, folder on the host)
+        pending: List[Tuple[str, str]] = [("", os.fspath(self.mount_point))]
+        while pending:
+            rel_dir, host_dir = pending.pop()
+            if on_folder is not None:
+                on_folder(rel_dir)
+            try:
+                with os.scandir(host_dir) as scan:
+                    entries = sorted(scan, key=lambda item: item.name)
+            except OSError as exc:
+                left_out(rel_dir or "/", "unreadable", f"{type(exc).__name__}: {exc.strerror or exc}")
+                continue
+
+            folders: List[Tuple[str, str]] = []
+            for entry in entries:
+                rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+                try:
+                    rel.encode("utf-8")
+                except UnicodeEncodeError:
+                    shown = rel.encode("utf-8", "backslashreplace").decode("utf-8")
+                    left_out(shown, "name", "the name is not valid UTF-8")
+                    continue
+                try:
+                    if _is_link_entry(entry):
+                        left_out(rel, "link")
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append((rel, entry.path))
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        left_out(rel, "special")
+                        continue
+                    st = _entry_stat(entry)
+                except OSError as exc:
+                    left_out(rel, "unreadable", f"{type(exc).__name__}: {exc.strerror or exc}")
+                    continue
+
+                yield rel, EvidenceFileStat(
+                    size_bytes=st.st_size,
+                    mtime_epoch=st.st_mtime,
+                    atime_epoch=st.st_atime,
+                    ctime_epoch=st.st_ctime,
+                    crtime_epoch=getattr(st, "st_birthtime", None),
+                    inode=st.st_ino,
+                    is_file=True,
+                    is_dir=False,
+                )
+
+            # Last in, first out: push in reverse so the first folder is next
+            pending.extend(reversed(folders))
 
     def walk_directory(self, dir_path: str) -> Iterator[str]:
         """

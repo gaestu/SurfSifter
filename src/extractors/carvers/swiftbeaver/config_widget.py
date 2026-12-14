@@ -4,9 +4,10 @@ import os
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QGroupBox, QCheckBox, QSpinBox,
-    QLabel, QHBoxLayout, QRadioButton, QButtonGroup, QComboBox
+    QHBoxLayout, QRadioButton, QButtonGroup, QComboBox
 )
 from PySide6.QtCore import Signal
+from extractors._shared.gui_text import PlainLabel, plain_text
 
 
 class SwiftbeaverConfigWidget(QWidget):
@@ -73,7 +74,7 @@ class SwiftbeaverConfigWidget(QWidget):
         perf_group = QGroupBox("Performance")
         perf_layout = QHBoxLayout()
 
-        perf_layout.addWidget(QLabel("Worker threads:"))
+        perf_layout.addWidget(PlainLabel("Worker threads:"))
 
         cpu_count = os.cpu_count() or 4
         default_workers = max(1, min(cpu_count - 2, 16))
@@ -83,7 +84,7 @@ class SwiftbeaverConfigWidget(QWidget):
         self._workers_spin.setMaximum(32)
         self._workers_spin.setValue(default_workers)
         self._workers_spin.setToolTip(
-            f"Recommended: {default_workers} (CPU cores: {cpu_count})"
+            plain_text(f"Recommended: {default_workers} (CPU cores: {cpu_count})")
         )
         self._workers_spin.valueChanged.connect(self._emit_config)
         perf_layout.addWidget(self._workers_spin)
@@ -96,7 +97,7 @@ class SwiftbeaverConfigWidget(QWidget):
         filter_group = QGroupBox("Image Filtering")
         filter_layout = QHBoxLayout()
 
-        filter_layout.addWidget(QLabel("Min image size:"))
+        filter_layout.addWidget(PlainLabel("Min image size:"))
 
         self._min_size_spin = QSpinBox()
         self._min_size_spin.setRange(0, 999999)

@@ -5,19 +5,19 @@ Workers extracted to separate module.
 
 from __future__ import annotations
 
-import shutil
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import Qt, QSize, Signal, QPoint, QUrl, QModelIndex, QRect, QTimer
+from PySide6.QtCore import SIGNAL, Qt, QObject, QSize, Signal, QPoint, QModelIndex, QRect, QThreadPool, QTimer
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QListView,
     QLineEdit,
     QMessageBox,
@@ -38,21 +38,49 @@ from PySide6.QtWidgets import (
     QApplication,
     QMenu,
 )
-from PySide6.QtGui import QDesktopServices, QPainter, QPalette, QPen
+from PySide6.QtGui import QPainter, QPalette, QPen
+from app.common.gui_text import PlainLabel, markup, plain_text, shown_text
+from app.common.local_files import open_folder
+from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
-from app.common.dialogs import TagArtifactsDialog, HashListSelectorDialog, ImagePreviewDialog
+from app.common.dialogs import (
+    HashListSelectorDialog,
+    ImagePreviewDialog,
+    SimilarImagesDialog,
+    SimilarReference,
+    TagArtifactsDialog,
+    describe_similarity,
+    similar_count_line,
+)
+from app.common.file_export import ExportItem, export_files, show_export_result
 from app.data import STATS_IMAGES, STATS_PROCESS_LOG
 from app.data.case_data import CaseDataAccess
 from app.features.images.models import ImagesListModel, ImageClustersModel, ImagesTableModel
-from app.features.images.similar_dialog import SimilarImagesDialog
+from app.features.images.clustering import cluster_count_line
+from app.features.images.models.image_rows import display_name, export_name, first_path_text
 from core.matching import ReferenceListManager
+from core.phash import phash_to_int
 from core.logging import get_logger
 from core.enums import BROWSER_IMAGE_SOURCES
 
-from app.features.images.workers import ClusterLoadWorker, ImageFilterLoadWorker
+from app.features.images.workers import (
+    ClusterLoadWorker,
+    ImageFilterLoadWorker,
+    MissingPhashResult,
+    MissingPhashTask,
+)
 from app.services.matching_workers import HashCheckWorker
+from app.services.query_loader import wait_or_retire
 
 LOGGER = get_logger("app.features.images")
+
+
+def _invalidate_hash_check_stats_of(case_data_ref: "weakref.ref", evidence_id: int) -> None:
+    """Invalidate the statistics a hash check writes, if the case data still exists (issue #202)."""
+    case_data = case_data_ref()
+    if case_data is not None:
+        case_data.invalidate_stats(evidence_id, (STATS_IMAGES, STATS_PROCESS_LOG))
+
 
 # Item data of the Tags dropdown's fixed "Untagged" entry (issue #74). Not a
 # string, so it never equals a tag name: a tag may itself be named "Untagged".
@@ -257,7 +285,6 @@ class ImagesTab(QWidget):
         self.case_folder = case_folder
         self.evidence_id: Optional[int] = None
         self.filters = ImageFilters()
-        self._current_phash: Optional[str] = None
         self._view_mode = "grid"  # "grid", "clusters", or "table"
 
         # Phase 2: Checkbox tagging - persistent checked state across pagination
@@ -272,25 +299,41 @@ class ImagesTab(QWidget):
 
         # Background filter loading worker
         self._filter_worker: Optional[ImageFilterLoadWorker] = None
+        # Filter workers replaced by a newer load, kept until their thread has ended
+        self._ended_filter_workers: List[ImageFilterLoadWorker] = []
+        # Hash checks stopped by Cancel; one is taken out when its result is
+        # handled (issue #202)
+        self._stopped_hash_check_workers: List[HashCheckWorker] = []
+        # Hash checks the tab had at shutdown(); their results are ignored
+        self._unheard_hash_check_workers: List[HashCheckWorker] = []
 
         # Background cluster loading worker
         self._cluster_worker: Optional[ClusterLoadWorker] = None
+        # Count line of the Clusters view (#165): set by the cluster load
+        self._cluster_count_text = ""
 
         # Total image count for pagination display
         self._total_image_count: int = 0
+
+        # Compute Missing Hashes (issue #164): the task while it runs, its
+        # progress dialog, and the audit logger for the line in the evidence log
+        self._phash_task: Optional[MissingPhashTask] = None
+        self._phash_progress: Optional[QProgressDialog] = None
+        self._phash_cancelling = False
+        self.audit_logger = None
 
         layout = QVBoxLayout()
 
         # Filters row (shared across all tabs)
         filter_layout = QGridLayout()
-        self.tags_label = QLabel("Tags")
+        self.tags_label = PlainLabel("Tags")
         filter_layout.addWidget(self.tags_label, 0, 0)
         self.tag_combo = QComboBox()
         self._rebuild_tag_combo([])
         self.tag_combo.currentIndexChanged.connect(self._on_filters_changed)
         filter_layout.addWidget(self.tag_combo, 0, 1)
 
-        self.source_label = QLabel("Source")
+        self.source_label = PlainLabel("Source")
         filter_layout.addWidget(self.source_label, 0, 2)
         self.source_combo = QComboBox()
         self.source_combo.addItem("All sources", userData="")
@@ -298,7 +341,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.source_combo, 0, 3)
 
         # Extension filter
-        self.extension_label = QLabel("Extension")
+        self.extension_label = PlainLabel("Extension")
         filter_layout.addWidget(self.extension_label, 0, 4)
         self.extension_combo = QComboBox()
         self.extension_combo.addItem("All extensions", userData="")
@@ -307,17 +350,17 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.extension_combo, 0, 5)
 
         # Phase 3: Size filter
-        self.size_label = QLabel("Size")
+        self.size_label = PlainLabel("Size")
         filter_layout.addWidget(self.size_label, 0, 6)
         self.size_combo = QComboBox()
         for label, _min, _max in SIZE_FILTER_PRESETS:
-            self.size_combo.addItem(label, userData=(_min, _max))
+            self.size_combo.addItem(shown_text(label), userData=(_min, _max))
         self.size_combo.currentIndexChanged.connect(self._on_filters_changed)
         self.size_combo.setToolTip("Filter by file size (requires size data)")
         filter_layout.addWidget(self.size_combo, 0, 7)
 
         # Hash match filter
-        self.hash_match_label = QLabel("Hash Match")
+        self.hash_match_label = PlainLabel("Hash Match")
         filter_layout.addWidget(self.hash_match_label, 0, 8)
         self.hash_match_combo = QComboBox()
         self.hash_match_combo.addItem("All images", userData="")
@@ -327,7 +370,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.hash_match_combo, 0, 9)
 
         # URL text filter
-        self.url_filter_label = QLabel("URL")
+        self.url_filter_label = PlainLabel("URL")
         filter_layout.addWidget(self.url_filter_label, 1, 0)
         self.url_filter_input = QLineEdit()
         self.url_filter_input.setPlaceholderText("Filter URLs (contains...)")
@@ -341,7 +384,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.url_filter_input, 1, 1, 1, 3)
 
         # URL exclude filter, next to its counterpart (issue #74)
-        filter_layout.addWidget(QLabel("URL exclude"), 1, 4)
+        filter_layout.addWidget(PlainLabel("URL exclude"), 1, 4)
         self.url_exclude_input = QLineEdit()
         self.url_exclude_input.setPlaceholderText("Exclude URLs containing...")
         self.url_exclude_input.setToolTip(
@@ -357,7 +400,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.url_exclude_input, 1, 5, 1, 3)
 
         # Cache Key text filter (row 2)
-        filter_layout.addWidget(QLabel("Cache Key"), 2, 0)
+        filter_layout.addWidget(PlainLabel("Cache Key"), 2, 0)
         self.cache_key_filter_input = QLineEdit()
         self.cache_key_filter_input.setPlaceholderText("Filter cache keys (contains...)")
         self.cache_key_filter_input.setToolTip("Case-insensitive cache key substring filter on image discoveries")
@@ -370,7 +413,7 @@ class ImagesTab(QWidget):
         filter_layout.addWidget(self.cache_key_filter_input, 2, 1, 1, 3)
 
         # Cache Key exclude filter, next to its counterpart (issue #74)
-        filter_layout.addWidget(QLabel("Cache Key exclude"), 2, 4)
+        filter_layout.addWidget(PlainLabel("Cache Key exclude"), 2, 4)
         self.cache_key_exclude_input = QLineEdit()
         self.cache_key_exclude_input.setPlaceholderText("Exclude cache keys containing...")
         self.cache_key_exclude_input.setToolTip(
@@ -394,6 +437,24 @@ class ImagesTab(QWidget):
 
         layout.addLayout(filter_layout)
 
+        # Images without a perceptual hash (issue #164): shown only when the
+        # evidence has some, with the action that computes them
+        self.missing_phash_row = QWidget()
+        missing_phash_layout = QHBoxLayout(self.missing_phash_row)
+        missing_phash_layout.setContentsMargins(0, 0, 0, 0)
+        self.missing_phash_label = PlainLabel()
+        self.missing_phash_label.setWordWrap(True)
+        missing_phash_layout.addWidget(self.missing_phash_label, 1)
+        self.compute_phash_button = QPushButton("Compute Missing Hashes")
+        self.compute_phash_button.setToolTip(
+            "Compute the perceptual hash of each image of this evidence that has none, "
+            "from its copy in the case folder. Images that have a hash are not changed."
+        )
+        self.compute_phash_button.clicked.connect(self._compute_missing_hashes)
+        missing_phash_layout.addWidget(self.compute_phash_button)
+        self.missing_phash_row.hide()
+        layout.addWidget(self.missing_phash_row)
+
         # === Subtabs: Grid, Clusters, Table ===
         self.view_tabs = QTabWidget()
         self.view_tabs.currentChanged.connect(self._on_tab_changed)
@@ -416,7 +477,6 @@ class ImagesTab(QWidget):
         self.list_view.setWordWrap(False)
         self.list_view.setItemDelegate(ImageThumbnailDelegate(self.list_view))
         self.list_view.setModel(self.model)
-        self.list_view.selectionModel().currentChanged.connect(self._on_selection_changed)
         self.list_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_view.customContextMenuRequested.connect(self._show_context_menu)
         self.list_view.doubleClicked.connect(self._on_image_double_clicked)
@@ -465,7 +525,7 @@ class ImagesTab(QWidget):
         members_container = QWidget()
         members_layout = QVBoxLayout(members_container)
         members_layout.setContentsMargins(0, 0, 0, 0)
-        self.cluster_members_label = QLabel("Click a cluster above to see all similar images")
+        self.cluster_members_label = PlainLabel("Click a cluster above to see all similar images")
         self.cluster_members_label.setStyleSheet("color: #666; padding: 4px;")
         members_layout.addWidget(self.cluster_members_label)
         members_layout.addWidget(self.cluster_members_view)
@@ -487,6 +547,8 @@ class ImagesTab(QWidget):
         self.table_view.setModel(self.table_model)
         self.table_view.setSelectionBehavior(QTableView.SelectRows)
         self.table_view.setSelectionMode(QTableView.ExtendedSelection)
+        # A sort shows the first page: the page label follows (issue #158)
+        self.table_model.sort_applied.connect(self._on_table_sorted)
         self.table_view.setSortingEnabled(True)
         self.table_view.setAlternatingRowColors(True)
         self.table_view.verticalHeader().setVisible(False)
@@ -511,7 +573,7 @@ class ImagesTab(QWidget):
 
         # Phase 2: Checked count label
         checked_layout = QHBoxLayout()
-        self.checked_count_label = QLabel()
+        self.checked_count_label = PlainLabel()
         self.checked_count_label.setStyleSheet("color: #0066cc; font-weight: bold;")
         checked_layout.addWidget(self.checked_count_label)
 
@@ -538,10 +600,12 @@ class ImagesTab(QWidget):
         self.prev_button.clicked.connect(self._page_up)
         self.next_button = QPushButton("Next")
         self.next_button.clicked.connect(self._page_down)
-        self.page_label = QLabel()
+        self.page_label = PlainLabel()
 
         self.export_button = QPushButton("Export Selected")
+        self.export_button.setToolTip("Copy the images selected in the view shown into a folder")
         self.export_button.clicked.connect(self._export_selected)
+        self.export_button.setEnabled(False)
         self.export_clusters_button = QPushButton("Export Clusters CSV")
         self.export_clusters_button.clicked.connect(self._export_clusters)
         self.export_clusters_button.hide()  # Only show in cluster mode
@@ -562,6 +626,9 @@ class ImagesTab(QWidget):
         )
 
         self.similar_button = QPushButton("Find Similar")
+        self.similar_button.setToolTip(
+            "Find the images similar to the current image of the view shown (it needs a perceptual hash)"
+        )
         self.similar_button.clicked.connect(self._find_similar)
         self.similar_button.setEnabled(False)
 
@@ -570,11 +637,11 @@ class ImagesTab(QWidget):
         controls.addWidget(self.next_button)
 
         # Page size selector
-        controls.addWidget(QLabel("Per page:"))
+        controls.addWidget(PlainLabel("Per page:"))
         self.page_size_combo = QComboBox()
         self.page_size_combo.setFixedWidth(70)
         for size in [100, 200, 500, 1000]:
-            self.page_size_combo.addItem(str(size), userData=size)
+            self.page_size_combo.addItem(f"{size:d}", userData=size)
         self.page_size_combo.setCurrentIndex(1)  # Default 200
         self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
         controls.addWidget(self.page_size_combo)
@@ -583,7 +650,7 @@ class ImagesTab(QWidget):
         controls.addWidget(self.page_label)
 
         # Go to page
-        controls.addWidget(QLabel("Go to:"))
+        controls.addWidget(PlainLabel("Go to:"))
         self.goto_page_input = QLineEdit()
         self.goto_page_input.setFixedWidth(50)
         self.goto_page_input.setPlaceholderText("#")
@@ -600,6 +667,14 @@ class ImagesTab(QWidget):
 
         self.setLayout(layout)
         self._update_page_label()
+
+        # Find Similar and Export Selected take the selection of the view
+        # shown (#165): Grid, Table or the members of a cluster
+        for view, model in self._selection_views().values():
+            view.selectionModel().selectionChanged.connect(self._update_selection_actions)
+            view.selectionModel().currentChanged.connect(self._update_selection_actions)
+            # A reload of the model empties the selection of its view
+            model.modelReset.connect(self._update_selection_actions)
 
     # Public API ---------------------------------------------------------
 
@@ -636,6 +711,8 @@ class ImagesTab(QWidget):
         """
         self.evidence_id = evidence_id
         self._data_loaded = False
+        # The count line of the Clusters view belongs to the evidence before
+        self._cluster_count_text = ""
         # Clear checked state on evidence change
         self._checked_image_ids.clear()
         self._update_checked_count_label()
@@ -712,12 +789,8 @@ class ImagesTab(QWidget):
         }
 
     def selected_image_ids(self) -> List[int]:
-        ids: List[int] = []
-        for index in self.list_view.selectedIndexes():
-            row = self.model.get_row(index)
-            if row and row.get("id") is not None:
-                ids.append(int(row["id"]))
-        return ids
+        """The ids of the images selected in the view shown."""
+        return [int(row["id"]) for row in self._selected_rows() if row.get("id") is not None]
 
     def set_thumbnail_size(self, size: int) -> None:
         self.list_view.setIconSize(QSize(size, size))
@@ -771,9 +844,29 @@ class ImagesTab(QWidget):
         self.hash_match_combo.blockSignals(False)
 
         # Start background worker
+        self._release_filter_worker()
         self._filter_worker = ImageFilterLoadWorker(self.case_data, int(self.evidence_id))
         self._filter_worker.finished.connect(self._on_filters_loaded)
         self._filter_worker.start()
+
+    def _release_filter_worker(self) -> None:
+        """
+        Stop listening to the filter worker without destroying a running thread.
+
+        Qt ends the application when a thread object is destroyed while its
+        thread runs: a worker that still runs is kept until its thread has
+        ended (as in the File List tab).
+        """
+        worker, self._filter_worker = self._filter_worker, None
+        self._ended_filter_workers = [w for w in self._ended_filter_workers if w.isRunning()]
+        if worker is None:
+            return
+        try:
+            worker.finished.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        if worker.isRunning():
+            self._ended_filter_workers.append(worker)
 
     def _on_filters_loaded(self, data: dict) -> None:
         """
@@ -802,11 +895,11 @@ class ImagesTab(QWidget):
             if source in BROWSER_IMAGE_SOURCES
         )
         if browser_source_count > 0:
-            self.source_combo.addItem(f"🌐 Browser Sources ({browser_source_count})", userData="__browser__")
+            self.source_combo.addItem(f"🌐 Browser Sources ({browser_source_count:d})", userData="__browser__")
 
         for source, count in sources_with_counts:
             label = self._format_source_label(source, count)
-            self.source_combo.addItem(label, userData=source)
+            self.source_combo.addItem(shown_text(label), userData=source)
         self.source_combo.setEnabled(True)
         self.source_combo.blockSignals(False)
         if current_source and current_source != "__loading__":
@@ -823,7 +916,7 @@ class ImagesTab(QWidget):
         self.extension_combo.clear()
         if truncated:
             self.extension_combo.addItem(
-                f"All extensions (showing {len(extensions_with_counts)} of {extension_count})",
+                f"All extensions (showing {len(extensions_with_counts)} of {extension_count:d})",
                 userData=""
             )
         else:
@@ -831,7 +924,7 @@ class ImagesTab(QWidget):
         for ext, count in extensions_with_counts:
             if ext:  # Skip empty extensions
                 label = f"{ext} ({count})" if count else ext
-                self.extension_combo.addItem(label, userData=ext)
+                self.extension_combo.addItem(shown_text(label), userData=ext)
         self.extension_combo.setEnabled(True)
         self.extension_combo.blockSignals(False)
         if current_ext and current_ext != "__loading__":
@@ -847,14 +940,14 @@ class ImagesTab(QWidget):
         # Add "Any match" option with total count
         total_matched = sum(count for _, count in hash_match_counts)
         if total_matched > 0:
-            self.hash_match_combo.addItem(f"Any match ({total_matched})", userData="__any__")
+            self.hash_match_combo.addItem(f"Any match ({total_matched:d})", userData="__any__")
         else:
             self.hash_match_combo.addItem("Any match", userData="__any__")
         # Add individual hash lists
         for list_name, count in hash_match_counts:
             if list_name:
                 label = f"🔒 {list_name} ({count})"
-                self.hash_match_combo.addItem(label, userData=list_name)
+                self.hash_match_combo.addItem(shown_text(label), userData=list_name)
         self.hash_match_combo.setEnabled(True)
         self.hash_match_combo.blockSignals(False)
         if current_hash_match and current_hash_match != "__loading__":
@@ -867,6 +960,7 @@ class ImagesTab(QWidget):
 
         self._on_filters_changed()
         self._update_source_counts_label(sources_with_counts)
+        self._update_missing_phash_hint(int(data.get("missing_phash") or 0))
 
     def _update_source_counts_label(self, sources_with_counts: List[Tuple[str, Optional[int]]]) -> None:
         """Update tooltip with provenance counts for quick glance."""
@@ -874,8 +968,7 @@ class ImagesTab(QWidget):
         for source, count in sources_with_counts:
             label = self._format_source_label(source, count)
             parts.append(label)
-        tooltip = "<br/>".join(parts) if parts else "No sources found"
-        self.source_label.setToolTip(tooltip)
+        self.source_label.setToolTip(plain_text(markup("<br/>").join(parts)) if parts else "No sources found")
 
     def _on_url_filter_text_changed(self, text: str) -> None:
         """Debounce URL filter text changes."""
@@ -910,7 +1003,7 @@ class ImagesTab(QWidget):
         for tag in tags:
             name = tag["name"]
             count = tag["usage_count"]
-            self.tag_combo.addItem(f"{name} ({count})", userData=name)
+            self.tag_combo.addItem(shown_text(f"{name} ({count})"), userData=name)
         if current_tag:
             index = self.tag_combo.findData(current_tag)
             if index != -1:
@@ -1116,11 +1209,12 @@ class ImagesTab(QWidget):
             self.prev_button.setEnabled(True)
             self.next_button.setEnabled(True)
 
-        # Update export buttons visibility
-        if hasattr(self, 'export_button'):
-            self.export_button.setVisible(self._view_mode != "clusters")
+        # Export Clusters CSV only in the Clusters view; Export Selected in
+        # every view, for the images selected there (#165)
         if hasattr(self, 'export_clusters_button'):
             self.export_clusters_button.setVisible(self._view_mode == "clusters")
+        if hasattr(self, 'similar_button'):
+            self._update_selection_actions()
 
         self._update_page_label()
 
@@ -1129,13 +1223,22 @@ class ImagesTab(QWidget):
         if not self.case_data or self.evidence_id is None:
             return
 
-        # Cancel any running cluster worker
+        # Cancel any running cluster worker: it is disconnected, and if it
+        # still runs after 1 s it is kept until it has ended
+        # (``wait_or_retire``), not destroyed with its thread running
         if self._cluster_worker and self._cluster_worker.isRunning():
-            self._cluster_worker.quit()
-            self._cluster_worker.wait(1000)
+            old_worker = self._cluster_worker
+            try:
+                old_worker.finished.disconnect()
+                old_worker.error.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            old_worker.quit()
+            wait_or_retire(old_worker, 1000, "ClusterLoadWorker")
 
         # Show loading state
         self.cluster_members_label.setText("Loading clusters...")
+        self._cluster_count_text = "Loading clusters..."
 
         # Start background worker
         self._cluster_worker = ClusterLoadWorker(
@@ -1147,8 +1250,9 @@ class ImagesTab(QWidget):
         self._cluster_worker.error.connect(self._on_clusters_error)
         self._cluster_worker.start()
 
-    def _on_clusters_loaded(self, clusters: list) -> None:
+    def _on_clusters_loaded(self, clusters: list, compared: int = 0, without_phash: int = 0, not_valid: int = 0) -> None:
         """Handle cluster loading completion."""
+        self._cluster_count_text = cluster_count_line(compared, without_phash, not_valid)
         self.cluster_model.beginResetModel()
         self.cluster_model._clusters = clusters
         self.cluster_model._thumb_cache.clear()
@@ -1162,6 +1266,8 @@ class ImagesTab(QWidget):
     def _on_clusters_error(self, error: str) -> None:
         """Handle cluster loading error."""
         self.cluster_members_label.setText(f"Error loading clusters: {error}")
+        self._cluster_count_text = ""
+        self._update_page_label()
 
     def _on_cluster_clicked(self, index: QModelIndex) -> None:
         """Handle cluster click to show members in detail view."""
@@ -1257,6 +1363,12 @@ class ImagesTab(QWidget):
         self._update_page_label()
         self._scroll_to_top()
 
+    def _on_table_sorted(self) -> None:
+        """A header click sorted the Table and went back to its first page."""
+        if self._view_mode == "table":
+            self._update_page_label()
+        self.table_view.scrollToTop()
+
     def _scroll_to_top(self) -> None:
         """Scroll the view to the top after pagination."""
         if self._view_mode == "grid":
@@ -1322,8 +1434,8 @@ class ImagesTab(QWidget):
         elif self._view_mode == "table":
             current = self.table_model.page + 1
         else:
-            # Clusters mode - no pagination
-            self.page_label.setText(f"{self._total_image_count} images in clusters")
+            # Clusters mode - no pagination; what was compared (#165)
+            self.page_label.setText(self._cluster_count_text)
             return
 
         total_pages = self._get_total_pages()
@@ -1334,20 +1446,50 @@ class ImagesTab(QWidget):
         else:
             self.page_label.setText(f"Page {current}")
 
-    def _on_selection_changed(self, current, previous) -> None:  # noqa: ANN001
-        row = self.model.get_row(current)
-        if not row:
-            self._current_phash = None
-            self.similar_button.setEnabled(False)
-            return
+    # Selection of the view shown (#165) ---------------------------------
 
-        phash = row.get("phash")
-        self._current_phash = phash if phash else None
-        self.similar_button.setEnabled(phash is not None)
+    def _selection_views(self) -> Dict[str, Tuple[QAbstractItemView, Any]]:
+        """The view whose selection counts in each view mode, with its model."""
+        return {
+            "grid": (self.list_view, self.model),
+            "table": (self.table_view, self.table_model),
+            "clusters": (self.cluster_members_view, self.cluster_members_model),
+        }
+
+    def _selected_rows(self) -> List[Dict[str, Any]]:
+        """The image rows selected in the view shown, in the order of the view."""
+        view, model = self._selection_views()[self._view_mode]
+        selection = view.selectionModel()
+        if selection is None:
+            return []
+        rows: List[Dict[str, Any]] = []
+        # One index per row: the Table selects whole rows
+        for index in sorted(selection.selectedRows(), key=lambda index: index.row()):
+            row = model.get_row(index)
+            if row:
+                rows.append(row)
+        return rows
+
+    def _current_row(self) -> Optional[Dict[str, Any]]:
+        """The current image of the view shown, if it is selected; None otherwise."""
+        view, model = self._selection_views()[self._view_mode]
+        selection = view.selectionModel()
+        if selection is None:
+            return None
+        index = selection.currentIndex()
+        if not index.isValid() or not selection.isRowSelected(index.row(), index.parent()):
+            return None
+        return model.get_row(index)
+
+    def _update_selection_actions(self, *_args: Any) -> None:
+        """Find Similar and Export Selected are on only with a selection in the view shown."""
+        current = self._current_row()
+        self.similar_button.setEnabled(bool(current and current.get("phash")))
+        self.export_button.setEnabled(bool(self._selected_rows()))
 
     def _export_selected(self) -> None:
-        indexes = self.list_view.selectedIndexes()
-        if not indexes:
+        selected_rows = self._selected_rows()
+        if not selected_rows:
             QMessageBox.information(
                 self,
                 "No selection",
@@ -1368,15 +1510,12 @@ class ImagesTab(QWidget):
         )
         if not dest_dir:
             return
-        dest = Path(dest_dir)
-        dest.mkdir(parents=True, exist_ok=True)
-        exported = 0
-        for index in indexes:
-            row = self.model.get_row(index)
-            if not row:
-                continue
+        items: List[ExportItem] = []
+        for row in selected_rows:
             rel_path = row.get("rel_path")
             if not rel_path:
+                name = display_name(row) or f"image {row.get('id')}"
+                items.append(ExportItem(None, name, name))
                 continue
             # Support both aliased discovered_by and raw first_discovered_by
             discovered_by = row.get("discovered_by") or row.get("first_discovered_by")
@@ -1385,17 +1524,11 @@ class ImagesTab(QWidget):
                 evidence_id=self.evidence_id,
                 discovered_by=discovered_by,
             )
-            if source_path is None or not source_path.exists():
-                continue
-            target_path = dest / Path(rel_path).name
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, target_path)
-            exported += 1
-        QMessageBox.information(
-            self,
-            "Export complete",
-            f"Exported {exported} images to {dest}",
-        )
+            # The copy gets the name shown (issue #158); safe_name in
+            # export_files makes it usable as a file name
+            items.append(ExportItem(source_path, export_name(row) or Path(rel_path).name, rel_path))
+        result = export_files(items, Path(dest_dir))
+        show_export_result(self, result, "image", "images")
 
     def _export_clusters(self) -> None:
         """Export clusters to CSV."""
@@ -1420,7 +1553,7 @@ class ImagesTab(QWidget):
         QMessageBox.information(
             self,
             "Export complete",
-            f"Clusters exported to {path_str}",
+            plain_text(f"Clusters exported to {path_str}"),
         )
 
     # ---------------------------------------------------------------
@@ -1496,19 +1629,103 @@ class ImagesTab(QWidget):
         self._hash_check_progress.show()
 
     def _cancel_hash_check_worker(self) -> None:
-        """Gracefully cancel hash check worker when user clicks Cancel."""
-        if hasattr(self, '_hash_check_worker') and self._hash_check_worker is not None:
-            if self._hash_check_worker.isRunning():
-                self._hash_check_worker.requestInterruption()
-                self._hash_check_worker.quit()
-                if not self._hash_check_worker.wait(1000):
-                    import logging
-                    logging.getLogger(__name__).warning("HashCheckWorker did not stop on cancel, terminating")
-                    self._hash_check_worker.terminate()
-                    self._hash_check_worker.wait(500)
-            self._hash_check_worker = None
-            # Lists matched before the cancel are committed (issue #63)
-            self._invalidate_hash_check_stats()
+        """
+        Stop the hash check when the user clicks Cancel (issue #202).
+
+        Only ``progress`` is disconnected. A worker that stops as cancelled
+        emits nothing; one that had passed its last stop point when it was
+        asked to stop runs to its end, and its ``finished`` or ``error`` is
+        handled as after a normal end (``_take_hash_check_result_source``
+        tells it apart). The worker stops before its next list or image; one
+        that has not ended after 1 second is kept until it ends
+        (``wait_or_retire``), not ended by force: it writes through a
+        database connection, and a change of case and Remove Evidence wait
+        for it up to 10 seconds and are refused when it has not ended by
+        then.
+        """
+        worker = getattr(self, "_hash_check_worker", None)
+        if worker is None:
+            return
+        self._hash_check_worker = None
+        try:
+            worker.progress.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        # Listed until its result is handled, or until shutdown() if it sends none
+        self._stopped_hash_check_workers.append(worker)
+        worker.requestInterruption()
+        if not wait_or_retire(worker, 1000, "HashCheckWorker"):
+            # A kept worker that stops as cancelled emits nothing and writes
+            # its process_log row at its end: the statistics are invalidated
+            # again when its thread ends. The native finished() is connected
+            # by its signature, as ``finished`` is the result signal; the case
+            # data is held by weak reference, as the connection lasts as long
+            # as the worker object.
+            case_data = getattr(self, "case_data", None)
+            evidence_id = getattr(self, "evidence_id", None)
+            if case_data is not None and evidence_id is not None:
+                case_data_ref = weakref.ref(case_data)
+                evidence = int(evidence_id)
+                QObject.connect(
+                    worker,
+                    SIGNAL("finished()"),
+                    lambda: _invalidate_hash_check_stats_of(case_data_ref, evidence),
+                )
+        # Lists matched before the cancel are committed (issue #63)
+        self._invalidate_hash_check_stats()
+
+    def _take_hash_check_result_source(self) -> str:
+        """
+        Which run a result signal belongs to (issue #202).
+
+        ``"ignore"``: its sender is in ``_unheard_hash_check_workers``
+        (``shutdown()`` ran: nothing is shown). ``"current"``: its sender is
+        the worker of the tab, or there is no sender (a direct call).
+        ``"stopped"``: any other sender; one in
+        ``_stopped_hash_check_workers`` is taken out of that list.
+
+        ``finished`` and ``error`` stay connected: ``sender()`` names a
+        worker only while a connection from it to the tab remains, and the
+        result and progress handlers tell the runs apart by it.
+        """
+        sender = self.sender()
+        if sender is not None and sender in self._unheard_hash_check_workers:
+            return "ignore"
+        if sender is None or sender is getattr(self, "_hash_check_worker", None):
+            return "current"
+        if sender in self._stopped_hash_check_workers:
+            self._stopped_hash_check_workers.remove(sender)
+        return "stopped"
+
+    def _close_hash_check_progress(self) -> None:
+        """
+        Close the progress dialog of the hash check after its result.
+
+        ``close()`` of a progress dialog emits ``canceled``: that connection is
+        removed first, so a normal end is not handled as a cancel (issue #202).
+        """
+        dialog = getattr(self, "_hash_check_progress", None)
+        if dialog is None:
+            return
+        self._hash_check_progress = None
+        try:
+            dialog.canceled.disconnect(self._cancel_hash_check_worker)
+        except (RuntimeError, TypeError):
+            pass
+        dialog.close()
+
+    def _release_finished_hash_check_worker(self) -> None:
+        """
+        Let go of the worker after its result: its thread can still run a
+        moment; it is kept until it has ended if it still runs after 1 second,
+        as a thread object is not destroyed with its thread running.
+        """
+        worker = getattr(self, "_hash_check_worker", None)
+        if worker is None:
+            return
+        self._hash_check_worker = None
+        if wait_or_retire(worker, 1000, "HashCheckWorker"):
+            worker.deleteLater()
 
     def _invalidate_hash_check_stats(self) -> None:
         """The hash check wrote hash matches and a process_log entry (issue #63).
@@ -1527,6 +1744,11 @@ class ImagesTab(QWidget):
 
     def _on_hash_check_progress(self, current: int, total: int) -> None:
         """Update hash check progress dialog."""
+        # A report a worker sent before Cancel or shutdown() can still arrive:
+        # only the worker of the tab updates the dialog (issue #202)
+        sender = self.sender()
+        if sender is not None and sender is not getattr(self, "_hash_check_worker", None):
+            return
         # shutdown() sets the attribute to None
         dialog = getattr(self, "_hash_check_progress", None)
         if total > 0 and dialog is not None:
@@ -1534,12 +1756,20 @@ class ImagesTab(QWidget):
             # setValue() of a modal dialog that is shown processes events, so
             # _on_hash_check_finished can run inside it: label first, nothing
             # after.
-            dialog.setLabelText(f"Checking images... {progress}%")
+            dialog.setLabelText(plain_text(f"Checking images... {progress}%"))
             dialog.setValue(progress)
 
     def _on_hash_check_finished(self, results: dict) -> None:
-        """Handle hash check completion."""
-        self._hash_check_progress.close()
+        """
+        Show the result of the hash check of the tab or of one stopped by
+        Cancel; nothing for one the tab had at ``shutdown()`` (issue #202).
+        """
+        source = self._take_hash_check_result_source()
+        if source == "ignore":
+            return
+        if source == "current":
+            self._close_hash_check_progress()
+            self._release_finished_hash_check_worker()
         self._invalidate_hash_check_stats()
 
         total_matches = sum(
@@ -1556,7 +1786,7 @@ class ImagesTab(QWidget):
             else:
                 message += f"• {list_name}: {count}\n"
 
-        QMessageBox.information(self, "Hash Check Complete", message)
+        QMessageBox.information(self, "Hash Check Complete", plain_text(message))
 
         # Repopulate filter dropdowns (including hash match options) and refresh data
         # _populate_filters starts a background worker that calls _on_filters_loaded,
@@ -1565,18 +1795,167 @@ class ImagesTab(QWidget):
         self.hashLookupFinished.emit()
 
     def _on_hash_check_error(self, error_msg: str) -> None:
-        """Handle hash check error."""
-        self._hash_check_progress.close()
+        """
+        Show the error of the hash check of the tab or of one stopped by
+        Cancel; nothing for one the tab had at ``shutdown()`` (issue #202).
+        """
+        source = self._take_hash_check_result_source()
+        if source == "ignore":
+            return
+        if source == "current":
+            self._close_hash_check_progress()
+            self._release_finished_hash_check_worker()
         self._invalidate_hash_check_stats()
         QMessageBox.critical(
             self,
             "Hash Check Error",
-            f"Hash check failed: {error_msg}"
+            plain_text(f"Hash check failed: {error_msg}")
         )
 
+    # Compute Missing Hashes (issue #164) ----------------------------------
+
+    def set_audit_logger(self, audit_logger) -> None:
+        """The audit logger of the main window, for the line in the evidence log."""
+        self.audit_logger = audit_logger
+
+    def _update_missing_phash_hint(self, count: int) -> None:
+        """Show how many images have no perceptual hash; hide the row when none has."""
+        if count <= 0:
+            self.missing_phash_row.hide()
+            return
+        if count == 1:
+            text = (
+                "1 image of this evidence has no perceptual hash, so Find Similar and Clusters "
+                "leave it out. Compute Missing Hashes tries to compute it from its copy in the case folder."
+            )
+        else:
+            text = (
+                f"{count:,} images of this evidence have no perceptual hash, so Find Similar and Clusters "
+                "leave them out. Compute Missing Hashes tries to compute them from their copies in the case folder."
+            )
+        self.missing_phash_label.setText(text)
+        self.missing_phash_row.show()
+
+    def _evidence_logger(self):
+        """The logger of the evidence log, or None (no audit logger, or it cannot be had)."""
+        if self.audit_logger is None or self.case_data is None or self.evidence_id is None:
+            return None
+        try:
+            label = self.case_data.get_evidence_label(int(self.evidence_id))
+            db_path = self.case_data.db_manager.evidence_db_path(
+                int(self.evidence_id), label, create_dirs=False
+            )
+            return self.audit_logger.get_evidence_logger(int(self.evidence_id), db_path)
+        except Exception:
+            LOGGER.warning("Could not get the log of evidence id=%s", self.evidence_id, exc_info=True)
+            return None
+
+    def _compute_missing_hashes(self) -> None:
+        """Compute the perceptual hashes of the images that have none, on the thread pool."""
+        if self._phash_task is not None:
+            return
+        if not self.case_data or self.evidence_id is None:
+            QMessageBox.warning(self, "Compute Missing Hashes", "Please select an evidence first.")
+            return
+        stats_cache = getattr(self.case_data, "stats_cache", None)
+        if stats_cache is not None and stats_cache.writes_open(int(self.evidence_id)):
+            QMessageBox.information(
+                self,
+                "Compute Missing Hashes",
+                "This evidence is being extracted or ingested. Wait until the run has ended, "
+                "then compute the missing hashes.",
+            )
+            return
+
+        task = MissingPhashTask(self.case_data, int(self.evidence_id), self._evidence_logger())
+        progress = QProgressDialog("Computing perceptual hashes...", "Cancel", 0, 100, self)
+        progress.setWindowTitle("Compute Missing Hashes")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(0)
+        # Open until the task has ended, also after Cancel (as Run All, #177):
+        # until then the window takes no input that could close its connection
+        keep_open_after_cancel(progress)
+        progress.canceled.connect(self._on_missing_phash_cancel)
+        task.signals.progress.connect(self._on_missing_phash_progress)
+        task.signals.result.connect(self._on_missing_phash_result)
+        task.signals.error.connect(self._on_missing_phash_error)
+        task.signals.finished.connect(self._on_missing_phash_finished)
+        self._phash_task = task
+        self._phash_progress = progress
+        self._phash_cancelling = False
+        self.compute_phash_button.setEnabled(False)
+        progress.show()
+        # The pool Remove Evidence waits for (issue #175)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_missing_phash_cancel(self) -> None:
+        """Cancel (or a close of the dialog's window): the task stops before its next image."""
+        task, dialog = self._phash_task, self._phash_progress
+        if task is None or dialog is None:
+            return
+        self._phash_cancelling = True
+        task.cancel()
+        show_cancel_pending(dialog, "Cancelling...\nThe image that is being computed is finished first.")
+
+    def _on_missing_phash_progress(self, percent: int, message: str) -> None:
+        dialog = self._phash_progress
+        if dialog is None or self._phash_cancelling:
+            return
+        # setValue() of a modal dialog processes events: label first
+        dialog.setLabelText(plain_text(message))
+        dialog.setValue(percent)
+
+    def _close_missing_phash_progress(self) -> None:
+        dialog, self._phash_progress = self._phash_progress, None
+        if dialog is not None:
+            try:
+                # Its close() would send canceled() again
+                dialog.blockSignals(True)
+                dialog.close()
+                dialog.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _missing_phash_written(self) -> None:
+        """Hashes were written: statistics and the hint and lists are read again."""
+        self._close_missing_phash_progress()
+        if self.case_data is not None and self.evidence_id is not None:
+            try:
+                # The run wrote hashes and a process_log row
+                self.case_data.invalidate_stats(int(self.evidence_id), (STATS_IMAGES, STATS_PROCESS_LOG))
+            except Exception:  # pragma: no cover - defensive
+                LOGGER.warning("Failed to invalidate image statistics", exc_info=True)
+        self._populate_filters()
+
+    def _on_missing_phash_result(self, result: MissingPhashResult) -> None:
+        self._missing_phash_written()
+        QMessageBox.information(self, "Compute Missing Hashes", plain_text(result.message()))
+
+    def _on_missing_phash_error(self, error: str, _traceback: str) -> None:
+        self._missing_phash_written()
+        QMessageBox.critical(
+            self,
+            "Compute Missing Hashes",
+            plain_text(
+                f"Computing the missing hashes stopped with an error:\n{error}\n\n"
+                "The hashes computed before the error are kept."
+            ),
+        )
+
+    def _on_missing_phash_finished(self) -> None:
+        self._close_missing_phash_progress()
+        self._phash_task = None
+        self.compute_phash_button.setEnabled(True)
+
     def _find_similar(self) -> None:
-        """Find images similar to the currently selected image using perceptual hash."""
-        if not self._current_phash:
+        """Find the images similar to the current image of the view shown, by perceptual hash."""
+        current = self._current_row()
+        if not current or current.get("id") is None:
+            QMessageBox.information(self, "Find Similar", "Select an image in the view shown.")
+            return
+        if not current.get("phash"):
             QMessageBox.information(
                 self,
                 "Find Similar",
@@ -1594,17 +1973,25 @@ class ImagesTab(QWidget):
 
         # Default threshold: 10 bits (similar images)
         threshold = 10
-        similar_images = self.case_data.find_similar_images(
-            self.evidence_id,
-            self._current_phash,
-            threshold=threshold
-        )
-
-        if not similar_images:
+        search = self.case_data.find_similar_to_image(self.evidence_id, int(current["id"]), threshold=threshold)
+        if search is None:
+            QMessageBox.warning(self, "Find Similar", "The selected image is no longer in the evidence.")
+            return
+        if phash_to_int(search.reference.get("phash")) is None:
             QMessageBox.information(
                 self,
                 "Find Similar",
-                f"No similar images found (threshold: {threshold} bits).",
+                "The perceptual hash of the selected image is not valid (not 16 hex digits), "
+                "so it cannot be compared.",
+            )
+            return
+
+        count_line = similar_count_line(search.compared, search.without_phash, search.not_valid)
+        if not search.matches:
+            QMessageBox.information(
+                self,
+                "Find Similar",
+                plain_text(f"No similar images found (threshold: {threshold} bits).\n\n{count_line}"),
             )
             return
 
@@ -1612,26 +1999,20 @@ class ImagesTab(QWidget):
         # dialog with a table, not a message box: a message box does not
         # scroll, and with many results it was higher than the screen.
         rows = []
-        for img in similar_images:
+        for img in search.matches:
             distance = img.get("hamming_distance", "?")
-            filename = img.get("filename", "Unknown")
-            rows.append((filename, distance, self._describe_similarity(distance)))
+            filename = display_name(img) or "Unknown"
+            rows.append((filename, distance, describe_similarity(distance)))
 
-        dialog = SimilarImagesDialog(rows, threshold, parent=self)
+        reference = SimilarReference(
+            name=display_name(search.reference) or "Unknown",
+            details=(("Original Path", first_path_text(search.reference)),),
+            phash=str(search.reference.get("phash") or ""),
+        )
+        dialog = SimilarImagesDialog(rows, threshold, parent=self, reference=reference, count_line=count_line)
         dialog.exec()
         # It holds one table row per result: not kept until the tab is deleted
         dialog.deleteLater()
-
-    def _describe_similarity(self, distance: int) -> str:
-        """Describe the similarity level based on Hamming distance."""
-        if distance == 0:
-            return "identical"
-        elif distance <= 5:
-            return "very similar"
-        elif distance <= 10:
-            return "similar"
-        else:
-            return "different"
 
     def _tag_images(self, image_ids: List[int]) -> None:
         """Open dialog to tag specific images by ID."""
@@ -1696,7 +2077,7 @@ class ImagesTab(QWidget):
                 "Unable to locate image on disk.",
             )
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.parent)))
+        open_folder(target.parent)
 
     def _load_tags(self) -> None:
         """Load tags into the filter combo box."""
@@ -1748,6 +2129,7 @@ class ImagesTab(QWidget):
         if image_id and self.evidence_id and self.case_data and self.case_data.db_manager:
             try:
                 from core.database import get_image_discoveries, get_hash_matches
+                from core.database.helpers.image_names import get_image_display_name
                 # Get evidence label for connection lookup
                 evidence = self.case_data.get_evidence(self.evidence_id)
                 label = evidence.get("label") if evidence else None
@@ -1757,6 +2139,11 @@ class ImagesTab(QWidget):
                     hash_matches = get_hash_matches(
                         conn, int(self.evidence_id), image_id=int(image_id)
                     )
+                    # The name shown and where it comes from (issue #158)
+                    shown = get_image_display_name(conn, int(self.evidence_id), int(image_id))
+                    if shown is not None:
+                        row = dict(row)
+                        row["display_name"], row["display_name_kind"] = shown
             except Exception as e:
                 # Gracefully handle missing table or connection issues
                 LOGGER.debug("Could not fetch image discoveries/hash matches: %s", e)
@@ -1914,45 +2301,72 @@ class ImagesTab(QWidget):
         Called by MainWindow.closeEvent() and _on_close_evidence_tab() to prevent
         Qt abort from destroying QThread while still running.
         """
-        import logging
-        logger = logging.getLogger(__name__)
+        logger = get_logger(__name__)
 
-        # Stop filter worker
-        if self._filter_worker is not None:
+        # Stop the filter worker and the replaced ones that still run. They
+        # read through a database connection: one that does not end in time
+        # is kept until it has ended (``wait_or_retire``), not terminated,
+        # where a change of case and Remove Evidence wait for it (issue #185)
+        self._release_filter_worker()
+        for worker in self._ended_filter_workers:
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.quit()
+                wait_or_retire(worker, 2000, "ImageFilterLoadWorker")
+        self._ended_filter_workers.clear()
+
+        # Stop the cluster worker: it cannot be interrupted, so it is waited
+        # for and otherwise kept alive until it ends (``wait_or_retire``),
+        # where Remove Evidence waits for it (issue #175)
+        if self._cluster_worker is not None:
             try:
-                self._filter_worker.finished.disconnect()
+                self._cluster_worker.finished.disconnect()
+                self._cluster_worker.error.disconnect()
             except (RuntimeError, TypeError):
                 pass
-            if self._filter_worker.isRunning():
-                self._filter_worker.requestInterruption()
-                self._filter_worker.quit()
-                if not self._filter_worker.wait(2000):
-                    logger.warning("ImageFilterLoadWorker did not stop in 2s, terminating")
-                    self._filter_worker.terminate()
-                    self._filter_worker.wait(500)
-            self._filter_worker = None
+            wait_or_retire(self._cluster_worker, 2000, "ClusterLoadWorker")
+            self._cluster_worker = None
 
-        # Stop hash check worker
-        if hasattr(self, '_hash_check_worker') and self._hash_check_worker is not None:
-            try:
-                self._hash_check_worker.progress.disconnect()
-                self._hash_check_worker.finished.disconnect()
-                self._hash_check_worker.error.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            if self._hash_check_worker.isRunning():
-                self._hash_check_worker.requestInterruption()
-                self._hash_check_worker.quit()
-                if not self._hash_check_worker.wait(2000):
-                    logger.warning("HashCheckWorker did not stop in 2s, terminating")
-                    self._hash_check_worker.terminate()
-                    self._hash_check_worker.wait(500)
+        # Stop the hash check: ``progress`` is disconnected; the worker goes
+        # to ``_unheard_hash_check_workers``, so a result it sends is ignored.
+        # ``finished`` and ``error`` stay connected: ``sender()`` names a
+        # worker only while a connection from it to the tab remains, and the
+        # result and progress handlers tell the runs apart by it
+        worker = getattr(self, "_hash_check_worker", None)
+        if worker is not None:
             self._hash_check_worker = None
+            try:
+                worker.progress.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            self._unheard_hash_check_workers.append(worker)
+            # Kept until it has ended if it does not stop in time, not
+            # terminated: it writes through a database connection (issue #185)
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.quit()
+                wait_or_retire(worker, 2000, "HashCheckWorker")
+        # Hash checks stopped by Cancel: their results are ignored too (issue #202)
+        self._unheard_hash_check_workers.extend(self._stopped_hash_check_workers)
+        self._stopped_hash_check_workers.clear()
 
-        # Close hash check progress dialog if open
+        # Compute Missing Hashes: cancelled; the task ends before its next
+        # image, and Remove Evidence waits for the thread pool (issue #175)
+        if self._phash_task is not None:
+            task, self._phash_task = self._phash_task, None
+            for signal in (task.signals.progress, task.signals.result, task.signals.error, task.signals.finished):
+                try:
+                    signal.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+            task.cancel()
+        self._close_missing_phash_progress()
+
+        # Close hash check progress dialog if open (``canceled`` disconnected
+        # first, as after a result)
         if hasattr(self, '_hash_check_progress') and self._hash_check_progress is not None:
             try:
-                self._hash_check_progress.close()
+                self._close_hash_check_progress()
             except RuntimeError:
                 pass
             self._hash_check_progress = None

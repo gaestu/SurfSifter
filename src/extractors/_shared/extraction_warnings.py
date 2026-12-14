@@ -436,6 +436,10 @@ class ExtractionWarningCollector:
             counts[w.severity] = counts.get(w.severity, 0) + 1
         return counts
 
+    def to_dicts(self) -> List[Dict[str, Any]]:
+        """The collected warnings as ``flush_to_database`` writes them (JSON-serialisable)."""
+        return [w.to_dict(self.run_id, self.extractor_name) for w in self._warnings]
+
     def flush_to_database(self, conn: "sqlite3.Connection", *, commit: bool = True) -> int:
         """
         Insert all collected warnings to database.
@@ -454,12 +458,7 @@ class ExtractionWarningCollector:
         # Import here to avoid circular imports
         from core.database.helpers.extraction_warnings import insert_extraction_warnings
 
-        warning_dicts = [
-            w.to_dict(self.run_id, self.extractor_name)
-            for w in self._warnings
-        ]
-
-        count = insert_extraction_warnings(conn, self.evidence_id, warning_dicts, commit=commit)
+        count = insert_extraction_warnings(conn, self.evidence_id, self.to_dicts(), commit=commit)
 
         # Clear after flush
         self._warnings.clear()

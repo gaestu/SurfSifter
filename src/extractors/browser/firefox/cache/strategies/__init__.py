@@ -21,6 +21,10 @@ from .base import (
     extract_profile_from_path,
     sanitize_filename,
     generate_output_filename,
+    RUN_FOLDER_OWN_NAMES,
+    UsedNames,
+    free_output_name,
+    is_run_folder_name,
 )
 from .icat import NO_INODE_REASON, UNKNOWN_OFFSET_REASON, IcatExtractionStrategy, icat_available
 from .concurrent import ConcurrentExtractionStrategy
@@ -50,5 +54,9 @@ __all__ = [
     "extract_profile_from_path",
     "sanitize_filename",
     "generate_output_filename",
+    "free_output_name",
+    "UsedNames",
+    "is_run_folder_name",
+    "RUN_FOLDER_OWN_NAMES",
     "icat_available",
 ]

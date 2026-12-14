@@ -9,12 +9,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 from urllib.parse import urlparse
 
 from core.logging import get_logger
+from extractors._shared.extracted_paths import inventory_path, resolve_stored_path
 from core.database import (
     insert_image_with_discovery,
     insert_urls,
@@ -38,6 +40,52 @@ if TYPE_CHECKING:
     from ...._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.cache_simple.ingestion")
+
+# The cache an index file or an entry file belongs to: the partition and the
+# folder of the evidence that holds the entry files (#162)
+IndexScope = Tuple[Any, str]
+# Index entries by cache, then by entry hash
+IndexLookup = Dict[IndexScope, Dict[int, IndexEntry]]
+
+# The simple cache index lies one folder below the entry files
+_REAL_INDEX_FOLDER = "index-dir"
+
+
+def index_scope(file_entry: Dict[str, Any]) -> Optional[IndexScope]:
+    """
+    The cache a manifest file entry belongs to, for the index lookup.
+
+    The partition and the folder of the evidence that holds the entry files:
+    the folder of the file, and for ``<cache>/index-dir/the-real-index`` the
+    folder ``<cache>``. Two caches of one run (the disk cache and a
+    CacheStorage cache, two profiles, two origins) can hold an entry with
+    the same hash; each entry file gets the time of the index of its own
+    cache (#162). An entry without a source path has no cache: None.
+
+    The manifests of every version have ``source_path`` and
+    ``partition_index`` in their file entries.
+    """
+    source = file_entry.get("source_path") or file_entry.get("logical_path")
+    if not source:
+        return None
+    parts = str(source).replace("\\", "/").rstrip("/").split("/")
+    folder = parts[:-1]
+    if parts[-1] == "the-real-index" and folder and folder[-1] == _REAL_INDEX_FOLDER:
+        folder = folder[:-1]
+    return (file_entry.get("partition_index"), "/".join(folder))
+
+
+def entry_inventory_path(file_entry: Dict[str, Any], output_dir: Path) -> str:
+    """
+    The path of a manifest entry's copy as the inventory holds it: below the
+    evidence folder (#174). The stored path is relative to the output folder
+    ``output_dir``; an absolute one of an earlier version is mapped to it.
+    An entry without a path gives "".
+    """
+    stored = file_entry.get("extracted_path")
+    if not stored:
+        return ""
+    return inventory_path(resolve_stored_path(stored, output_dir), output_dir)
 
 
 def compute_deferred_hashes(
@@ -65,11 +113,9 @@ def compute_deferred_hashes(
         if file_entry.get("sha256"):
             continue
 
-        extracted_rel_path = file_entry["extracted_path"]
-        if Path(extracted_rel_path).is_absolute():
-            extracted_path = Path(extracted_rel_path)
-        else:
-            extracted_path = output_dir / extracted_rel_path
+        # Relative to the output folder; an absolute path of an earlier
+        # version is mapped to it (#174)
+        extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
         if extracted_path.exists():
             md5 = hashlib.md5()
@@ -98,6 +144,7 @@ def register_inventory_entry(
     run_id: str,
     manifest: Dict[str, Any],
     file_entry: Dict[str, Any],
+    output_dir: Path,
 ) -> int:
     """
     Insert row into browser_cache_inventory table.
@@ -108,6 +155,8 @@ def register_inventory_entry(
         run_id: Extraction run ID
         manifest: Manifest data with extraction metadata
         file_entry: File entry from manifest
+        output_dir: Output folder of the extractor; the inventory holds the
+            path below the evidence folder (#174)
 
     Returns:
         Inventory entry ID
@@ -123,7 +172,7 @@ def register_inventory_entry(
         logical_path=file_entry["logical_path"],
         forensic_path=file_entry.get("forensic_path"),
         run_id=run_id,
-        extracted_path=file_entry["extracted_path"],
+        extracted_path=entry_inventory_path(file_entry, output_dir),
         extraction_status=manifest.get("status", "ok"),
         extraction_timestamp_utc=manifest["extraction_timestamp_utc"],
         extraction_tool=manifest.get("extraction_tool"),
@@ -141,9 +190,10 @@ def parse_and_ingest_cache_file(
     extraction_dir: Path,
     callbacks: "ExtractorCallbacks",
     extractor_version: str,
-    index_lookup: Optional[Dict[int, IndexEntry]] = None,
+    index_lookup: Optional[IndexLookup] = None,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    run_folder: Optional[str] = None,
 ) -> Dict[str, int]:
     """
     Parse a single cache file and insert URLs/images into database.
@@ -156,17 +206,16 @@ def parse_and_ingest_cache_file(
         extraction_dir: Base extraction directory
         callbacks: Progress callbacks
         extractor_version: Version string for discovered_by
-        index_lookup: Optional index entry lookup table
+        index_lookup: Optional index entries by cache (see
+            ``build_index_lookup``); the entry is looked up in its own cache
         warning_collector: Optional warning collector
 
     Returns:
         Dict with urls, images, records counts
     """
-    extracted_path = file_entry["extracted_path"]
-    if Path(extracted_path).is_absolute():
-        cache_file_path = Path(extracted_path)
-    else:
-        cache_file_path = extraction_dir / extracted_path
+    # Relative to the output folder; an absolute path of an earlier version
+    # is mapped to it (#174)
+    cache_file_path = resolve_stored_path(file_entry["extracted_path"], extraction_dir)
 
     stats = {"urls": 0, "images": 0, "records": 0}
 
@@ -191,7 +240,12 @@ def parse_and_ingest_cache_file(
         return stats
 
     try:
-        entry = parse_cache_entry(cache_file_path, warning_collector=warning_collector)
+        entry = parse_cache_entry(
+            cache_file_path, warning_collector=warning_collector,
+            # The warning names the copy as the inventory does, not by its
+            # absolute path (#174)
+            source_file=entry_inventory_path(file_entry, extraction_dir) or cache_file_path.name,
+        )
 
         if not entry:
             LOGGER.debug("Could not parse cache entry: %s", cache_file_path)
@@ -208,7 +262,9 @@ def parse_and_ingest_cache_file(
         if index_lookup and entry_hash_str:
             try:
                 entry_hash_int = int(entry_hash_str, 16)
-                index_entry = index_lookup.get(entry_hash_int)
+                # Only the index of the entry's own cache (#162)
+                cache_entries = index_lookup.get(index_scope(file_entry), {})
+                index_entry = cache_entries.get(entry_hash_int)
                 if index_entry:
                     last_used_time = index_entry.last_used_time
                     index_entry_size = index_entry.entry_size
@@ -227,7 +283,7 @@ def parse_and_ingest_cache_file(
         source_path = (
             file_entry.get("forensic_path")
             or file_entry.get("logical_path")
-            or str(cache_file_path)
+            or inventory_path(cache_file_path, extraction_dir)
         )
 
         # Insert URL record only for entries with actual URLs.
@@ -277,11 +333,12 @@ def parse_and_ingest_cache_file(
                     stream1_bytes,
                     content_encoding,
                     warning_collector=warning_collector,
-                    source_file=str(cache_file_path),
+                    source_file=inventory_path(cache_file_path, extraction_dir),
                 )
 
+                # In the folder of the run, also of a resumed one (#168)
                 image_info = carve_and_hash_image(
-                    body, extraction_dir, entry, run_id
+                    body, extraction_dir, entry, run_folder or run_id
                 )
 
                 if image_info:
@@ -301,6 +358,9 @@ def parse_and_ingest_cache_file(
                     stats["images"] += 1
                     stats["records"] += 1
 
+    except sqlite3.Error:
+        # A write error: the caller takes the file back
+        raise
     except Exception as e:
         LOGGER.warning("Failed to parse %s: %s", cache_file_path, e)
         stats["notes"] = str(e)
@@ -360,21 +420,24 @@ def _insert_carved_image(
         insert_image_with_discovery(
             evidence_conn, evidence_id, image_data, discovery_data
         )
-    except Exception as e:
+    except sqlite3.IntegrityError as e:
+        # The same picture of this source is already there
         if "UNIQUE constraint" not in str(e):
-            LOGGER.warning("Failed to insert image: %s", e)
+            raise
 
 
 def build_index_lookup(
     files: List[Dict[str, Any]],
     output_dir: Path,
     callbacks: "ExtractorCallbacks",
-) -> Dict[int, IndexEntry]:
+) -> IndexLookup:
     """
     Build a lookup table from cache index files.
 
-    Parses all index files and builds a hash->entry lookup table
-    for timestamp correlation.
+    Parses all index files and builds, per cache (``index_scope``), a
+    hash->entry lookup table for timestamp correlation. An entry file is
+    looked up in the table of its own cache only: the same hash in another
+    cache of the run (#162) does not give it a time.
 
     Args:
         files: List of file entries from manifest
@@ -382,9 +445,10 @@ def build_index_lookup(
         callbacks: Progress callbacks
 
     Returns:
-        Dict mapping entry_hash (int) to IndexEntry
+        Dict mapping the cache (``index_scope``) to a dict mapping
+        entry_hash (int) to IndexEntry
     """
-    index_lookup: Dict[int, IndexEntry] = {}
+    index_lookup: IndexLookup = {}
 
     index_files = [
         f for f in files
@@ -393,11 +457,14 @@ def build_index_lookup(
     ]
 
     for file_entry in index_files:
-        extracted_path = file_entry["extracted_path"]
-        if Path(extracted_path).is_absolute():
-            index_path = Path(extracted_path)
-        else:
-            index_path = output_dir / extracted_path
+        scope = index_scope(file_entry)
+        if scope is None:
+            LOGGER.debug("Index file without a source path: %s", file_entry.get("extracted_path"))
+            continue
+        cache_entries = index_lookup.setdefault(scope, {})
+        # Relative to the output folder; an absolute path of an earlier
+        # version is mapped to it (#174)
+        index_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
         if not index_path.exists():
             LOGGER.debug("Index file not found: %s", index_path)
@@ -416,9 +483,9 @@ def build_index_lookup(
                 )
 
             for entry in entries:
-                existing = index_lookup.get(entry.entry_hash)
+                existing = cache_entries.get(entry.entry_hash)
                 if existing is None or entry.last_used_time > existing.last_used_time:
-                    index_lookup[entry.entry_hash] = entry
+                    cache_entries[entry.entry_hash] = entry
 
         except Exception as e:
             LOGGER.warning("Failed to parse index file %s: %s", index_path, e)

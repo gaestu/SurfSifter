@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QGroupBox,
     QPushButton,
-    QLabel,
     QMessageBox,
     QScrollArea,
     QProgressDialog,
@@ -39,14 +38,18 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
 )
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QTextDocumentFragment
+from app.common.gui_text import PlainLabel, PlainMessageBox, RichLabel, markup, plain_text, shown_text
+from app.common.progress_cancel import keep_open_after_cancel, show_cancel_pending
 
 from app.data import StatsWriteScope
 from app.data.case_data import CaseDataAccess
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import ExtractorRunStatusWidget, CollapsibleSection, wrap_in_scroll_area
+from app.services.query_loader import wait_or_retire
 from extractors import ExtractorRegistry
-from extractors.workers import ExtractionWorker, IngestionWorker
+from extractors.workers import ExtractionWorker, IngestionWorker, ingestion_run_id
+from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
 from extractors._shared.output_reuse import (
     has_reusable_output,
     last_run_notes,
@@ -54,6 +57,8 @@ from extractors._shared.output_reuse import (
     unusable_output_message,
     unusable_run_status,
 )
+from extractors._shared.run_check import check_failed_reason
+from extractors._shared.run_id import new_run_id
 from core.database import slugify_label
 from core.logging import get_logger
 from core.process_log_service import get_extractor_run_status
@@ -74,9 +79,27 @@ if TYPE_CHECKING:
 
 LOGGER = get_logger(__name__)
 
+# Entries of a partial ingestion's "not ingested" list shown in the message
+# box; the log holds all of them
+_MISSING_SHOWN = 15
+
+
+def _shortened(text: str, limit: int = 1500) -> str:
+    """``text`` cut to ``limit`` characters for a message box."""
+    text = str(text)
+    return text if len(text) <= limit else text[:limit] + " ..."
+
+
+def _progress_label_text(progress: QProgressDialog) -> str:
+    """The text the progress label shows; plain_text() made a text with '<' into escaped rich text."""
+    text = progress.labelText()
+    if "<" not in text:
+        return text
+    return QTextDocumentFragment.fromHtml(text).toPlainText()
+
 # Extractors whose status widget (get_status_widget) is shown in their card.
-# The other extractors' widgets have never been shown in this tab; they are
-# added once each has been checked (follow-up of issue #105).
+# No other extractor has one (issue #147): the state of the last run is on
+# every card, and the results of every run are in Audit → Statistics.
 STATUS_ROW_EXTRACTORS = frozenset({"file_list"})
 
 
@@ -231,13 +254,25 @@ class ExtractionTab(QWidget):
         if hasattr(self, '_run_all_worker') and self._run_all_worker is not None:
             if hasattr(self._run_all_worker, 'cancel'):
                 self._run_all_worker.cancel()
+            # It writes through database connections: if it does not stop in
+            # time it is kept until it has ended (``wait_or_retire``), not
+            # terminated (issue #185). Its statistics write scope stays open
+            # until then, so a change of case and Remove Evidence refuse; the
+            # tab no longer takes its progress and result.
             if self._run_all_worker.isRunning():
                 self._run_all_worker.requestInterruption()
                 self._run_all_worker.quit()
-                if not self._run_all_worker.wait(2000):
-                    LOGGER.warning("ExtractAndIngestWorker did not stop in 2s, terminating")
-                    self._run_all_worker.terminate()
-                    self._run_all_worker.wait(500)
+                if not wait_or_retire(self._run_all_worker, 2000, "ExtractAndIngestWorker"):
+                    for signal in (
+                        self._run_all_worker.extractor_started,
+                        self._run_all_worker.extractor_finished,
+                        self._run_all_worker.batch_finished,
+                        self._run_all_worker.run_error,
+                    ):
+                        try:
+                            signal.disconnect()
+                        except (RuntimeError, TypeError):
+                            pass
             self._run_all_worker = None
 
         # Writers that have stopped no longer hold their statistics scope
@@ -375,7 +410,7 @@ class ExtractionTab(QWidget):
 
         # Title row with batch button
         title_row = QHBoxLayout()
-        title = QLabel("<h3>🔧 Modular Extractors</h3>")
+        title = RichLabel(markup("<h3>🔧 Modular Extractors</h3>"))
         title_row.addWidget(title)
         title_row.addStretch()
 
@@ -396,12 +431,14 @@ class ExtractionTab(QWidget):
 
         layout.addLayout(title_row)
 
-        info = QLabel(
-            "Each extractor is independent with its own configuration and execution. "
-            "Click <b>⚙️ Configure</b> to set options, <b>▶️ Run Extraction</b> to extract from evidence, "
+        info = RichLabel(markup(
+            "Each extractor runs on its own. "
+            "Click <b>▶️ Run Extraction</b> to extract from evidence, "
             "or <b>📥 Ingest Results</b> to load existing output files into the database. "
+            "An extractor with settings has <b>⚙️ Configure</b>; the browser extractors have none "
+            "and always extract everything. "
             "Use <b>▶️ Run All</b> on section headers to batch extract and ingest all extractors in a section."
-        )
+        ))
         info.setWordWrap(True)
         info.setStyleSheet("color: gray; font-size: 10pt;")
         layout.addWidget(info)
@@ -490,7 +527,7 @@ class ExtractionTab(QWidget):
             QMessageBox.information(
                 self,
                 "No Extractors",
-                f"No extractors available in {section_name}."
+                plain_text(f"No extractors available in {section_name}.")
             )
             return
 
@@ -500,7 +537,7 @@ class ExtractionTab(QWidget):
             QMessageBox.information(
                 self,
                 "No Runnable Extractors",
-                f"No extractors in {section_name} can run extraction."
+                plain_text(f"No extractors in {section_name} can run extraction.")
             )
             return
 
@@ -517,14 +554,19 @@ class ExtractionTab(QWidget):
             names_text = "\n".join(f"  • {name}" for name in extractor_names[:5])
             names_text += f"\n  ... ({len(extractor_names) - 5} more)"
 
-        msg = QMessageBox(self)
+        msg = PlainMessageBox(self)
         msg.setWindowTitle(f"Run All: {icon} {section_name}")
         msg.setIcon(QMessageBox.Question)
-        msg.setText(f"Extract and ingest all extractors in <b>{section_name}</b>?")
+        msg.setText(f"Extract and ingest all extractors in {section_name}?")
+        # Only an extractor with a configuration has settings to name (#162)
+        settings_line = (
+            "Using the current settings of the extractors with a configuration.\n"
+            if any(e.has_configuration for e in runnable) else ""
+        )
         msg.setInformativeText(
             f"This will run:\n{names_text}\n\n"
-            f"Using current extractor configurations.\n"
-            f"Total: {len(runnable)} extractor(s)"
+            f"{settings_line}"
+            f"Total: {len(runnable):d} extractor(s)"
         )
         msg.setStandardButtons(QMessageBox.Cancel | QMessageBox.Ok)
         msg.button(QMessageBox.Ok).setText("Run All")
@@ -605,7 +647,7 @@ class ExtractionTab(QWidget):
 
         # Create progress dialog
         self._run_all_progress = QProgressDialog(
-            f"Run All: 0/{total} complete",
+            plain_text(f"Run All: 0/{total} complete"),
             "Cancel All",
             0, total_phases,  # Actual number of phases
             self
@@ -614,6 +656,8 @@ class ExtractionTab(QWidget):
         self._run_all_progress.setWindowTitle("Run All")
         self._run_all_progress.setMinimumDuration(0)
         self._run_all_progress.setMinimumWidth(500)
+        # Open until the worker has ended, also after Cancel All (#177)
+        keep_open_after_cancel(self._run_all_progress)
 
         # Create and start worker
         self._run_all_worker = ExtractAndIngestWorker(
@@ -635,6 +679,12 @@ class ExtractionTab(QWidget):
         self._run_all_failed = []
         self._run_all_total = total
         self._run_all_current_step = 0
+        # The extractor whose phase runs (display name), and whether Cancel
+        # All was pressed (#177)
+        self._run_all_running_display = None
+        self._run_all_cancel_requested = False
+        # The error the worker ended on without batch_finished (#220)
+        self._run_all_error = None
         # Track cumulative phase index for progress bar
         self._run_all_phase_index = {}  # meta.name -> cumulative_phase_start
         self._run_all_name_to_display = {}  # name -> display_name for reverse lookup
@@ -653,10 +703,14 @@ class ExtractionTab(QWidget):
         self._run_all_worker.extractor_started.connect(self._on_run_all_extractor_started)
         self._run_all_worker.extractor_finished.connect(self._on_run_all_extractor_finished)
         self._run_all_worker.batch_finished.connect(self._on_run_all_finished)
+        # A run() that ends on an error emits no batch_finished: the end of
+        # the thread closes the dialog then (#220)
+        self._run_all_worker.run_error.connect(self._on_run_all_error)
+        self._run_all_worker.finished.connect(self._on_run_all_thread_ended)
         self._run_all_worker.log_message.connect(lambda msg: self.log_message.emit(self.evidence_id, msg))
 
         # Handle cancel button
-        self._run_all_progress.canceled.connect(self._run_all_worker.cancel)
+        self._run_all_progress.canceled.connect(self._on_run_all_cancel_requested)
 
         # Start worker (writes to the evidence DB; issue #63). The scope also
         # closes when the thread ends without reporting.
@@ -684,14 +738,19 @@ class ExtractionTab(QWidget):
 
         # Get display name for UI (reverse lookup)
         display_name = self._run_all_name_to_display.get(extractor_name, extractor_name)
+        self._run_all_running_display = display_name
 
-        self._run_all_progress.setLabelText(
-            f"{phase_label} {display_name}...\n"
-            f"Phase {step + 1}/{self._run_all_progress.maximum()}\n"
-            f"✅ Succeeded: {len(self._run_all_succeeded)} | "
-            f"⚠️ Skipped: {len(self._run_all_skipped)} | "
-            f"❌ Failed: {len(self._run_all_failed)}"
-        )
+        if self._run_all_cancel_requested:
+            # A start the worker reported before it saw the cancel
+            show_cancel_pending(self._run_all_progress, self._run_all_cancel_text())
+        else:
+            self._run_all_progress.setLabelText(
+                plain_text(f"{phase_label} {display_name}...\n"
+                f"Phase {step + 1}/{self._run_all_progress.maximum()}\n"
+                f"✅ Succeeded: {len(self._run_all_succeeded)} | "
+                f"⚠️ Skipped: {len(self._run_all_skipped)} | "
+                f"❌ Failed: {len(self._run_all_failed)}")
+            )
 
         self._run_all_progress.setValue(step)
         self._run_all_current_step = step
@@ -708,6 +767,7 @@ class ExtractionTab(QWidget):
         """
         # Get display name for result tracking
         display_name = self._run_all_name_to_display.get(extractor_name, extractor_name)
+        self._run_all_running_display = None
 
         # Track results only after ingestion phase or if extraction skipped/failed
         if phase == "ingest" or (phase == "extract" and not success):
@@ -724,8 +784,28 @@ class ExtractionTab(QWidget):
         # Update progress
         self._run_all_progress.setValue(self._run_all_current_step + 1)
 
+    def _on_run_all_cancel_requested(self) -> None:
+        """
+        Cancel All, or a close of the dialog's window: tell the worker, which
+        passes it on to the extraction or ingestion that runs, and show until
+        the worker has ended that the cancel is on its way (#177).
+        """
+        worker = self._run_all_worker
+        if worker is None:
+            return
+        self._run_all_cancel_requested = True
+        worker.cancel()
+        show_cancel_pending(self._run_all_progress, self._run_all_cancel_text())
+
+    def _run_all_cancel_text(self) -> str:
+        """Label of the Run All dialog after Cancel All."""
+        if self._run_all_running_display:
+            return f"Cancelling Run All...\nWaiting for {self._run_all_running_display} to stop."
+        return "Cancelling Run All..."
+
     def _on_run_all_finished(
-        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool
+        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool,
+        cancelled_extractors: list = (),
     ):
         """Handle Run All completion signal."""
         self._run_all_progress.close()
@@ -737,7 +817,7 @@ class ExtractionTab(QWidget):
         self._run_all_worker = None
 
         # Show summary
-        self._show_run_all_summary(succeeded, partial, skipped, failed, cancelled)
+        self._show_run_all_summary(succeeded, partial, skipped, failed, cancelled, cancelled_extractors)
 
         # Emit data changed if any succeeded (a partial run also wrote data)
         if succeeded or partial:
@@ -747,12 +827,53 @@ class ExtractionTab(QWidget):
         # the status rows show
         self.refresh_status(status_rows=True)
 
+    def _on_run_all_error(self, error: str) -> None:
+        """The Run All worker ended on an error, without batch_finished (#220)."""
+        self._run_all_error = error
+
+    def _on_run_all_thread_ended(self) -> None:
+        """
+        The thread of Run All has ended (#220).
+
+        ``batch_finished`` comes before the end of the thread, and its slot
+        has cleaned up the worker. If it has not, the run ended without a
+        summary: the dialog is closed, the worker cleaned up as after a
+        summary, and a box says that the run ended on an error. The end of
+        the thread of an earlier run changes nothing.
+        """
+        worker = self._run_all_worker
+        if worker is None or self.sender() is not worker:
+            return
+        error = self._run_all_error
+        self._run_all_progress.close()
+
+        worker.wait()
+        self._close_stats_write_scopes(worker)
+        worker.deleteLater()
+        self._run_all_worker = None
+
+        msg = PlainMessageBox(self)
+        msg.setWindowTitle("Run All")
+        msg.setIcon(QMessageBox.Critical)
+        msg.setText("Run All ended on an error.")
+        msg.setInformativeText(
+            f"{error or 'The run ended without a summary.'}\n\n"
+            "The extractors that ended before keep their results. The run log and "
+            "the evidence log have the details."
+        )
+        msg.exec()
+
+        # Extractors that ended before the error may have written data
+        self.data_changed.emit()
+        self.refresh_status(status_rows=True)
+
     def _show_run_all_summary(
-        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool
+        self, succeeded: list, partial: list, skipped: list, failed: list, cancelled: bool,
+        cancelled_extractors: list = (),
     ):
-        """Show summary dialog after Run All; partial runs have their own group (#107)."""
-        summary = run_all_summary(succeeded, partial, skipped, failed, cancelled)
-        msg = QMessageBox(self)
+        """Show summary dialog after Run All; partial (#107) and cancelled (#177) runs have their own group."""
+        summary = run_all_summary(succeeded, partial, skipped, failed, cancelled, cancelled_extractors)
+        msg = PlainMessageBox(self)
         msg.setWindowTitle(summary.title)
         msg.setIcon(QMessageBox.Warning if summary.warning else QMessageBox.Information)
         msg.setText(summary.text)
@@ -829,13 +950,13 @@ class ExtractionTab(QWidget):
         # Name + description
         info_layout = QVBoxLayout()
 
-        name_label = QLabel(f"<b>{meta.display_name}</b>")
+        name_label = RichLabel(markup("<b>{}</b>", meta.display_name))
         name_font = QFont()
         name_font.setPointSize(11)
         name_label.setFont(name_font)
         info_layout.addWidget(name_label)
 
-        desc_label = QLabel(meta.description)
+        desc_label = PlainLabel(meta.description)
         desc_label.setStyleSheet("color: gray; font-size: 9pt;")
         desc_label.setWordWrap(True)
         info_layout.addWidget(desc_label)
@@ -845,11 +966,13 @@ class ExtractionTab(QWidget):
         # Buttons
         btn_layout = QHBoxLayout()
 
-        # Configure button (always present)
-        config_btn = QPushButton("⚙️ Configure")
-        config_btn.setMaximumWidth(140)
-        config_btn.clicked.connect(lambda: self._show_config_dialog(extractor))
-        btn_layout.addWidget(config_btn)
+        # Configure button, only for an extractor with a configuration (#162)
+        if extractor.has_configuration:
+            config_btn = QPushButton("⚙️ Configure")
+            config_btn.setObjectName(f"configure_{meta.name}")
+            config_btn.setMaximumWidth(140)
+            config_btn.clicked.connect(lambda: self._show_config_dialog(extractor))
+            btn_layout.addWidget(config_btn)
 
         # Import button (for extractors that import external data)
         if meta.name == "bulk_extractor":
@@ -903,7 +1026,7 @@ class ExtractionTab(QWidget):
             caps.append("✓ Can ingest external results")
 
         if caps:
-            caps_label = QLabel(" | ".join(caps))
+            caps_label = PlainLabel(" | ".join(caps))
             caps_label.setStyleSheet("color: #28a745; font-size: 8pt;")
             main_layout.addWidget(caps_label)
 
@@ -951,26 +1074,28 @@ class ExtractionTab(QWidget):
         return widget
 
     def _show_config_dialog(self, extractor: BaseExtractor):
-        """Show configuration dialog for extractor."""
+        """
+        Show the configuration dialog of an extractor with a configuration.
+
+        The card has the Configure button only for such an extractor
+        (``has_configuration``); the settings are kept on OK and dropped on
+        Cancel.
+        """
         config_widget = extractor.get_config_widget(self)
-        if not config_widget:
-            QMessageBox.information(
-                self,
-                "Configuration",
-                f"{extractor.metadata.display_name} has no configuration options."
-            )
+        if config_widget is None:
             return
 
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"{extractor.metadata.display_name} - Configuration")
+        dialog.setWindowTitle(shown_text(f"{extractor.metadata.display_name} - Configuration"))
 
         layout = QVBoxLayout()
 
         # Info label
-        info = QLabel(
-            f"<p>Configure settings for <b>{extractor.metadata.display_name}</b>.</p>"
-            "<p>Settings are saved when you click OK.</p>"
-        )
+        info = RichLabel(markup(
+            "<p>Configure settings for <b>{}</b>.</p>"
+            "<p>Settings are saved when you click OK.</p>",
+            extractor.metadata.display_name,
+        ))
         info.setWordWrap(True)
         info.setStyleSheet("background: #e7f3ff; padding: 10px; margin-bottom: 10px;")
         layout.addWidget(info)
@@ -988,15 +1113,9 @@ class ExtractionTab(QWidget):
         limit_to_screen(dialog, 600, 400)
 
         if dialog.exec() == QDialog.Accepted:
-            # Save config to extractor instance
-            if hasattr(config_widget, 'get_config'):
-                config = config_widget.get_config()
-                # Store config in extractor (add _config attribute)
-                extractor._config = config
-
-            # Also call save_config if widget has it
-            if hasattr(config_widget, 'save_config'):
-                config_widget.save_config()
+            # The settings of the run: read from the widget on OK and kept on
+            # the extractor instance
+            extractor._config = config_widget.get_config()
 
             self.log_message.emit(self.evidence_id, f"Configuration updated for {extractor.metadata.display_name}")
 
@@ -1040,6 +1159,12 @@ class ExtractionTab(QWidget):
                 self.log_message.emit(self.evidence_id, mount_message)
             if evidence_fs is None:
                 LOGGER.error("Failed to mount evidence filesystem")
+                self._log_not_run(
+                    extractor.metadata.name,
+                    "The evidence filesystem could not be opened"
+                    + (f": {mount_message}" if mount_message else ""),
+                    status="error",
+                )
                 raise _ExtractionNotPrepared("mount", mount_message)
             # Store for future use
             self.evidence_fs = evidence_fs
@@ -1054,15 +1179,28 @@ class ExtractionTab(QWidget):
 
         # Call can_run_extraction with the parameter it expects
         can_run_params = inspect.signature(extractor.can_run_extraction).parameters
-        if 'evidence_source_path' in can_run_params:
-            LOGGER.info("Checking if %s can run (evidence_source_path=%s)", extractor.metadata.name, evidence_source_path)
-            can_run, reason = extractor.can_run_extraction(evidence_source_path)
+        try:
+            if 'evidence_source_path' in can_run_params:
+                LOGGER.info("Checking if %s can run (evidence_source_path=%s)", extractor.metadata.name, evidence_source_path)
+                can_run, reason = extractor.can_run_extraction(evidence_source_path)
+            else:
+                # Default: evidence_fs (for modular extractors)
+                LOGGER.info("Checking if %s can run (evidence_fs=%s)", extractor.metadata.name, evidence_fs)
+                can_run, reason = extractor.can_run_extraction(evidence_fs)
+        except Exception as exc:
+            # Answered as "cannot run", with the error as the reason (#220)
+            LOGGER.warning("The extraction check of %s failed", extractor.metadata.name, exc_info=True)
+            can_run, reason = False, check_failed_reason(exc)
+            check_failed = True
         else:
-            # Default: evidence_fs (for modular extractors)
-            LOGGER.info("Checking if %s can run (evidence_fs=%s)", extractor.metadata.name, evidence_fs)
-            can_run, reason = extractor.can_run_extraction(evidence_fs)
+            check_failed = False
         if not can_run:
             LOGGER.warning("Cannot run %s: %s", extractor.metadata.name, reason)
+            # A run that was asked for and refused is recorded (#168); a
+            # check that failed is an error, as in Run All
+            self._log_not_run(
+                extractor.metadata.name, reason, status="error" if check_failed else "skipped"
+            )
             raise _ExtractionNotPrepared("cannot_run", reason)
 
         # Slugify evidence label for filesystem-safe folder name
@@ -1204,7 +1342,7 @@ class ExtractionTab(QWidget):
                 QMessageBox.warning(
                     self,
                     "Cannot Run Extraction",
-                    f"{extractor.metadata.display_name} cannot run:\n\n{exc.reason}"
+                    plain_text(f"{extractor.metadata.display_name} cannot run:\n\n{exc.reason}")
                 )
             return
 
@@ -1228,11 +1366,11 @@ class ExtractionTab(QWidget):
                 reply = QMessageBox.question(
                     self,
                     "Output Files Exist",
-                    f"{extractor.metadata.display_name} has already been run.\n\n"
+                    plain_text(f"{extractor.metadata.display_name} has already been run.\n\n"
                     f"Output directory: {output_dir.name}\n\n"
                     "Do you want to overwrite the existing output files?\n\n"
                     "• Yes: Delete existing output and re-run extraction\n"
-                    "• No: Cancel extraction",
+                    "• No: Cancel extraction"),
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No  # Default to No for safety
                 )
@@ -1258,7 +1396,7 @@ class ExtractionTab(QWidget):
                     QMessageBox.critical(
                         self,
                         "Error",
-                        f"Failed to delete existing output:\n\n{e}\n\nCannot continue."
+                        plain_text(f"Failed to delete existing output:\n\n{e}\n\nCannot continue.")
                     )
                     return
             else:
@@ -1269,13 +1407,13 @@ class ExtractionTab(QWidget):
                     QMessageBox.critical(
                         self,
                         "Error",
-                        f"Failed to delete the output of the last run:\n\n{e}\n\nCannot continue."
+                        plain_text(f"Failed to delete the output of the last run:\n\n{e}\n\nCannot continue.")
                     )
                     return
 
         # Create progress dialog
         progress = QProgressDialog(
-            f"Running {extractor.metadata.display_name}...\n\nInitializing...",
+            plain_text(f"Running {extractor.metadata.display_name}...\n\nInitializing..."),
             "Cancel",
             0, 0,  # Indeterminate
             self
@@ -1287,6 +1425,11 @@ class ExtractionTab(QWidget):
         # Create worker
         worker = self._create_extraction_worker(extractor, prepared, config)
 
+        # What the extractor reports with on_error (the reason of a run that
+        # ends with an error, #153), and whether the exception of the worker
+        # has been shown already: one message box per run
+        run_errors: Dict[str, Any] = {"reported": [], "shown": False}
+
         # Connect signals
         worker.callbacks.progress.connect(
             lambda cur, tot, msg: self._on_extraction_progress(progress, cur, tot, msg)
@@ -1295,13 +1438,16 @@ class ExtractionTab(QWidget):
             lambda msg, level: self._on_extraction_log(progress, extractor, msg, level)
         )
         worker.callbacks.step.connect(
-            lambda step: progress.setLabelText(f"{extractor.metadata.display_name}\n\n{step}")
+            lambda step: progress.setLabelText(plain_text(f"{extractor.metadata.display_name}\n\n{step}"))
+        )
+        worker.callbacks.error.connect(
+            lambda error, details: run_errors["reported"].append((error, details))
         )
         worker.finished.connect(
-            lambda success: self._on_extraction_finished(extractor, progress, worker, success)
+            lambda success: self._on_extraction_finished(extractor, progress, worker, success, run_errors)
         )
         worker.error.connect(
-            lambda err: self._on_extraction_error(extractor, progress, worker, err)
+            lambda err: self._on_extraction_error(extractor, progress, worker, err, run_errors)
         )
 
         # Handle cancel
@@ -1368,8 +1514,8 @@ class ExtractionTab(QWidget):
 
         display_name = extractor.metadata.display_name
 
-        progress = QProgressDialog(progress_text, "Cancel", 0, 0, self.window())
-        progress.setWindowTitle(progress_title)
+        progress = QProgressDialog(plain_text(progress_text), "Cancel", 0, 0, self.window())
+        progress.setWindowTitle(shown_text(progress_title))
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
         progress.show()
@@ -1409,7 +1555,7 @@ class ExtractionTab(QWidget):
 
             def on_step(step: str) -> None:
                 if state["waiting"]:
-                    progress.setLabelText(f"{progress_text}\n\n{step}")
+                    progress.setLabelText(plain_text(f"{progress_text}\n\n{step}"))
 
             worker.callbacks.step.connect(on_step)
             worker.callbacks.log_message.connect(
@@ -1494,6 +1640,27 @@ class ExtractionTab(QWidget):
                 LOGGER.warning("Could not write to the evidence log: %s", exc)
         self.log_message.emit(self.evidence_id, f"[{extractor_name}] {message}")
 
+    def _log_not_run(
+        self, extractor_name: str, reason: str, *, status: str = "skipped",
+        run_id: Optional[str] = None,
+    ) -> None:
+        """
+        Write the process_log row of a run that was asked for and did not
+        run (#168): refused (``skipped``) or not started on an error
+        (``error``). ``extractor_name`` is ``<name>:ingest`` for an
+        ingestion; ``run_id`` the run it belonged to (a new id without one).
+        """
+        if self.evidence_logger is None:
+            return
+        try:
+            self.evidence_logger.log_not_run(
+                extractor_name, run_id or new_run_id(), reason or "", status=status
+            )
+        except Exception:
+            LOGGER.warning(
+                "Could not record in process_log that %s did not run", extractor_name, exc_info=True
+            )
+
     def log_unattended_run(self, extractor_name: str, message: str, level: str = "info") -> None:
         """
         Write a line about an unattended run to the evidence log and the log panel.
@@ -1571,76 +1738,49 @@ class ExtractionTab(QWidget):
         # Output of a run that ended with error or cancelled is not ingested (#96)
         unusable_status = unusable_run_status(output_dir)
         if unusable_status:
+            # A run that was asked for and refused is recorded (#168)
+            self._log_not_run(
+                f"{extractor.metadata.name}:ingest",
+                unusable_output_message(extractor.metadata.display_name, unusable_status),
+                run_id=ingestion_run_id(extractor, output_dir),
+            )
             QMessageBox.warning(
                 self,
                 "Cannot Run Ingestion",
-                unusable_output_message(
+                plain_text(unusable_output_message(
                     extractor.metadata.display_name, unusable_status, last_run_notes(output_dir)
-                )
+                ))
             )
             return
 
-        # Check if can run
-        can_run, reason = extractor.can_run_ingestion(output_dir)
+        # Check if can run; a check that raises is answered as "cannot run",
+        # with the error as the reason (#220)
+        try:
+            can_run, reason = extractor.can_run_ingestion(output_dir)
+        except Exception as exc:
+            LOGGER.warning("The ingestion check of %s failed", extractor.metadata.name, exc_info=True)
+            can_run, reason = False, check_failed_reason(exc)
+            check_failed = True
+        else:
+            check_failed = False
         if not can_run:
+            self._log_not_run(
+                f"{extractor.metadata.name}:ingest", reason, run_id=ingestion_run_id(extractor, output_dir),
+                status="error" if check_failed else "skipped",
+            )
             QMessageBox.warning(
                 self,
                 "Cannot Run Ingestion",
-                f"{extractor.metadata.display_name} cannot ingest:\n\n{reason}"
+                plain_text(f"{extractor.metadata.display_name} cannot ingest:\n\n{reason}")
             )
             return
 
         # Get config from extractor instance (saved by Configure dialog)
         config = getattr(extractor, '_config', {})
 
-        # Check if data already exists (if extractor supports it)
-        if hasattr(extractor, '_check_existing_data'):
-            evidence_conn = self.db_manager.get_evidence_conn(evidence_id, evidence_label)
-            try:
-                artifact_types = config.get("artifact_types", ["url"])
-                existing_counts = extractor._check_existing_data(
-                    evidence_conn,
-                    evidence_id,
-                    artifact_types
-                )
-                total_existing = sum(existing_counts.values())
-
-                if total_existing > 0:
-                    # Data exists - ask user what to do
-                    msg = QMessageBox(self)
-                    msg.setIcon(QMessageBox.Question)
-                    msg.setWindowTitle("Data Already Exists")
-                    msg.setText(
-                        f"Found {total_existing:,} existing {extractor.metadata.display_name} artifacts.\n\n"
-                        "What would you like to do?"
-                    )
-                    msg.setInformativeText(
-                        "• Overwrite: Delete existing data and import fresh\n"
-                        "• Append: Keep existing and add new data\n"
-                        "• Cancel: Don't import anything"
-                    )
-
-                    overwrite_btn = msg.addButton("Overwrite", QMessageBox.DestructiveRole)
-                    append_btn = msg.addButton("Append", QMessageBox.AcceptRole)
-                    cancel_btn = msg.addButton("Cancel", QMessageBox.RejectRole)
-
-                    msg.exec()
-
-                    if msg.clickedButton() == cancel_btn:
-                        return
-                    elif msg.clickedButton() == overwrite_btn:
-                        config['overwrite_mode'] = 'overwrite'
-                    else:  # append_btn
-                        config['overwrite_mode'] = 'append'
-                else:
-                    # No existing data - default to append mode
-                    config['overwrite_mode'] = 'append'
-            finally:
-                evidence_conn.close()
-
         # Create progress dialog
         progress = QProgressDialog(
-            f"Ingesting {extractor.metadata.display_name}...\n\nInitializing...",
+            plain_text(f"Ingesting {extractor.metadata.display_name}...\n\nInitializing..."),
             "Cancel",
             0, 0,  # Indeterminate
             self
@@ -1684,7 +1824,7 @@ class ExtractionTab(QWidget):
             lambda msg, level: self._on_ingestion_log(progress, extractor, msg, level)
         )
         worker.callbacks.step.connect(
-            lambda step: progress.setLabelText(f"{extractor.metadata.display_name}\n\n{step}")
+            lambda step: progress.setLabelText(plain_text(f"{extractor.metadata.display_name}\n\n{step}"))
         )
         worker.finished.connect(
             lambda success, counts: self._on_ingestion_finished(extractor, progress, worker, success, counts)
@@ -1718,7 +1858,7 @@ class ExtractionTab(QWidget):
 
         # Update progress dialog with all messages for extraction (more verbose than ingestion)
         # Get current label
-        current_text = progress.labelText()
+        current_text = _progress_label_text(progress)
         lines = current_text.split('\n')
 
         # Keep header (first line with extractor name)
@@ -1734,7 +1874,7 @@ class ExtractionTab(QWidget):
 
             # Rebuild label
             new_text = header + '\n\n' + '\n'.join(detail_lines)
-            progress.setLabelText(new_text)
+            progress.setLabelText(plain_text(new_text))
 
     def _on_ingestion_log(self, progress: QProgressDialog, extractor, msg: str, level: str):
         """Handle log messages during ingestion - show in both dialog and log panel."""
@@ -1750,7 +1890,7 @@ class ExtractionTab(QWidget):
 
         if any(keyword in msg for keyword in important_keywords):
             # Get current label
-            current_text = progress.labelText()
+            current_text = _progress_label_text(progress)
             lines = current_text.split('\n')
 
             # Keep header (first line with extractor name)
@@ -1766,7 +1906,7 @@ class ExtractionTab(QWidget):
 
                 # Rebuild label
                 new_text = header + '\n\n' + '\n'.join(detail_lines)
-                progress.setLabelText(new_text)
+                progress.setLabelText(plain_text(new_text))
 
     def _on_extraction_progress(self, progress: QProgressDialog, current: int, total: int, message: str):
         """Update progress dialog."""
@@ -1775,23 +1915,39 @@ class ExtractionTab(QWidget):
             progress.setValue(current)
 
         if message:
-            current_text = progress.labelText()
+            current_text = _progress_label_text(progress)
             # Keep extractor name on first line, update message on second line
             lines = current_text.split('\n')
             if len(lines) >= 2:
-                progress.setLabelText(f"{lines[0]}\n\n{message}")
+                progress.setLabelText(plain_text(f"{lines[0]}\n\n{message}"))
             else:
-                progress.setLabelText(f"{current_text}\n{message}")
+                progress.setLabelText(plain_text(f"{current_text}\n{message}"))
 
     def _on_extraction_finished(
         self,
         extractor: BaseExtractor,
         progress: QProgressDialog,
         worker: ExtractionWorker,
-        success: bool
+        success: bool,
+        run_errors: Optional[Dict[str, Any]] = None,
     ):
-        """Handle extraction completion."""
+        """Handle extraction completion.
+
+        A run that failed with the errors the extractor reported (on_error,
+        collected in ``run_errors``) shows them in the log panel and in one
+        message box, unless the worker's exception was shown already. A run
+        that reported none (a cancel) shows no message box.
+        """
         progress.close()
+
+        reasons: List[str] = []
+        if not success and run_errors:
+            reasons = [
+                f"{error}: {details}" if details else str(error)
+                for error, details in run_errors["reported"]
+            ]
+            for reason in reasons:
+                self.log_message.emit(self.evidence_id, f"[{extractor.metadata.name}] {reason}")
 
         if success:
             message = f"{extractor.metadata.display_name} extraction completed successfully."
@@ -1803,9 +1959,16 @@ class ExtractionTab(QWidget):
             QMessageBox.information(
                 self,
                 "Extraction Complete",
-                f"{extractor.metadata.display_name} completed.\n\n"
+                plain_text(f"{extractor.metadata.display_name} completed.\n\n"
                 "Output files have been written. "
-                "Click 'Ingest Results' to load data into the database."
+                "Click 'Ingest Results' to load data into the database.")
+            )
+        elif reasons and not run_errors["shown"]:
+            run_errors["shown"] = True
+            QMessageBox.critical(
+                self,
+                "Extraction Failed",
+                plain_text(f"{extractor.metadata.display_name} failed:\n\n" + "\n\n".join(reasons))
             )
 
     def _on_extraction_error(
@@ -1813,9 +1976,13 @@ class ExtractionTab(QWidget):
         extractor: BaseExtractor,
         progress: QProgressDialog,
         worker: ExtractionWorker,
-        error: str
+        error: str,
+        run_errors: Optional[Dict[str, Any]] = None,
     ):
-        """Handle extraction error."""
+        """Handle extraction error (an exception of the extractor)."""
+        if run_errors is not None:
+            # The finished signal that follows shows no second message box
+            run_errors["shown"] = True
         progress.close()
 
         # Remove worker
@@ -1830,7 +1997,7 @@ class ExtractionTab(QWidget):
         QMessageBox.critical(
             self,
             "Extraction Failed",
-            f"{extractor.metadata.display_name} failed:\n\n{error}"
+            plain_text(f"{extractor.metadata.display_name} failed:\n\n{error}")
         )
 
     def _on_ingestion_finished(
@@ -1841,7 +2008,13 @@ class ExtractionTab(QWidget):
         success: bool,
         counts: Dict[str, int]
     ):
-        """Handle ingestion completion."""
+        """
+        Handle the end of an ingestion: what the result's status says.
+
+        ``counts`` is the ``IngestionResult`` of the worker. ``success`` and
+        ``partial`` changed the database, ``error`` and ``cancelled`` left
+        it as it was.
+        """
         progress.close()
 
         # Remove worker
@@ -1849,35 +2022,62 @@ class ExtractionTab(QWidget):
         worker.wait()
         self._close_stats_write_scopes(worker)
 
-        if success:
-            # Format counts (handle both numeric values and lists)
-            formatted_counts = []
-            for k, v in counts.items():
-                if isinstance(v, list):
-                    formatted_counts.append(f"  {k}: {len(v)}")
-                elif isinstance(v, (int, float)):
-                    formatted_counts.append(f"  {k}: {v:,}")
-                else:
-                    formatted_counts.append(f"  {k}: {v}")
-            counts_str = "\n".join(formatted_counts)
-            message = f"{extractor.metadata.display_name} ingestion completed:\n{counts_str}"
+        # A stand-in worker gives a plain dict: read it by ``success``. (Not by
+        # the truth value of ``counts``: a failed result is false.)
+        if isinstance(counts, IngestionResult):
+            result = counts
+        else:
+            result = as_ingestion_result(counts if success else False)
+        name = extractor.metadata.display_name
+        counts_str = "\n".join(f"  {line}" for line in result.count_lines())
+        # What the ingestion did to earlier rows, tags and pictures: shown in
+        # the message, so that removed tags are not only in the log
+        changes = result.change_lines()
+        changes_str = ("\n\n" + "\n".join(changes)) if changes else ""
+        unchanged = "The database was not changed; the rows of an earlier ingestion stay."
 
-            self.log_message.emit(self.evidence_id, message)
+        if result.status == "cancelled":
+            self.log_message.emit(self.evidence_id, f"{name} ingestion cancelled. {unchanged}")
+            return
 
+        if result.status == "error":
+            self.log_message.emit(self.evidence_id, f"{name} ingestion failed: {result.error}")
+            QMessageBox.critical(
+                self,
+                "Ingestion Failed",
+                plain_text(f"{name} failed:\n\n{_shortened(result.error)}\n\n{unchanged}")
+            )
+            return
+
+        if result.status == "partial":
+            missing = "\n".join(f"  {_shortened(item, 300)}" for item in result.missing[:_MISSING_SHOWN])
+            if len(result.missing) > _MISSING_SHOWN:
+                missing += f"\n  ... and {len(result.missing) - _MISSING_SHOWN} more (see the log)"
+            self.log_message.emit(
+                self.evidence_id,
+                f"{name} ingestion partial:\n{counts_str}\nNot ingested:\n{missing}{changes_str}"
+            )
+            QMessageBox.warning(
+                self,
+                "Ingestion Partial",
+                plain_text(
+                    f"{name} ingested what could be read.\n\n{counts_str}\n\n"
+                    f"Not ingested:\n{missing}{changes_str}"
+                )
+            )
+        else:
+            self.log_message.emit(self.evidence_id, f"{name} ingestion completed:\n{counts_str}{changes_str}")
             QMessageBox.information(
                 self,
                 "Ingestion Complete",
-                f"{extractor.metadata.display_name} completed.\n\n{counts_str}"
+                plain_text(f"{name} completed.\n\n{counts_str}{changes_str}")
             )
 
-            # Refresh UI to show updated status
-            self.refresh_status()
+        # Refresh UI to show updated status
+        self.refresh_status()
 
-            # Emit signal so other tabs can refresh their data
-            self.data_changed.emit()
-        else:
-            message = f"{extractor.metadata.display_name} ingestion failed."
-            self.log_message.emit(self.evidence_id, message)
+        # Emit signal so other tabs can refresh their data
+        self.data_changed.emit()
 
     def _on_ingestion_error(
         self,
@@ -1900,7 +2100,7 @@ class ExtractionTab(QWidget):
         QMessageBox.critical(
             self,
             "Ingestion Failed",
-            f"{extractor.metadata.display_name} failed:\n\n{error}"
+            plain_text(f"{extractor.metadata.display_name} failed:\n\n{error}")
         )
 
     def _import_bulk_extractor_data(self, extractor: BaseExtractor):
@@ -1935,7 +2135,7 @@ class ExtractionTab(QWidget):
         )
 
         # Ask user what they want to import with custom button labels
-        msg_box = QMessageBox(self)
+        msg_box = PlainMessageBox(self)
         msg_box.setWindowTitle("Import bulk_extractor Output")
         msg_box.setText("What would you like to import?")
         msg_box.setInformativeText(
@@ -2011,8 +2211,8 @@ class ExtractionTab(QWidget):
             QMessageBox.warning(
                 self,
                 "No Recognized Files",
-                f"No recognized bulk_extractor output files found.\n\n"
-                f"Expected files: {', '.join(known_files)}"
+                plain_text(f"No recognized bulk_extractor output files found.\n\n"
+                f"Expected files: {', '.join(known_files)}")
             )
             return
 
@@ -2026,8 +2226,8 @@ class ExtractionTab(QWidget):
             reply = QMessageBox.question(
                 self,
                 "Overwrite Existing Files?",
-                f"The following files already exist in the output directory:\n\n{existing_names}\n\n"
-                f"Do you want to overwrite them?",
+                plain_text(f"The following files already exist in the output directory:\n\n{existing_names}\n\n"
+                f"Do you want to overwrite them?"),
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No
             )
@@ -2049,8 +2249,8 @@ class ExtractionTab(QWidget):
             QMessageBox.information(
                 self,
                 "Import Successful",
-                f"Successfully imported {copied_count} file(s):\n\n{file_list}\n\n"
-                f"You can now click 'Ingest Results' to import the data into the database."
+                plain_text(f"Successfully imported {copied_count} file(s):\n\n{file_list}\n\n"
+                f"You can now click 'Ingest Results' to import the data into the database.")
             )
 
             # Refresh UI to update status widget
@@ -2060,7 +2260,7 @@ class ExtractionTab(QWidget):
             QMessageBox.critical(
                 self,
                 "Import Failed",
-                f"Failed to import files:\n\n{e}"
+                plain_text(f"Failed to import files:\n\n{e}")
             )
             self.log_message.emit(self.evidence_id, f"Import failed: {e}")
 
@@ -2307,7 +2507,10 @@ class ExtractionTab(QWidget):
             return None, f"❌ Cannot access evidence file: {e}"
 
         if not exists:
-            return None, f"⚠️ Evidence source not found: {source_path}"
+            return None, (
+                f"⚠️ Evidence source not found: {source_path}. "
+                "If the image was moved, use Relink Image beside Remove Evidence."
+            )
 
         # Case 1: Directory - use MountedFS
         if source_path.is_dir():
@@ -2344,9 +2547,8 @@ class ExtractionTab(QWidget):
                 )
 
             except Exception as e:
-                import traceback
                 # Log full traceback for debugging
-                LOGGER.error("E01 mount error details:\n%s", traceback.format_exc())
+                LOGGER.error("E01 mount error details", exc_info=True)
                 return None, (
                     f"❌ Failed to mount E01 {source_path.name}: {e}"
                 )

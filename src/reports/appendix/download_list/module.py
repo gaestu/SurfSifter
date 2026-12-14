@@ -13,16 +13,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import logging
 import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
+from ...card_budget import card_text
 from ...dates import format_datetime
 from ...paths import get_module_template_dir
 from core.image_codecs import (
@@ -36,14 +37,26 @@ from core.safe_io import (
     ensure_dir_no_follow,
     write_bytes_no_follow,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 _MD5_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 HAS_PIL = PIL_AVAILABLE
 
 # Maximum number of SQL parameters per query (conservative, SQLite default is 999)
 _SQL_CHUNK_SIZE = 500
+
+# Characters of the URL and of the domain a card shows, counted by their width
+# (``reports.card_budget``); a longer value is cut on the card and listed in
+# full after the grid (#212). A domain is the host part of the URL as stored,
+# which can hold a user name and a port; an ordinary host name of DNS (at most 253
+# characters) fits whole. Measured on A4 in both languages, in
+# Liberation Sans and in DejaVu Sans, with texts of each width: a card with
+# this much URL and domain is lower than a page
+# (tests/reports/test_report_card_grid_pages.py).
+CARD_URL_CHARS = 1800
+CARD_DOMAIN_CHARS = 260
 
 # Number of parallel threads for thumbnail generation
 _THUMB_WORKERS = 2
@@ -225,7 +238,7 @@ class AppendixDownloadListModule(BaseAppendixModule):
         except Exception as exc:
             return (
                 f'<div class="module-error">'
-                f"Error loading downloaded images: {exc}</div>"
+                f"Error loading downloaded images: {escaped_text(exc)}</div>"
             )
 
         if progress_cb:
@@ -260,12 +273,21 @@ class AppendixDownloadListModule(BaseAppendixModule):
             )
             processed.append(image_data)
 
+        # A card taller than a page is lost in the PDF: a URL or a domain too
+        # long for the card is cut there and follows the grid in full (#212)
+        for image in processed:
+            if include_url:
+                image["card_url"], image["url_cut"] = card_text(image["url"] or "", CARD_URL_CHARS)
+            else:
+                image["card_url"], image["url_cut"] = "", False
+            image["card_domain"], image["domain_cut"] = card_text(image["domain"] or "", CARD_DOMAIN_CHARS)
+
         if progress_cb:
             progress_cb(80, "Rendering template")
 
         # ── Step 4: Render template ────────────────────────────────────
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(
@@ -273,6 +295,8 @@ class AppendixDownloadListModule(BaseAppendixModule):
             total_count=len(processed),
             include_url=include_url,
             include_hash=include_hash,
+            # The sentence on the mark is printed when a printed image has it
+            any_tls_not_verified=any(image["tls_not_verified"] for image in processed),
             t=translations,
             locale=locale,
         )
@@ -300,7 +324,8 @@ class AppendixDownloadListModule(BaseAppendixModule):
                 d.size_bytes,
                 d.completed_at_utc,
                 d.width,
-                d.height
+                d.height,
+                d.tls_verified
             FROM downloads d
         """
 
@@ -384,6 +409,9 @@ class AppendixDownloadListModule(BaseAppendixModule):
             "width": row.get("width"),
             "height": row.get("height"),
             "thumbnail_src": thumbnail_ref,
+            # The run of the download did not verify TLS certificates (#198);
+            # a verified download and one without a value are not marked
+            "tls_not_verified": row.get("tls_verified") == 0,
         }
 
     @staticmethod

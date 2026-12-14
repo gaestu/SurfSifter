@@ -1,15 +1,15 @@
 """Downloads subtab widget."""
 from __future__ import annotations
 
-import logging
-
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QLineEdit, QMenu
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .dialog import BrowserDownloadDetailsDialog
 from .model import BrowserDownloadsTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DownloadsSubtab(BaseArtifactSubtab):
@@ -21,7 +21,7 @@ class DownloadsSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("State:"))
+        fl.addWidget(PlainLabel("State:"))
         self.state_filter = QComboBox()
         self.state_filter.addItem("All", "")
         self.state_filter.addItem("Complete", "complete")
@@ -57,8 +57,7 @@ class DownloadsSubtab(BaseArtifactSubtab):
         t.setColumnWidth(8, 140)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:

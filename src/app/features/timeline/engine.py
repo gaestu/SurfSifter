@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from core.database.helpers.image_names import image_name_sql_for
 from core.logging import get_logger
 from .config import TimelineConfig
 
@@ -234,13 +235,16 @@ def map_images_to_events(
         {"timestamp_field": "ts_utc", "kind": "image_extracted", "note_template": "Image: {filename}"}
     ])
 
-    # images table uses first_discovered_by, alias as discovered_by for backward compat
-    query = """
-        SELECT id, filename, first_discovered_by as discovered_by, ts_utc, rel_path
-        FROM images
-        WHERE evidence_id = ?
-        AND ts_utc IS NOT NULL
-        ORDER BY ts_utc
+    # images table uses first_discovered_by, alias as discovered_by for backward compat.
+    # {filename} is the name shown (#178), worked out from the finds as in the
+    # Images tab, not the name of the copy
+    query = f"""
+        SELECT i.id, {image_name_sql_for(conn, "i").name} AS filename,
+               i.first_discovered_by as discovered_by, i.ts_utc, i.rel_path
+        FROM images i
+        WHERE i.evidence_id = ?
+        AND i.ts_utc IS NOT NULL
+        ORDER BY i.ts_utc
     """
 
     events = []
@@ -310,12 +314,13 @@ def map_image_discoveries_to_events(
         {"timestamp_field": "fs_mtime", "kind": "file_modified", "note_template": "File modified: {filename} ({fs_path})"},
     ])
 
-    # Query uses actual schema columns from 0001_evidence_schema.sql
-    query = """
+    # Query uses actual schema columns from 0001_evidence_schema.sql.
+    # {filename} is the name shown of the picture (#178), not the name of the copy
+    query = f"""
         SELECT d.id, d.image_id, d.discovered_by, d.discovered_at, d.run_id,
                d.fs_path, d.fs_mtime, d.carved_offset_bytes,
                d.cache_url, d.cache_response_time, d.cache_key,
-               i.filename, i.rel_path, i.md5
+               {image_name_sql_for(conn, "i").name} AS filename, i.rel_path, i.md5
         FROM image_discoveries d
         JOIN images i ON d.evidence_id = i.evidence_id AND d.image_id = i.id
         WHERE d.evidence_id = ?

@@ -27,20 +27,26 @@ from __future__ import annotations
 import configparser
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.file_unit import file_unit
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
@@ -51,15 +57,14 @@ from .._patterns import (
     extract_user_from_path,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_bookmark_row,
-    delete_browser_inventory_by_run,
-    delete_bookmarks_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.favorites")
@@ -82,6 +87,9 @@ class IEFavoritesExtractor(BaseExtractor):
     3. Parse INI-style content
     4. Insert into bookmarks table
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("bookmarks", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -117,24 +125,6 @@ class IEFavoritesExtractor(BaseExtractor):
         """No configuration options."""
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"IE/Edge Favorites\nFiles: {file_count}"
-        else:
-            status_text = "IE/Edge Favorites\nNo extraction yet"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(
         self,
         case_root: Path,
@@ -163,7 +153,7 @@ class IEFavoritesExtractor(BaseExtractor):
         callbacks.on_step("Initializing IE/Edge Favorites extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting IE/Edge Favorites extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -200,8 +190,8 @@ class IEFavoritesExtractor(BaseExtractor):
 
         try:
             count = require_file_list(evidence_conn, evidence_id)
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Favorites .url files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -212,8 +202,8 @@ class IEFavoritesExtractor(BaseExtractor):
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Favorites .url files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -245,6 +235,8 @@ class IEFavoritesExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_files), "Extracting favorites")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             # Every file is read from the partition the file list gives for
             # it. A partition that cannot be read is skipped (#79, #90, #111).
@@ -266,7 +258,8 @@ class IEFavoritesExtractor(BaseExtractor):
 
                             try:
                                 result = self._extract_file(
-                                    fs_to_use, file_info, output_dir, callbacks
+                                    fs_to_use, file_info, output_dir, callbacks,
+                                    output_names=output_names,
                                 )
                                 result["partition_index"] = partition_index
                                 manifest_data["files"].append(result)
@@ -355,12 +348,27 @@ class IEFavoritesExtractor(BaseExtractor):
             return {"bookmarks": 0, "urls": 0}
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        run_id = manifest_data.get("run_id") or run_id_for(config)
         evidence_label = config.get("evidence_label", "")
         files = manifest_data.get("files", [])
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"bookmarks": 0, "urls": 0}
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -390,10 +398,12 @@ class IEFavoritesExtractor(BaseExtractor):
                 f"Parsing {file_entry.get('name', 'unknown')}"
             )
 
+            inventory_id = None
+            file_url_records = []
             try:
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not db_path.exists():
                     callbacks.on_log(f"File not found: {db_path}", "warning")
@@ -407,7 +417,7 @@ class IEFavoritesExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "ie"),
                     artifact_type="bookmarks",
                     run_id=run_id,
-                    extracted_path=str(db_path),
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                     logical_path=file_entry.get("logical_path", ""),
@@ -415,65 +425,77 @@ class IEFavoritesExtractor(BaseExtractor):
                     partition_index=file_entry.get("partition_index"),
                 )
 
-                # Parse and insert
-                bookmark = self._parse_url_file(db_path, file_entry, run_id)
+                # Parse and insert; a file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    bookmark = self._parse_url_file(db_path, file_entry, run_id)
+
+                    if bookmark and bookmark.get("url"):
+                        insert_bookmark_row(
+                            conn,
+                            evidence_id=evidence_id,
+                            **bookmark
+                        )
+
+                        # Collect URL for unified urls table (dual-write)
+                        url = bookmark["url"]
+                        if not url.startswith(("javascript:", "data:")):
+                            try:
+                                parsed = urlparse(url)
+                                browser = file_entry.get("browser", "ie")
+                                user = file_entry.get("user", "unknown")
+                                file_url_records.append({
+                                    "url": url,
+                                    "domain": parsed.netloc or None,
+                                    "scheme": parsed.scheme or None,
+                                    "discovered_by": bookmark.get("discovered_by", f"{self.metadata.name}:{self.metadata.version}:{run_id}"),
+                                    "run_id": run_id,
+                                    "source_path": file_entry.get("logical_path", ""),
+                                    "context": f"bookmark:{browser}:{user}",
+                                    "first_seen_utc": bookmark.get("date_added"),
+                                })
+                            except Exception as e:
+                                LOGGER.debug("Failed to parse URL for cross-post: %s - %s", url[:100], e)
+
+                        update_inventory_ingestion_status(
+                            conn,
+                            inventory_id=inventory_id,
+                            status="ok",
+                            records_parsed=1,
+                        )
+                    else:
+                        update_inventory_ingestion_status(
+                            conn,
+                            inventory_id=inventory_id,
+                            status="ok",
+                            records_parsed=0,
+                            notes="No URL found in file",
+                        )
 
                 if bookmark and bookmark.get("url"):
-                    insert_bookmark_row(
-                        evidence_conn,
-                        evidence_id=evidence_id,
-                        **bookmark
-                    )
                     total_bookmarks += 1
-
-                    # Collect URL for unified urls table (dual-write)
-                    url = bookmark["url"]
-                    if not url.startswith(("javascript:", "data:")):
-                        try:
-                            parsed = urlparse(url)
-                            browser = file_entry.get("browser", "ie")
-                            user = file_entry.get("user", "unknown")
-                            url_records.append({
-                                "url": url,
-                                "domain": parsed.netloc or None,
-                                "scheme": parsed.scheme or None,
-                                "discovered_by": bookmark.get("discovered_by", f"{self.metadata.name}:{self.metadata.version}:{run_id}"),
-                                "run_id": run_id,
-                                "source_path": file_entry.get("logical_path", ""),
-                                "context": f"bookmark:{browser}:{user}",
-                                "first_seen_utc": bookmark.get("date_added"),
-                            })
-                        except Exception as e:
-                            LOGGER.debug("Failed to parse URL for cross-post: %s - %s", url[:100], e)
-
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="ok",
-                        records_parsed=1,
-                    )
-                else:
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="ok",
-                        records_parsed=0,
-                        notes="No URL found in file",
-                    )
+                    url_records.extend(file_url_records)
 
             except Exception as e:
                 error_msg = f"Failed to parse {file_entry.get('extracted_path')}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
+                if inventory_id:
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=str(e),
+                    )
 
-        # Cross-post URLs to unified urls table for analysis
+        if callbacks.is_cancelled():
+            return {"bookmarks": total_bookmarks, "urls": 0}
+
+        # Cross-post URLs to unified urls table for analysis (a write error
+        # ends the ingestion: it is rolled back)
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                LOGGER.debug("Cross-posted %d favorite URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post favorite URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            LOGGER.debug("Cross-posted %d favorite URLs to urls table", len(url_records))
 
         evidence_conn.commit()
 
@@ -498,17 +520,11 @@ class IEFavoritesExtractor(BaseExtractor):
             total_bookmarks, len(url_records), failed_files
         )
 
-        return {"bookmarks": total_bookmarks, "urls": len(url_records)}
+        return {"bookmarks": total_bookmarks, "urls": len(url_records), "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""
@@ -588,9 +604,14 @@ class IEFavoritesExtractor(BaseExtractor):
         evidence_fs,
         file_info: Dict,
         output_dir: Path,
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy .url file from evidence to workspace."""
+        """Copy .url file from evidence to workspace.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         source_path = file_info["logical_path"]
         user = file_info.get("user", "unknown")
         name = file_info.get("name", "unknown")
@@ -603,7 +624,6 @@ class IEFavoritesExtractor(BaseExtractor):
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         partition_index = file_info.get("partition_index", 0)
         base_filename = f"p{partition_index}_{safe_user}_{safe_folder}_{path_hash}_{name}"
-        dest_path = output_dir / f"{base_filename}.url"
 
         # Get original timestamps from evidence BEFORE copying
         crtime_epoch = None
@@ -618,6 +638,10 @@ class IEFavoritesExtractor(BaseExtractor):
 
         # Read and write file
         file_content = evidence_fs.read_file(source_path)
+        # The hash is short: two paths with the same hash get numbered copies
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(f"{base_filename}.url", 200), source_path)
         dest_path.write_bytes(file_content)
 
         # Calculate hashes
@@ -629,7 +653,7 @@ class IEFavoritesExtractor(BaseExtractor):
             "size_bytes": len(file_content),
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path),
+            "extracted_path": stored_path(dest_path, output_dir),
             "logical_path": source_path,
             "browser": file_info.get("browser", "ie"),
             "user": user,

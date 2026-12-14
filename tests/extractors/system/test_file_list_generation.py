@@ -235,6 +235,7 @@ def test_fls_runs_on_a_partition_without_recognised_file_system(generator, fake_
         "length": 2048 * 512,
         "block_size": 512,
         "filesystem_readable": False,
+        "encryption_type": "none",
         "entries_added": 0,
         "entries": 0,
         "listed": False,
@@ -263,6 +264,75 @@ def test_fls_runs_on_a_partition_without_recognised_file_system(generator, fake_
     assert listed["listed"] is True
     assert listed["fls_failed"] is False
     assert listed["reason"] is None
+
+
+@pytest.mark.parametrize(("encryption_type", "name"), [("bitlocker", "BitLocker"), ("luks", "LUKS")])
+def test_partition_with_an_encryption_signature_names_it_in_record_and_reason(
+    generator, fake_fls, detected, encryption_type, name
+):
+    """Issue #43: the record carries encryption_type, and the reason names the signature first."""
+    detected.partitions = [
+        partition(1, EFI, "EFI system partition"),
+        partition(2, WINDOWS, readable=False, encryption_type=encryption_type),
+    ]
+    fake_fls.set_listing(EFI, allocated=["/EFI/a.efi"])
+    fake_fls.set_failure(WINDOWS, exit_code=1, stderr="Possible encryption detected (High entropy (8.00))")
+
+    result = generator.generate()
+
+    assert result.success is True
+    signed = record(result, 2)
+    assert signed["encryption_type"] == encryption_type
+    assert signed["listed"] is False
+    assert signed["reason"] == (
+        f"the partition has a {name} signature; "
+        "pytsk3 could not open a file system on the partition; fls failed ("
+        "allocated pass: exit code 1: Possible encryption detected (High entropy (8.00)); "
+        "deleted pass: exit code 1: Possible encryption detected (High entropy (8.00)))"
+    )
+    assert record(result, 1)["encryption_type"] == "none"
+
+
+def test_listed_partition_with_a_signature_keeps_it_in_the_record_without_reason(generator, fake_fls, detected):
+    """A BitLocker To Go volume can be readable as FAT: listed, so no reason."""
+    detected.partitions = [partition(1, EFI, "FAT32", encryption_type="bitlocker")]
+    fake_fls.set_listing(EFI, allocated=["/BitLockerToGo.exe"])
+
+    result = generator.generate()
+
+    only = record(result, 1)
+    assert (only["listed"], only["encryption_type"], only["reason"]) == (True, "bitlocker", None)
+
+
+def test_partition_info_without_encryption_type_gives_none_in_the_record(generator, fake_fls, detected):
+    """A detection that gives no encryption_type: the record says so (None), and the reason names no signature."""
+    without_key = partition(1, EFI, readable=False)
+    del without_key["encryption_type"]
+    detected.partitions = [without_key, partition(2, WINDOWS)]
+    fake_fls.set_failure(EFI, exit_code=1)
+    fake_fls.set_listing(WINDOWS, allocated=["/a.txt"])
+
+    result = generator.generate()
+
+    only = record(result, 1)
+    assert only["encryption_type"] is None
+    assert "signature" not in only["reason"]
+
+
+def test_partition_whose_header_could_not_be_read_carries_it_and_names_no_signature(generator, fake_fls, detected):
+    """"unreadable": nothing was checked; the record has the value as given, the reason no signature."""
+    detected.partitions = [partition(1, EFI), partition(2, WINDOWS, readable=False, encryption_type="unreadable")]
+    fake_fls.set_listing(EFI, allocated=["/a.txt"])
+    fake_fls.set_failure(WINDOWS, exit_code=1)
+
+    result = generator.generate()
+
+    unread = record(result, 2)
+    assert unread["encryption_type"] == "unreadable"
+    assert unread["reason"] == (
+        "pytsk3 could not open a file system on the partition; "
+        "fls failed (allocated pass: exit code 1; deleted pass: exit code 1)"
+    )
 
 
 def test_readable_partition_on_which_fls_fails_names_only_fls(generator, fake_fls, detected):
@@ -504,7 +574,75 @@ def test_indexes_exist_after_a_failed_generation(generator, fake_fls, detected, 
         "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'file_list'"
     )}
     assert set(generator_module.FILE_LIST_INDEXES) <= names
-    assert "idx_file_list_unique_path" in names
+    # The unique key of #159; the former path-only index is gone
+    assert "idx_file_list_unique_entry" in names
+    assert "idx_file_list_unique_path" not in names
+
+
+# ---------------------------------------------------------------------------
+# A live file and deleted entries with the same path (#159)
+# ---------------------------------------------------------------------------
+
+def _listing_with_twins(fake_fls) -> None:
+    """The first pass lists deleted names too, in the order of the directory:
+    here a deleted entry before the live file of its path. The deleted pass
+    lists the deleted entries once more."""
+    deleted = [
+        bodyfile_line("/Windows/System32/config/SOFTWARE", inode="0", size=0, deleted=True),
+        bodyfile_line("/Users/a/Preferences", inode="200-128-1", deleted=True),
+        bodyfile_line("/Users/a/Preferences", inode="300-128-1", deleted=True),
+    ]
+    allocated = deleted[:1] + [
+        bodyfile_line("/Windows/System32/config/SOFTWARE", inode="42105-128-3", size=4096),
+        bodyfile_line("/Users/a/Preferences", inode="100-128-1"),
+    ] + deleted[1:]
+    (fake_fls.folder / f"allocated_{WINDOWS}").write_text("".join(f"{line}\n" for line in allocated))
+    (fake_fls.folder / f"deleted_{WINDOWS}").write_text("".join(f"{line}\n" for line in deleted))
+
+
+def test_live_and_deleted_entries_of_one_path_are_all_kept(generator, fake_fls, detected, evidence_db):
+    detected.partitions = [partition(2, WINDOWS)]
+    _listing_with_twins(fake_fls)
+
+    result = generator.generate()
+
+    assert result.success is True
+    rows = evidence_db.execute(
+        "SELECT file_path, deleted, inode, size_bytes FROM file_list ORDER BY id"
+    ).fetchall()
+    # In the order fls listed them; the deleted pass adds nothing
+    assert [tuple(row) for row in rows] == [
+        ("/Windows/System32/config/SOFTWARE", 1, "0", 0),
+        ("/Windows/System32/config/SOFTWARE", 0, "42105-128-3", 4096),
+        ("/Users/a/Preferences", 0, "100-128-1", 10),
+        ("/Users/a/Preferences", 1, "200-128-1", 10),
+        ("/Users/a/Preferences", 1, "300-128-1", 10),
+    ]
+    assert result.total_files == 5
+
+
+def test_discovery_gives_the_live_file_and_on_request_every_deleted_entry(
+    generator, fake_fls, detected, evidence_db, case_context
+):
+    detected.partitions = [partition(2, WINDOWS)]
+    _listing_with_twins(fake_fls)
+    generator.generate()
+
+    live = discover_from_file_list(
+        evidence_db, case_context.evidence_id, filename_patterns=["SOFTWARE", "Preferences"],
+    )
+    assert sorted((m.file_path, m.inode) for m in live.get_all_matches()) == [
+        ("/Users/a/Preferences", 100),
+        ("/Windows/System32/config/SOFTWARE", 42105),
+    ]
+
+    every = discover_from_file_list(
+        evidence_db, case_context.evidence_id, filename_patterns=["Preferences"],
+        exclude_deleted=False,
+    )
+    assert sorted((m.deleted, m.inode) for m in every.get_all_matches()) == [
+        (False, 100), (True, 200), (True, 300),
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -1,15 +1,15 @@
 """Addresses subtab widget."""
 from __future__ import annotations
 
-import logging
-
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QMenu
+from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu
+from app.common.gui_text import PlainLabel
 
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .profile_tokens_model import AutofillProfileTokensTableModel
 from .dialog import AutofillDetailsDialog
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AddressesSubtab(BaseArtifactSubtab):
@@ -21,7 +21,7 @@ class AddressesSubtab(BaseArtifactSubtab):
     def _setup_filters(self, fl: QHBoxLayout):
         self.browser_filter = self._add_browser_filter(fl)
 
-        fl.addWidget(QLabel("Field Type:"))
+        fl.addWidget(PlainLabel("Field Type:"))
         self.field_filter = QLineEdit()
         self.field_filter.setPlaceholderText("Filter by field type...")
         self.field_filter.setMaximumWidth(200)
@@ -48,8 +48,7 @@ class AddressesSubtab(BaseArtifactSubtab):
         t.setColumnWidth(7, 140)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:

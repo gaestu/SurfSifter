@@ -26,11 +26,9 @@ Usage:
 from __future__ import annotations
 
 import enum
-import logging
 import os
 import re
 import shlex
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -41,15 +39,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
+
+from core import executable_lookup
 
 from .modules import ModuleRegistry
 from .appendix import AppendixRegistry
 from .database import get_custom_sections, get_section_modules, get_appendix_modules
 from .locales import get_translations, DEFAULT_LOCALE, TranslationDict
 from .paths import get_templates_dir
+from .pdf_cards import cards_not_printed, language_of, with_notice
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 # Template directory
@@ -215,10 +218,7 @@ class ReportBuilder:
         self._data = ReportData(locale=locale)
 
         # Jinja2 environment
-        self._env = Environment(
-            loader=FileSystemLoader(TEMPLATES_DIR),
-            autoescape=True,
-        )
+        self._env = report_environment(FileSystemLoader(TEMPLATES_DIR))
 
     def take_db_connection_ownership(self) -> "ReportBuilder":
         """Mark the builder's database connection for worker-owned cleanup."""
@@ -511,14 +511,14 @@ class ReportBuilder:
                         section_data.modules.append({
                             "module_id": module_id,
                             "config": config,
-                            "rendered_html": f'<p class="text-muted">Error rendering module: {e}</p>',
+                            "rendered_html": f'<p class="text-muted">Error rendering module: {escaped_text(e)}</p>',
                         })
                 else:
                     logger.warning(f"Module not found: {module_id}")
                     section_data.modules.append({
                         "module_id": module_id,
                         "config": config,
-                        "rendered_html": f'<p class="text-muted">Module not found: {module_id}</p>',
+                        "rendered_html": f'<p class="text-muted">Module not found: {escaped_text(module_id)}</p>',
                     })
 
             self._data.sections.append(section_data)
@@ -559,6 +559,8 @@ class ReportBuilder:
             render_config["_locale"] = self._locale
             render_config["_translations"] = self._translations
             render_config["_date_format"] = self._data.date_format
+            # The date of the report, as the page footer shows it
+            render_config["_report_date"] = self._format_author_date()
             # Forward progress / cancellation hooks to modules
             if progress_callback is not None:
                 render_config["_progress_callback"] = progress_callback
@@ -594,7 +596,7 @@ class ReportBuilder:
                             "module_id": module_id,
                             "config": config,
                             "title": title or module_id,
-                            "rendered_html": f'<p class="text-muted">Error rendering appendix module: {e}</p>',
+                            "rendered_html": f'<p class="text-muted">Error rendering appendix module: {escaped_text(e)}</p>',
                         }
                     )
             else:
@@ -604,7 +606,7 @@ class ReportBuilder:
                         "module_id": module_id,
                         "config": config,
                         "title": title or module_id,
-                        "rendered_html": f'<p class="text-muted">Appendix module not found: {module_id}</p>',
+                        "rendered_html": f'<p class="text-muted">Appendix module not found: {escaped_text(module_id)}</p>',
                     }
                 )
 
@@ -844,7 +846,7 @@ class ReportGenerator:
             "microsoft-edge",
             "msedge",
         ):
-            resolved = shutil.which(name)
+            resolved = executable_lookup.find_executable(name)
             if resolved:
                 _add_candidate(resolved)
 
@@ -869,6 +871,9 @@ class ReportGenerator:
                 "Microsoft/Edge/Application/msedge.exe",
             )
             for base_dir in program_files:
+                # A variable that is not set would give a path below the start folder
+                if not base_dir or not os.path.isabs(base_dir):
+                    continue
                 for suffix in suffixes:
                     _add_candidate(str(Path(base_dir) / suffix))
 
@@ -1054,8 +1059,8 @@ class ReportGenerator:
 
         try:
             # Create PDF with WeasyPrint
-            doc = weasyprint.HTML(string=html_content, base_url=str(TEMPLATES_DIR))
-            doc.write_pdf(str(output_path))
+            document = self._layout_with_every_card_named(weasyprint, html_content)
+            document.write_pdf(str(output_path))
 
             logger.info(f"PDF generated: {output_path}")
             return True
@@ -1063,6 +1068,43 @@ class ReportGenerator:
         except Exception as e:
             logger.error(f"Failed to generate PDF: {e}")
             raise
+
+    @staticmethod
+    def _layout_with_every_card_named(weasyprint: Any, html_content: str) -> Any:
+        """
+        Lay out ``html_content``; a card that the pages do not hold whole is named at the end (#212).
+
+        WeasyPrint leaves out a card of an image or download grid that is
+        taller than a page. The pages laid out are checked
+        (``reports.pdf_cards``); when a card is not held whole, the document is
+        laid out again with a notice at its end that names the picture. The
+        notice comes after every card, so it does not move one; the check is
+        made again on the new layout all the same.
+        """
+        source = weasyprint.HTML(string=html_content, base_url=str(TEMPLATES_DIR))
+        document = source.render()
+        translations = get_translations(language_of(source))
+        missing: List[Tuple[str, str]] = []
+        while True:
+            try:
+                found = cards_not_printed(source, document)
+            except Exception:
+                # The check reads boxes of WeasyPrint; the PDF is written all the same
+                logger.warning("The cards of the PDF could not be checked", exc_info=True)
+                return document
+            new = [card for card in found if card not in missing]
+            if not new:
+                return document
+            missing += new
+            logger.warning(
+                "%d picture card(s) did not fit on a page and are named at the end of the PDF: %s",
+                len(missing),
+                "; ".join(name for name, _ in missing),
+            )
+            source = weasyprint.HTML(
+                string=with_notice(html_content, missing, translations), base_url=str(TEMPLATES_DIR)
+            )
+            document = source.render()
 
     def generate_appendix_pdf(
         self,

@@ -237,7 +237,7 @@ def test_writer_embeds_tag_and_reference_thumbnails(tmp_path):
                 "sections": [
                     {
                         "label": "Images",
-                        "headers": ("Filename", "Path", "Timestamp"),
+                        "headers": ("Filename", "Path of the copy", "Timestamp"),
                         "rows": [["a.jpg", "img/a.jpg", "2025-01-01T00:00:00Z"]],
                         "thumbnail_bytes": [JPEG_1X1],
                         "total": 1,
@@ -249,7 +249,7 @@ def test_writer_embeds_tag_and_reference_thumbnails(tmp_path):
             {
                 "list_name": "known",
                 "kind": "image",
-                "headers": ("Filename", "Path", "MD5"),
+                "headers": ("Filename", "Path of the copy", "MD5"),
                 "rows": [["b.jpg", "img/b.jpg", "abc"]],
                 "thumbnail_bytes": [JPEG_1X1],
                 "total": 1,

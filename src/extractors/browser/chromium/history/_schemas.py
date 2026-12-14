@@ -19,7 +19,7 @@ References:
 
 from __future__ import annotations
 
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 
 
 # =============================================================================
@@ -52,7 +52,7 @@ KNOWN_HISTORY_TABLES: Set[str] = {
     # Cluster/annotation tables (Chromium 100+, not yet extracted)
     "clusters",
     "clusters_and_visits",
-    "context_annotations",
+    "context_annotations",  # except page_end_reason, total_foreground_duration (#9)
     "content_annotations",
     "visit_context_annotations",
 
@@ -222,6 +222,43 @@ def get_transition_core_name(transition: int) -> str:
 
     core_type = transition & TRANSITION_CORE_MASK
     return TRANSITION_CORE_TYPES.get(core_type, f"UNKNOWN_{core_type}")
+
+
+# =============================================================================
+# Page End Reasons (context_annotations.page_end_reason)
+# =============================================================================
+# How a page load ended. The names are those of the enum PageEndReason in
+# components/page_load_metrics/common/page_end_reason.h of the Chromium source
+# (read from the main branch at commit 80fd15386a93, 2026-12-09), in lower
+# case. That file says its values are not renumbered or reused; a code that is
+# not listed here (one added later) is named unknown_<code>.
+
+PAGE_END_REASONS: Dict[int, str] = {
+    0: "end_none",
+    1: "end_reload",
+    2: "end_forward_back",
+    3: "end_client_redirect",
+    4: "end_new_navigation",
+    5: "end_stop",
+    6: "end_close",
+    7: "end_provisional_load_failed",
+    8: "end_render_process_gone",
+    9: "end_other",
+    10: "end_hidden",
+    11: "end_app_enter_background",
+}
+
+
+def decode_page_end_reason(code: Optional[int]) -> Optional[str]:
+    """
+    Name of a Chromium page end reason code.
+
+    Returns None for None, the name of PAGE_END_REASONS for a known code and
+    ``unknown_<code>`` for any other code.
+    """
+    if code is None:
+        return None
+    return PAGE_END_REASONS.get(code, f"unknown_{code}")
 
 
 # =============================================================================

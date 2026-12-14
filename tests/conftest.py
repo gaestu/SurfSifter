@@ -2,11 +2,19 @@
 
 The Qt modal dialog guard (tests/fixtures/qt_modal_guard.py) is active only
 once PySide6 is loaded; GUI-specific fixtures live in tests/gui/conftest.py.
+tests/fixtures/parallel_report_text.py keeps a run with ``-n`` alive when a
+test report holds a lone surrogate. tests/fixtures/qt_threads_at_exit.py
+waits for Qt threads that still run when a test process ends.
 """
 
 import pytest
 
-pytest_plugins = ["tests.fixtures.db", "tests.fixtures.qt_modal_guard"]
+pytest_plugins = [
+    "tests.fixtures.db",
+    "tests.fixtures.qt_modal_guard",
+    "tests.fixtures.parallel_report_text",
+    "tests.fixtures.qt_threads_at_exit",
+]
 
 
 @pytest.fixture(autouse=True)

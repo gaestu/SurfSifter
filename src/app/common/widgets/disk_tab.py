@@ -8,12 +8,13 @@ from typing import List, Dict, Any, Optional
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
-    QTableWidgetItem, QCheckBox, QPushButton, QLabel,
+    QTableWidgetItem, QCheckBox, QPushButton, 
     QGroupBox, QHeaderView, QMessageBox
 )
 from PySide6.QtCore import Qt, Signal
+from app.common.gui_text import PlainLabel, shown_item
 
-from .disk_layout import DiskLayoutWidget
+from .disk_layout import DiskLayoutWidget, encryption_text
 
 
 class DiskTabWidget(QWidget):
@@ -43,7 +44,7 @@ class DiskTabWidget(QWidget):
         selection_layout = QVBoxLayout()
 
         # Info label
-        self.info_label = QLabel(
+        self.info_label = PlainLabel(
             "Select which partitions to scan. All partitions are selected by default."
         )
         self.info_label.setWordWrap(True)
@@ -51,21 +52,32 @@ class DiskTabWidget(QWidget):
 
         # Partition table with checkboxes
         self.partition_table = QTableWidget()
-        self.partition_table.setColumnCount(6)
+        self.partition_table.setColumnCount(7)
         self.partition_table.setHorizontalHeaderLabels([
             "Scan",
             "Partition",
             "Size",
             "Type",
             "Filesystem",
+            "Encryption",
             "Files"
         ])
+        self.partition_table.horizontalHeaderItem(5).setToolTip(
+            "BitLocker or LUKS: the partition has the signature of that encryption.\n"
+            "Not detected: no BitLocker or LUKS signature was found; "
+            "encryption of another kind is not checked.\n"
+            "Could not be read: the first 512 bytes of the partition could not be read "
+            "from the image, so nothing was checked.\n"
+            "Not checked: the partitions were detected before this check existed; "
+            "Rescan Partitions checks them."
+        )
         self.partition_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.partition_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.partition_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.partition_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         self.partition_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.partition_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.partition_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeToContents)
         self.partition_table.setSelectionMode(QTableWidget.NoSelection)
         self.partition_table.setEditTriggers(QTableWidget.NoEditTriggers)
         selection_layout.addWidget(self.partition_table)
@@ -159,24 +171,27 @@ class DiskTabWidget(QWidget):
                 self.partition_table.setCellWidget(row, 0, QWidget())
 
             # Partition ID
-            self.partition_table.setItem(row, 1, QTableWidgetItem(str(part['index'])))
+            self.partition_table.setItem(row, 1, shown_item(QTableWidgetItem(), str(part['index'])))
 
             # Size
             size_str = self._format_size(part.get('length', 0))
-            self.partition_table.setItem(row, 2, QTableWidgetItem(size_str))
+            self.partition_table.setItem(row, 2, shown_item(QTableWidgetItem(), size_str))
 
             # Type (description)
             desc = part.get('description', 'Unknown')
-            self.partition_table.setItem(row, 3, QTableWidgetItem(desc))
+            self.partition_table.setItem(row, 3, shown_item(QTableWidgetItem(), desc))
 
             # Filesystem readable
             fs_status = "Yes" if part.get('filesystem_readable') else "No"
-            self.partition_table.setItem(row, 4, QTableWidgetItem(fs_status))
+            self.partition_table.setItem(row, 4, shown_item(QTableWidgetItem(), fs_status))
+
+            # Encryption signature (BitLocker, LUKS, Not detected, Could not be read, Not checked)
+            self.partition_table.setItem(row, 5, shown_item(QTableWidgetItem(), encryption_text(part)))
 
             # File count
             file_count = part.get('root_file_count')
             file_str = str(file_count) if file_count is not None else "-"
-            self.partition_table.setItem(row, 5, QTableWidgetItem(file_str))
+            self.partition_table.setItem(row, 6, shown_item(QTableWidgetItem(), file_str))
 
         # Set slack space checkbox
         self.slack_checkbox.blockSignals(True)

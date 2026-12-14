@@ -10,7 +10,6 @@ Features:
 - Folder hierarchy path reconstruction
 - Schema warning support for unknown JSON keys/types
 - StatisticsCollector integration for run tracking
-- Browser selection config widget (Chromium browsers only)
 
 Bookmark Schema:
 - id, name, url (None for folders)
@@ -28,19 +27,22 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-import uuid
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     require_file_list,
     glob_to_sql_like,
@@ -58,6 +60,7 @@ from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
 )
+from extractors._shared.file_unit import file_unit
 from .._parsers import (
     extract_profile_from_path,
     detect_browser_from_path,
@@ -70,8 +73,9 @@ from .._embedded_discovery import (
 from ._parser import parse_bookmarks_json, get_bookmark_stats
 
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
-from core.database import delete_bookmarks_by_run, delete_extraction_warnings_by_run, delete_urls_by_run
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.bookmarks")
 
@@ -92,8 +96,10 @@ class ChromiumBookmarksExtractor(BaseExtractor):
     - Folder path reconstruction
     - WebKit timestamp conversion to ISO 8601
     - StatisticsCollector integration for run tracking
-    - Browser selection config widget
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("bookmarks", "urls", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -126,33 +132,8 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """
-        Return configuration widget (browser selection).
-
-        Uses BrowserConfigWidget with Chromium browsers.
-        """
-        return BrowserConfigWidget(
-            parent,
-            supported_browsers=get_all_browsers(),
-        )
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Chromium Bookmarks\nFiles: {file_count}\nRun: {data.get('run_id', 'N/A')[:20]}"
-        else:
-            status_text = "Chromium Bookmarks\nNo extraction yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(
         self,
@@ -183,7 +164,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         callbacks.on_step("Initializing Chromium bookmarks extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting Chromium bookmarks extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -213,8 +194,8 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Determine which browsers to search
-        browsers = config.get("browsers") or config.get("selected_browsers") or get_all_browsers()
+        # Every browser of the family: a run has no options (#162)
+        browsers = get_all_browsers()
         evidence_conn = config.get("evidence_conn")
 
         # Find the bookmark files through the file list, the only source (#91)
@@ -225,8 +206,8 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                 evidence_conn, evidence_id, browsers, callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "bookmark files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats_collector,
@@ -248,6 +229,8 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         file_index = 0
         # Every file is read from the partition the file list gives for it;
         # a partition that cannot be read is skipped (#79, #90, #111)
+        # The names of the copies of this run: two files never share one
+        output_names = OutputNames(output_dir, own_names=["manifest.json"])
         for partition_index, partition_files in files_by_partition.items():
             try:
                 with open_listed_partition(evidence_fs, partition_index) as partition_fs:
@@ -268,6 +251,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                                 browser,
                                 run_id,
                                 partition_index=partition_index,
+                                output_names=output_names,
                             )
                             manifest_data["files"].append(file_info)
                         except Exception as e:
@@ -335,11 +319,18 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         run_id = manifest_data.get("run_id", "unknown")
         evidence_label = config.get("evidence_label", "")
 
-        # Ingesting the run again replaces its rows (#132). The run id falls
-        # back to "unknown": delete only this extractor's rows.
-        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_urls_by_run(evidence_conn, evidence_id, run_id, discovered_by=[self.metadata.name])
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            (f.get("local_filename") for f in manifest_data.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"bookmarks": 0, "urls": 0, "folders": 0, "failed_files": 0, "warnings": 0}
 
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
@@ -365,7 +356,13 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                 if callbacks.is_cancelled():
                     break
 
-                local_path = output_dir / file_info.get("local_filename", "")
+                # The stored name is relative to the output folder (#174)
+                local_filename = file_info.get("local_filename")
+                if not local_filename:
+                    callbacks.on_log("File not found: the manifest names no local file", level="warning")
+                    failed_files += 1
+                    continue
+                local_path = resolve_stored_path(local_filename, output_dir)
                 if not local_path.exists():
                     callbacks.on_log(f"File not found: {local_path}", level="warning")
                     failed_files += 1
@@ -374,10 +371,12 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                 callbacks.on_progress(i + 1, len(files), f"Parsing {local_path.name}")
 
                 try:
-                    counts = self._ingest_file(
-                        local_path, evidence_conn, evidence_id, file_info, run_id, callbacks,
-                        warning_collector=warning_collector,
-                    )
+                    # A file that fails leaves no row
+                    with file_unit(evidence_conn) as conn:
+                        counts = self._ingest_file(
+                            local_path, conn, evidence_id, file_info, run_id, callbacks,
+                            warning_collector=warning_collector,
+                        )
                     total_bookmarks += counts["total"]
                     total_urls += counts["urls"]
                     total_folders += counts["folders"]
@@ -416,12 +415,6 @@ class ChromiumBookmarksExtractor(BaseExtractor):
     # =========================================================================
     # Private helpers
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"
 
     def _get_tool_version(self) -> str:
         """Get tool version string."""
@@ -517,18 +510,29 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         browser: str,
         run_id: str,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict[str, Any]:
         """
         Extract a single bookmark file from evidence.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
 
         Returns:
             File info dict for manifest
         """
         # Generate safe local filename
-        safe_name = source_path.replace("/", "_").replace("\\", "_")
+        flat_path = source_path.replace("/", "_").replace("\\", "_")
         partition_prefix = f"p{partition_index}_" if partition_index is not None else ""
-        local_filename = f"{partition_prefix}{browser}_{safe_name}"
-        local_path = output_dir / local_filename
+        # One usable file name (a long path is cut and gets a hash of the
+        # whole name). Two paths that give the same name ("a/b_c", "a_b/c")
+        # get numbered copies.
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        local_path = output_names.unique(
+            safe_name(f"{partition_prefix}{browser}_{flat_path}", 200), source_path,
+        )
+        local_filename = local_path.name
 
         # Copy file from evidence using EvidenceFS API
         content = evidence_fs.read_file(source_path)
@@ -595,7 +599,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             # Report JSON parse error to warning collector
             if warning_collector:
                 warning_collector.add_json_parse_error(
-                    filename=source_path or str(local_path),
+                    filename=source_path or local_path.name,
                     error=str(e),
                 )
             raise  # Re-raise to be handled by caller
@@ -644,16 +648,16 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                         })
                 elif bookmark.bookmark_type == "folder":
                     counts["folders"] += 1
+            except sqlite3.Error:
+                # A write error fails the whole file (the caller takes it back)
+                raise
             except Exception as e:
                 LOGGER.debug("Failed to insert bookmark: %s", e)
 
         # Cross-post URLs to unified urls table for analysis
         if url_records:
-            try:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                counts["urls_table"] = len(url_records)
-                LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
-            except Exception as e:
-                LOGGER.debug("Failed to cross-post bookmark URLs: %s", e)
+            insert_urls(evidence_conn, evidence_id, url_records)
+            counts["urls_table"] = len(url_records)
+            LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
 
         return counts

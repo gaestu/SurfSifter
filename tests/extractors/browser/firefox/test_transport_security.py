@@ -258,8 +258,9 @@ class TestExtractionPerPartition:
         assert entry["sha256"] == hashlib.sha256(CONTENT_P1).hexdigest()
         assert entry["fs_type"] == "fs-of-partition-1"
         assert entry["forensic_path"] == f"p1:/{HSTS_PATH}"
-        assert Path(entry["extracted_path"]).read_bytes() == CONTENT_P1
-        assert Path(entry["extracted_path"]).name == entry["local_filename"]
+        # The path is relative to the output folder (#174)
+        assert (output_dir / entry["extracted_path"]).read_bytes() == CONTENT_P1
+        assert entry["extracted_path"] == entry["local_filename"]
         assert manifest["skipped_files"] == []
 
         assert opened_partitions == {}, "the open partition must not be opened a second time"
@@ -314,8 +315,8 @@ class TestExtractionPerPartition:
         assert by_partition[1]["md5"] == hashlib.md5(CONTENT_P1).hexdigest()
         assert by_partition[2]["md5"] == hashlib.md5(CONTENT_P2).hexdigest()
         assert by_partition[1]["extracted_path"] != by_partition[2]["extracted_path"]
-        assert Path(by_partition[1]["extracted_path"]).read_bytes() == CONTENT_P1
-        assert Path(by_partition[2]["extracted_path"]).read_bytes() == CONTENT_P2
+        assert (output_dir / by_partition[1]["extracted_path"]).read_bytes() == CONTENT_P1
+        assert (output_dir / by_partition[2]["extracted_path"]).read_bytes() == CONTENT_P2
 
     def test_ingestion_records_partition_index(
         self, extractor, roots, output_dir, callbacks, evidence_db, case_context, opened_partitions
@@ -374,9 +375,11 @@ class TestExtractionPerPartition:
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
         assert [row["partition_index"] for row in rows] == [1]
 
-    def test_browser_comes_from_the_path_and_selection_filters(
+    def test_browser_comes_from_the_path(
         self, extractor, roots, output_dir, callbacks, evidence_db, case_context
     ):
+        """Every browser of the family is searched (#162); each file gets the
+        browser of its path."""
         for path in (HSTS_PATH, ESR_PATH, TOR_PATH):
             write_file(roots[1], path, CONTENT_P1)
             add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", 1)
@@ -390,12 +393,6 @@ class TestExtractionPerPartition:
             f"/{ESR_PATH}": ("firefox_esr", "alice", "xyz789.default-esr"),
             f"/{TOR_PATH}": ("tor", "alice", "profile.default"),
         }
-
-        _, manifest = run_extraction(
-            extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id,
-            browsers=["tor"],
-        )
-        assert [e["logical_path"] for e in manifest["files"]] == [f"/{TOR_PATH}"]
 
 
 class TestPartitionCannotBeOpened:
@@ -729,7 +726,8 @@ class TestOutputNames:
         paths = [entry["extracted_path"] for entry in manifest["files"]]
         assert len(set(paths)) == 2
         for entry in manifest["files"]:
-            assert hashlib.sha256(Path(entry["extracted_path"]).read_bytes()).hexdigest() == entry["sha256"]
+            content = (output_dir / entry["extracted_path"]).read_bytes()
+            assert hashlib.sha256(content).hexdigest() == entry["sha256"]
 
     def test_long_profile_name_is_shortened(
         self, extractor, roots, output_dir, callbacks, evidence_db, case_context

@@ -6,7 +6,6 @@ Uses :class:`BaseTask` (QRunnable) so it runs on the shared
 """
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,8 +14,9 @@ from typing import Any, Dict, List, Optional
 from app.services.evidence_access import EvidenceAccessError, open_evidence_fs
 from app.services.workers import BaseTask
 from core.evidence_fs import EvidenceFS
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass

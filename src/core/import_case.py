@@ -14,7 +14,9 @@ Validation Steps:
 Collision Strategies:
     - CANCEL: Abort import if case already exists
     - RENAME: Import with "-imported" suffix (e.g., CASE-001-imported)
-    - OVERWRITE: Replace existing case (requires case_id confirmation)
+    - OVERWRITE: Replace existing case (requires case_id confirmation); the
+      folder of the existing case is not deleted but renamed beside itself
+      (``<case folder>.replaced-<UTC time>``)
 
 Example:
     >>> from core.import_case import import_case, ImportOptions, CollisionStrategy
@@ -30,7 +32,6 @@ Example:
 from __future__ import annotations
 
 import json
-import logging
 import os
 import shutil
 import sqlite3
@@ -38,14 +39,17 @@ import tempfile
 import time
 import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Callable, List, Optional
 
 from core.database import DatabaseManager
 from core.export import EXPORT_FORMAT_VERSION, FileEntry, _calculate_file_sha256
+from core.output_paths import contained_path, safe_name
+from core.logging import get_logger
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 # Schema versions we can import
 # Version 1: Consolidated schema
@@ -54,6 +58,10 @@ LOGGER = logging.getLogger(__name__)
 SUPPORTED_SCHEMA_VERSIONS = [1, 2, 3]
 MIN_SCHEMA_VERSION = 1
 MAX_SCHEMA_VERSION = 3
+
+# OVERWRITE keeps the case it replaces: its folder is renamed to
+# ``<case folder>.replaced-<UTC time>`` (``-2``, ``-3``, ... if that is taken)
+REPLACED_FOLDER_INFIX = ".replaced-"
 
 
 class CollisionStrategy(Enum):
@@ -101,6 +109,8 @@ class ImportResult:
         total_size_bytes: Total size of extracted data
         duration_seconds: Time taken to complete import
         error_message: Error message if failed (None if succeeded)
+        replaced_case_path: With OVERWRITE, the folder the replaced case was
+            moved to (None if no case was replaced)
     """
 
     success: bool
@@ -110,6 +120,7 @@ class ImportResult:
     total_size_bytes: int = 0
     duration_seconds: float = 0.0
     error_message: Optional[str] = None
+    replaced_case_path: Optional[Path] = None
 
 
 def validate_export_package(
@@ -317,6 +328,18 @@ def validate_export_package(
     return result
 
 
+def case_folder_name(case_id: object) -> str:
+    """
+    The folder name of an imported case.
+
+    The case id of the package, made one usable folder name
+    (``core.output_paths.safe_name``): it has no path separator and is never
+    ``.`` or ``..``, so the case folder lies directly in the cases folder.
+    A case id that is usable as a folder name stays as it is.
+    """
+    return safe_name(case_id)
+
+
 def detect_case_collision(case_id: str, cases_dir: Path) -> bool:
     """
     Check if a case with the given ID already exists.
@@ -324,7 +347,8 @@ def detect_case_collision(case_id: str, cases_dir: Path) -> bool:
     Uses find_case_database() to look for case database files.
 
     Args:
-        case_id: Case identifier to check
+        case_id: Case identifier to check, as the package gives it (the
+            folder that is checked is ``case_folder_name(case_id)``)
         cases_dir: Root directory containing all cases
 
     Returns:
@@ -334,8 +358,18 @@ def detect_case_collision(case_id: str, cases_dir: Path) -> bool:
         >>> if detect_case_collision("CASE-001", Path("/cases")):
         ...     print("Case already exists")
     """
+    return _case_folder_collision(case_folder_name(case_id), cases_dir)
+
+
+def _case_folder_collision(folder_name: str, cases_dir: Path) -> bool:
+    """True if the folder of that name in ``cases_dir`` holds a case.
+
+    ``folder_name`` is a folder name already (``case_folder_name`` is not
+    applied again: a changed name would be changed a second time).
+    """
     from core.database import find_case_database
-    case_folder = cases_dir / case_id
+    case_id = folder_name
+    case_folder = cases_dir / folder_name
 
     # Check if case folder exists and contains a case database
     exists = case_folder.exists() and find_case_database(case_folder) is not None
@@ -404,6 +438,117 @@ class _ImportCancelled(Exception):
     pass
 
 
+class _ImportNotPlaced(Exception):
+    """The imported case could not be moved into place.
+
+    Its text says what became of the case that was to be replaced; it is the
+    error message of the ImportResult.
+    """
+
+
+def _utc_now() -> datetime:
+    """The time in the name of a replaced case folder (a function, so a test can fix it)."""
+    return datetime.now(timezone.utc)
+
+
+def _replaced_case_folder(case_folder: Path) -> Path:
+    """The free name beside ``case_folder`` that the case it holds is moved to.
+
+    ``<case folder>.replaced-<UTC YYYYMMDDTHHMMSSZ>``; a name that is taken
+    (an earlier replaced case, two imports in the same second) gets ``-2``,
+    ``-3``, ... A name is taken by anything there, also a link or a file.
+    """
+    stamp = _utc_now().astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base = f"{case_folder.name}{REPLACED_FOLDER_INFIX}{stamp}"
+    candidate = case_folder.with_name(base)
+    number = 2
+    while os.path.lexists(candidate):
+        candidate = case_folder.with_name(f"{base}-{number}")
+        number += 1
+    return candidate
+
+
+def _move_case_into_place(temp_case_folder: Path, dest_case_folder: Path) -> Optional[Path]:
+    """Move the unpacked case to ``dest_case_folder``, keeping a case that is there.
+
+    A case folder that is there (OVERWRITE) is renamed beside itself first
+    (``_replaced_case_folder``); nothing is deleted. Both steps are renames
+    in the cases folder (the temporary folder lies in it), so at every moment
+    either the old or the new case is complete under the case folder name.
+    If the imported case cannot be moved into place, the old folder is
+    renamed back.
+
+    Returns:
+        The folder the replaced case is in now, or None if none was replaced
+
+    Raises:
+        _ImportNotPlaced: the imported case is not in place; the text says
+            where the old case is
+    """
+    replaced_folder: Optional[Path] = None
+    if os.path.lexists(dest_case_folder):
+        replaced_folder = _replaced_case_folder(dest_case_folder)
+        try:
+            os.rename(dest_case_folder, replaced_folder)
+        except OSError as exc:
+            raise _ImportNotPlaced(
+                f"The existing case folder could not be renamed to {replaced_folder} "
+                f"({exc}). Nothing was replaced: the existing case is in "
+                f"{dest_case_folder} as before."
+            ) from exc
+        LOGGER.warning(
+            "Overwrite: existing case folder %s renamed to %s",
+            dest_case_folder, replaced_folder,
+        )
+
+    try:
+        os.rename(temp_case_folder, dest_case_folder)
+    except OSError as exc:
+        if replaced_folder is None:
+            raise _ImportNotPlaced(
+                f"The imported case could not be moved to {dest_case_folder} ({exc})."
+            ) from exc
+        try:
+            os.rename(replaced_folder, dest_case_folder)
+        except OSError as restore_exc:
+            LOGGER.error(
+                "The replaced case could not be renamed back from %s to %s: %s",
+                replaced_folder, dest_case_folder, restore_exc,
+            )
+            raise _ImportNotPlaced(
+                f"The imported case could not be moved to {dest_case_folder} ({exc}), "
+                f"and the existing case could not be renamed back ({restore_exc}). "
+                f"Nothing was replaced: the existing case is complete in {replaced_folder}."
+            ) from exc
+        LOGGER.warning("Overwrite failed; existing case renamed back to %s", dest_case_folder)
+        raise _ImportNotPlaced(
+            f"The imported case could not be moved to {dest_case_folder} ({exc}). "
+            f"Nothing was replaced: the existing case is in {dest_case_folder} as before."
+        ) from exc
+
+    return replaced_folder
+
+
+def _log_replaced_case(
+    case_folder: Path, case_id: str, zip_path: Path, replaced_folder: Path
+) -> None:
+    """Write the line to the case audit log of the imported case that it replaced a case."""
+    from core.audit_logging import CaseLogger
+
+    case_db = _find_case_database_in_folder(case_folder)
+    if not case_db:
+        LOGGER.warning(
+            "No case database in %s: the replaced case (%s) is not written to its audit log",
+            case_folder, replaced_folder,
+        )
+        return
+    case_logger = CaseLogger(case_folder, case_id, case_db)
+    try:
+        case_logger.log_case_replaced_by_import(str(zip_path), str(replaced_folder))
+    finally:
+        case_logger.close()
+
+
 def import_case(
     zip_path: Path,
     dest_cases_dir: Path,
@@ -421,7 +566,10 @@ def import_case(
 
     Security:
         - Validates all paths against zip slip attacks
-        - Extracts to temp directory first, then moves atomically
+        - Extracts to temp directory first, then moves it into place by a
+          rename; with OVERWRITE the existing case folder is renamed to
+          ``<case folder>.replaced-<UTC time>`` first and is never deleted
+          (renamed back if the imported case cannot be moved into place)
         - Cleans up partial extraction on failure or cancellation
 
     Args:
@@ -481,8 +629,16 @@ def import_case(
         file_list = manifest.get("file_list", [])
 
         # Handle collision
-        collision = detect_case_collision(original_case_id, dest_cases_dir)
-        final_case_id = original_case_id
+        # The folder of the case is named after the case id of the package;
+        # an id that is not usable as one folder name is changed
+        folder_case_id = case_folder_name(original_case_id)
+        if folder_case_id != original_case_id:
+            LOGGER.warning(
+                "Case id %r is not usable as a folder name; the case is imported as %s",
+                original_case_id, folder_case_id,
+            )
+        collision = _case_folder_collision(folder_case_id, dest_cases_dir)
+        final_case_id = folder_case_id
 
         if collision:
             if options.collision_strategy == CollisionStrategy.CANCEL:
@@ -496,11 +652,11 @@ def import_case(
                 suffix_num = 1
                 while True:
                     if suffix_num == 1:
-                        final_case_id = f"{original_case_id}-imported"
+                        final_case_id = f"{folder_case_id}-imported"
                     else:
-                        final_case_id = f"{original_case_id}-imported-{suffix_num}"
+                        final_case_id = f"{folder_case_id}-imported-{suffix_num}"
 
-                    if not detect_case_collision(final_case_id, dest_cases_dir):
+                    if not _case_folder_collision(final_case_id, dest_cases_dir):
                         break
                     suffix_num += 1
 
@@ -523,10 +679,11 @@ def import_case(
                 LOGGER.warning("Overwrite confirmed for: %s", original_case_id)
 
         # Determine final destination
-        dest_case_folder = dest_cases_dir / final_case_id
+        # (checked again: the folder lies in the cases folder)
+        dest_case_folder = contained_path(dest_cases_dir, final_case_id)
 
         # Check if destination already exists (outside collision strategy)
-        if dest_case_folder.exists() and options.collision_strategy != CollisionStrategy.OVERWRITE:
+        if os.path.lexists(dest_case_folder) and options.collision_strategy != CollisionStrategy.OVERWRITE:
             # This shouldn't happen if collision detection worked, but be safe
             error_msg = f"Destination folder already exists: {dest_case_folder}"
             LOGGER.error(error_msg)
@@ -591,15 +748,33 @@ def import_case(
                 duration_seconds=time.time() - start_time
             )
 
-        # Atomic move from temp to final destination
-        if dest_case_folder.exists():
-            # OVERWRITE strategy: remove existing first
-            LOGGER.warning("Removing existing case for overwrite: %s", dest_case_folder)
-            shutil.rmtree(dest_case_folder)
-
-        # Move extracted case to final location
-        shutil.move(str(temp_case_folder), str(dest_case_folder))
-        temp_extract_dir.rmdir()  # Clean up empty temp parent
+        # Move from temp to final destination. A case folder that is there
+        # (OVERWRITE) is not deleted: it is renamed to
+        # "<case folder>.replaced-<UTC time>" beside itself, then the imported
+        # case is renamed into place. Both are renames in the cases folder, so
+        # either the old or the new case is complete at every moment; if the
+        # second rename fails, the old folder is renamed back. The application
+        # never deletes the replaced folder.
+        try:
+            replaced_folder = _move_case_into_place(temp_case_folder, dest_case_folder)
+        except _ImportNotPlaced as exc:
+            LOGGER.error("Import failed: %s", exc)
+            try:
+                shutil.rmtree(temp_extract_dir)
+            except OSError as cleanup_exc:
+                LOGGER.error("Failed to clean up temp dir: %s", cleanup_exc)
+            temp_extract_dir = None
+            return ImportResult(
+                success=False,
+                error_message=f"Import failed: {exc}",
+                duration_seconds=time.time() - start_time,
+            )
+        # The case is in place: a temp folder that cannot be removed does
+        # not make the import fail (the replaced folder must be reported)
+        try:
+            temp_extract_dir.rmdir()  # Clean up empty temp parent
+        except OSError as cleanup_exc:
+            LOGGER.warning("Failed to remove empty temp dir %s: %s", temp_extract_dir, cleanup_exc)
         temp_extract_dir = None  # Mark as cleaned up
 
         LOGGER.info("Moved to final destination: %s", dest_case_folder)
@@ -662,6 +837,16 @@ def import_case(
             LOGGER.warning("Failed to update case metadata: %s", exc)
             # Non-fatal, import still succeeded
 
+        if replaced_folder is not None:
+            try:
+                _log_replaced_case(dest_case_folder, final_case_id, zip_path, replaced_folder)
+            except Exception as exc:
+                LOGGER.warning(
+                    "Failed to write the replaced case (%s) to the case audit log: %s",
+                    replaced_folder, exc,
+                )
+                # Non-fatal, import still succeeded
+
         duration = time.time() - start_time
 
         result = ImportResult(
@@ -671,6 +856,7 @@ def import_case(
             imported_files=len(file_list),
             total_size_bytes=total_bytes,
             duration_seconds=duration,
+            replaced_case_path=replaced_folder,
         )
 
         LOGGER.info(

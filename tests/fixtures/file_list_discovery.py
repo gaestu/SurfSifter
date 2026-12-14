@@ -12,7 +12,7 @@ import re
 import sqlite3
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 from unittest.mock import Mock
 
 from core.evidence_fs import MountedFS
@@ -318,21 +318,36 @@ class FileListFailure:
     """Evidence connection on which queries of the file list can fail.
 
     Records every query of the file list. ``fail`` decides which of them raise
-    ``sqlite3.OperationalError``; all other statements, and everything else a
-    connection offers, go to the real connection.
+    ``sqlite3.OperationalError``, or the exception that ``exception`` makes
+    (a new one for each query); ``raised`` holds what was raised. All other
+    statements, and everything else a connection offers, go to the real
+    connection.
     """
 
-    def __init__(self, conn, fail=lambda sql: False, error: str = "database is locked") -> None:
+    def __init__(
+        self,
+        conn,
+        fail=lambda sql: False,
+        error: str = "database is locked",
+        exception: Optional[Callable[[], Exception]] = None,
+    ) -> None:
         self._conn = conn
         self._fail = fail
         self._error = error
+        self._exception = exception
         self.file_list_queries: list[str] = []
+        self.raised: list[Exception] = []
 
     def execute(self, sql, params=()):
         if _FILE_LIST_QUERY.search(sql):
             self.file_list_queries.append(sql)
             if self._fail(sql):
-                raise sqlite3.OperationalError(self._error)
+                if self._exception is not None:
+                    error = self._exception()
+                else:
+                    error = sqlite3.OperationalError(self._error)
+                self.raised.append(error)
+                raise error
         return self._conn.execute(sql, params)
 
     def __getattr__(self, name):

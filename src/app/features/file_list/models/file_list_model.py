@@ -3,19 +3,20 @@ Qt models for file list data.
 """
 from __future__ import annotations
 
-import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QIcon
+from app.common.gui_text import plain_tooltips
 
 from app.data import FileListFilterSpec
 from app.data.case_data import CaseDataAccess
 from core.database import DatabaseManager
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class FileListModel(QAbstractTableModel):
@@ -362,6 +363,7 @@ class FileListModel(QAbstractTableModel):
                 return self.HEADERS[section]
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for given index and role (Phase 1: lazy-load matches/tags)."""
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):

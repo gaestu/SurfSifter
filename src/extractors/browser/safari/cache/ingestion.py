@@ -8,16 +8,20 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from core.database import (
-    delete_discoveries_by_run,
-    delete_extraction_warnings_by_run,
-    delete_urls_by_run,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_image_with_discovery,
     insert_urls,
     update_inventory_ingestion_status,
 )
 from core.logging import get_logger
+from extractors._shared.output_reuse import run_manifests_by_time
+from extractors._shared.file_unit import file_unit
+from extractors._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+)
 from extractors._shared.extraction_warnings import (
     CATEGORY_BINARY,
     SEVERITY_INFO,
@@ -87,6 +91,19 @@ class CacheIngestionHandler:
             stats["errors"].append(f"Extraction status is {manifest.get('status')!r}, cannot ingest")
             return stats
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (f.get("local_path") for f in manifest.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.extractor_name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return stats
+
         callbacks.on_step("Initializing Safari cache ingestion")
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.extractor_name,
@@ -94,16 +111,19 @@ class CacheIngestionHandler:
             evidence_id=evidence_id,
         )
 
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
         files = manifest.get("files", [])
         cache_db_entries = [f for f in files if f.get("artifact_type") == "cache_db" and _is_cache_db_file(f)]
 
         for file_entry in cache_db_entries:
-            local_path = _resolve_local_path(file_entry, run_dir)
+            if callbacks.is_cancelled():
+                return stats
+            local_path = _resolve_local_path(file_entry, output_dir)
             if not local_path or not local_path.exists():
                 continue
 
             source_path = file_entry.get("source_path", "")
+            # Without an evidence path, the copy below the evidence folder (#174)
+            source_label = source_path or inventory_path(local_path, output_dir)
             profile = file_entry.get("user") or "Default"
             inventory_id = insert_browser_inventory(
                 evidence_conn,
@@ -111,130 +131,136 @@ class CacheIngestionHandler:
                 browser="safari",
                 artifact_type="cache_safari",
                 run_id=run_id,
-                extracted_path=str(local_path),
+                extracted_path=inventory_path(local_path, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
-                logical_path=source_path or str(local_path),
+                logical_path=source_label,
                 profile=profile,
                 partition_index=file_entry.get("partition_index"),
                 fs_type=file_entry.get("fs_type"),
-                forensic_path=source_path or str(local_path),
+                forensic_path=source_label,
                 extraction_tool=f"{self.extractor_name}:{self.extractor_version}",
                 file_size_bytes=file_entry.get("size_bytes"),
                 file_md5=file_entry.get("md5"),
                 file_sha256=file_entry.get("sha256"),
             )
             stats["inventory_entries"] += 1
+            counts_before = _counts_of(stats)
 
             try:
-                callbacks.on_step(f"Parsing {local_path.name}")
-                self._collect_schema_warnings(local_path, source_path or str(local_path), warning_collector)
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    callbacks.on_step(f"Parsing {local_path.name}")
+                    self._collect_schema_warnings(local_path, source_label, warning_collector)
 
-                entries = parse_cache_db(local_path)
-                stats["entries_parsed"] += len(entries)
+                    entries = parse_cache_db(local_path)
+                    stats["entries_parsed"] += len(entries)
 
-                cache_group_dir = local_path.parent
-                fscached_dir = cache_group_dir / "fsCachedData"
-                known_entry_ids = set()
-                url_records: List[Dict[str, Any]] = []
+                    cache_group_dir = local_path.parent
+                    fscached_dir = cache_group_dir / "fsCachedData"
+                    known_entry_ids = set()
+                    url_records: List[Dict[str, Any]] = []
 
-                for entry in entries:
-                    known_entry_ids.add(entry.entry_id)
+                    for entry in entries:
+                        known_entry_ids.add(entry.entry_id)
 
-                    response_meta = parse_response_object(entry.response_blob or b"")
-                    request_meta = parse_request_object(entry.request_blob or b"")
+                        response_meta = parse_response_object(entry.response_blob or b"")
+                        request_meta = parse_request_object(entry.request_blob or b"")
 
-                    if entry.storage_policy not in KNOWN_STORAGE_POLICIES:
-                        warning_collector.add_warning(
-                            warning_type="unknown_storage_policy",
-                            category="database",
-                            severity=SEVERITY_INFO,
-                            artifact_type="cache_safari",
-                            source_file=source_path or str(local_path),
-                            item_name="storage_policy",
-                            item_value=str(entry.storage_policy),
-                        )
-
-                    if request_meta and request_meta.http_method:
-                        if request_meta.http_method.upper() not in KNOWN_HTTP_REQUEST_METHODS:
+                        if entry.storage_policy not in KNOWN_STORAGE_POLICIES:
                             warning_collector.add_warning(
-                                warning_type="unknown_request_method",
-                                category=CATEGORY_BINARY,
+                                warning_type="unknown_storage_policy",
+                                category="database",
                                 severity=SEVERITY_INFO,
                                 artifact_type="cache_safari",
-                                source_file=source_path or str(local_path),
-                                item_name="method",
-                                item_value=request_meta.http_method,
+                                source_file=source_label,
+                                item_name="storage_policy",
+                                item_value=str(entry.storage_policy),
                             )
 
-                    if response_meta:
-                        self._collect_header_warnings(
-                            response_meta.all_headers,
-                            source_path or str(local_path),
-                            warning_collector,
-                        )
-                        if response_meta.content_type:
-                            base_ct = response_meta.content_type.split(";", 1)[0].strip().lower()
-                            if base_ct and base_ct not in KNOWN_CONTENT_TYPES:
+                        if request_meta and request_meta.http_method:
+                            if request_meta.http_method.upper() not in KNOWN_HTTP_REQUEST_METHODS:
                                 warning_collector.add_warning(
-                                    warning_type="unknown_content_type",
+                                    warning_type="unknown_request_method",
                                     category=CATEGORY_BINARY,
                                     severity=SEVERITY_INFO,
                                     artifact_type="cache_safari",
-                                    source_file=source_path or str(local_path),
-                                    item_name="Content-Type",
-                                    item_value=response_meta.content_type,
+                                    source_file=source_label,
+                                    item_name="method",
+                                    item_value=request_meta.http_method,
                                 )
 
-                    url_record = _make_url_record(
-                        entry=entry,
-                        source_path=source_path or str(local_path),
-                        discovered_by=self.extractor_name,
-                        run_id=run_id,
-                        profile=profile,
-                        response_meta=response_meta,
-                    )
-                    if url_record:
-                        url_records.append(url_record)
+                        if response_meta:
+                            self._collect_header_warnings(
+                                response_meta.all_headers,
+                                source_label,
+                                warning_collector,
+                            )
+                            if response_meta.content_type:
+                                base_ct = response_meta.content_type.split(";", 1)[0].strip().lower()
+                                if base_ct and base_ct not in KNOWN_CONTENT_TYPES:
+                                    warning_collector.add_warning(
+                                        warning_type="unknown_content_type",
+                                        category=CATEGORY_BINARY,
+                                        severity=SEVERITY_INFO,
+                                        artifact_type="cache_safari",
+                                        source_file=source_label,
+                                        item_name="Content-Type",
+                                        item_value=response_meta.content_type,
+                                    )
 
-                    carved = carve_image_from_cache_entry(entry, response_meta, run_dir, fscached_dir)
-                    if carved:
+                        url_record = _make_url_record(
+                            entry=entry,
+                            source_path=source_label,
+                            discovered_by=self.extractor_name,
+                            run_id=run_id,
+                            profile=profile,
+                            response_meta=response_meta,
+                        )
+                        if url_record:
+                            url_records.append(url_record)
+
+                        carved = carve_image_from_cache_entry(entry, response_meta, run_dir, fscached_dir)
+                        if carved:
+                            self._insert_carved_image(
+                                evidence_conn=conn,
+                                evidence_id=evidence_id,
+                                run_id=run_id,
+                                carved=carved,
+                                entry_context={
+                                    "entry_id": entry.entry_id,
+                                    "partition": entry.partition,
+                                    "timestamp_utc": entry.timestamp_utc,
+                                    "http_status": response_meta.http_status if response_meta else None,
+                                },
+                            )
+                            stats["images_inserted"] += 1
+
+                    orphan_images = carve_orphan_images(fscached_dir, known_entry_ids, run_dir)
+                    for orphan in orphan_images:
                         self._insert_carved_image(
-                            evidence_conn=evidence_conn,
+                            evidence_conn=conn,
                             evidence_id=evidence_id,
                             run_id=run_id,
-                            carved=carved,
-                            entry_context={
-                                "entry_id": entry.entry_id,
-                                "partition": entry.partition,
-                                "timestamp_utc": entry.timestamp_utc,
-                                "http_status": response_meta.http_status if response_meta else None,
-                            },
+                            carved=orphan,
+                            entry_context={"source": "orphan"},
                         )
                         stats["images_inserted"] += 1
 
-                orphan_images = carve_orphan_images(fscached_dir, known_entry_ids, run_dir)
-                for orphan in orphan_images:
-                    self._insert_carved_image(
-                        evidence_conn=evidence_conn,
-                        evidence_id=evidence_id,
-                        run_id=run_id,
-                        carved=orphan,
-                        entry_context={"source": "orphan"},
+                    if url_records:
+                        stats["urls_inserted"] += insert_urls(conn, evidence_id, url_records)
+
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        urls_parsed=len(url_records),
+                        records_parsed=len(entries),
                     )
-                    stats["images_inserted"] += 1
-
-                if url_records:
-                    stats["urls_inserted"] += insert_urls(evidence_conn, evidence_id, url_records)
-
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    urls_parsed=len(url_records),
-                    records_parsed=len(entries),
-                )
             except Exception as exc:
+                # The unit took the rows of this file back; the error is
+                # counted in the result
+                stats.update(counts_before)
                 LOGGER.error("Failed to ingest %s: %s", local_path, exc, exc_info=True)
                 stats["errors"].append(f"{local_path}: {exc}")
                 update_inventory_ingestion_status(
@@ -244,10 +270,14 @@ class CacheIngestionHandler:
                     notes=str(exc),
                 )
 
+        if callbacks.is_cancelled():
+            return stats
+
         # --- WebKitCache / NetworkCache record ingestion ---
         self._ingest_webkit_cache_records(
             files=files,
             run_dir=run_dir,
+            output_dir=output_dir,
             run_id=run_id,
             manifest=manifest,
             evidence_conn=evidence_conn,
@@ -256,6 +286,9 @@ class CacheIngestionHandler:
             callbacks=callbacks,
             stats=stats,
         )
+
+        if callbacks.is_cancelled():
+            return stats
 
         warning_count = warning_collector.flush_to_database(evidence_conn)
         if warning_count:
@@ -269,6 +302,7 @@ class CacheIngestionHandler:
         *,
         files: List[Dict[str, Any]],
         run_dir: Path,
+        output_dir: Path,
         run_id: str,
         manifest: Dict[str, Any],
         evidence_conn,
@@ -279,11 +313,13 @@ class CacheIngestionHandler:
     ) -> None:
         """Ingest WebKitCache / NetworkCache records from extracted directories."""
         # Find extracted group dirs that contain WebKitCache data
-        webkit_dirs = self._find_webkit_cache_dirs(files, run_dir)
+        webkit_dirs = self._find_webkit_cache_dirs(files, output_dir)
         if not webkit_dirs:
             return
 
         for cache_dir, source_root, profile in webkit_dirs:
+            if callbacks.is_cancelled():
+                return
             callbacks.on_step(f"Parsing WebKitCache records from {cache_dir.name}")
 
             inventory_id = insert_browser_inventory(
@@ -292,113 +328,117 @@ class CacheIngestionHandler:
                 browser="safari",
                 artifact_type="cache_safari_webkit",
                 run_id=run_id,
-                extracted_path=str(cache_dir),
+                extracted_path=inventory_path(cache_dir, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
-                logical_path=source_root or str(cache_dir),
+                logical_path=source_root or inventory_path(cache_dir, output_dir),
                 profile=profile,
                 partition_index=None,
                 fs_type=None,
-                forensic_path=source_root or str(cache_dir),
+                forensic_path=source_root or inventory_path(cache_dir, output_dir),
                 extraction_tool=f"{self.extractor_name}:{self.extractor_version}",
                 file_size_bytes=None,
                 file_md5=None,
                 file_sha256=None,
             )
             stats["inventory_entries"] += 1
+            counts_before = _counts_of(stats)
 
             try:
-                records = parse_webkit_cache_dir(cache_dir, source_root=source_root)
-                stats["webkit_records_parsed"] += len(records)
+                # A directory that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    records = parse_webkit_cache_dir(cache_dir, source_root=source_root)
+                    stats["webkit_records_parsed"] += len(records)
 
-                url_records: List[Dict[str, Any]] = []
-                images_carved = 0
+                    url_records: List[Dict[str, Any]] = []
+                    images_carved = 0
 
-                for record in records:
-                    url_record = _make_webkit_url_record(
-                        record=record,
-                        discovered_by=self.extractor_name,
-                        run_id=run_id,
-                        profile=profile,
-                    )
-                    if url_record:
-                        url_records.append(url_record)
-
-                    # Try to carve images from blob data
-                    carved = self._carve_webkit_blob_image(
-                        record=record,
-                        cache_dir=cache_dir,
-                        run_dir=run_dir,
-                    )
-                    if carved:
-                        self._insert_carved_image(
-                            evidence_conn=evidence_conn,
-                            evidence_id=evidence_id,
+                    for record in records:
+                        url_record = _make_webkit_url_record(
+                            record=record,
+                            discovered_by=self.extractor_name,
                             run_id=run_id,
-                            carved=carved,
-                            entry_context={
-                                "record_hash": record.record_hash,
-                                "partition": record.partition,
-                                "timestamp_utc": record.timestamp_utc,
-                                "http_status": record.http_status,
-                                "record_type": record.record_type,
-                            },
+                            profile=profile,
                         )
-                        images_carved += 1
+                        if url_record:
+                            url_records.append(url_record)
 
-                # Also carve Blobs that aren't linked to specific records
-                blobs_dir = cache_dir / "Blobs"
-                if blobs_dir.exists():
-                    from ._image_carver import _save_carved_image
-                    from ....image_signatures import detect_image_type
-
-                    linked_hashes = {r.record_hash for r in records}
-                    for blob_file in sorted(blobs_dir.iterdir()):
-                        if not blob_file.is_file():
-                            continue
-                        if blob_file.name in linked_hashes:
-                            continue  # already processed via record
-                        try:
-                            data = blob_file.read_bytes()
-                        except Exception:
-                            continue
-                        img_type = detect_image_type(data)
-                        if not img_type:
-                            continue
-                        carved = _save_carved_image(
-                            body=data,
-                            image_format=img_type[0],
-                            extension=img_type[1],
+                        # Try to carve images from blob data
+                        carved = self._carve_webkit_blob_image(
+                            record=record,
+                            cache_dir=cache_dir,
                             run_dir=run_dir,
-                            stem=f"wkblob_{blob_file.name[:16]}",
-                            source_url=None,
-                            source_entry_id=None,
-                            source_type="webkit_blob",
-                            content_type=None,
                         )
                         if carved:
                             self._insert_carved_image(
-                                evidence_conn=evidence_conn,
+                                evidence_conn=conn,
                                 evidence_id=evidence_id,
                                 run_id=run_id,
                                 carved=carved,
-                                entry_context={"source": "webkit_blob_orphan"},
+                                entry_context={
+                                    "record_hash": record.record_hash,
+                                    "partition": record.partition,
+                                    "timestamp_utc": record.timestamp_utc,
+                                    "http_status": record.http_status,
+                                    "record_type": record.record_type,
+                                },
                             )
                             images_carved += 1
 
-                stats["images_inserted"] += images_carved
+                    # Also carve Blobs that aren't linked to specific records
+                    blobs_dir = cache_dir / "Blobs"
+                    if blobs_dir.exists():
+                        from ._image_carver import _save_carved_image
+                        from ....image_signatures import detect_image_type
 
-                if url_records:
-                    stats["urls_inserted"] += insert_urls(evidence_conn, evidence_id, url_records)
+                        linked_hashes = {r.record_hash for r in records}
+                        for blob_file in sorted(blobs_dir.iterdir()):
+                            if not blob_file.is_file():
+                                continue
+                            if blob_file.name in linked_hashes:
+                                continue  # already processed via record
+                            try:
+                                data = blob_file.read_bytes()
+                            except Exception:
+                                continue
+                            img_type = detect_image_type(data)
+                            if not img_type:
+                                continue
+                            carved = _save_carved_image(
+                                body=data,
+                                image_format=img_type[0],
+                                extension=img_type[1],
+                                run_dir=run_dir,
+                                stem=f"wkblob_{blob_file.name[:16]}",
+                                source_url=None,
+                                source_entry_id=None,
+                                source_type="webkit_blob",
+                                content_type=None,
+                            )
+                            if carved:
+                                self._insert_carved_image(
+                                    evidence_conn=conn,
+                                    evidence_id=evidence_id,
+                                    run_id=run_id,
+                                    carved=carved,
+                                    entry_context={"source": "webkit_blob_orphan"},
+                                )
+                                images_carved += 1
 
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    urls_parsed=len(url_records),
-                    records_parsed=len(records),
-                )
+                    stats["images_inserted"] += images_carved
+
+                    if url_records:
+                        stats["urls_inserted"] += insert_urls(conn, evidence_id, url_records)
+
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        urls_parsed=len(url_records),
+                        records_parsed=len(records),
+                    )
             except Exception as exc:
+                stats.update(counts_before)
                 LOGGER.error("Failed to ingest WebKitCache %s: %s", cache_dir, exc, exc_info=True)
                 stats["errors"].append(f"WebKitCache {cache_dir}: {exc}")
                 update_inventory_ingestion_status(
@@ -411,7 +451,7 @@ class CacheIngestionHandler:
     def _find_webkit_cache_dirs(
         self,
         files: List[Dict[str, Any]],
-        run_dir: Path,
+        output_dir: Path,
     ) -> List[tuple[Path, str, str]]:
         """Find extracted WebKitCache Version directories for ingestion.
 
@@ -425,12 +465,14 @@ class CacheIngestionHandler:
             if not artifact_type.startswith("webkit_cache"):
                 continue
 
-            local_path = file_entry.get("local_path", "")
+            local_path = _resolve_local_path(file_entry, output_dir)
             source_path = file_entry.get("source_path", "")
             profile = file_entry.get("user") or "Default"
+            if local_path is None:
+                continue
 
             # Find the "Version N" directory in the extracted path
-            version_dir = _find_version_dir(Path(local_path))
+            version_dir = _find_version_dir(local_path)
             if version_dir is None:
                 continue
 
@@ -495,24 +537,13 @@ class CacheIngestionHandler:
         )
 
     def _find_latest_manifest(self, output_dir: Path) -> Optional[Path]:
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if manifests:
             return manifests[-1]
         fallback = output_dir / "manifest.json"
         if fallback.exists():
             return fallback
         return None
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        delete_discoveries_by_run(evidence_conn, evidence_id, run_id)
-        delete_extraction_warnings_by_run(
-            evidence_conn,
-            evidence_id,
-            self.extractor_name,
-            run_id,
-        )
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
 
     def _collect_schema_warnings(
         self,
@@ -606,27 +637,29 @@ class CacheIngestionHandler:
         insert_image_with_discovery(evidence_conn, evidence_id, image_data, discovery_data)
 
 
+def _counts_of(stats: Dict[str, Any]) -> Dict[str, int]:
+    """The counters of ``stats``, to put back when a file is taken back."""
+    return {key: value for key, value in stats.items() if isinstance(value, int)}
+
+
 def _is_cache_db_file(file_entry: Dict[str, Any]) -> bool:
     source_path = str(file_entry.get("source_path", ""))
     local_path = str(file_entry.get("local_path", ""))
     return source_path.endswith("Cache.db") or local_path.endswith("Cache.db")
 
 
-def _resolve_local_path(file_entry: Dict[str, Any], run_dir: Path) -> Optional[Path]:
+def _resolve_local_path(file_entry: Dict[str, Any], output_dir: Path) -> Optional[Path]:
+    """
+    The copy of a manifest entry, below the output folder (#174).
+
+    ``local_path`` is relative to the output folder; an absolute one of an
+    earlier version is mapped to it. A file outside the output folder is
+    never read.
+    """
     local = file_entry.get("local_path")
-    if local:
-        candidate = Path(local)
-        if candidate.exists():
-            return candidate
-    extracted = file_entry.get("extracted_path")
-    if extracted:
-        candidate = run_dir.parent / extracted
-        if candidate.exists():
-            return candidate
-        candidate = run_dir / extracted
-        if candidate.exists():
-            return candidate
-    return None
+    if not local:
+        return None
+    return resolve_stored_path(local, output_dir)
 
 
 def _find_version_dir(local_path: Path) -> Optional[Path]:

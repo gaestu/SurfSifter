@@ -14,7 +14,8 @@ The file list is the only source for discovery (#91). An extractor that uses
 it calls ``require_file_list`` first and never searches a filesystem in its
 place: not when the evidence has no file list (the run ends with an error
 through ``abort_on_file_list_error``), and not when the file list has no
-match (nothing was found).
+match (nothing was found). Any exception of the discovery step ends the run
+with an error (``abort_on_discovery_error``, #153).
 
 Usage:
     from extractors._shared.file_list_discovery import (
@@ -57,9 +58,9 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
 from core.logging import get_logger
 from .file_list_marks import is_realloc as _is_realloc
@@ -78,6 +79,8 @@ __all__ = [
     "discover_from_file_list",
     "discover_root_globs",
     "listed_file_states",
+    "one_row_per_path",
+    "same_listed_partition",
     "LISTED",
     "LISTED_DELETED",
     "open_partition_for_extraction",
@@ -99,6 +102,8 @@ __all__ = [
     "require_file_list",
     "abort_extraction",
     "abort_on_file_list_error",
+    "abort_on_discovery_error",
+    "discovery_error_message",
     "file_list_error_message",
     "file_list_error_title",
     "FILE_LIST_ERROR_TITLE",
@@ -591,13 +596,18 @@ def _is_sqlite_text(text: str) -> bool:
     return True
 
 
-def _same_listed_partition(
+def same_listed_partition(
     row_partition: int, partition_index: Optional[int], directory_evidence: bool
 ) -> bool:
     """True if a file list row (partition as ``_row_to_match`` gives it) is on
     ``partition_index``. On directory evidence every row without a partition
     number (NULL, 0, -1) describes the one filesystem (see
-    ``is_on_open_filesystem``)."""
+    ``is_on_open_filesystem``).
+
+    For an extractor that pairs file list rows with each other, for example
+    the log files of a database with the database (IE/Edge WebCache, #163):
+    ``directory_evidence`` is ``get_ewf_paths_from_evidence_fs(fs) is None``.
+    On an image, 0 and -1 are two partition numbers."""
     wanted = 0 if partition_index is None else partition_index
     if directory_evidence and wanted <= 0:
         return row_partition <= 0
@@ -669,7 +679,7 @@ def listed_file_states(
             )
             for row in evidence_conn.execute(query, [evidence_id, *chunk]):
                 match = _row_to_match(row)
-                if not _same_listed_partition(
+                if not same_listed_partition(
                     match.partition_index, partition_index, directory_evidence
                 ):
                     continue
@@ -682,6 +692,109 @@ def listed_file_states(
         LOGGER.error("file_list query failed: %s", e)
         raise FileListQueryError(str(e)) from e
     return states
+
+
+def _may_hold_data(match: FileListMatch) -> bool:
+    """A deleted row whose metadata record can hold data of its own: it has a
+    metadata address other than 0 and is not listed with size 0 (the rule of
+    Firefox Cache, #121)."""
+    return match.inode not in (None, 0) and match.size_bytes != 0
+
+
+def one_row_per_path(
+    result: FileListDiscoveryResult,
+    wanted: Optional[Callable[[FileListMatch], bool]] = None,
+) -> FileListDiscoveryResult:
+    """
+    Keep one row per path and partition, for an extractor that reads a file
+    by its path and includes deleted rows (#159).
+
+    The file list holds a live file and a deleted entry with the same path as
+    two rows, and deleted entries of one path with different metadata
+    addresses as several rows. Read by path, all of them give one file: the
+    live one when the path has one. Per path and partition (folder and name
+    compared without case, as ``listed_file_states`` compares them) this
+    keeps the live rows (a file system that tells case apart can have two),
+    or one deleted row when the path has no live row: the first by
+    ``(no data, metadata address)``, so the choice does not depend on the
+    order of the query. Which deleted entry a read by path gives is up to
+    SleuthKit.
+
+    A row left out gets a note (``notes`` of the result, for
+    ``record_discovery_notes``, which makes the run ``partial``) with its
+    path, partition and metadata address when it names data that was not
+    read. No note for a row that names the same metadata record as a kept
+    row (that record was read) or that has no metadata address or size 0
+    (nothing to read).
+
+    An extractor that reads a deleted file by its metadata address (Firefox
+    Cache with icat, #121) needs every row and does not call this.
+
+    Args:
+        result: Result of ``discover_from_file_list``
+        wanted: The extractor's own selection of the rows; a row it does not
+            want is dropped first, without a note
+
+    Returns:
+        A result with the kept rows in their order, the notes of the given
+        result and the notes of the rows left out, ordered by partition, path
+        and metadata address. The given result is unchanged.
+    """
+    groups: Dict[Tuple[int, str], List[FileListMatch]] = {}
+    for match in result.get_all_matches():
+        if wanted is not None and not wanted(match):
+            continue
+        key = (match.partition_index, _listing_key(match.file_path))
+        groups.setdefault(key, []).append(match)
+
+    kept_ids: Set[int] = set()
+    notes = list(result.notes)
+    for key in sorted(groups):
+        rows = groups[key]
+        # Every live row stays: on a file system that tells case apart, two
+        # live names that differ only in case are two files
+        live = [m for m in rows if not m.deleted]
+        if live:
+            keep = live
+            heading = "Deleted file not read"
+            reason = (
+                "a file that is not deleted has the same path, and this "
+                "extractor reads files by their path"
+            )
+        else:
+            keep = [min(rows, key=lambda m: (not _may_hold_data(m), m.inode or 0, m.file_path))]
+            # The entry named may be the one SleuthKit gives for the path
+            heading = "Deleted entry not read separately"
+            reason = (
+                "the path has several deleted entries, and this extractor reads "
+                "files by their path: one of them is read (SleuthKit chooses which)"
+            )
+        kept_ids.update(id(m) for m in keep)
+        kept_records = {m.inode for m in keep}
+        left_out = sorted(
+            (m for m in rows if id(m) not in kept_ids),
+            key=lambda m: (m.inode is None, m.inode or 0, m.file_path),
+        )
+        for match in left_out:
+            if not _may_hold_data(match) or match.inode in kept_records:
+                continue
+            notes.append(
+                f"{heading}: {match.file_path} (partition "
+                f"{match.partition_index:d}, metadata address {match.inode:d}): {reason}"
+            )
+
+    matches_by_partition: Dict[int, List[FileListMatch]] = {}
+    for partition_index, matches in result.matches_by_partition.items():
+        kept = [m for m in matches if id(m) in kept_ids]
+        if kept:
+            matches_by_partition[partition_index] = kept
+    return replace(
+        result,
+        matches_by_partition=matches_by_partition,
+        total_matches=sum(len(m) for m in matches_by_partition.values()),
+        partitions_with_matches=sorted(matches_by_partition),
+        notes=notes,
+    )
 
 
 def discover_root_globs(
@@ -1107,9 +1220,14 @@ def record_failed_copy(
     path: str,
     partition_index: Optional[int],
     error: Any,
+    *,
+    message: str = "Failed to copy",
 ) -> str:
     """
     Record that a file found through the file list could not be copied.
+
+    ``message`` starts the note and the log line, before the path; a caller
+    for a file that was read but could not be used gives its own words.
 
     Writes a warning to the run log, adds a note to the manifest and sets the
     status to ``partial``, if it was ``ok``. A run with files that were not
@@ -1120,10 +1238,10 @@ def record_failed_copy(
     Returns:
         The note
     """
-    note = f"Failed to copy {path} (partition {partition_index}): {error}"
+    note = f"{message} {path} (partition {partition_index}): {error}"
     # Path and error text come from the evidence (#111)
     log_line = (
-        f"Failed to copy {log_safe(path, EVIDENCE_TEXT_LIMIT)} (partition {partition_index}): "
+        f"{message} {log_safe(path, EVIDENCE_TEXT_LIMIT)} (partition {partition_index}): "
         f"{log_safe(error, EVIDENCE_TEXT_LIMIT)}"
     )
     callbacks.on_log(log_line, "warning")
@@ -1200,6 +1318,7 @@ def abort_extraction(
     message: str,
     collector=None,
     manifest_path: Optional[Path] = None,
+    exc_info: Optional[BaseException] = None,
 ) -> bool:
     """
     End an extraction run with status ``error``.
@@ -1219,12 +1338,15 @@ def abort_extraction(
         collector: Statistics collector the run was started on, or None
         manifest_path: Where the manifest is written; default
             ``output_dir / "manifest.json"``
+        exc_info: The exception that ended the run, if its traceback is
+            wanted: it goes to the application log with the message, not
+            into the message (``processing.log``)
 
     Returns:
         False, the result of a failed ``run_extraction``
     """
     callbacks.on_error(error, message)
-    LOGGER.error("%s: %s", extractor_name, message)
+    LOGGER.error("%s: %s", extractor_name, message, exc_info=exc_info)
 
     manifest_data["status"] = "error"
     manifest_data.setdefault("notes", []).append(message)
@@ -1272,15 +1394,8 @@ def abort_on_file_list_error(
     Returns:
         False, the result of a failed ``run_extraction``
 
-    Example:
-        try:
-            files = self._discover_files_multi_partition(...)
-        except FileListError as exc:
-            return abort_on_file_list_error(
-                exc, "history databases", manifest_data, output_dir, callbacks,
-                extractor_name=self.metadata.name, evidence_id=evidence_id,
-                collector=collector,
-            )
+    An extractor ends a run whose discovery raised with
+    ``abort_on_discovery_error``, which calls this for a ``FileListError``.
     """
     return abort_extraction(
         manifest_data,
@@ -1293,6 +1408,97 @@ def abort_on_file_list_error(
         collector=collector,
         manifest_path=manifest_path,
     )
+
+
+def abort_on_discovery_error(
+    exc: Exception,
+    artifact: str,
+    manifest_data: Dict[str, Any],
+    output_dir: Path,
+    callbacks,
+    *,
+    extractor_name: str,
+    evidence_id: int,
+    collector=None,
+    manifest_path: Optional[Path] = None,
+) -> bool:
+    """
+    End an extraction run because its discovery step raised (#153).
+
+    Which files exist is unknown, so the run ends with status ``error``,
+    whatever the exception: a manifest of this run, the statistics run
+    finished. Without it an exception that is not a ``FileListError`` (an
+    error of the program) left ``run_extraction`` without a manifest, with
+    the statistics run ``running`` and the manifest of an earlier run taken
+    for this one.
+
+    - A ``FileListError`` ends the run as ``abort_on_file_list_error`` does,
+      with its own message (no file list, or the database error).
+    - Any other exception ends it with ``discovery_error_message`` (its type
+      and text, in the run log and the manifest); the traceback goes to the
+      application log with ``exc_info``, not into the message.
+
+    Catch ``Exception`` around the discovery step only, not around the copy
+    of the files: a file that cannot be copied makes the run ``partial``
+    (``record_failed_copy``), a partition that cannot be read is skipped
+    (``record_skipped_partition``). A cancel is no exception: the discovery
+    returns, and the run ends ``cancelled``.
+
+    Args:
+        exc: The exception the discovery step raised
+        artifact: What was searched, for the message (e.g.
+            "history databases")
+
+    See ``abort_extraction`` for the other arguments and what is written.
+
+    Returns:
+        False, the result of a failed ``run_extraction``
+
+    Example:
+        try:
+            files = self._discover_files_multi_partition(...)
+        except Exception as exc:
+            return abort_on_discovery_error(
+                exc, "history databases", manifest_data, output_dir, callbacks,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                collector=collector,
+            )
+    """
+    if isinstance(exc, FileListError):
+        return abort_on_file_list_error(
+            exc, artifact, manifest_data, output_dir, callbacks,
+            extractor_name=extractor_name, evidence_id=evidence_id,
+            collector=collector, manifest_path=manifest_path,
+        )
+    return abort_extraction(
+        manifest_data,
+        output_dir,
+        callbacks,
+        extractor_name=extractor_name,
+        evidence_id=evidence_id,
+        error=FILE_LIST_ERROR_TITLE,
+        message=discovery_error_message(exc, artifact),
+        collector=collector,
+        manifest_path=manifest_path,
+        exc_info=exc,
+    )
+
+
+def discovery_error_message(exc: BaseException, artifact: str) -> str:
+    """
+    Message for a run that ends because its discovery step raised.
+
+    A ``FileListError`` gets ``file_list_error_message``. Any other exception
+    is named with its type and text, for example ``File list discovery for
+    cookie databases failed (KeyError): 'browser'``; its traceback is not
+    part of the message.
+
+    For extractors that write their manifest in their own way and cannot use
+    ``abort_on_discovery_error``; their title is ``file_list_error_title``.
+    """
+    if isinstance(exc, FileListError):
+        return file_list_error_message(exc, artifact)
+    return f"File list discovery for {artifact} failed ({type(exc).__name__}): {exc}"
 
 
 def file_list_error_title(exc: BaseException) -> str:
@@ -1583,8 +1789,8 @@ def require_file_list(evidence_conn, evidence_id: int) -> int:
         try:
             count = require_file_list(evidence_conn, evidence_id)
             result = discover_from_file_list(evidence_conn, evidence_id, ...)
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "history databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,

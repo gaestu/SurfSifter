@@ -108,3 +108,55 @@ def test_download_audit_filters(case_context):
         assert search_rows[0]["outcome"] == "error"
     finally:
         conn.close()
+
+
+def test_tls_verified_is_stored_as_given(case_context):
+    """1 verified, 0 not verified, NULL when not given (#183)."""
+    conn = case_context.manager.get_evidence_conn(
+        case_context.evidence_id,
+        case_context.evidence_label,
+    )
+    try:
+        for name, value in (("verified", True), ("unverified", False), ("unknown", None)):
+            insert_download_audit(
+                conn,
+                case_context.evidence_id,
+                f"https://a.test/{name}",
+                "GET",
+                "success",
+                ts_utc="2026-02-06T10:00:00+00:00",
+                tls_verified=value,
+            )
+        conn.commit()
+
+        rows = get_download_audit(conn, case_context.evidence_id)
+        assert {row["url"]: row["tls_verified"] for row in rows} == {
+            "https://a.test/verified": 1,
+            "https://a.test/unverified": 0,
+            "https://a.test/unknown": None,
+        }
+    finally:
+        conn.close()
+
+
+def test_the_tls_state_of_a_download_row_is_written_when_it_finishes(case_context):
+    from core.database.helpers.downloads import get_downloads, insert_download, update_download_status
+
+    conn = case_context.manager.get_evidence_conn(
+        case_context.evidence_id,
+        case_context.evidence_label,
+    )
+    try:
+        ids = [
+            insert_download(conn, case_context.evidence_id, f"https://a.test/{n}", "a.test", "document", "pdf")
+            for n in range(3)
+        ]
+        update_download_status(conn, case_context.evidence_id, ids[0], "completed", tls_verified=True)
+        update_download_status(conn, case_context.evidence_id, ids[1], "failed", tls_verified=False)
+        update_download_status(conn, case_context.evidence_id, ids[2], "completed")
+        conn.commit()
+
+        rows = get_downloads(conn, case_context.evidence_id)
+        assert {row["id"]: row["tls_verified"] for row in rows} == {ids[0]: 1, ids[1]: 0, ids[2]: None}
+    finally:
+        conn.close()

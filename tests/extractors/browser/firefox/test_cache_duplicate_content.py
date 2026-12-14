@@ -159,7 +159,6 @@ def run(partition, output_dir, case_context, evidence_db):
         "case_root": case_context.case_dir,
         "case_db_path": case_context.case_db_path,
         "run_id": RUN_ID,
-        "hash_mode": "extraction",
         "evidence_conn": evidence_db,
     }
     callbacks = mock_callbacks()

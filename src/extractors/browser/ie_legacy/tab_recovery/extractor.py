@@ -34,21 +34,28 @@ import hashlib
 import json
 import re
 import struct
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
+    one_row_per_path,
+    record_discovery_notes,
     require_file_list,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
@@ -60,15 +67,14 @@ from .._patterns import (
 )
 from .._timestamps import filetime_to_datetime
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
     insert_browser_history_rows,
-    delete_browser_inventory_by_run,
-    delete_browser_history_by_run,
-    delete_urls_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from ...._shared.run_id import run_id_for
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.tab_recovery")
@@ -93,6 +99,9 @@ class IETabRecoveryExtractor(BaseExtractor):
     This extractor handles both extraction AND ingestion since recovery
     files can be parsed directly without ESE library.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("browser_history", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -128,24 +137,6 @@ class IETabRecoveryExtractor(BaseExtractor):
         """No configuration options."""
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"IE/Edge Tab Recovery\nFiles: {file_count}"
-        else:
-            status_text = "IE/Edge Tab Recovery\nNo extraction yet"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(
         self,
         case_root: Path,
@@ -172,7 +163,7 @@ class IETabRecoveryExtractor(BaseExtractor):
         callbacks.on_step("Initializing IE/Edge Tab Recovery extraction")
 
         # Generate run_id
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         LOGGER.info("Starting IE/Edge Tab Recovery extraction (run_id=%s)", run_id)
 
         # Create output directory
@@ -209,8 +200,8 @@ class IETabRecoveryExtractor(BaseExtractor):
 
         try:
             count = require_file_list(evidence_conn, evidence_id)
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "tab recovery files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -218,17 +209,20 @@ class IETabRecoveryExtractor(BaseExtractor):
 
         callbacks.on_log(f"Using file_list discovery ({count:,} files indexed)", "info")
         include_deleted = config.get("include_deleted", False)
+        discovery_notes: List[str] = []
         try:
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn, evidence_id, callbacks,
                 include_deleted=include_deleted,
+                discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "tab recovery files", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
             )
+        record_discovery_notes(manifest_data, callbacks, discovery_notes)
 
         # Flatten for counting
         all_files = []
@@ -254,6 +248,8 @@ class IETabRecoveryExtractor(BaseExtractor):
             callbacks.on_progress(0, len(all_files), "Extracting recovery files")
 
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
             for partition_index in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_index]
@@ -277,6 +273,7 @@ class IETabRecoveryExtractor(BaseExtractor):
                                 result = self._extract_file(
                                     fs_to_use, file_info, output_dir, callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
                                 )
                                 result["partition_index"] = partition_index
                                 manifest_data["files"].append(result)
@@ -352,12 +349,27 @@ class IETabRecoveryExtractor(BaseExtractor):
             return {"urls": 0, "tabs": 0}
 
         manifest_data = json.loads(manifest_path.read_text())
-        run_id = manifest_data.get("run_id", self._generate_run_id())
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_browser_history_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
+        run_id = manifest_data.get("run_id") or run_id_for(config)
         evidence_label = config.get("evidence_label", "")
         files = manifest_data.get("files", [])
+
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (
+                f.get("extracted_path")
+                for f in files
+                if f.get("copy_status") != "error"
+            ),
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"urls": 0, "tabs": 0}
 
         # Continue statistics tracking
         collector = self._get_statistics_collector()
@@ -389,9 +401,9 @@ class IETabRecoveryExtractor(BaseExtractor):
 
             inventory_id = None
             try:
-                dat_path = Path(file_entry["extracted_path"])
-                if not dat_path.is_absolute():
-                    dat_path = output_dir / dat_path
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                dat_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
 
                 if not dat_path.exists():
                     callbacks.on_log(f"File not found: {dat_path}", "warning")
@@ -405,7 +417,7 @@ class IETabRecoveryExtractor(BaseExtractor):
                     browser=file_entry.get("browser", "ie"),
                     artifact_type="tab_recovery",
                     run_id=run_id,
-                    extracted_path=file_entry.get("extracted_path", ""),
+                    extracted_path=inventory_path(dat_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
                     logical_path=file_entry.get("logical_path", ""),
@@ -450,6 +462,9 @@ class IETabRecoveryExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
+        if callbacks.is_cancelled():
+            return {"urls": 0, "tabs": 0}
+
         # Batch insert records
         if all_history_records:
             insert_browser_history_rows(evidence_conn, evidence_id, all_history_records)
@@ -476,17 +491,11 @@ class IETabRecoveryExtractor(BaseExtractor):
             "info"
         )
 
-        return {"urls": total_urls, "tabs": total_tabs}
+        return {"urls": total_urls, "tabs": total_tabs, "failed_files": failed_files}
 
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_statistics_collector(self):
         """Get StatisticsCollector instance (may be None in tests)."""
@@ -496,14 +505,27 @@ class IETabRecoveryExtractor(BaseExtractor):
         except Exception:
             return None
 
+    @staticmethod
+    def _is_recovery_file(match) -> bool:
+        """A .dat file in a Recovery path: the files this extractor reads."""
+        return (
+            match.file_name.lower().endswith(".dat")
+            and "recovery" in match.file_path.lower()
+        )
+
     def _discover_files_multi_partition(
         self,
         evidence_conn,
         evidence_id: int,
         callbacks: ExtractorCallbacks,
         include_deleted: bool = False,
+        discovery_notes: Optional[List[str]] = None,
     ) -> Dict[int, List[Dict]]:
-        """Discover recovery files across ALL partitions using file_list."""
+        """Discover recovery files across ALL partitions using file_list.
+
+        ``discovery_notes`` gets a note for each deleted row left out because
+        its path has another row (``one_row_per_path``, #159).
+        """
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
@@ -511,6 +533,12 @@ class IETabRecoveryExtractor(BaseExtractor):
             path_patterns=["%Recovery%Active%", "%Recovery%Last Active%", "%Recovery%Immersive%"],
             exclude_deleted=not include_deleted,
         )
+        # One row per path: read by its path, a deleted row of a path that
+        # has a live row would give the live file again (#159). Only the rows
+        # this extractor reads count (.dat files in Recovery paths).
+        result = one_row_per_path(result, wanted=self._is_recovery_file)
+        if discovery_notes is not None:
+            discovery_notes.extend(result.notes)
 
         if result.is_empty:
             callbacks.on_log("No tab recovery files found in file_list", "info")
@@ -522,9 +550,7 @@ class IETabRecoveryExtractor(BaseExtractor):
             files_list = []
             for match in matches:
                 # Only include .dat files in Recovery paths
-                if not match.file_name.lower().endswith(".dat"):
-                    continue
-                if "recovery" not in match.file_path.lower():
+                if not self._is_recovery_file(match):
                     continue
 
                 user = extract_user_from_path(match.file_path)
@@ -568,8 +594,13 @@ class IETabRecoveryExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         partition_index: int = 0,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy recovery .dat file from evidence to workspace."""
+        """Copy recovery .dat file from evidence to workspace.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         source_path = file_info["logical_path"]
         user = file_info.get("user", "unknown")
         recovery_type = file_info.get("recovery_type", "unknown")
@@ -582,10 +613,13 @@ class IETabRecoveryExtractor(BaseExtractor):
         safe_user = user.replace(" ", "_").replace("/", "_").replace("\\", "_")
         path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
         filename = f"p{partition_index}_{safe_user}_{recovery_type}_{path_hash}_{original_name}"
-        dest_path = output_dir / filename
 
         # Read and write file
         file_content = evidence_fs.read_file(source_path)
+        # The hash is short: two paths with the same hash get numbered copies
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique(safe_name(filename, 200), source_path)
         dest_path.write_bytes(file_content)
 
         # Calculate hashes
@@ -597,7 +631,7 @@ class IETabRecoveryExtractor(BaseExtractor):
             "file_size_bytes": len(file_content),
             "md5": md5,
             "sha256": sha256,
-            "extracted_path": str(dest_path.relative_to(output_dir)),
+            "extracted_path": stored_path(dest_path, output_dir),
             "logical_path": source_path,
             "user": user,
             "browser": file_info.get("browser", "ie"),
@@ -690,6 +724,7 @@ class IETabRecoveryExtractor(BaseExtractor):
 
         except Exception as e:
             LOGGER.warning("Error parsing recovery file %s: %s", dat_path, e)
+            callbacks.on_error(f"Error parsing recovery file {dat_path.name}", str(e))
 
         return tab_records, url_records
 

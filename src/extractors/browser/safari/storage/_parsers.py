@@ -28,6 +28,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ._schemas import (
     KNOWN_LOCALSTORAGE_TABLES,
     KNOWN_LOCALSTORAGE_COLUMNS,
@@ -268,7 +269,7 @@ def parse_safari_localstorage(
     )
 
     try:
-        conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(sqlite_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -414,7 +415,7 @@ def parse_safari_indexeddb(
     )
 
     try:
-        conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+        conn = open_copy_readonly(sqlite_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 

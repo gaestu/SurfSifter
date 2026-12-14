@@ -16,10 +16,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from core.database.helpers.image_names import ImageNameSql, image_name_sql
+from core.database.helpers.images import count_images_without_phash
 from core.database.helpers.sql_utils import LIKE_ESCAPE_CHAR, escape_like
 from core.image_paths import resolve_case_image_path, safe_relative_artifact_path
 from core.logging import get_logger
-from core.phash import phash_matches, phash_to_int
+from core.phash import SimilarSearch, phash_matches_counted, phash_to_int
 
 from ._base import BaseDataAccess
 
@@ -41,6 +43,46 @@ _IMAGE_HAS_TAG_SUBQUERY = """
     AND ta.evidence_id = i.evidence_id
     AND t.evidence_id = i.evidence_id
 """
+
+
+# Name shown, first path on the file system and number of paths of image
+# ``i`` (issue #158). An evidence database opened by the application always
+# has image_discoveries with partition_index.
+_NAMES: ImageNameSql = image_name_sql("i")
+
+# Orders of iter_images (the sorts of the Table): the sort key of image ``i``
+# and whether it is text, sorted with the letter case of A-Z ignored first.
+# The image id breaks ties.
+IMAGE_ORDERS = ("name", "size", "sources", "path", "timestamp", "md5")
+_ORDER_KEYS: Dict[str, Tuple[str, bool]] = {
+    "name": (_NAMES.name, True),
+    "size": ("COALESCE(i.size_bytes, 0)", False),
+    "sources": (
+        "(SELECT COUNT(DISTINCT d.discovered_by) FROM image_discoveries d "
+        "WHERE d.evidence_id = i.evidence_id AND d.image_id = i.id)",
+        False,
+    ),
+    "path": (f"COALESCE({_NAMES.first_path}, '')", True),
+    "timestamp": ("COALESCE(i.ts_utc, '')", False),
+    "md5": ("COALESCE(i.md5, '')", False),
+}
+
+
+def _sort_key_and_order(order_by: Optional[str], descending: bool) -> Tuple[str, str]:
+    """The sort key of image ``i`` and the ORDER BY terms on ``k.sort_key`` and ``k.id``.
+
+    Without ``order_by``: newest timestamp first.
+    """
+    if order_by is None:
+        return "COALESCE(i.ts_utc, '')", "k.sort_key DESC, k.id"
+    if order_by not in _ORDER_KEYS:
+        raise ValueError(f"Unknown image order: {order_by!r}")
+    key, is_text = _ORDER_KEYS[order_by]
+    direction = "DESC" if descending else "ASC"
+    terms = [f"k.sort_key {direction}", "k.id"]
+    if is_text:
+        terms.insert(0, f"k.sort_key COLLATE NOCASE {direction}")
+    return key, ", ".join(terms)
 
 
 def _discovery_like_subquery(column: str) -> str:
@@ -178,9 +220,17 @@ class ImageQueryMixin(BaseDataAccess):
         max_size_bytes: Optional[int] = None,
         limit: int = 100,
         offset: int = 0,
+        order_by: Optional[str] = None,
+        descending: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Iterate images with optional filtering.
+
+        Every row has ``filename`` (the name of the copy in the case folder),
+        ``display_name`` (the name shown, worked out from the finds by
+        ``core.database.helpers.image_names``), ``fs_path`` (the first path
+        on the file system, by partition and path) and ``fs_path_count``
+        (the number of paths on the file system, issue #158).
 
         Updated to use unified tagging system.
         Added size filtering (min_size_bytes, max_size_bytes).
@@ -211,10 +261,15 @@ class ImageQueryMixin(BaseDataAccess):
             max_size_bytes: Maximum file size filter (Phase 3)
             limit: Page size
             offset: Page offset
+            order_by: One of ``IMAGE_ORDERS``, sorted over all matching
+                images; None: newest timestamp first. The image id breaks
+                ties, so the pages do not overlap.
+            descending: Reverse the order of ``order_by``
         """
         # Guard: return empty list if evidence DB doesn't exist yet
         if not self._evidence_db_exists(evidence_id):
             return []
+        sort_key, order_sql = _sort_key_and_order(order_by, descending)
 
         params: List[Any] = [evidence_id]
         where = ["i.evidence_id = ?"]
@@ -298,20 +353,32 @@ class ImageQueryMixin(BaseDataAccess):
 
         # Removed GROUP_CONCAT - tags loaded on-demand via get_artifact_tags_str()
         # Alias first_discovered_by AS discovered_by, join v_image_sources for browser badge
-        # Added sources, source_count, fs_path for multi-source provenance display
+        # The page is chosen first, with the sort key computed once per image
+        # ("LIMIT -1" keeps it a step of its own); name, paths and sources
+        # are read for the rows of the page only (#158).
         sql = f"""
             SELECT i.id, i.rel_path, i.filename, i.md5, i.sha256, i.phash,
                    i.first_discovered_by AS discovered_by, i.ts_utc, i.notes, i.exif_json, i.size_bytes,
+                   {_NAMES.name} AS display_name,
+                   {_NAMES.first_path} AS fs_path,
+                   {_NAMES.path_count} AS fs_path_count,
                    COALESCE(vis.has_browser_source, 0) AS has_browser_source,
                    vis.browser_sources,
                    vis.sources,
-                   vis.source_count,
-                   vis.fs_path
-            FROM images i
+                   vis.source_count
+            FROM (
+                SELECT k.id, k.sort_key FROM (
+                    SELECT i.id AS id, {sort_key} AS sort_key
+                    FROM images i
+                    WHERE {' AND '.join(where)}
+                    LIMIT -1
+                ) k
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+            ) k
+            JOIN images i ON i.id = k.id
             LEFT JOIN v_image_sources vis ON vis.evidence_id = i.evidence_id AND vis.image_id = i.id
-            WHERE {' AND '.join(where)}
-            ORDER BY COALESCE(i.ts_utc, '') DESC
-            LIMIT ? OFFSET ?
+            ORDER BY {order_sql}
         """
         params.extend([limit, offset])
         with self._use_evidence_conn(evidence_id):
@@ -335,6 +402,14 @@ class ImageQueryMixin(BaseDataAccess):
                     (size_bytes, image_id)
                 )
                 conn.commit()
+
+    def count_images_without_phash(self, evidence_id: int) -> int:
+        """Number of images of the evidence that have no perceptual hash (#164)."""
+        if not self._evidence_db_exists(evidence_id):
+            return 0
+        with self._use_evidence_conn(evidence_id):
+            with self._connect() as conn:
+                return count_images_without_phash(conn, evidence_id)
 
     def list_image_sources(self, evidence_id: int, use_cache: bool = True) -> List[str]:
         """
@@ -609,7 +684,8 @@ class ImageQueryMixin(BaseDataAccess):
 
         Returns:
             List of image records (all ``images`` columns plus
-            ``hamming_distance``), sorted by distance, then by image id
+            ``display_name``, the name shown, and ``hamming_distance``),
+            sorted by distance, then by image id
         """
         # Guard: return empty list if evidence DB doesn't exist yet
         if not self._evidence_db_exists(evidence_id):
@@ -625,33 +701,65 @@ class ImageQueryMixin(BaseDataAccess):
             )
             return []
 
-        results: List[Dict[str, Any]] = []
         with self._use_evidence_conn(evidence_id):
             with self._connect() as conn:
-                # Only id and hash of every image: tuples, not sqlite3.Row
-                cursor = conn.cursor()
-                cursor.row_factory = None
-                cursor.execute(
-                    "SELECT id, phash FROM images "
-                    "WHERE evidence_id = ? AND phash IS NOT NULL AND phash != ''",
-                    (evidence_id,),
-                )
-                matches, skipped = phash_matches(target, cursor, threshold)
+                results, _compared, skipped = self._similar_image_rows(conn, evidence_id, target, threshold)
+        self._log_hashes_not_valid(evidence_id, skipped)
+        return results
 
-                # Full rows of the matches only
-                ids = sorted(matches)
-                for start in range(0, len(ids), _SIMILAR_ROWS_CHUNK):
-                    chunk = ids[start:start + _SIMILAR_ROWS_CHUNK]
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows = conn.execute(
-                        f"SELECT * FROM images WHERE evidence_id = ? AND id IN ({placeholders})",
-                        (evidence_id, *chunk),
+    def find_similar_to_image(
+        self,
+        evidence_id: int,
+        image_id: int,
+        threshold: int = 10,
+    ) -> Optional[SimilarSearch]:
+        """
+        Find the images similar to one image of the evidence (#165).
+
+        The same comparison as ``find_similar_images``: every other image of
+        the evidence whose perceptual hash is 16 hex digits is compared with
+        the hash of image ``image_id`` (one that is not is counted, not
+        compared). The image itself is not among the matches.
+
+        Returns:
+            None if the image is not in the evidence. Otherwise a
+            ``SimilarSearch``: ``reference`` holds ``id``, ``filename``,
+            ``phash``, ``display_name`` (the name shown), ``fs_path`` and
+            ``fs_path_count`` of the image; ``matches`` are records as
+            ``find_similar_images`` returns them; ``without_phash`` counts
+            the images of the evidence without a perceptual hash. When the
+            hash of the image is not 16 hex digits, nothing is compared.
+        """
+        if not self._evidence_db_exists(evidence_id):
+            return None
+        with self._use_evidence_conn(evidence_id):
+            with self._connect() as conn:
+                row = conn.execute(
+                    f"SELECT i.id, i.filename, i.phash, {_NAMES.name} AS display_name, "
+                    f"{_NAMES.first_path} AS fs_path, {_NAMES.path_count} AS fs_path_count "
+                    f"FROM images i WHERE i.evidence_id = ? AND i.id = ?",
+                    (evidence_id, image_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                reference = dict(row)
+                without_phash = count_images_without_phash(conn, evidence_id)
+                target = phash_to_int(reference.get("phash"))
+                if target is None:
+                    logger.warning(
+                        "Find Similar (evidence %s): the perceptual hash of the selected image "
+                        "is not 16 hex digits; no image compared",
+                        evidence_id,
                     )
-                    for row in rows:
-                        record = dict(row)
-                        record["hamming_distance"] = matches[record["id"]]
-                        results.append(record)
+                    return SimilarSearch(reference, [], 0, 0, without_phash)
+                results, compared, skipped = self._similar_image_rows(
+                    conn, evidence_id, target, threshold, exclude_id=image_id
+                )
+        self._log_hashes_not_valid(evidence_id, skipped)
+        return SimilarSearch(reference, results, compared, skipped, without_phash)
 
+    @staticmethod
+    def _log_hashes_not_valid(evidence_id: int, skipped: int) -> None:
         if skipped:
             logger.warning(
                 "Find Similar (evidence %s): %d stored perceptual hash(es) are not "
@@ -660,9 +768,52 @@ class ImageQueryMixin(BaseDataAccess):
                 skipped,
             )
 
+    @staticmethod
+    def _similar_image_rows(
+        conn: Any,
+        evidence_id: int,
+        target: int,
+        threshold: int,
+        exclude_id: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], int, int]:
+        """The records of the images within ``threshold`` of ``target``.
+
+        Returns:
+            The records (all ``images`` columns plus ``display_name`` and
+            ``hamming_distance``), sorted by distance, then by image id; the
+            number of hashes compared; the number of hashes not compared
+            because they are not 16 hex digits
+        """
+        # Only id and hash of every image: tuples, not sqlite3.Row
+        sql = "SELECT id, phash FROM images WHERE evidence_id = ? AND phash IS NOT NULL AND phash != ''"
+        params: List[Any] = [evidence_id]
+        if exclude_id is not None:
+            sql += " AND id != ?"
+            params.append(exclude_id)
+        cursor = conn.cursor()
+        cursor.row_factory = None
+        cursor.execute(sql, params)
+        matches, compared, skipped = phash_matches_counted(target, cursor, threshold)
+
+        # Full rows of the matches only
+        results: List[Dict[str, Any]] = []
+        ids = sorted(matches)
+        for start in range(0, len(ids), _SIMILAR_ROWS_CHUNK):
+            chunk = ids[start:start + _SIMILAR_ROWS_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT i.*, {_NAMES.name} AS display_name FROM images i "
+                f"WHERE i.evidence_id = ? AND i.id IN ({placeholders})",
+                (evidence_id, *chunk),
+            )
+            for row in rows:
+                record = dict(row)
+                record["hamming_distance"] = matches[record["id"]]
+                results.append(record)
+
         # Nearest first; equal distances in the order the images were stored
         results.sort(key=lambda record: (record["hamming_distance"], record["id"]))
-        return results
+        return results, compared, skipped
 
     def list_hash_matches(
         self,

@@ -5,11 +5,11 @@ Displays all files extracted by any extractor with forensic provenance.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
 from core.database import (
@@ -17,8 +17,9 @@ from core.database import (
     get_distinct_extractors,
     get_extraction_stats,
 )
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ExtractedFilesTableModel(QAbstractTableModel):
@@ -253,6 +254,7 @@ class ExtractedFilesTableModel(QAbstractTableModel):
                 return self.HEADERS[section]
         return None
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for the given index and role."""
         if not index.isValid():

@@ -10,9 +10,8 @@ Added path hash to prevent overwrites, use _patterns.py for discovery
 from __future__ import annotations
 
 import hashlib
-import logging
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
+from typing import Dict, List, Optional, Set, TYPE_CHECKING
 
 from .._patterns import CHROMIUM_BROWSERS, get_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
@@ -21,19 +20,24 @@ from .._embedded_discovery import (
     discover_embedded_roots,
     EmbeddedRootPathIndex,
 )
+from core.output_paths import OutputNames, safe_name, safe_relative_path
 from extractors._shared.file_list_discovery import glob_to_sql_like, require_file_list
+from core.logging import get_logger
 
 if TYPE_CHECKING:
     from extractors.callbacks import ExtractorCallbacks
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
+
+# The storage types a run searches: always all of them, a run has no
+# options (#162)
+STORAGE_TYPES = ("local_storage", "session_storage", "indexeddb")
 
 
 def discover_storage_multi_partition(
     evidence_conn,
     evidence_id: int,
     browsers: List[str],
-    config: Dict[str, Any],
     callbacks: "ExtractorCallbacks",
     discovery_notes: Optional[List[str]] = None,
 ) -> Dict[int, List[Dict]]:
@@ -47,7 +51,6 @@ def discover_storage_multi_partition(
         evidence_conn: Evidence database connection, or None
         evidence_id: Evidence ID
         browsers: List of browser keys to search
-        config: Extraction config
         callbacks: Extractor callbacks
         discovery_notes: If given, the notes of the search (embedded roots
             it left out, #109) are added to it, for record_discovery_notes
@@ -65,25 +68,12 @@ def discover_storage_multi_partition(
 
     files_by_partition: Dict[int, List[Dict]] = {}
 
-    # Storage types to search for
-    storage_configs = []
-    if config.get("local_storage", True):
-        storage_configs.append("local_storage")
-    if config.get("session_storage", True):
-        storage_configs.append("session_storage")
-    if config.get("indexeddb", True):
-        storage_configs.append("indexeddb")
-
     # Discovered once for all storage types (#100)
-    embedded_roots = (
-        discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
-        if storage_configs
-        else []
-    )
+    embedded_roots = discover_embedded_roots(evidence_conn, evidence_id, callbacks=callbacks)
     # Root paths per partition, normalised once (#130)
     root_paths = EmbeddedRootPathIndex(embedded_roots)
 
-    for storage_type in storage_configs:
+    for storage_type in STORAGE_TYPES:
         # Build patterns using _patterns.py
         combined_patterns = _build_storage_path_patterns(browsers, storage_type)
 
@@ -208,7 +198,8 @@ def extract_storage_directory(
     loc: Dict,
     output_dir: Path,
     run_id: str,
-    callbacks: "ExtractorCallbacks"
+    callbacks: "ExtractorCallbacks",
+    output_names: Optional[OutputNames] = None,
 ) -> Dict:
     """
     Copy storage directory from evidence to workspace.
@@ -221,6 +212,9 @@ def extract_storage_directory(
         output_dir: Output directory
         run_id: Run ID
         callbacks: Extractor callbacks
+        output_names: The folders given in this run. A second location that
+            would get the same folder (the hash in the name is short) gets
+            a numbered one.
 
     Returns:
         Dict with copy status and metadata
@@ -236,8 +230,16 @@ def extract_storage_directory(
         # Include partition_index AND path hash in dest name to prevent overwrites
         # (handles case where same browser/profile exists in different user folders)
         path_hash = hashlib.md5(source_path.encode()).hexdigest()[:8]
-        dest_name = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{storage_type}"
-        dest_path = output_dir / dest_name
+        dest_name = safe_name(
+            f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{storage_type}", 200
+        )
+        if output_names is None:
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
+        dest_path = output_names.unique_folder(dest_name, source_path)
+        dest_name = dest_path.name
+        # The files of the folder: every name from the evidence is made one
+        # safe path part, and no two files get one destination
+        names = OutputNames(dest_path)
 
         callbacks.on_log(f"Copying {source_path} to {dest_name}", "info")
 
@@ -299,7 +301,7 @@ def extract_storage_directory(
                 else:
                     rel_path = Path(normalized_file).name
 
-                dest_file = dest_path / rel_path
+                dest_file = names.unique(safe_relative_path(rel_path), file_path)
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
 
                 # Use streaming for memory efficiency

@@ -854,3 +854,36 @@ def test_csv_export_honours_exclude_and_untagged(qtbot, make_tab, url_case, tmp_
     urls = {r["id"]: r["url"] for r in _all_rows(data, evidence_id)}
     assert sorted(row["URL"] for row in exported) == sorted(urls[url_id] for url_id in expected)
     assert all(row["Tags"] == "" for row in exported)
+
+
+def test_a_match_worker_whose_thread_still_runs_after_its_result_is_kept(qtbot, make_tab, url_case, monkeypatch):
+    """Its result is emitted from run(): the tab keeps it until its thread ends (issue #185)."""
+    from PySide6.QtCore import QThread, Signal
+    from PySide6.QtWidgets import QMessageBox
+
+    case, data = url_case
+    tab = make_tab(case, data, case.evidence_ids[0])
+    release = threading.Event()
+
+    class _EndingWorker(QThread):
+        error = Signal(str)  # as UrlMatchWorker
+
+        def run(self):
+            release.wait(TIMEOUT_MS / 1000)
+
+    worker = _EndingWorker()
+    # Connected as the tab connects a match worker
+    worker.finished.connect(lambda: None)
+    worker.error.connect(lambda message: None)
+    worker.start()
+    tab.match_worker = worker
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    try:
+        tab._match_finished({}, tab._match_worker_generation)
+
+        assert tab.match_worker is None
+        assert worker in tab._pending_match_workers
+        assert worker.isRunning()
+    finally:
+        release.set()
+    assert worker.wait(TIMEOUT_MS)

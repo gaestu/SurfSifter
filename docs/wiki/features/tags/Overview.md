@@ -27,4 +27,4 @@ Manage the tag list used across all artifacts in the case.
 
 ## Notes
 - Deleting a tag removes it from all artifacts.
-- Ingesting a run again replaces its rows, and the new rows have no tags. The usage count of a tag still includes the replaced rows. Tag the rows again after ingesting a run again (see Extraction → When a run is ingested again).
+- An ingestion replaces the earlier rows of its extractor. A tag is carried over to the new row that says the same as the old one. A tag whose row has no equal row in the new ingestion is removed, and the run log and the evidence log name it. The message at the end of the ingestion says how many tags were carried over and how many were removed. The usage count of a tag counts the rows the tag is on now (see Extraction → What an ingestion does with the earlier rows).

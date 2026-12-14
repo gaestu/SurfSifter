@@ -5,17 +5,18 @@ Displays parsed cookies with filtering by browser and domain.
 """
 from __future__ import annotations
 
-import logging
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from app.common.gui_text import plain_tooltips
 
 from core.database import get_cookies, get_distinct_cookie_browsers, get_cookie_domains
 from core.database import DatabaseManager
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CookiesTableModel(QAbstractTableModel):
@@ -190,6 +191,7 @@ class CookiesTableModel(QAbstractTableModel):
         """Return number of columns."""
         return len(self.HEADERS)
 
+    @plain_tooltips
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         """Return data for given index and role."""
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):

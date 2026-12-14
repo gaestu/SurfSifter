@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any, Iterator, Set
 from urllib.parse import urljoin
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
+
 # Cocoa epoch: January 1, 2001 00:00:00 UTC
 # Cocoa timestamps are seconds (float) since this date
 COCOA_EPOCH_OFFSET = 978307200  # Seconds between Unix epoch (1970) and Cocoa epoch (2001)
@@ -108,7 +110,9 @@ def parse_history_visits(db_path: Path) -> List[SafariVisit]:
     visits: List[SafariVisit] = []
 
     try:
-        conn = sqlite3.connect(str(db_path))
+        # Read-only: an open that may write would move the -wal into the
+        # copy and delete it (#151)
+        conn = open_copy_readonly(db_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 

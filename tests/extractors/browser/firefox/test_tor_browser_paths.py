@@ -191,31 +191,24 @@ def test_every_firefox_profile_extractor_is_covered(extractor_registry_names) ->
 
 
 @pytest.mark.parametrize("name", sorted(EXTRACTOR_FILES))
-@pytest.mark.parametrize(
-    "browsers,expected",
-    [
-        (["tor"], TOR_FOUND),
-        (["firefox"], FIREFOX_FOUND),
-        (["firefox", "firefox_esr", "tor"], TOR_FOUND + FIREFOX_FOUND),
-    ],
-    ids=["tor", "firefox", "all"],
-)
 def test_extractor_finds_and_labels_the_profiles(
-    name, browsers, expected, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
+    name, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch,
 ) -> None:
     """Tor Browser for macOS is found, and a user name does not make Firefox Tor Browser.
 
-    With Tor Browser deselected, the Firefox profile of ``mentor-browser`` was
-    dropped as a Tor Browser profile; with only Tor Browser selected it was
-    copied as one.
+    With Tor Browser deselected in the removed browser selection (#162), the
+    Firefox profile of ``mentor-browser`` was dropped as a Tor Browser
+    profile; with only Tor Browser selected it was copied as one. A run
+    searches every browser now: each profile is found once, with the label
+    of its path.
     """
     file_name = EXTRACTOR_FILES[name]
     paths = [f"{folder}/{file_name}" for folder in (TOR_MAC, TOR_MAC_PORTABLE, FIREFOX_PROFILE)]
 
-    manifest = run_extractor(name, browsers, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch, paths)
+    manifest = run_extractor(name, extractor_registry, case_context, evidence_db, tmp_path, monkeypatch, paths)
 
     assert manifest["status"] == "ok"
-    assert found_profiles(manifest) == sorted(expected)
+    assert found_profiles(manifest) == sorted(TOR_FOUND + FIREFOX_FOUND)
 
 
 def test_tor_state_finds_the_macos_data_folder(
@@ -231,7 +224,7 @@ def test_tor_state_finds_the_macos_data_folder(
         "Users/alice/Library/Application Support/TorBrowser-Data/Browser/xyz987.default/state",
     ]
 
-    manifest = run_extractor("tor_state", ["tor"], extractor_registry, case_context, evidence_db, tmp_path, monkeypatch, paths)
+    manifest = run_extractor("tor_state", extractor_registry, case_context, evidence_db, tmp_path, monkeypatch, paths)
 
     assert manifest["status"] == "ok"
     assert sorted(entry["logical_path"].lstrip("/") for entry in manifest["files"]) == sorted(paths[:4])

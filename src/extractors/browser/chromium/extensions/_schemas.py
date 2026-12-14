@@ -55,21 +55,34 @@ KNOWN_INSTALL_LOCATIONS: Set[int] = set(INSTALL_LOCATION_MAP.keys())
 # From chromium/src/extensions/browser/disable_reason.h
 
 DISABLE_REASONS: Dict[int, str] = {
-    1: "user_action",               # User disabled in chrome://extensions
-    2: "permissions_increase",      # Permissions increased after install
-    4: "reload",                    # Extension is reloading
-    8: "unsupported_requirement",   # Missing requirement
-    16: "sideload_wipeout",         # Sideload wipeout policy
-    32: "unknown_from_sync",        # Unknown extension from sync
-    64: "not_verified",             # Extension not verified
-    128: "greylist",                # On greylist
-    256: "corrupted",               # Extension files corrupted
-    512: "remote_install",          # Remote install blocked
-    1024: "external_extension",     # External extension disabled
-    2048: "update_required",        # Pending update required
-    4096: "blocked_by_policy",      # Blocked by enterprise policy
-    8192: "custodian_approval_required",  # Supervised user needs approval
-    16384: "reinstall",             # Needs reinstall
+    1 << 0: "user_action",                  # User disabled it on the extensions page
+    1 << 1: "permissions_increase",         # Permissions increased with an update
+    1 << 2: "reload",                       # Extension is reloading
+    1 << 3: "unsupported_requirement",      # Missing requirement
+    1 << 4: "sideload_wipeout",             # Sideload wipeout
+    1 << 5: "unknown_from_sync",            # Deprecated
+    1 << 6: "permissions_consent",          # Deprecated
+    1 << 7: "known_disabled",               # Deprecated
+    1 << 8: "not_verified",                 # Extension could not be verified
+    1 << 9: "greylist",                     # On the greylist
+    1 << 10: "corrupted",                   # Extension files corrupted
+    1 << 11: "remote_install",              # Installed remotely, not yet accepted
+    1 << 12: "inactive_ephemeral_app",      # Deprecated
+    1 << 13: "external_extension",          # External extension, not yet accepted
+    1 << 14: "update_required_by_policy",   # Policy requires an update
+    1 << 15: "custodian_approval_required", # Supervised user needs approval
+    1 << 16: "blocked_by_policy",           # Blocked by enterprise policy
+    1 << 17: "blocked_mature",              # Deprecated
+    1 << 18: "remotely_for_malware",        # Deprecated
+    1 << 19: "reinstall",                   # Needs reinstall
+    1 << 20: "not_allowlisted",             # Not on the allowlist
+    1 << 21: "not_ash_keeplisted",          # Deprecated
+    1 << 22: "published_in_store_required_by_policy",
+    1 << 23: "unsupported_manifest_version",
+    1 << 24: "unsupported_developer_extension",
+    1 << 25: "unknown",                     # Collapsed unknown reason
+    1 << 26: "blocked_by_cloud_policy_check",
+    1 << 27: "by_another_extension",        # Disabled by another extension
 }
 
 # Known disable reason bits (for schema warning detection)
@@ -210,6 +223,7 @@ KNOWN_PREFERENCES_FIELDS: Set[str] = {
     "install_time",
     "last_update_check",
     "first_install_time",
+    "last_update_time",
 
     # Permissions
     "granted_permissions",

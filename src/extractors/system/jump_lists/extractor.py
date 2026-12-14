@@ -34,18 +34,24 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ...base import BaseExtractor, ExtractorMetadata
 from ...callbacks import ExtractorCallbacks
+from ..._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path
+)
 from core.statistics_collector import StatisticsCollector
-from core.database import insert_urls
+from core.database import TABLE_SCHEMAS, insert_rows
+from core.database.helpers import write_transaction
+from core.output_paths import OutputNames, safe_name
 
 from .appid_registry import load_browser_appids, is_browser_jumplist, get_app_name
 from .ole_parser import parse_jumplist_file
@@ -55,15 +61,16 @@ from .lnk_parser import extract_url_from_lnk, parse_lnk_data
 from extractors._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     open_listed_partition,
     PartitionUnavailable,
     record_failed_copy,
     record_skipped_partition,
 )
+from core.logging import get_logger
+from ..._shared.run_id import run_id_for
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = get_logger(__name__)
 
 
 # Source types for forensic categorization (used in pin_status)
@@ -172,6 +179,9 @@ class SystemJumpListsExtractor(BaseExtractor):
         - Statistics tracking via StatisticsCollector
     """
 
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("jump_list_entries", "urls")
+
     def __init__(self) -> None:
         """Initialize extractor."""
         super().__init__()
@@ -229,33 +239,6 @@ class SystemJumpListsExtractor(BaseExtractor):
         """No configuration needed."""
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                jl_count = len(data.get("files", []))
-                browser_count = sum(1 for f in data.get("files", []) if f.get("is_browser"))
-                status_text = (
-                    f"Windows Jump Lists\n"
-                    f"Jump Lists found: {jl_count}\n"
-                    f"Browser Jump Lists: {browser_count}\n"
-                    f"Run ID: {data.get('run_id', 'N/A')}"
-                )
-            except (json.JSONDecodeError, IOError):
-                status_text = "Windows Jump Lists\nError reading manifest"
-        else:
-            status_text = "Windows Jump Lists\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
-
     def get_output_dir(
         self,
         case_root: Path,
@@ -286,7 +269,7 @@ class SystemJumpListsExtractor(BaseExtractor):
         """
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         stats = StatisticsCollector.instance()
 
         if stats:
@@ -313,9 +296,9 @@ class SystemJumpListsExtractor(BaseExtractor):
         success = False
         status = "failed"
         file_count = 0
-        # Set when the evidence has no file list or a file_list query failed:
-        # the run is then ended by abort_on_file_list_error, not by the
-        # finally block below
+        # Set when the discovery failed (no file list, a file_list query
+        # failed, or another error): the run is then ended by
+        # abort_on_discovery_error, not by the finally block below
         file_list_failed = False
 
         try:
@@ -330,11 +313,12 @@ class SystemJumpListsExtractor(BaseExtractor):
                     evidence_conn=evidence_conn,
                     evidence_id=evidence_id,
                 )
-            except FileListError as exc:
-                # No file list, or a file list query failed: no filesystem
-                # search in its place (#91, #97)
+            except Exception as exc:
+                # No file list, a file list query failed, or another error
+                # of the discovery: no filesystem search in its place (#91,
+                # #97, #153)
                 file_list_failed = True
-                return abort_on_file_list_error(
+                return abort_on_discovery_error(
                     exc, "Jump List files", manifest_data, output_dir, callbacks,
                     extractor_name=self.metadata.name, evidence_id=evidence_id,
                     collector=stats,
@@ -364,6 +348,8 @@ class SystemJumpListsExtractor(BaseExtractor):
 
                 file_idx = 0
                 cancelled = False
+                # The names of the copies of this run: two files never share one
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
                 for partition_idx in sorted(files_by_partition):
                     partition_files = files_by_partition[partition_idx]
                     if callbacks.is_cancelled():
@@ -396,6 +382,7 @@ class SystemJumpListsExtractor(BaseExtractor):
                                         output_dir,
                                         callbacks,
                                         browser_appids=browser_appids,
+                                        output_names=output_names,
                                     )
                                     manifest_data["files"].append(extracted_file)
                                     if extracted_file.get("copy_status") == "error":
@@ -453,8 +440,8 @@ class SystemJumpListsExtractor(BaseExtractor):
             raise
 
         finally:
-            # After a failed file_list query the manifest is written and the
-            # statistics run is finished already (abort_on_file_list_error)
+            # After a failed discovery the manifest is written and the
+            # statistics run is finished already (abort_on_discovery_error)
             if not file_list_failed:
                 # Always write manifest
                 callbacks.on_step("Writing manifest")
@@ -511,7 +498,30 @@ class SystemJumpListsExtractor(BaseExtractor):
             except (json.JSONDecodeError, IOError):
                 pass
         if not run_id:
-            run_id = self._generate_run_id()
+            run_id = run_id_for(config)
+
+        # A file the manifest names and that is not there stops the run
+        # and the rows of the earlier ingestion stay (#174)
+        if manifest_path.exists():
+            try:
+                listed = json.loads(manifest_path.read_text()).get("files", [])
+            except (json.JSONDecodeError, IOError):
+                listed = []
+            missing = missing_files(
+                (
+                    entry.get("extracted_path", entry.get("filename"))
+                    for entry in listed
+                    if entry.get("copy_status") != "error"
+                ),
+                output_dir,
+            )
+            if missing:
+                report_missing_files(
+                    callbacks, missing,
+                    extractor_name=self.metadata.name, evidence_id=evidence_id,
+                    evidence_label=evidence_label, run_id=run_id,
+                )
+                return {"jump_list_entries": 0, "urls": 0}
 
         # Continue statistics tracking from extraction phase (same extractor name)
         if stats:
@@ -539,9 +549,6 @@ class SystemJumpListsExtractor(BaseExtractor):
             total_entries = 0
             total_urls = 0
 
-            # Clear previous run data
-            self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
             # Load browser AppIDs
             browser_appids = load_browser_appids()
 
@@ -558,9 +565,10 @@ class SystemJumpListsExtractor(BaseExtractor):
                 callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['filename']}")
 
                 try:
-                    # Always resolve path relative to output_dir (fixes portability when cases are moved)
+                    # The stored path is relative to the output folder; one of an
+                    # earlier version is absolute and is mapped to it (#174)
                     extracted_path = file_entry.get("extracted_path", file_entry.get("filename", ""))
-                    file_path = output_dir / Path(extracted_path).name
+                    file_path = resolve_stored_path(extracted_path, output_dir)
 
                     # Check if this is a browser Jump List
                     appid = file_entry.get("appid", "")
@@ -673,16 +681,19 @@ class SystemJumpListsExtractor(BaseExtractor):
                                 "run_id": run_id,
                             })
 
-                    # Insert records
-                    if jl_records:
-                        count = self._insert_jumplist_entries(
-                            evidence_conn, evidence_id, jl_records
+                    # The entries and URLs of one file are written together:
+                    # a failed write takes back the whole file
+                    with write_transaction(evidence_conn):
+                        count = insert_rows(
+                            evidence_conn, TABLE_SCHEMAS["jump_list_entries"], evidence_id,
+                            jl_records, commit=False,
                         )
-                        total_entries += count
-
-                    if url_records:
-                        insert_urls(evidence_conn, evidence_id, url_records)
-                        total_urls += len(url_records)
+                        insert_rows(
+                            evidence_conn, TABLE_SCHEMAS["urls"], evidence_id,
+                            url_records, commit=False,
+                        )
+                    total_entries += count
+                    total_urls += len(url_records)
 
                     callbacks.on_log(
                         f"Extracted {len(jl_records)} entries" +
@@ -694,7 +705,8 @@ class SystemJumpListsExtractor(BaseExtractor):
                     LOGGER.error("Failed to ingest %s: %s", file_entry['filename'], e, exc_info=True)
                     callbacks.on_error(f"Ingestion failed: {file_entry['filename']}", str(e))
 
-            evidence_conn.commit()
+            if status == "cancelled":
+                return result
 
             result = {"jump_list_entries": total_entries, "urls": total_urls}
             status = "success"
@@ -721,12 +733,6 @@ class SystemJumpListsExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status)
 
     # Helper Methods
-
-    def _generate_run_id(self) -> str:
-        """Generate unique run ID: timestamp + UUID4 prefix."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        uid = uuid.uuid4().hex[:8]
-        return f"{ts}_{uid}"
 
     def _discover_jumplist_files(
         self,
@@ -885,13 +891,17 @@ class SystemJumpListsExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         browser_appids: Optional[Dict[str, str]] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Dict:
-        """Copy Jump List file to workspace."""
+        """Copy Jump List file to workspace.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy.
+        """
         dest_name = self._output_name(file_info)
         try:
             source_path = file_info["logical_path"]
             filename = file_info["filename"]
-            dest_path = output_dir / dest_name
 
             callbacks.on_log(f"Copying {source_path}", "info")
             LOGGER.info("Reading %s from evidence", source_path)
@@ -901,6 +911,10 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "Read %d bytes from %s, writing to workspace",
                 len(file_content), source_path,
             )
+            # The hash is short: two paths with the same hash get numbered copies
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(dest_name, 200), source_path)
             dest_path.write_bytes(file_content)
 
             md5 = hashlib.md5(file_content).hexdigest()
@@ -916,8 +930,8 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "size_bytes": len(file_content),
                 "md5": md5,
                 "sha256": sha256,
-                # Store relative path (filename only) for portability - absolute paths break when cases are moved
-                "extracted_path": dest_name,
+                # Relative to the output folder: the case folder can be moved (#174)
+                "extracted_path": stored_path(dest_path, output_dir),
                 "filename": filename,
                 "appid": file_info["appid"],
                 "user": file_info["user"],
@@ -947,41 +961,6 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "partition_index": file_info.get("partition_index"),
                 "inode": file_info.get("inode"),
             }
-
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear data from previous runs before ingestion.
-
-        Clears ALL Jump List entries for this evidence, not just the current run_id,
-        to avoid UNIQUE constraint violations when re-ingesting.
-        """
-        try:
-            # Clear all Jump List entries for this evidence (re-ingestion scenario)
-            cursor = evidence_conn.execute(
-                "DELETE FROM jump_list_entries WHERE evidence_id = ?",
-                (evidence_id,)
-            )
-            deleted = cursor.rowcount
-
-            # Clear associated URLs (discovered_by starts with system_jump_lists)
-            cursor = evidence_conn.execute(
-                "DELETE FROM urls WHERE evidence_id = ? AND discovered_by LIKE 'system_jump_lists:%'",
-                (evidence_id,)
-            )
-
-            if deleted > 0:
-                LOGGER.info("Cleared %d Jump List entries from previous ingestion", deleted)
-        except Exception as e:
-            LOGGER.warning("Failed to clear previous run: %s", e)
-
-    def _insert_jumplist_entries(
-        self,
-        evidence_conn,
-        evidence_id: int,
-        records: List[Dict]
-    ) -> int:
-        """Insert Jump List entries into database."""
-        from core.database import insert_jump_list_entries
-        return insert_jump_list_entries(evidence_conn, evidence_id, records)
 
     def _extract_domain(self, url: str) -> Optional[str]:
         """Extract domain from URL."""

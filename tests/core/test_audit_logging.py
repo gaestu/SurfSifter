@@ -360,6 +360,139 @@ class TestCaseLogger:
         finally:
             logger.close()
 
+    def test_logs_folder_evidence_options(self, temp_case_db):
+        """What was chosen for a folder evidence, in the file and the database (#146)."""
+        from core.audit_logging import CaseLogger
+
+        case_path, case_db_path = temp_case_db
+        logger = CaseLogger(case_path, "TEST-001", case_db_path)
+
+        try:
+            logger.log_folder_evidence_options(
+                evidence_id=6,
+                label="Mounted Image",
+                folder="/home/u/link",
+                store_file_times=True,
+                writable_when_added=True,
+                resolved_folder="/mnt/image",
+            )
+            logger.log_folder_evidence_options(
+                evidence_id=7,
+                label="Copy",
+                folder="/mnt/copy",
+                store_file_times=False,
+                writable_when_added=None,
+                resolved_folder="/mnt/copy",
+            )
+            logger.log_folder_evidence_options(
+                evidence_id=8,
+                label="Read only",
+                folder="/mnt/ro",
+                store_file_times=False,
+                writable_when_added=False,
+                options_stored=False,
+            )
+            logger._logger.handlers[0].flush()
+
+            lines = logger.log_path.read_text().splitlines()
+            assert (
+                "Folder evidence options: Mounted Image (id=6, folder=/home/u/link, resolves to /mnt/image): "
+                "file times stored in the file list, folder writable when added: yes"
+            ) in lines[0]
+            assert " WARNING " in lines[0] or "WARNING" in lines[0]
+            assert (
+                "Folder evidence options: Copy (id=7, folder=/mnt/copy): "
+                "file times not stored in the file list, folder writable when added: unknown"
+            ) in lines[1]
+            assert "INFO" in lines[1]
+            assert "folder writable when added: no; the options could not be stored with the evidence" in lines[2]
+            assert "WARNING" in lines[2]
+
+            conn = sqlite3.connect(case_db_path)
+            rows = conn.execute(
+                "SELECT level, category, action, target_type, target_id, details_json "
+                "FROM case_audit_log ORDER BY id"
+            ).fetchall()
+            conn.close()
+            assert [row[:5] for row in rows] == [
+                ("WARNING", "evidence", "folder_options", "evidence", 6),
+                ("INFO", "evidence", "folder_options", "evidence", 7),
+                ("WARNING", "evidence", "folder_options", "evidence", 8),
+            ]
+            assert json.loads(rows[0][5]) == {
+                "label": "Mounted Image",
+                "folder": "/home/u/link",
+                "resolved_folder": "/mnt/image",
+                "store_file_times": True,
+                "writable_when_added": True,
+                "options_stored": True,
+            }
+            assert json.loads(rows[2][5])["options_stored"] is False
+        finally:
+            logger.close()
+
+    def test_names_and_paths_stay_on_one_line(self, temp_case_db):
+        """A line break in a name or path does not start a new line in the audit log (#146)."""
+        from core.audit_logging import CaseLogger
+
+        case_path, case_db_path = temp_case_db
+        logger = CaseLogger(case_path, "TEST-001", case_db_path)
+        forged = "x\n2026-12-05T10:00:00Z INFO  [case.TEST-001] Evidence removed: other (id=1)"
+
+        try:
+            logger.log_evidence_added(evidence_id=5, label=forged, source_path=f"/media/usb/{forged}")
+            logger.log_folder_evidence_options(
+                evidence_id=5, label=forged, folder=f"/media/usb/{forged}",
+                store_file_times=False, writable_when_added=None,
+                resolved_folder=f"/mnt/{forged}\x1b[0m",
+            )
+            logger.log_evidence_removed(evidence_id=5, label=forged)
+            logger._logger.handlers[0].flush()
+
+            lines = logger.log_path.read_text().splitlines()
+            assert len(lines) == 3
+            assert all("x\\n2026-12-05T10:00:00Z INFO" in line for line in lines)
+            assert "\\x1b[0m" in lines[1]
+            assert lines[0].count("Evidence added") == 1
+
+            # The database keeps the text as it is (JSON)
+            conn = sqlite3.connect(case_db_path)
+            details = json.loads(
+                conn.execute("SELECT details_json FROM case_audit_log ORDER BY id").fetchone()[0]
+            )
+            conn.close()
+            assert details["label"] == forged
+        finally:
+            logger.close()
+
+    def test_the_removal_of_an_evidence_names_the_log_files_that_stay(self, temp_case_db):
+        """#149: the log files of a removed evidence are kept; the case audit log names them."""
+        from core.audit_logging import CaseLogger
+
+        case_path, case_db_path = temp_case_db
+        logger = CaseLogger(case_path, "TEST-001", case_db_path)
+
+        try:
+            logger.log_evidence_removed(3, "Suspect", ["logs/evidence_3.log.1", "logs/evidence_3.log"])
+            logger.log_evidence_removed(4, "Other", [])
+            logger._logger.handlers[0].flush()
+
+            lines = logger.log_path.read_text().splitlines()
+            assert lines[0].endswith(
+                "Evidence removed: Suspect (id=3); log files kept: logs/evidence_3.log.1, logs/evidence_3.log"
+            )
+            assert lines[1].endswith("Evidence removed: Other (id=4); log files kept: none")
+
+            conn = sqlite3.connect(case_db_path)
+            details = [json.loads(row[0]) for row in conn.execute("SELECT details_json FROM case_audit_log ORDER BY id")]
+            conn.close()
+            assert details == [
+                {"label": "Suspect", "log_files": ["logs/evidence_3.log.1", "logs/evidence_3.log"]},
+                {"label": "Other", "log_files": []},
+            ]
+        finally:
+            logger.close()
+
     def test_logs_case_opened_closed(self, temp_case_db):
         """Test that case open/close events are logged."""
         from core.audit_logging import CaseLogger
@@ -514,6 +647,156 @@ class TestAuditLogger:
         with pytest.raises(RuntimeError, match="Cannot create evidence logger without case"):
             audit_logger.get_evidence_logger(1, tmp_path / "test.sqlite")
 
+    def test_the_log_of_a_removed_evidence_ends_with_its_removal_and_stays(self, temp_case_structure):
+        """#149: the last line tells the removal; the files stay and are closed."""
+        from core.audit_logging import AuditLogger
+
+        case_path, case_db_path, evidence_db_path = temp_case_structure
+        logs_dir = case_path / "logs"
+        full_file = logs_dir / "evidence_1.log.1"
+        full_file.write_text("an earlier full file\n", encoding="utf-8")
+
+        audit_logger = AuditLogger()
+        try:
+            audit_logger.set_case(case_path, "TEST-001", case_db_path)
+            evidence_logger = audit_logger.get_evidence_logger(1, evidence_db_path)
+            evidence_logger.log_message("Copying History", "info", "chromium_history")
+            before = (logs_dir / "evidence_1.log").read_text(encoding="utf-8")
+
+            kept = audit_logger.end_removed_evidence_log(
+                1, "Suspect\nLaptop", "/mnt/usb/suspect\x1b[0m.E01", "evidences/suspect-laptop", folder_deleted=True
+            )
+
+            assert kept == [full_file, logs_dir / "evidence_1.log"]
+            assert full_file.read_text(encoding="utf-8") == "an earlier full file\n"
+            content = (logs_dir / "evidence_1.log").read_text(encoding="utf-8")
+            assert content.startswith(before)
+            added = content[len(before):].splitlines()
+            assert len(added) == 1
+            assert added[0].endswith(
+                " INFO  [evidence.1.removal] Evidence removed from the case: Suspect\\nLaptop "
+                "(id=1, path=/mnt/usb/suspect\\x1b[0m.E01). Its folder evidences/suspect-laptop was deleted; "
+                "the log files of the evidence are kept and this is their last line."
+            )
+            # Closed: no handler, not cached
+            assert evidence_logger._logger.logger.handlers == []
+            assert 1 not in audit_logger._evidence_loggers
+        finally:
+            audit_logger.close()
+
+    def test_nothing_writes_to_the_log_of_a_removed_evidence_again(self, temp_case_structure):
+        """A worker that still holds the logger, and a later request for it, leave the file as it is."""
+        from core.audit_logging import AuditLogger, EvidenceRemovedError
+
+        case_path, case_db_path, evidence_db_path = temp_case_structure
+        log_file = case_path / "logs" / "evidence_1.log"
+
+        audit_logger = AuditLogger()
+        try:
+            audit_logger.set_case(case_path, "TEST-001", case_db_path)
+            held = audit_logger.get_evidence_logger(1, evidence_db_path)
+            other = audit_logger.get_evidence_logger(2, evidence_db_path)
+            audit_logger.end_removed_evidence_log(1, "Suspect", "/mnt/suspect.E01", "evidences/suspect", True)
+            content = log_file.read_bytes()
+
+            held.log_message("a late line of a worker", "info", "chromium_history")
+            held.log_warning("chromium_history", "a late warning of a worker")
+            with pytest.raises(EvidenceRemovedError, match="id=1 was removed"):
+                audit_logger.get_evidence_logger(1, evidence_db_path)
+            other.log_message("the log of another evidence", "info", "chromium_history")
+
+            assert log_file.read_bytes() == content
+            assert "the log of another evidence" in (case_path / "logs" / "evidence_2.log").read_text(encoding="utf-8")
+        finally:
+            audit_logger.close()
+
+    def test_a_log_not_opened_in_this_session_gets_its_last_line_too(self, temp_case_structure):
+        from core.audit_logging import AuditLogger
+
+        case_path, case_db_path, _evidence_db_path = temp_case_structure
+        log_file = case_path / "logs" / "evidence_7.log"
+        log_file.write_text("2026-12-01T10:00:00Z INFO  [evidence.7.general] an earlier session\n", encoding="utf-8")
+
+        audit_logger = AuditLogger()
+        try:
+            audit_logger.set_case(case_path, "TEST-001", case_db_path)
+            kept = audit_logger.end_removed_evidence_log(7, "Folder", None, "evidences/folder", False)
+
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            assert kept == [log_file]
+            assert lines[0] == "2026-12-01T10:00:00Z INFO  [evidence.7.general] an earlier session"
+            assert len(lines) == 2
+            assert lines[1].endswith(
+                "Evidence removed from the case: Folder (id=7, path=unknown). Its folder evidences/folder "
+                "was not there; the log files of the evidence are kept and this is their last line."
+            )
+            assert 7 not in audit_logger._evidence_loggers
+        finally:
+            audit_logger.close()
+
+    def test_a_failed_removal_says_what_was_already_deleted(self, temp_case_structure):
+        from core.audit_logging import AuditLogger
+
+        case_path, case_db_path, evidence_db_path = temp_case_structure
+        audit_logger = AuditLogger()
+        try:
+            audit_logger.set_case(case_path, "TEST-001", case_db_path)
+            evidence_logger = audit_logger.get_evidence_logger(1, evidence_db_path)
+            evidence_logger.log_removal_failed("folder", PermissionError("denied"), "evidences/suspect")
+            evidence_logger.log_removal_failed("record", OSError("locked"), "evidences/suspect", folder_deleted=True)
+            evidence_logger.log_removal_failed("record", OSError("locked"), "evidences/suspect", folder_deleted=False)
+            evidence_logger._logger.logger.handlers[0].flush()
+
+            lines = evidence_logger.log_path.read_text(encoding="utf-8").splitlines()
+            assert [line.split(" [evidence.1.removal] ", 1)[1] for line in lines] == [
+                "Removal of the evidence failed while deleting its folder in the case (PermissionError: denied). "
+                "Part of the folder evidences/suspect may be deleted; the evidence is still in the case.",
+                "Removal of the evidence failed while deleting its record in the case database (OSError: locked). "
+                "Its folder evidences/suspect was deleted; the evidence is still in the case without it.",
+                "Removal of the evidence failed while deleting its record in the case database (OSError: locked). "
+                "Its folder evidences/suspect was not there; the evidence is still in the case.",
+            ]
+            assert all(" WARNING " in line for line in lines)
+            # The evidence is still in the case: its log stays open
+            assert audit_logger.get_evidence_logger(1, evidence_db_path) is evidence_logger
+        finally:
+            audit_logger.close()
+
+    def test_another_case_can_log_for_the_same_id(self, temp_case_structure, tmp_path):
+        """The ids removed are those of the open case."""
+        from core.audit_logging import AuditLogger
+
+        case_path, case_db_path, evidence_db_path = temp_case_structure
+        other_case = tmp_path / "other_case"
+        other_case.mkdir()
+
+        audit_logger = AuditLogger()
+        try:
+            audit_logger.set_case(case_path, "TEST-001", case_db_path)
+            audit_logger.end_removed_evidence_log(1, "Suspect", None, "evidences/suspect", True)
+            audit_logger.set_case(other_case, "TEST-002", case_db_path)
+
+            evidence_logger = audit_logger.get_evidence_logger(1, evidence_db_path)
+
+            assert evidence_logger.log_path == other_case / "logs" / "evidence_1.log"
+        finally:
+            audit_logger.close()
+
+    def test_the_log_files_of_an_evidence_are_listed_oldest_first(self, tmp_path):
+        from core.audit_logging import evidence_log_files
+
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        for name in ("evidence_1.log", "evidence_1.log.10", "evidence_1.log.2", "evidence_1.log.bak",
+                     "evidence_10.log", "evidence_1.log.3.gz"):
+            (logs_dir / name).write_text("x\n", encoding="utf-8")
+
+        assert [p.name for p in evidence_log_files(tmp_path, 1)] == [
+            "evidence_1.log.2", "evidence_1.log.10", "evidence_1.log",
+        ]
+        assert evidence_log_files(tmp_path, 2) == []
+        assert evidence_log_files(tmp_path / "no_case", 1) == []
+
     def test_config_overrides_defaults(self, temp_case_structure):
         """Test that config dict overrides default values."""
         from core.audit_logging import AuditLogger
@@ -522,9 +805,7 @@ class TestAuditLogger:
 
         config = {
             "case_log_max_mb": 25,
-            "case_log_backup_count": 3,
             "evidence_log_max_mb": 75,
-            "evidence_log_backup_count": 4,
         }
 
         audit_logger = AuditLogger(config)
@@ -534,7 +815,9 @@ class TestAuditLogger:
             # Check that case logger uses custom config
             handler = case_logger._logger.handlers[0]
             assert handler.maxBytes == 25 * 1024 * 1024
-            assert handler.backupCount == 3
+
+            evidence_logger = audit_logger.get_evidence_logger(1, evidence_db_path)
+            assert evidence_logger._logger.logger.handlers[0].maxBytes == 75 * 1024 * 1024
         finally:
             audit_logger.close()
 

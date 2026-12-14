@@ -33,19 +33,23 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.extracted_paths import (
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     discover_from_file_list,
     require_file_list,
     open_listed_partition,
@@ -64,12 +68,13 @@ from .._embedded_discovery import (
 )
 from ._debuglog import parse_debuglog, extract_urls
 from core.logging import get_logger
+from core.output_paths import OutputNames
 from core.database.helpers.sql_utils import escape_like
 from core.database import (
     insert_urls,
-    delete_urls_by_run,
     insert_process_log,
 )
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.embedded_artifacts")
 
@@ -81,6 +86,11 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
     Currently handles ``debug.log`` — future artifacts (``settings.ini``,
     CefSharp preferences, etc.) can be added as new sub-parsers.
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("urls",)
+    # The names it writes into discovered_by
+    ingestion_discovered_by = ("chromium_embedded_artifacts", "embedded_debuglog")
 
     # ─────────────────────────────────────────────────────────────────
     # Metadata
@@ -127,30 +137,6 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         # No configuration needed — auto-discovers embedded roots.
         return None
 
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            try:
-                data = json.loads(manifest.read_text())
-                file_count = len(data.get("files", []))
-                run_id = data.get("run_id", "N/A")
-                status_text = (
-                    f"Embedded Chromium Artifacts\n"
-                    f"Files extracted: {file_count}\n"
-                    f"Run ID: {run_id}"
-                )
-            except Exception:
-                status_text = "Embedded Chromium Artifacts\nManifest unreadable"
-        else:
-            status_text = "Embedded Chromium Artifacts\nNo extraction run yet"
-        return QLabel(status_text, parent)
-
     def get_output_dir(
         self,
         case_root: Path,
@@ -173,7 +159,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         """Discover and copy embedded Chromium artifact files from evidence."""
         callbacks.on_step("Initialising embedded artifacts extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_conn = config.get("evidence_conn")
 
@@ -198,8 +184,8 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         # with an error
         try:
             count = require_file_list(evidence_conn, evidence_id)
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "embedded Chromium roots", manifest, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
             )
@@ -211,8 +197,8 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             embedded_roots = discover_embedded_roots(
                 evidence_conn, evidence_id, callbacks=callbacks
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "embedded Chromium roots", manifest, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
             )
@@ -283,8 +269,8 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                     # Escaped literal paths: a * in a folder name is no glob
                     path_patterns_are_like=True,
                 )
-            except FileListError as exc:
-                return abort_on_file_list_error(
+            except Exception as exc:
+                return abort_on_discovery_error(
                     exc, "debug.log files", manifest, output_dir, callbacks,
                     extractor_name=self.metadata.name, evidence_id=evidence_id,
                 )
@@ -305,6 +291,9 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
         callbacks.on_progress(0, len(all_matches), "Copying files")
 
         copied = 0
+        # The names of the copies of this run: the hash in the name is of
+        # the content and short, two files never share one copy
+        output_names = OutputNames(output_dir, own_names=["manifest.json"])
 
         # Every file is read from the partition the file list gives for it;
         # the files of a partition that cannot be read are skipped, with one
@@ -336,7 +325,8 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                         sha256 = hashlib.sha256(file_content).hexdigest()
 
                         safe_name = f"debug_p{partition_index}_{md5[:8]}.log"
-                        dest = output_dir / safe_name
+                        dest = output_names.unique(safe_name, match.file_path)
+                        safe_name = dest.name
                         dest.write_bytes(file_content)
                     except Exception as exc:
                         LOGGER.warning("Failed to extract %s: %s", match.file_path, exc, exc_info=True)
@@ -355,7 +345,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
 
             manifest["files"].append({
                 "logical_path": match.file_path,
-                "extracted_path": str(dest),
+                "extracted_path": stored_path(dest, output_dir),
                 "filename": safe_name,
                 "artifact_type": "debug_log",
                 "partition_index": partition_index,
@@ -407,11 +397,16 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             callbacks.on_log("No successfully extracted files to ingest", "warning")
             return {"urls": 0}
 
-        # Clear previous ingestion for this run (idempotent re-ingestion)
-        deleted = delete_urls_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d URLs from previous run %s", deleted, run_id)
-            callbacks.on_log(f"Cleared {deleted} previous URLs for re-ingestion", "info")
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files((f.get("extracted_path") for f in files), output_dir)
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return {"urls": 0}
 
         callbacks.on_progress(0, len(files), "Parsing debug.log files")
 
@@ -423,7 +418,9 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 evidence_conn.rollback()
                 return {"urls": 0}
 
-            extracted_path = Path(file_entry["extracted_path"])
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
             logical_path = file_entry["logical_path"]
             partition_index = file_entry.get("partition_index")
 
@@ -433,6 +430,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 callbacks.on_log(
                     f"Extracted file missing: {extracted_path}", "warning"
                 )
+                callbacks.on_error("Extracted file missing", str(extracted_path))
                 continue
 
             try:
@@ -468,6 +466,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 error_msg = f"Failed to parse {extracted_path.name}: {exc}"
                 LOGGER.warning(error_msg, exc_info=True)
                 callbacks.on_log(error_msg, "error")
+                callbacks.on_error(error_msg, "")
 
         # Write process_log entry (forensic audit trail)
         try:
@@ -478,10 +477,14 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 command_line=f"ingestion run_id={run_id}",
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 exit_code=0,
-                output_path=str(output_dir),
+                # The output folder, below the evidence folder (#174)
+                output_path=output_dir.name,
                 run_id=run_id,
+                # A summary beside the row of the ingestion step; its count
+                # is one of an ingestion (#168)
+                extractor_name=f"{self.metadata.name}:ingest_summary",
                 extractor_version=self.metadata.version,
-                record_count=total_urls,
+                records_ingested=total_urls,
                 metadata=json.dumps({
                     "log_entries_parsed": total_entries,
                     "unique_urls_ingested": total_urls,
@@ -542,11 +545,6 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 "notes": "; ".join(notes_parts),
             })
         return records
-
-    def _generate_run_id(self) -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"emb_artifacts_{timestamp}_{unique_id}"
 
     @staticmethod
     def _write_manifest(output_dir: Path, manifest: Dict[str, Any]) -> None:

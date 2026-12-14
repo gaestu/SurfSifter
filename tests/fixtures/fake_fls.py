@@ -118,6 +118,7 @@ def partition(
     readable: bool = True,
     block_size: int = 512,
     length_sectors: int = 2048,
+    encryption_type: str = "none",
 ) -> Dict[str, object]:
     """One entry as ``core.evidence_fs.list_ewf_partitions`` returns it."""
     return {
@@ -128,5 +129,6 @@ def partition(
         "block_size": block_size,
         "description": description,
         "filesystem_readable": readable,
+        "encryption_type": encryption_type,
         "root_file_count": 3 if readable else None,
     }

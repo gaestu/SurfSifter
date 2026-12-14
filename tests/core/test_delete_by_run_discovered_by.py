@@ -188,7 +188,7 @@ def test_delete_by_run_with_discovered_by_commits(conn):
 
 def test_table_without_discovered_by_is_refused(conn):
     with pytest.raises(ValueError, match="no discovered_by column"):
-        delete_by_run(conn, TABLE_SCHEMAS["local_storage"], 1, "run_a", discovered_by=["x"])
+        delete_by_run(conn, TABLE_SCHEMAS["session_storage"], 1, "run_a", discovered_by=["x"])
 
 
 def test_condition_is_parameterised():

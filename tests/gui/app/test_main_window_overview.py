@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import shutil
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -363,7 +363,7 @@ class _FakeCaseWideDialog:
         return ["fake_extractor"]
 
     def get_overwrite_mode(self):
-        return "append"
+        return "overwrite"
 
     def get_extractor_configs(self):
         return {}
@@ -375,6 +375,7 @@ class _FakeCaseWideWorker(QThread):
     batch_finished = Signal(dict)
     evidence_started = Signal(int, str)
     evidence_finished = Signal(int, str, bool, str)
+    run_error = Signal(str)
 
     mode = "finish"
 
@@ -412,6 +413,8 @@ def test_case_wide_run_ends_write_scopes_in_every_outcome(qtbot, open_window, sp
     monkeypatch.setattr(_FakeCaseWideWorker, "mode", mode)
     monkeypatch.setattr(workers_module, "CaseWideExtractAndIngestWorker", _FakeCaseWideWorker)
     monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "critical", staticmethod(lambda parent, title, text: errors.append(text)))
     spies.clear()
 
     if mode == "raise":
@@ -428,6 +431,13 @@ def test_case_wide_run_ends_write_scopes_in_every_outcome(qtbot, open_window, sp
                 qtbot.waitUntil(worker.isFinished, timeout=TIMEOUT_MS)
             qtbot.wait(100)
         assert len(exceptions) == (1 if mode == "crash" else 0)
+        # A run that ended without reporting closes its dialog with a box (#220)
+        if mode == "crash":
+            qtbot.waitUntil(lambda: len(errors) == 1, timeout=TIMEOUT_MS)
+            assert "Case-wide processing ended on an error." in errors[0]
+            assert window._case_wide_worker is None and window._case_wide_progress is None
+        else:
+            assert errors == []
 
     assert sorted(spies.keys("begin_stats_writes")) == [ev1, ev2]
     assert sorted(spies.keys("end_stats_writes")) == [ev1, ev2]  # exactly once each
@@ -556,8 +566,9 @@ def test_case_switch_and_close_shut_down_never_opened_tabs(qtbot, open_window, s
 
     caplog.clear()
     open_window(second_case, window)
-    assert set(shutdowns) == expected
-    assert len(shutdowns) == len(expected)  # each exactly once
+    # Each twice: before the case is closed, and again when its tabs are
+    # replaced by those of the new case (issue #185)
+    assert Counter(shutdowns) == {name: 2 for name in expected}
     # Beyond URLs: downloads, file list, extraction ... are shut down too.
     assert any(name.endswith(":DownloadTab") for name in shutdowns)
     assert any(name.endswith(":UrlsTab") for name in shutdowns)

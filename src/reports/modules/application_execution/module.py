@@ -15,9 +15,9 @@ import sqlite3
 from pathlib import PureWindowsPath
 from typing import Any, Dict, List
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+from reports.jinja_environment import escaped_text, report_environment
 
-from ...dates import format_datetime
 from ...partitions import (
     count_partitions,
     has_partition_column,
@@ -26,6 +26,7 @@ from ...partitions import (
     partition_sort_key,
 )
 from ...paths import get_module_template_dir
+from ...user_assist import user_assist_times
 from ..base import (
     BaseReportModule,
     FilterField,
@@ -183,8 +184,7 @@ class ApplicationExecutionModule(BaseReportModule):
             for row in cursor.fetchall():
                 extra = self._parse_extra_json(row["extra_json"])
                 hive = row["hive"] or ""
-                focus_time = self._resolve_focus_time(extra)
-                last_run_raw = extra.get("last_run_utc") or extra.get("last_run")
+                focus_time, last_run = user_assist_times(extra, date_format)
 
                 entries.append(
                     {
@@ -192,7 +192,7 @@ class ApplicationExecutionModule(BaseReportModule):
                             str(extra.get("decoded_path") or row["value"] or "").strip()
                         ),
                         "run_count": self._to_int_or_none(extra.get("run_count")),
-                        "last_run": self._format_last_run(last_run_raw, date_format),
+                        "last_run": last_run,
                         "focus_time": focus_time,
                         "focus_count": self._to_int_or_none(extra.get("focus_count")),
                         "source": self._format_source(hive),
@@ -205,7 +205,7 @@ class ApplicationExecutionModule(BaseReportModule):
         except Exception as exc:
             return (
                 '<div class="module-error">'
-                f"Error loading application execution data: {exc}"
+                f"Error loading application execution data: {escaped_text(exc)}"
                 "</div>"
             )
 
@@ -217,7 +217,7 @@ class ApplicationExecutionModule(BaseReportModule):
             entries.sort(key=lambda entry: partition_sort_key(entry["partition"]))
 
         template_dir = get_module_template_dir(__file__)
-        env = Environment(loader=FileSystemLoader(template_dir), autoescape=True)
+        env = report_environment(FileSystemLoader(template_dir))
         template = env.get_template("template.html")
 
         return template.render(
@@ -315,25 +315,6 @@ class ApplicationExecutionModule(BaseReportModule):
             return None
 
     @staticmethod
-    def _format_focus_time(milliseconds: int | None) -> str:
-        """Format focus time from milliseconds to human-readable string."""
-        if milliseconds is None or milliseconds <= 0:
-            return ""
-
-        seconds = milliseconds // 1000
-        if seconds < 60:
-            return f"{seconds}s"
-
-        minutes = seconds // 60
-        remaining_seconds = seconds % 60
-        if minutes < 60:
-            return f"{minutes}m {remaining_seconds}s"
-
-        hours = minutes // 60
-        remaining_minutes = minutes % 60
-        return f"{hours}h {remaining_minutes}m"
-
-    @staticmethod
     def _format_source(hive_path: str) -> str:
         """Return source filename from hive path."""
         if not hive_path:
@@ -342,21 +323,3 @@ class ApplicationExecutionModule(BaseReportModule):
             return PureWindowsPath(hive_path).name or hive_path
         except Exception:
             return hive_path
-
-    @staticmethod
-    def _format_last_run(last_run_utc: Any, date_format: str) -> str:
-        """Format last-run timestamp for report output."""
-        if not last_run_utc:
-            return ""
-        return format_datetime(str(last_run_utc), date_format, include_seconds=False)
-
-    def _resolve_focus_time(self, extra: Dict[str, Any]) -> str:
-        """Resolve focus time from current or legacy keys."""
-        formatted = self._format_focus_time(self._to_int_or_none(extra.get("focus_time_ms")))
-        if formatted:
-            return formatted
-
-        legacy_value = extra.get("focus_time")
-        if legacy_value is None:
-            return ""
-        return str(legacy_value).strip()

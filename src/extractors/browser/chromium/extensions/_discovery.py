@@ -118,6 +118,11 @@ def discover_browser_extensions(
     if not patterns:
         return extensions
 
+    # Two patterns can find the same manifest (the patterns of a browser come
+    # with and without a leading "/"): it is parsed, logged and checked for
+    # unknown keys once
+    parsed_paths: set[str] = set()
+
     for pattern in patterns:
         # Add manifest.json suffix to extension directory patterns
         if not pattern.endswith("manifest.json"):
@@ -125,6 +130,9 @@ def discover_browser_extensions(
 
         try:
             for path_str in evidence_fs.iter_paths(pattern):
+                if path_str in parsed_paths:
+                    continue
+                parsed_paths.add(path_str)
                 try:
                     ext_info = _parse_extension_manifest(
                         evidence_fs,
@@ -226,7 +234,9 @@ def _parse_extension_manifest(
         "logical_path": path_str,
         "profile_dir": profile_dir,
         "partition_index": partition_index,
-        "enabled": 1,
+        # Unknown until an entry of Secure Preferences or Preferences gives
+        # the state (#160)
+        "enabled": None,
     }
 
     # Manifest V2 uses "permissions" for hosts too - separate them

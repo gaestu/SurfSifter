@@ -15,16 +15,15 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPushButton,
     QRadioButton,
     QSplitter,
     QVBoxLayout,
     QWidget,
 )
+from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text, shown_item, shown_text
 
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import wrap_in_scroll_area
@@ -63,7 +62,7 @@ class BulkExtractorReuseDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Info message
-        info_label = QLabel(
+        info_label = PlainLabel(
             f"bulk_extractor output already exists at:\n{str(output_dir)}"
         )
         info_label.setWordWrap(True)
@@ -86,9 +85,9 @@ class BulkExtractorReuseDialog(QDialog):
             mtime = report_xml.stat().st_mtime
             timestamp_str = datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
 
-        file_meta_layout.addRow("Files:", QLabel(str(file_count)))
-        file_meta_layout.addRow("Total Size:", QLabel(f"{size_mb:.1f} MB"))
-        file_meta_layout.addRow("Last Modified:", QLabel(timestamp_str))
+        file_meta_layout.addRow("Files:", PlainLabel(str(file_count)))
+        file_meta_layout.addRow("Total Size:", PlainLabel(f"{size_mb:.1f} MB"))
+        file_meta_layout.addRow("Last Modified:", PlainLabel(timestamp_str))
 
         file_meta_group.setLayout(file_meta_layout)
         layout.addWidget(file_meta_group)
@@ -115,9 +114,9 @@ class BulkExtractorReuseDialog(QDialog):
             )
             artifact_count = cursor.fetchone()[0]
 
-            db_meta_layout.addRow("URLs:", QLabel(str(url_count - artifact_count)))
-            db_meta_layout.addRow("Other Artifacts:", QLabel(str(artifact_count)))
-            db_meta_layout.addRow("Total Records:", QLabel(str(url_count)))
+            db_meta_layout.addRow("URLs:", PlainLabel(str(url_count - artifact_count)))
+            db_meta_layout.addRow("Other Artifacts:", PlainLabel(str(artifact_count)))
+            db_meta_layout.addRow("Total Records:", PlainLabel(str(url_count)))
 
             db_meta_group.setLayout(db_meta_layout)
             layout.addWidget(db_meta_group)
@@ -249,10 +248,11 @@ class CaseWideExtractIngestDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Header
-        header = QLabel(
-            f"<h3>⚡ Case-Wide Extract & Ingest</h3>"
-            f"<p>Process <b>{len(self.evidences)} evidence(s)</b> with selected extractors.</p>"
-        )
+        header = RichLabel(markup(
+            "<h3>⚡ Case-Wide Extract & Ingest</h3>"
+            "<p>Process <b>{} evidence(s)</b> with selected extractors.</p>",
+            len(self.evidences),
+        ))
         header.setWordWrap(True)
         layout.addWidget(header)
 
@@ -265,7 +265,7 @@ class CaseWideExtractIngestDialog(QDialog):
         self.evidence_list = QListWidget()
         self.evidence_list.setEnabled(False)  # Read-only
         for ev in self.evidences:
-            self.evidence_list.addItem(ev.get('label', f"Evidence {ev['id']}"))
+            self.evidence_list.addItem(shown_item(QListWidgetItem(), ev.get('label', f"Evidence {ev['id']}")))
         ev_layout.addWidget(self.evidence_list)
         splitter.addWidget(evidence_group)
 
@@ -286,9 +286,15 @@ class CaseWideExtractIngestDialog(QDialog):
         btn_row.addWidget(select_all)
         btn_row.addWidget(select_none)
 
-        configure_btn = QPushButton("Configure Selected…")
-        configure_btn.clicked.connect(self._configure_selected_extractor)
-        btn_row.addWidget(configure_btn)
+        # Enabled only while the current entry is an extractor with a
+        # configuration (#162)
+        self.configure_btn = QPushButton("Configure Selected…")
+        self.configure_btn.setToolTip(
+            "Settings of the selected extractor. The browser extractors have "
+            "none: they always extract everything."
+        )
+        self.configure_btn.clicked.connect(self._configure_selected_extractor)
+        btn_row.addWidget(self.configure_btn)
         btn_row.addStretch()
         ext_layout.addLayout(btn_row)
 
@@ -299,21 +305,22 @@ class CaseWideExtractIngestDialog(QDialog):
         # Overwrite mode (using existing mode names from extraction.py)
         mode_group = QGroupBox("Ingestion Mode")
         mode_layout = QHBoxLayout(mode_group)
+        # Every ingestion replaces the earlier rows of its extractor (#155),
+        # so there is no mode that adds to them
         self.mode_overwrite = QRadioButton("Overwrite existing")
+        self.mode_overwrite.setToolTip("Each ingestion replaces the earlier rows of its extractor")
         self.mode_overwrite.setChecked(True)
-        self.mode_append = QRadioButton("Append to existing")
         self.mode_skip = QRadioButton("Skip if exists")
         mode_layout.addWidget(self.mode_overwrite)
-        mode_layout.addWidget(self.mode_append)
         mode_layout.addWidget(self.mode_skip)
         mode_layout.addStretch()
         layout.addWidget(mode_group)
 
         # Warning
-        warning = QLabel(
+        warning = RichLabel(markup(
             "⚠️ <b>Note:</b> Evidences will be processed sequentially. "
             "This may take a long time for large images."
-        )
+        ))
         warning.setWordWrap(True)
         warning.setStyleSheet("color: #d97000; padding: 8px;")
         layout.addWidget(warning)
@@ -333,6 +340,8 @@ class CaseWideExtractIngestDialog(QDialog):
 
         # Connect extractor selection to enable/disable run button
         self.extractor_list.itemChanged.connect(self._update_run_button)
+        self.extractor_list.currentItemChanged.connect(self._update_configure_button)
+        self._update_configure_button()
 
     def _populate_extractors_from_registry(self):
         """Populate extractor list dynamically from ExtractorRegistry using shared sections."""
@@ -370,7 +379,7 @@ class CaseWideExtractIngestDialog(QDialog):
 
             # Add section header
             header_text = f"{section_def['icon']} {section_name}"
-            header = QListWidgetItem(header_text)
+            header = shown_item(QListWidgetItem(), header_text)
             header.setFlags(Qt.NoItemFlags)
             font = header.font()
             font.setBold(True)
@@ -380,11 +389,11 @@ class CaseWideExtractIngestDialog(QDialog):
             # Add extractors in section
             for extractor in sorted_extractors:
                 meta = extractor.metadata
-                item = QListWidgetItem(f"    {meta.display_name}")
+                item = shown_item(QListWidgetItem(), f"    {meta.display_name}")
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
                 item.setCheckState(Qt.Unchecked)
                 item.setData(Qt.UserRole, meta.name)  # Store name, not instance
-                item.setToolTip(meta.description)
+                item.setToolTip(plain_text(meta.description))
                 self.extractor_list.addItem(item)
 
     def _select_all_extractors(self):
@@ -410,28 +419,33 @@ class CaseWideExtractIngestDialog(QDialog):
         )
         self.run_btn.setEnabled(has_selection)
 
-    def _configure_selected_extractor(self):
-        """Open config dialog for the currently selected extractor."""
+    def _current_configurable_extractor(self):
+        """The extractor of the current list entry if it has a configuration, else None."""
         item = self.extractor_list.currentItem()
         if not item or not (item.flags() & Qt.ItemIsUserCheckable):
-            return
+            return None
+        extractor = self._extractor_by_name.get(item.data(Qt.UserRole))
+        if extractor is None or not extractor.has_configuration:
+            return None
+        return extractor
 
-        name = item.data(Qt.UserRole)
-        extractor = self._extractor_by_name.get(name)
-        if not extractor:
+    def _update_configure_button(self, *_args):
+        """Enable Configure Selected only for an extractor with a configuration."""
+        self.configure_btn.setEnabled(self._current_configurable_extractor() is not None)
+
+    def _configure_selected_extractor(self):
+        """Open the config dialog of the current extractor, if it has a configuration."""
+        extractor = self._current_configurable_extractor()
+        if extractor is None:
             return
+        name = extractor.metadata.name
 
         config_widget = extractor.get_config_widget(self)
-        if not config_widget:
-            QMessageBox.information(
-                self,
-                "Configuration",
-                f"{extractor.metadata.display_name} has no configuration options."
-            )
+        if config_widget is None:
             return
 
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"{extractor.metadata.display_name} - Configuration")
+        dialog.setWindowTitle(shown_text(f"{extractor.metadata.display_name} - Configuration"))
         dlg_layout = QVBoxLayout()
         dlg_layout.addWidget(wrap_in_scroll_area(config_widget), 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -441,7 +455,7 @@ class CaseWideExtractIngestDialog(QDialog):
         dialog.setLayout(dlg_layout)
         limit_to_screen(dialog, 600, 400)
 
-        if dialog.exec() == QDialog.Accepted and hasattr(config_widget, 'get_config'):
+        if dialog.exec() == QDialog.Accepted:
             config = config_widget.get_config()
             extractor._config = config  # Store on instance for reuse
             self.extractor_configs[name] = config
@@ -461,8 +475,6 @@ class CaseWideExtractIngestDialog(QDialog):
 
     def get_overwrite_mode(self) -> str:
         """Return selected ingestion mode using existing naming convention."""
-        if self.mode_append.isChecked():
-            return 'append'
         if self.mode_skip.isChecked():
             return 'skip_existing'  # Match existing code in extraction.py
         return 'overwrite'

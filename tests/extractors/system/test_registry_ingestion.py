@@ -40,7 +40,7 @@ def test_registry_ingestion_persists_original_hive_path(tmp_path, monkeypatch):
         lambda: SimpleNamespace(targets=[target]),
     )
 
-    def fake_process_hive_file(hive_path: Path, target_info):
+    def fake_process_hive_file(hive_path: Path, target_info, problems=None):
         assert hive_path == local_hive
         assert target_info == target
         return [

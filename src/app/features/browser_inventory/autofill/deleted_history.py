@@ -1,8 +1,6 @@
 """Deleted Form History subtab widget."""
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -12,10 +10,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from app.common.gui_text import markup
 from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .deleted_form_history_model import DeletedFormHistoryTableModel
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DeletedHistorySubtab(BaseArtifactSubtab):
@@ -46,8 +46,7 @@ class DeletedHistorySubtab(BaseArtifactSubtab):
         t.setColumnWidth(5, 140)   # Tags
 
     def _populate_filter_options(self):
-        for b in self._model.get_available_browsers():
-            self.browser_filter.addItem(b.capitalize(), b)
+        self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
 
     def _apply_filters(self):
         if self._model is None:
@@ -81,8 +80,8 @@ class DeletedHistorySubtab(BaseArtifactSubtab):
         details = []
         for key, value in row_data.items():
             if value is not None:
-                details.append(f"<b>{key}:</b> {value}")
-        text.setHtml("<br>".join(details))
+                details.append(markup("<b>{}:</b> {}", key, value))
+        text.setHtml(markup("<br>").join(details))
         layout.addWidget(text)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok)
         buttons.accepted.connect(dialog.accept)

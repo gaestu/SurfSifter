@@ -295,3 +295,58 @@ class TestFormatTimestampForDisplay:
         result = format_timestamp_for_display("2025-01-15")
         assert result == "2025-01-15"
 
+
+
+class TestIngestionStatus:
+    """The status of the last kept ingestion (issue #155)."""
+
+    def _add(self, db, status, exit_code, records, finished):
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO process_log (evidence_id, task, started_at_utc, finished_at_utc, exit_code, "
+            "run_id, extractor_name, records_ingested, status) VALUES (1, 'extract:x:ingest', ?, ?, ?, ?, "
+            "'x:ingest', ?, ?)",
+            (finished, finished, exit_code, f"run-{finished}", records, status),
+        )
+        conn.commit()
+        conn.close()
+
+    @pytest.fixture
+    def status_db(self, temp_db):
+        conn = sqlite3.connect(temp_db)
+        conn.execute("ALTER TABLE process_log ADD COLUMN status TEXT DEFAULT NULL")
+        conn.commit()
+        conn.close()
+        return temp_db
+
+    def test_partial_is_returned_with_its_status(self, status_db):
+        self._add(status_db, "success", 0, 10, "2026-12-01T10:00:00+00:00")
+        self._add(status_db, "partial", 0, 7, "2026-12-02T10:00:00+00:00")
+
+        result = get_last_successful_ingestion(status_db, "x", 1)
+
+        assert (result["status"], result["records_ingested"]) == ("partial", 7)
+
+    def test_a_failed_or_cancelled_ingestion_is_not_the_last_one_kept(self, status_db):
+        """They changed nothing: the rows in the tables are those of the ingestion before."""
+        self._add(status_db, "success", 0, 10, "2026-12-01T10:00:00+00:00")
+        self._add(status_db, "error", 1, 0, "2026-12-02T10:00:00+00:00")
+        self._add(status_db, "cancelled", 1, 0, "2026-12-03T10:00:00+00:00")
+
+        result = get_last_successful_ingestion(status_db, "x", 1)
+
+        assert (result["status"], result["records_ingested"]) == ("success", 10)
+
+    def test_a_database_without_the_column_still_answers(self, temp_db):
+        conn = sqlite3.connect(temp_db)
+        conn.execute(
+            "INSERT INTO process_log (evidence_id, task, started_at_utc, finished_at_utc, exit_code, "
+            "run_id, extractor_name, records_ingested) VALUES (1, 'extract:x:ingest', '2026-12-01', "
+            "'2026-12-01', 0, 'run-1', 'x:ingest', 5)"
+        )
+        conn.commit()
+        conn.close()
+
+        result = get_last_successful_ingestion(temp_db, "x", 1)
+
+        assert (result["status"], result["records_ingested"]) == (None, 5)

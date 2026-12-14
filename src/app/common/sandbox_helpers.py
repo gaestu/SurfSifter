@@ -9,15 +9,19 @@ Added ForensicContext for screenshot integration.
 """
 from __future__ import annotations
 
-import logging
+import platform
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
 from PySide6.QtWidgets import QMenu, QMessageBox, QWidget
+from app.common.gui_text import plain_text
 
-logger = logging.getLogger(__name__)
+from app.common.web_links import NOT_A_WEB_ADDRESS, web_url
+from core.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -46,6 +50,7 @@ def audit_sandbox_open(
     method: str,
     browser: str,
     evidence_id: Optional[int] = None,
+    firejail_path: Optional[str] = None,
 ) -> None:
     """
     Log sandbox URL open for audit trail.
@@ -55,7 +60,19 @@ def audit_sandbox_open(
         method: Method used (embedded-webengine, firejail)
         browser: Browser name
         evidence_id: Optional evidence ID for context
+        firejail_path: Path of the firejail program started; when given,
+            the line ends with ``firejail=<path>``
     """
+    if firejail_path:
+        logger.info(
+            "Sandbox URL open: url=%s, method=%s, browser=%s, evidence_id=%s, firejail=%s",
+            url[:100] if url else "",
+            method,
+            browser,
+            evidence_id,
+            firejail_path,
+        )
+        return
     logger.info(
         "Sandbox URL open: url=%s, method=%s, browser=%s, evidence_id=%s",
         url[:100] if url else "",
@@ -85,6 +102,9 @@ def open_in_embedded_sandbox(
     """
     if not url:
         return False
+    if web_url(url) is None:
+        QMessageBox.information(parent, "Not Opened", plain_text(NOT_A_WEB_ADDRESS))
+        return False
 
     from app.common.dialogs import SandboxBrowserDialog, get_sandbox_availability
 
@@ -108,7 +128,7 @@ def open_in_embedded_sandbox(
         QMessageBox.critical(
             parent,
             "Error",
-            f"Failed to open sandbox viewer:\n{e}",
+            plain_text(f"Failed to open sandbox viewer:\n{e}"),
         )
         return False
 
@@ -121,6 +141,10 @@ def open_with_firejail(
     """
     Open URL in external browser with Firejail isolation (Linux only).
 
+    firejail is looked up once; the browser is started inside that
+    firejail or not at all. When it cannot be started so, a message says
+    so and nothing is started.
+
     Args:
         url: URL to open
         parent: Parent widget for dialogs
@@ -131,14 +155,26 @@ def open_with_firejail(
     """
     if not url:
         return False
+    if web_url(url) is None:
+        QMessageBox.information(parent, "Not Opened", plain_text(NOT_A_WEB_ADDRESS))
+        return False
 
     from app.common.dialogs import (
-        open_url_external_sandboxed,
-        has_firejail,
+        start_browser_in_firejail,
+        find_firejail,
         detect_browser,
     )
 
-    if not has_firejail():
+    if platform.system() != "Linux":
+        QMessageBox.warning(
+            parent,
+            "Firejail Unavailable",
+            "Firejail is available only on Linux.",
+        )
+        return False
+
+    firejail_path = find_firejail()
+    if firejail_path is None:
         QMessageBox.warning(
             parent,
             "Firejail Unavailable",
@@ -178,9 +214,10 @@ def open_with_firejail(
         return False
 
     def _audit_callback(url: str, method: str, browser: str) -> None:
-        audit_sandbox_open(url, method, browser, evidence_id)
+        # The firejail handed to the start below is the one it starts
+        audit_sandbox_open(url, method, browser, evidence_id, firejail_path=firejail_path)
 
-    success = open_url_external_sandboxed(url, audit_callback=_audit_callback)
+    success = start_browser_in_firejail(url, firejail_path, audit_callback=_audit_callback) is not None
 
     if not success:
         QMessageBox.warning(

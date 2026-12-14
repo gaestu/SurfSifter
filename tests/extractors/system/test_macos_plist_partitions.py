@@ -104,6 +104,11 @@ def finish_status(collector) -> str:
     return call.kwargs["status"] if "status" in call.kwargs else call.args[2]
 
 
+def quarantine_companions(path: str) -> list[str]:
+    """QuarantineEventsV2 is SQLite: its journal files are read by their path beside it (#151)."""
+    return [path + suffix for suffix in ("-wal", "-journal", "-shm")]
+
+
 def files_below(folder: Path) -> list[str]:
     return sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file())
 
@@ -336,7 +341,9 @@ class TestTwoPartitions:
 
     def test_each_partition_is_read_only_for_its_own_files(self, run):
         assert sorted(run.open_fs.read_paths) == sorted([SYSTEM_VERSION, FINDER])
-        assert sorted(run.opened[2].read_paths) == sorted([SYSTEM_VERSION, FINDER, QUARANTINE])
+        assert sorted(run.opened[2].read_paths) == sorted(
+            [SYSTEM_VERSION, FINDER, QUARANTINE, *quarantine_companions(QUARANTINE)]
+        )
         # Listed on partition 2 only: never read from the open partition
         assert QUARANTINE not in run.open_fs.read_paths
         assert set(run.opened) == {2} and run.opened[2].closed is True
@@ -546,7 +553,7 @@ class TestIngestion:
 
         ok, _ = self.ingest(extractor, output_dir, evidence_db, evidence_id, config)
 
-        assert ok is True
+        assert ok.status == "success"
         assert indicator_rows(evidence_db) == [
             (1, "system:os_version_macos", "macOS 14.1", SYSTEM_VERSION),
             (2, "system:os_version_macos", "macOS 14.1", SYSTEM_VERSION),
@@ -565,7 +572,7 @@ class TestIngestion:
 
         ok, _ = self.ingest(extractor, output_dir, evidence_db, evidence_id, config)
 
-        assert ok is True
+        assert ok.status == "success"
         rows = indicator_rows(evidence_db)
         assert [(row[0], row[1], row[3]) for row in rows] == [
             (1, "system:os_version_macos", SYSTEM_VERSION),
@@ -618,7 +625,7 @@ class TestIngestion:
 
         ok, callbacks = self.ingest(extractor, output_dir, evidence_db, evidence_id, config)
 
-        assert ok is True
+        assert ok.status == "success"
         assert [row[0] for row in indicator_rows(evidence_db)] == [1]
         summary = json.loads((output_dir / "ingestion_macos_plist.json").read_text())
         assert summary["indicators_inserted"] == 1
@@ -636,7 +643,7 @@ class TestIngestion:
 
         ok, _ = self.ingest(extractor, output_dir, evidence_db, evidence_id, config)
 
-        assert ok is True
+        assert ok.status == "success"
         assert indicator_rows(evidence_db) == []
 
     def test_manifest_from_before_the_change_gives_partition_null(
@@ -664,7 +671,7 @@ class TestIngestion:
 
         ok, _ = self.ingest(extractor, output_dir, evidence_db, evidence_id, config)
 
-        assert ok is True
+        assert ok.status == "success"
         rows = indicator_rows(evidence_db)
         assert [(row[0], row[1], row[3]) for row in rows] == [
             (None, "system:os_version_macos", "System/Library/CoreServices/SystemVersion.plist"),
@@ -696,7 +703,7 @@ class TestExtractionThenIngestion:
 
         ok = extractor.run_ingestion(output_dir, evidence_db, evidence_id, config, callbacks)
 
-        assert ok is True
+        assert ok.status == "success"
         callbacks.on_error.assert_not_called()
         rows = indicator_rows(evidence_db)
         assert [(row[0], row[1], row[3]) for row in rows] == [
@@ -864,7 +871,10 @@ class TestSinglePartition:
         for path in NEAR_MISSES:
             assert path not in copied, path
             assert path not in extracted.open_fs.read_paths, path
-        assert sorted(extracted.open_fs.read_paths) == sorted(extracted.contents)
+        quarantine = next(path for path in extracted.contents if path.endswith("QuarantineEventsV2"))
+        assert sorted(extracted.open_fs.read_paths) == sorted(
+            [*extracted.contents, *quarantine_companions(quarantine)]
+        )
         assert files_below(extracted.output_dir / "plists") == sorted(f"p1{path}" for path in extracted.contents)
         assert extracted.open_fs.scanned_patterns == []
 
@@ -898,7 +908,7 @@ class TestSinglePartition:
         callbacks = mock_callbacks()
         ok = extractor.run_ingestion(extracted.output_dir, evidence_db, evidence_id, config, callbacks)
 
-        assert ok is True
+        assert ok.status == "success"
         callbacks.on_error.assert_not_called()
         rows = evidence_db.execute(
             f"SELECT {', '.join(ROW_COLUMNS)}, partition_index FROM os_indicators WHERE evidence_id = ?",
@@ -916,7 +926,9 @@ class TestSinglePartition:
     def test_os_indicators_has_no_other_new_column(self, evidence_db):
         columns = [row[1] for row in evidence_db.execute("PRAGMA table_info(os_indicators)")]
 
+        # discovered_by: added for every shared table by migration 0016 (#155)
         assert columns == [
             "id", "evidence_id", "type", "name", "value", "path", "hive", "confidence",
             "detected_at_utc", "provenance", "extra_json", "run_id", "partition_index",
+            "discovered_by",
         ]

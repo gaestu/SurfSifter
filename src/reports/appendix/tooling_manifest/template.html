@@ -1,0 +1,263 @@
+<style>
+.tooling-manifest h4 {
+    margin: 0.9em 0 0.3em 0;
+    font-size: 0.95em;
+}
+.tooling-manifest .appendix-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 0.8em;
+    margin-bottom: 0.4em;
+}
+.tooling-manifest .appendix-table th,
+.tooling-manifest .appendix-table td {
+    border: 1px solid #ddd;
+    padding: 3px 5px;
+    text-align: left;
+    vertical-align: top;
+    word-break: break-word;
+    overflow-wrap: break-word;
+}
+.tooling-manifest .appendix-table th {
+    background-color: #f5f5f5;
+    font-weight: 600;
+}
+.tooling-manifest .appendix-table.key-value th {
+    width: 28%;
+}
+.tooling-manifest .mono {
+    font-family: 'Consolas', 'Monaco', monospace;
+    font-size: 0.9em;
+}
+.tooling-manifest .num {
+    text-align: right;
+}
+.tooling-manifest .path-row td {
+    border: 0;
+    padding-top: 0;
+    color: #555;
+}
+.tooling-manifest .path-label {
+    font-weight: 600;
+    color: #666;
+    margin-right: 0.35em;
+}
+.tooling-manifest .note {
+    font-size: 0.8em;
+    color: #666;
+    margin: 0.2em 0 0.6em 0;
+}
+.tooling-manifest .col-tool { width: 18%; }
+.tooling-manifest .col-version { width: 22%; }
+.tooling-manifest .col-calls { width: 9%; }
+.tooling-manifest .col-status { width: 14%; }
+.tooling-manifest .col-exit { width: 12%; }
+.tooling-manifest .col-time { width: 25%; }
+.tooling-manifest .col-file { width: 30%; }
+.tooling-manifest .col-size { width: 14%; }
+.tooling-manifest .col-hash { width: 56%; }
+.tooling-manifest .col-folder { width: 35%; }
+.tooling-manifest .col-count { width: 10%; }
+.tooling-manifest .col-names { width: 55%; }
+.tooling-manifest .col-dep { width: 30%; }
+.tooling-manifest .col-constraint { width: 45%; }
+.tooling-manifest .col-installed { width: 25%; }
+.tooling-manifest .col-component { width: 40%; }
+.tooling-manifest .col-comp-version { width: 20%; }
+.tooling-manifest .col-license { width: 40%; }
+</style>
+<div class="tooling-manifest">
+
+<table class="appendix-table key-value">
+    <tbody>
+        <tr>
+            <th>{{ t.tooling_application | default('Application') }}</th>
+            <td>{{ app_name }}</td>
+        </tr>
+        <tr>
+            <th>{{ t.tooling_report_version | default('Version that made this report') }}</th>
+            <td class="mono">{{ app_version or (t.tooling_unknown | default('unknown')) }}</td>
+        </tr>
+        {% if report_date %}
+        <tr>
+            <th>{{ t.tooling_report_date | default('Report date') }}</th>
+            <td>{{ report_date }}</td>
+        </tr>
+        {% endif %}
+    </tbody>
+</table>
+
+<h4>{{ t.tooling_external_programs | default('External programs') }}</h4>
+{% if tools_error %}
+<p class="note">{{ t.tooling_tools_unreadable | default('The calls of external programs could not be read:') }} {{ tools_error }}</p>
+{% elif not tools %}
+<p class="note">{{ t.tooling_no_external_tools | default('No external tools recorded.') }}</p>
+{% else %}
+<table class="appendix-table">
+    <thead>
+        <tr>
+            <th class="col-tool">{{ t.tooling_tool | default('Tool') }}</th>
+            <th class="col-version">{{ t.tooling_version | default('Version') }}</th>
+            <th class="col-calls">{{ t.tooling_calls | default('Calls') }}</th>
+            <th class="col-status">{{ t.tooling_last_status | default('Last status') }}</th>
+            <th class="col-exit">{{ t.tooling_last_exit_code | default('Last exit code') }}</th>
+            <th class="col-time">{{ t.tooling_last_run | default('Last run (UTC)') }}</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for tool in tools %}
+        <tr>
+            <td class="col-tool">{{ tool.tool }}</td>
+            <td class="col-version mono">{{ tool.version or (t.tooling_unknown | default('unknown')) }}</td>
+            <td class="col-calls num">{{ tool.calls_text }}</td>
+            <td class="col-status">{{ tool.last_status or (t.tooling_not_finished | default('not finished')) }}</td>
+            <td class="col-exit num">{{ tool.last_exit_code or '—' }}</td>
+            <td class="col-time">{{ tool.last_time or '—' }}</td>
+        </tr>
+        <tr class="path-row">
+            <td colspan="6">
+                <span class="path-label">{{ t.tooling_path | default('Path') }}:</span>
+                <span class="mono">{{ tool.path or (t.tooling_unknown | default('unknown')) }}</span>
+                {% if tool.started_by %}
+                <br><span class="path-label">{{ t.tooling_started_by | default('Started by (extractor, version)') }}:</span>
+                <span class="mono">{{ tool.started_by }}</span>
+                {% endif %}
+            </td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+<p class="note">{{ t.tooling_tools_note | default('The programs were started by the extraction runs on this evidence; under each tool the extractors that started it, with their versions. For most extractors that is the SurfSifter version of the run, which can differ from the version that made this report.') }}</p>
+{% endif %}
+
+<h4>{{ t.tooling_manifests | default('Dependency manifests') }}</h4>
+<table class="appendix-table">
+    <thead>
+        <tr>
+            <th class="col-file">{{ t.tooling_file | default('File') }}</th>
+            <th class="col-size">{{ t.tooling_size | default('Size (bytes)') }}</th>
+            <th class="col-hash">{{ t.tooling_sha256 | default('SHA-256') }}</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for item in manifests %}
+        <tr>
+            <td class="col-file mono">{{ item.name }}</td>
+            {% if item.available %}
+            <td class="col-size num">{{ item.size }}</td>
+            <td class="col-hash mono">{{ item.sha256 }}</td>
+            {% else %}
+            <td class="col-size">—</td>
+            <td class="col-hash">{{ t.tooling_not_available | default('not available') }}{% if item.error %}: {{ item.error }}{% endif %}</td>
+            {% endif %}
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% if manifests | rejectattr('available') | list %}
+<p class="note">{{ t.tooling_manifests_missing_note | default('A file that is not available is not part of this installation.') }}</p>
+{% endif %}
+
+{% if vendored is not none %}
+<h4>{{ t.tooling_vendored | default('Vendored files') }}</h4>
+{% if not vendored %}
+<p class="note">{{ t.tooling_no_vendored | default('No vendored files present.') }}</p>
+{% else %}
+<table class="appendix-table">
+    <thead>
+        <tr>
+            <th class="col-folder">{{ t.tooling_folder | default('Folder') }}</th>
+            <th class="col-count">{{ t.tooling_files | default('Files') }}</th>
+            <th class="col-names">{{ t.tooling_file_names | default('Names') }}</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for item in vendored %}
+        <tr>
+            <td class="col-folder mono">{{ item.folder }}</td>
+            <td class="col-count num">{{ item.count }}</td>
+            <td class="col-names mono">{{ item.names_text }}</td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% endif %}
+{% endif %}
+
+{% if environment is not none %}
+<h4>{{ t.tooling_environment | default('Environment of the report workstation') }}</h4>
+<table class="appendix-table key-value">
+    <tbody>
+        <tr>
+            <th>{{ t.tooling_os | default('Operating system') }}</th>
+            <td>{{ environment.os }}</td>
+        </tr>
+        <tr>
+            <th>{{ t.tooling_machine | default('Machine') }}</th>
+            <td>{{ environment.machine }}</td>
+        </tr>
+        <tr>
+            <th>{{ t.tooling_python | default('Python') }}</th>
+            <td class="mono">{{ environment.python }}</td>
+        </tr>
+    </tbody>
+</table>
+{% endif %}
+
+{% if show_dependencies %}
+<h4>{{ t.tooling_dependencies | default('Direct dependencies') }}</h4>
+{% if dependencies_error %}
+<p class="note">{{ t.tooling_dependencies_unreadable | default('The dependencies could not be read:') }} {{ dependencies_error }}</p>
+{% else %}
+<table class="appendix-table">
+    <thead>
+        <tr>
+            <th class="col-dep">{{ t.tooling_package | default('Package') }}</th>
+            <th class="col-constraint">{{ t.tooling_constraint | default('Required') }}</th>
+            <th class="col-installed">{{ t.tooling_installed | default('Installed') }}</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for dep in dependencies %}
+        <tr>
+            <td class="col-dep">{{ dep.name }}</td>
+            <td class="col-constraint mono">{{ dep.constraint }}</td>
+            <td class="col-installed mono">{{ dep.installed or '—' }}</td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% endif %}
+{% endif %}
+
+{% if show_sbom %}
+<h4>{{ t.tooling_sbom_components | default('SBOM components') }}</h4>
+{% if not sbom_available %}
+<p class="note">{{ t.tooling_sbom_unavailable | default('No SBOM file is available; no components can be listed.') }}</p>
+{% elif sbom_error %}
+<p class="note">{{ t.tooling_sbom_unreadable | default('The SBOM file could not be read:') }} {{ sbom_error }}</p>
+{% else %}
+<table class="appendix-table">
+    <thead>
+        <tr>
+            <th class="col-component">{{ t.tooling_package | default('Package') }}</th>
+            <th class="col-comp-version">{{ t.tooling_version | default('Version') }}</th>
+            <th class="col-license">{{ t.tooling_license | default('License') }}</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for comp in sbom_components %}
+        <tr>
+            <td class="col-component">{{ comp.name }}</td>
+            <td class="col-comp-version mono">{{ comp.version or '—' }}</td>
+            <td class="col-license">{{ comp.licenses or '—' }}</td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+<p class="note">{{ t.tooling_sbom_shown | default('Components shown') }}: {{ sbom_components | length }} / {{ sbom_total }}. {{ t.tooling_sbom_complete_list | default('The complete list is in the SBOM file named above, identified by its SHA-256.') }} {{ t.tooling_sbom_scope | default('The SBOM describes the Python environment of the build, including its build and test tools.') }}</p>
+{% endif %}
+{% endif %}
+
+</div>

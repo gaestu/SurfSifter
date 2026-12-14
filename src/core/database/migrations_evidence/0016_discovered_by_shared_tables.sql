@@ -1,0 +1,30 @@
+-- The extractor of a row in the tables several extractors share (issue #155).
+--
+-- The latest ingestion of an extractor replaces its earlier rows, whatever
+-- run wrote them, and never a row of another extractor. So every table an
+-- extractor writes must say whose a row is. 38 tables have `discovered_by`
+-- for that. These 14 are written by several extractors and had no such
+-- column:
+--
+--   browser_cache_inventory, browser_config, browser_extensions, favicons,
+--   favicon_mappings, top_sites, indexeddb_databases, indexeddb_entries,
+--   local_storage, storage_identifiers, storage_tokens, sync_data,
+--   synced_devices, os_indicators
+--
+-- They get a `discovered_by` column that holds the registered name of the
+-- extractor. The ingestion frame sets it on every row an ingestion writes.
+--
+-- Rows written before this migration are attributed once, when the column
+-- is added, where it is certain: the run id of the row is recorded for
+-- exactly one extractor in `extracted_files`, `extraction_warnings` or
+-- `extractor_statistics` of the same evidence, and that extractor is one
+-- that writes the table. A row that cannot be attributed keeps NULL; no
+-- ingestion replaces it.
+--
+-- Marker migration: SQLite has no ADD COLUMN IF NOT EXISTS. The columns are
+-- added by core.database.manager._ensure_discovered_by_on_shared_tables,
+-- which runs after the migrations whenever an evidence database is opened.
+--
+-- Migration 0016: discovered_by_shared_tables
+
+SELECT 1;

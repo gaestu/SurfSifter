@@ -35,9 +35,6 @@ class ReingestFixture:
             new run id every time, so ``run_id`` (and ``discovered_by``,
             which can hold it) differs between the two ingestions and is
             left out of the comparison.
-        evidence_wide_tables: Tables the extractor clears for the whole
-            evidence before it ingests, by design (rows of another run of
-            the evidence are deleted there; rows of another evidence are not).
         ingestion_time_columns: Columns, by table, that this extractor fills
             with the time of the ingestion; left out of the comparison.
     """
@@ -46,7 +43,6 @@ class ReingestFixture:
     main_tables: Tuple[str, ...] = ()
     writes_nothing: str = ""
     run_id_changes_in: Tuple[str, ...] = ()
-    evidence_wide_tables: Tuple[str, ...] = ()
     ingestion_time_columns: Mapping[str, Tuple[str, ...]] = field(default_factory=dict)
 
 

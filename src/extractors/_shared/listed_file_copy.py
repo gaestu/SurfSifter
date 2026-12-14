@@ -10,7 +10,9 @@ the rules of the file list extractors:
 - a partition that cannot be read is recorded with ``record_skipped_partition``
   and a file that cannot be copied with ``record_failed_copy``; both make the
   run ``partial`` (#111);
-- a cancel stops the loop, and the caller ends the run ``cancelled`` (#96).
+- a cancel stops the loop, and the caller ends the run ``cancelled`` (#96);
+- the ``-wal``, ``-journal`` and ``-shm`` of a file that ``is_sqlite`` names
+  go beside its copy (``copy_sqlite_companions``, #151).
 
 Usage:
     entries, cancelled = copy_listed_files(
@@ -24,12 +26,11 @@ Usage:
 from __future__ import annotations
 
 import hashlib
-import re
-import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from core.logging import get_logger
+from core.output_paths import contained_path, name_key, safe_name
 from .file_list_discovery import (
     PartitionUnavailable,
     open_listed_partition,
@@ -37,69 +38,13 @@ from .file_list_discovery import (
     record_skipped_partition,
 )
 from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from .sqlite_companions import copy_sqlite_companions
 
 __all__ = ["copy_listed_files", "remove_partial_output", "safe_name"]
 
 LOGGER = get_logger("extractors._shared.listed_file_copy")
 
 _CHUNK_SIZE = 65536
-
-
-# Names Windows reserves for devices, with or without an extension
-_RESERVED_NAMES = frozenset(
-    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
-    + [f"COM{n}" for n in "123456789\u00b9\u00b2\u00b3"]
-    + [f"LPT{n}" for n in "123456789\u00b9\u00b2\u00b3"]
-)
-
-# The end that safe_name gives a changed name
-_CHANGED_NAME_END = re.compile(r"~[0-9a-f]{8}$")
-
-
-def safe_name(text: Any, max_bytes: int = 120) -> str:
-    """
-    Make a name from the evidence usable as one part of an output path.
-
-    A name that is usable as it is stays unchanged. Otherwise:
-
-    - path separators, control characters and characters that are not allowed
-      in file names on Windows become ``_``;
-    - dots and spaces at the end are removed, so a name of dots only (``.``,
-      ``..``) cannot leave the output folder;
-    - a name Windows reserves for a device (``NUL``, ``COM1.txt``) gets a
-      ``_`` in front;
-    - a name longer than ``max_bytes`` bytes (UTF-8) is cut.
-
-    A changed name gets ``~`` and eight hex characters of the SHA-256 of the
-    original name at its end, so two different names of the evidence do not
-    become the same output name. A name of the evidence that already ends
-    like that gets the ending too: it could otherwise equal the changed name
-    of another file. The source path stays unchanged in the manifest.
-    """
-    original = str(text)
-    name = "".join(
-        "_" if (ch in '/\\:*?"<>|' or ord(ch) < 32) else ch
-        for ch in original
-    ).rstrip(". ")
-    if not name:
-        name = "_"
-    if name.split(".", 1)[0].rstrip(" ").upper() in _RESERVED_NAMES:
-        name = "_" + name
-
-    # Cut by bytes: the limit of a file system is in bytes, not characters
-    kept = []
-    size = 0
-    for ch in name:
-        size += len(ch.encode("utf-8", "surrogatepass"))
-        if size > max_bytes:
-            break
-        kept.append(ch)
-    name = "".join(kept).rstrip(". ") or "_"
-
-    if name != original or _CHANGED_NAME_END.search(name):
-        digest = hashlib.sha256(original.encode("utf-8", "surrogatepass")).hexdigest()[:8]
-        name = f"{name}~{digest}"
-    return name
 
 
 def copy_listed_files(
@@ -110,6 +55,9 @@ def copy_listed_files(
     callbacks,
     *,
     artifact: str = "file",
+    is_sqlite: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    evidence_conn=None,
+    evidence_id: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """
     Copy files from the partitions the file list gives for them.
@@ -127,6 +75,13 @@ def copy_listed_files(
         callbacks: Extractor callbacks (``on_log``, ``on_progress``,
             ``is_cancelled``)
         artifact: What the files are, for notes and progress texts
+        is_sqlite: True for a file (its input dict) that is an SQLite
+            database: its ``-wal``, ``-journal`` and ``-shm`` are copied
+            beside its copy and listed under ``companion_files`` of its
+            entry, with stored paths relative to ``output_dir`` (#151)
+        evidence_conn: Evidence database, for the file list lookup of a
+            companion file that cannot be read
+        evidence_id: Evidence of the file list rows
 
     Returns:
         ``(entries, cancelled)``. ``entries`` has one dict per file that was
@@ -185,6 +140,19 @@ def copy_listed_files(
                         record_failed_copy(
                             manifest_data, callbacks, source_path, partition_index, exc
                         )
+                    if (
+                        entry["copy_status"] == "ok"
+                        and is_sqlite is not None
+                        and is_sqlite(file_info)
+                    ):
+                        # The journal files of the database, beside its copy (#151)
+                        entry["companion_files"] = copy_sqlite_companions(
+                            partition_fs, source_path, dest_path, output_root,
+                            output_names=_Destinations(output_root, used_destinations),
+                            partition_index=partition_index,
+                            manifest_data=manifest_data, callbacks=callbacks,
+                            evidence_conn=evidence_conn, evidence_id=evidence_id,
+                        )
                     entries.append(entry)
         except PartitionUnavailable as exc:
             record_skipped_partition(
@@ -208,15 +176,11 @@ def _destination(
     reserved in ``used_destinations``. Raises if the path leaves the output
     folder or another file of this run was already copied there.
     """
-    dest_path = (output_root / local_filename).resolve()
-    if dest_path == output_root or output_root not in dest_path.parents:
-        raise ValueError("the copy would be written outside the output folder")
+    dest_path = contained_path(output_root, local_filename).resolve()
 
-    # Compared without case and in one Unicode form: on a file system that
-    # ignores case or normalises names, both would be the same file.
-    # lower(), not casefold(): casefold() also makes names equal that every
-    # file system keeps apart ("strasse" and "straße").
-    key = unicodedata.normalize("NFC", str(dest_path)).lower()
+    # Compared as a file system that ignores case or normalises names
+    # would compare them (core.output_paths.name_key)
+    key = name_key(str(dest_path))
     other = used_destinations.get(key)
     if other is not None:
         raise ValueError(
@@ -224,6 +188,26 @@ def _destination(
         )
     used_destinations[key] = source_path
     return dest_path, key
+
+
+class _Destinations:
+    """
+    The destinations of ``copy_listed_files`` in the form that
+    ``copy_sqlite_companions`` reserves names with (``root``, ``claim``,
+    ``release`` of ``core.output_paths.OutputNames``): a companion file is
+    reserved under the same rule as the files of the run.
+    """
+
+    def __init__(self, output_root: Path, used_destinations: Dict[str, str]):
+        self.root = output_root
+        self._used = used_destinations
+
+    def claim(self, relative: Union[str, Path], source: str = "") -> Path:
+        dest_path, _key = _destination(self.root, str(relative), source, self._used)
+        return dest_path
+
+    def release(self, dest_path: Union[str, Path]) -> None:
+        self._used.pop(name_key(str(Path(dest_path).resolve())), None)
 
 
 def remove_partial_output(output_path: Path) -> bool:

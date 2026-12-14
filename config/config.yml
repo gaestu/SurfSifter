@@ -8,9 +8,8 @@ extraction:
 # Set level to DEBUG for verbose logging (use with caution, impacts performance)
 logging:
   level: INFO                     # DEBUG, INFO, WARNING, ERROR
-  app_log_max_mb: 50              # Application log max size before rotation
-  app_log_backup_count: 10        # Number of backup files to keep
-  case_log_max_mb: 50             # Case audit log max size
-  case_log_backup_count: 5        # Case log backups
-  evidence_log_max_mb: 100        # Evidence log max size (larger for bulk_extractor)
-  evidence_log_backup_count: 5    # Evidence log backups
+  # Size at which a log starts a new file. The full file is kept under the
+  # next number (processing.log.1, .2, ...); no log file is deleted.
+  app_log_max_mb: 50              # Application log (processing.log)
+  case_log_max_mb: 50             # Case audit log (case_audit.log)
+  evidence_log_max_mb: 100        # Evidence log (larger for bulk_extractor)

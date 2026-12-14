@@ -39,6 +39,8 @@ def run_ingestion(self, evidence_id, run_id, evidence_conn, callbacks, ...):
             LOGGER.info("Recorded %d extraction warnings", warning_count)
 ```
 
+Add `"extraction_warnings"` to the `ingestion_tables` of the extractor. An ingestion replaces the extractor's earlier warnings with its rows (#155); without the declaration they are added again at every ingestion. The warnings of a failed or cancelled ingestion are rolled back with the rest; the reason is in the result and in `process_log`.
+
 #### Step 2: Detect Unknown Database Tables
 
 For SQLite databases, define known tables and discover unknowns:

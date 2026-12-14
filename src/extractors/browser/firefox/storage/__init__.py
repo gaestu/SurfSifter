@@ -8,7 +8,6 @@ Architecture:
 - _discovery.py: Multi-partition discovery using file_list
 - _parsers.py: SQLite parsing with schema warnings
 - _schemas.py: Known tables, columns, and enums
-- widget.py: Configuration UI widget
 - analyzer.py: Deep value analysis for forensic artifacts
 """
 

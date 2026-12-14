@@ -11,15 +11,15 @@ held two copies of the filter SQL).
 """
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.database.helpers.sql_utils import LIKE_ESCAPE_CHAR, escape_like
 
 from ._base import BaseDataAccess
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Row order of the File List tab. The id tie-break keeps the order (and so
 # OFFSET pages) deterministic when one path exists on several partitions.

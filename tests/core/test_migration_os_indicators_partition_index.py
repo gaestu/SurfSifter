@@ -218,7 +218,11 @@ def test_table_schema_does_not_fit_a_database_without_the_column(tmp_path: Path)
 
     errors = validate_schema(TABLE_SCHEMAS["os_indicators"], conn)
 
-    assert errors == ["Column 'partition_index' in TableSchema but not in DB for os_indicators"]
+    # discovered_by: the column of migration 0016 (#155), added the same way
+    assert errors == [
+        "Column 'discovered_by' in TableSchema but not in DB for os_indicators",
+        "Column 'partition_index' in TableSchema but not in DB for os_indicators",
+    ]
     conn.close()
 
 

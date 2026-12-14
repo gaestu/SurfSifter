@@ -11,11 +11,13 @@ import json
 import re
 import struct
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Any, Optional, Union
+from typing import Callable, Dict, List, Any, Optional, Tuple, Union
 
 from core.logging import get_logger
+from .local_time import local_time_extra, local_value_text
+from .names import iter_named_values, key_name
 
 LOGGER = get_logger("extractors.system.registry.parser")
 
@@ -92,13 +94,17 @@ def systemtime_to_datetime(data: bytes) -> Optional[datetime]:
         WORD wMilliseconds   (2 bytes)
 
     Used in Windows registry for DateLastConnected, DateCreated in
-    NetworkList\\Profiles keys.
+    NetworkList\\Profiles keys. Windows writes these in the local time of
+    the system, not in UTC (#187): the structure holds no zone, and the time
+    is returned as read, without a zone. ``local_time`` works out its UTC
+    from the time zone rules of the evidence.
 
     Args:
         data: 16 bytes of SYSTEMTIME structure (little-endian)
 
     Returns:
-        datetime object in UTC, or None if conversion fails
+        datetime without a zone (the wall time as stored), or None if
+        conversion fails
     """
     try:
         if not isinstance(data, bytes) or len(data) != 16:
@@ -127,7 +133,6 @@ def systemtime_to_datetime(data: bytes) -> Optional[datetime]:
             minute=minute,
             second=second,
             microsecond=ms * 1000,  # milliseconds to microseconds
-            tzinfo=timezone.utc
         )
     except (ValueError, struct.error, OverflowError) as e:
         LOGGER.debug("SYSTEMTIME conversion failed: %s", e)
@@ -246,14 +251,14 @@ def _get_key_robust(hive, path: str):
     for part in parts:
         found = False
         for subkey in current_key.iter_subkeys():
-            if subkey.name.lower() == part.lower():
+            if key_name(subkey).lower() == part.lower():
                 current_key = subkey
                 found = True
                 break
 
         if not found:
             # Detailed error for debugging
-            available = [k.name for k in current_key.iter_subkeys()]
+            available = [key_name(k) for k in current_key.iter_subkeys()]
             # Limit available list in error message
             avail_str = ", ".join(available[:10]) + ("..." if len(available) > 10 else "")
             raise ValueError(f"Key not found: {path} (failed at '{part}'). Available: {avail_str}")
@@ -324,7 +329,7 @@ def _expand_wildcard_parts(
             for subkey in current_key.iter_subkeys():
                 _expand_wildcard_parts(
                     subkey, parts, index + 1,
-                    path_acc + [subkey.name], results
+                    path_acc + [key_name(subkey)], results
                 )
         except Exception as e:
             LOGGER.debug("Failed to expand wildcard at %s: %s", "\\".join(path_acc), e)
@@ -333,7 +338,7 @@ def _expand_wildcard_parts(
         found = None
         try:
             for subkey in current_key.iter_subkeys():
-                if subkey.name.lower() == part.lower():
+                if key_name(subkey).lower() == part.lower():
                     found = subkey
                     break
         except Exception:
@@ -342,7 +347,7 @@ def _expand_wildcard_parts(
         if found is not None:
             _expand_wildcard_parts(
                 found, parts, index + 1,
-                path_acc + [found.name], results
+                path_acc + [key_name(found)], results
             )
         else:
             LOGGER.debug(
@@ -350,9 +355,26 @@ def _expand_wildcard_parts(
             )
 
 
+@dataclass(slots=True)
+class HiveProblem:
+    """
+    Something a handler could not read in a hive, so that findings are
+    missing: ``subject`` names what (for example ``BAM/DAM key <path>``),
+    ``detail`` what happened. The caller adds the hive it read.
+    """
+    subject: str
+    detail: str
+
+
+# Handlers that report what they could not read (keyword ``problems``); the
+# other handlers are called as before
+_HANDLERS_REPORTING_PROBLEMS = frozenset({"bam_dam"})
+
+
 def process_hive_file(
     hive_path: Path,
     target: Dict[str, Any],
+    problems: Optional[List[HiveProblem]] = None,
 ) -> List[RegistryFinding]:
     """
     Process a local hive file against a target definition.
@@ -360,6 +382,9 @@ def process_hive_file(
     Args:
         hive_path: Path to the local hive file
         target: Target definition from rules
+        problems: Optional list; a handler that reports what it could not
+            read (``_HANDLERS_REPORTING_PROBLEMS``) appends a ``HiveProblem``
+            to it
 
     Returns:
         List of RegistryFinding objects
@@ -397,7 +422,8 @@ def process_hive_file(
                             action,
                             str(hive_path),
                             findings,
-                            resolved_path
+                            resolved_path,
+                            problems=problems,
                         )
                     except Exception as e:
                         LOGGER.debug("Failed to process key %s in hive %s: %s", resolved_path, hive_path, e)
@@ -408,6 +434,17 @@ def process_hive_file(
     return findings
 
 
+# Registry types whose data an ``extract_all_values`` key stores as hex
+# (regipy 5.2.0 hands the data of each of these over as it does for
+# REG_BINARY)
+_BINARY_VALUE_TYPES = frozenset({
+    "REG_BINARY",
+    "REG_NONE",
+    "REG_RESOURCE_LIST",
+    "REG_RESOURCE_REQUIREMENTS_LIST",
+})
+
+
 def _process_registry_key(
     key,
     key_def: Dict[str, Any],
@@ -415,7 +452,8 @@ def _process_registry_key(
     action: Dict[str, Any],
     hive_path: str,
     findings: List[RegistryFinding],
-    key_path_str: str
+    key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
 ):
     """Process a single registry key and extract values."""
 
@@ -424,7 +462,13 @@ def _process_registry_key(
     if handler_name:
         handler = CUSTOM_HANDLERS.get(handler_name)
         if handler:
-            handler(key, key_def, target, action, hive_path, findings, key_path_str)
+            if handler_name in _HANDLERS_REPORTING_PROBLEMS:
+                handler(
+                    key, key_def, target, action, hive_path, findings, key_path_str,
+                    problems=problems,
+                )
+            else:
+                handler(key, key_def, target, action, hive_path, findings, key_path_str)
             return
         LOGGER.warning("Unknown custom handler: %s", handler_name)
 
@@ -439,11 +483,20 @@ def _process_registry_key(
     # Check if we need to extract all values (e.g. Run keys)
     if key_def.get("extract_all_values"):
         try:
-            for val in key.iter_values():
-                val_name = val.name
+            # trim_values=False: regipy hands binary data over as bytes and a
+            # text whole; by default it cuts binary data after 128 bytes (as
+            # hex text) and a text after 256 characters (#219)
+            for val, val_name in iter_named_values(key, trim_values=False):
                 val_content = val.value
 
-                if isinstance(val_content, bytes):
+                if isinstance(val_content, bytes) and str(
+                    getattr(val, "value_type", "")
+                ) in _BINARY_VALUE_TYPES:
+                    # Binary data is stored as hex, whole: what the row held
+                    # before #219 for data of at most 128 bytes
+                    display_content = val_content.hex()
+                    raw_for_json = display_content
+                elif isinstance(val_content, bytes):
                     decoded = coerce_reg_string(val_content)
                     display_content = decoded if decoded is not None else val_content.hex()
                     raw_for_json = val_content.hex()
@@ -476,7 +529,7 @@ def _process_registry_key(
         findings.append(RegistryFinding(
             detector_id=target.get("name"),
             name=key_def.get("indicator", target.get("name")),
-            value=key.name,
+            value=key_name(key),
             confidence=str(key_def.get("confidence", 1.0)),
             provenance=action.get("provenance", "registry"),
             hive=hive_path,
@@ -543,13 +596,18 @@ def _process_registry_key(
                 pass
 
         elif value_type == "systemtime_bytes":
-            # SYSTEMTIME stored as raw 16 bytes (e.g., DateLastConnected, DateCreated)
+            # SYSTEMTIME stored as raw 16 bytes (e.g., DateLastConnected,
+            # DateCreated), in the local time of the system: stored as read,
+            # its UTC is worked out at ingestion when the time zone of the
+            # system is known (local_time.add_utc_to_local_times, #187)
             try:
                 if isinstance(value_content, bytes) and len(value_content) == 16:
                     dt = systemtime_to_datetime(value_content)
                     if dt:
-                        display_value = format_datetime(dt)
-                        extra_data["timestamp_utc"] = dt.isoformat()
+                        extra_data.update(local_time_extra(dt))
+                        display_value = local_value_text(
+                            dt, extra_data["timestamp_utc_missing"]
+                        )
                     else:
                         # Keep raw hex representation for debugging
                         display_value = value_content.hex()
@@ -672,7 +730,7 @@ def _process_software_entry(
     """
     # Collect all software metadata from this key
     software_data: Dict[str, Any] = {
-        "registry_key": key.name,  # The Uninstall subkey name (e.g., "Google Chrome")
+        "registry_key": key_name(key),  # The Uninstall subkey name (e.g., "Google Chrome")
         "key_last_modified": str(key.header.last_modified),
     }
 
@@ -785,9 +843,11 @@ def _process_typed_urls(
     # Read URL values
     url_values: Dict[str, str] = {}
     try:
-        for val in key.iter_values():
-            if val.name and val.name.lower() != "(default)":
-                url_values[val.name] = str(val.value)
+        # trim_values=False: by default regipy cuts a text after 256
+        # characters (#219)
+        for val, val_name in iter_named_values(key, trim_values=False):
+            if val_name and val_name.lower() != "(default)":
+                url_values[val_name] = str(val.value)
     except Exception as e:
         LOGGER.debug("Failed to read TypedURLs values: %s", e)
         return
@@ -802,9 +862,11 @@ def _process_typed_urls(
         # We need to get the hive object — reconstruct from hive_path
         hive = RegistryHive(hive_path)
         time_key = _get_key_robust(hive, time_key_path)
-        for val in time_key.iter_values():
-            if val.name and isinstance(val.value, bytes) and len(val.value) == 8:
-                timestamps[val.name] = filetime_to_datetime(val.value)
+        # trim_values=False: the FILETIME arrives as 8 bytes, not as hex text
+        # (#219)
+        for val, val_name in iter_named_values(time_key, trim_values=False):
+            if val_name and isinstance(val.value, bytes) and len(val.value) == 8:
+                timestamps[val_name] = filetime_to_datetime(val.value)
     except Exception as e:
         LOGGER.debug("TypedURLsTime not available: %s", e)
 
@@ -848,29 +910,38 @@ def _process_recent_docs_extension(
     UTF-16LE null-terminated filename followed by shell item data.
     """
     # Determine the extension from the key path
-    extension = key.name if key.name.startswith(".") else ""
+    name_of_key = key_name(key)
+    extension = name_of_key if name_of_key.startswith(".") else ""
 
     try:
-        for val in key.iter_values():
+        # trim_values=False: the data arrives as bytes, not as hex text cut
+        # after 128 bytes (#219)
+        for val, val_name in iter_named_values(key, trim_values=False):
             # Skip MRUListEx (the ordering value) and (Default)
-            if val.name and val.name.lower() in ("(default)", "mrulistex"):
+            if val_name and val_name.lower() in ("(default)", "mrulistex"):
                 continue
 
             if not isinstance(val.value, bytes) or len(val.value) < 4:
                 continue
 
             # Extract filename: UTF-16LE null-terminated string at start of binary data
-            filename = _extract_utf16le_filename(val.value)
-            if not filename:
+            name_bytes = _utf16le_name_bytes(val.value)
+            if name_bytes is None:
                 continue
+            filename, valid = _decode_utf16le(name_bytes)
 
             extra_data = {
                 "type": key_def.get("indicator", "recent_documents:image"),
                 "filename": filename,
                 "extension": extension,
-                "MRU_position": val.name,
+                "MRU_position": val_name,
                 "key_last_modified": str(key.header.last_modified),
             }
+            if not valid:
+                # Kept with U+FFFD in place of what cannot be decoded, and
+                # the stored bytes (#219)
+                extra_data["text_not_valid_utf16"] = True
+                extra_data["filename_hex"] = name_bytes.hex()
 
             findings.append(RegistryFinding(
                 detector_id=target.get("name"),
@@ -879,11 +950,36 @@ def _process_recent_docs_extension(
                 confidence=str(key_def.get("confidence", 0.75)),
                 provenance=action.get("provenance", "registry"),
                 hive=hive_path,
-                path=f"{key_path_str}\\{val.name}",
+                path=f"{key_path_str}\\{val_name}",
                 extra_json=json.dumps(extra_data, default=str),
             ))
     except Exception as e:
         LOGGER.debug("Failed to process RecentDocs extension key %s: %s", key_path_str, e)
+
+
+def _decode_utf16le(raw: bytes) -> Tuple[str, bool]:
+    """
+    ``raw`` decoded as UTF-16LE, and whether it is valid UTF-16. Windows
+    does not check the UTF-16 of value data: what cannot be decoded (a lone
+    surrogate, an odd last byte) becomes U+FFFD and the second item is
+    False, so that the text is kept and marked rather than left out (#219).
+    """
+    try:
+        return raw.decode("utf-16-le"), True
+    except UnicodeDecodeError:
+        return raw.decode("utf-16-le", errors="replace"), False
+
+
+def _utf16le_name_bytes(data: bytes) -> Optional[bytes]:
+    """
+    The bytes of the UTF-16LE null-terminated name at the start of ``data``,
+    without the terminator (0x00 0x00 on a 2-byte boundary); None when the
+    name is empty or has no terminator.
+    """
+    for i in range(0, len(data) - 1, 2):
+        if data[i] == 0 and data[i + 1] == 0:
+            return data[:i] if i else None
+    return None
 
 
 def _extract_utf16le_filename(data: bytes) -> Optional[str]:
@@ -897,18 +993,14 @@ def _extract_utf16le_filename(data: bytes) -> Optional[str]:
         data: Raw binary value data
 
     Returns:
-        Decoded filename string, or None if extraction fails
+        Decoded filename string (U+FFFD for what is not valid UTF-16), or
+        None if the name is empty or has no terminator
     """
     try:
-        # Find the null terminator (0x0000) on a 2-byte boundary
-        for i in range(0, len(data) - 1, 2):
-            if data[i] == 0 and data[i + 1] == 0:
-                if i == 0:
-                    return None
-                return data[:i].decode("utf-16-le")
-        # No null terminator found - try decoding what we have
-        # (unlikely for valid data, but be defensive)
-        return None
+        name_bytes = _utf16le_name_bytes(data)
+        if name_bytes is None:
+            return None
+        return _decode_utf16le(name_bytes)[0]
     except (UnicodeDecodeError, IndexError):
         return None
 
@@ -929,22 +1021,29 @@ def _process_word_wheel_query(
     with a null terminator.
     """
     try:
-        for val in key.iter_values():
+        # trim_values=False: the data arrives as bytes, not as hex text cut
+        # after 128 bytes, which was stored as the search term (#219)
+        for val, val_name in iter_named_values(key, trim_values=False):
             # Skip MRUListEx and (Default)
-            if val.name and val.name.lower() in ("(default)", "mrulistex"):
+            if val_name and val_name.lower() in ("(default)", "mrulistex"):
                 continue
 
             search_term = None
+            term_bytes: Optional[bytes] = None
+            term_valid = True
             if isinstance(val.value, bytes):
-                # UTF-16LE encoded with null terminator
-                try:
-                    # Strip trailing null bytes and decode
-                    raw = val.value.rstrip(b'\x00')
-                    if len(raw) % 2 == 1:
-                        raw = raw + b'\x00'  # Pad for UTF-16LE alignment
-                    search_term = raw.decode("utf-16-le")
-                except UnicodeDecodeError:
-                    continue
+                # UTF-16LE encoded with null terminator: strip the trailing
+                # null characters (2 bytes each) and decode. Data of an odd
+                # length is not valid UTF-16: its last byte is left out and
+                # the term is marked (#219)
+                term_bytes = val.value
+                odd = len(term_bytes) % 2 == 1
+                end = len(term_bytes) - 1 if odd else len(term_bytes)
+                while end >= 2 and term_bytes[end - 2:end] == b'\x00\x00':
+                    end -= 2
+                search_term, term_valid = _decode_utf16le(term_bytes[:end])
+                if odd:
+                    term_valid = False
             elif isinstance(val.value, str):
                 search_term = val.value
             else:
@@ -956,9 +1055,14 @@ def _process_word_wheel_query(
             extra_data = {
                 "type": key_def.get("indicator", "user_activity:explorer_search"),
                 "search_term": search_term,
-                "MRU_position": val.name,
+                "MRU_position": val_name,
                 "key_last_modified": str(key.header.last_modified),
             }
+            if not term_valid and term_bytes is not None:
+                # Kept with U+FFFD in place of what cannot be decoded, and
+                # the value's data as stored (#219)
+                extra_data["text_not_valid_utf16"] = True
+                extra_data["search_term_hex"] = term_bytes.hex()
 
             findings.append(RegistryFinding(
                 detector_id=target.get("name"),
@@ -967,7 +1071,7 @@ def _process_word_wheel_query(
                 confidence=str(key_def.get("confidence", 0.80)),
                 provenance=action.get("provenance", "registry"),
                 hive=hive_path,
-                path=f"{key_path_str}\\{val.name}",
+                path=f"{key_path_str}\\{val_name}",
                 extra_json=json.dumps(extra_data, default=str),
             ))
     except Exception as e:
@@ -1003,22 +1107,24 @@ def _process_user_assist(
     - Version 3 (XP, 16 bytes): session/run_count/last_run
     """
     try:
-        for val in key.iter_values():
+        # trim_values=False: the data arrives as bytes (#219)
+        for val, val_name in iter_named_values(key, trim_values=False):
             # Skip default and version markers
             # Note: value names are ROT13-encoded; UEME_ encodes as HRZR_
-            if not val.name or val.name.lower() == "(default)" or val.name.startswith("HRZR_"):
+            if not val_name or val_name.lower() == "(default)" or val_name.startswith("HRZR_"):
                 continue
 
-            # Decode ROT13 path
-            decoded_path = codecs.decode(val.name, "rot_13")
+            # Decode ROT13 path (only A-Z and a-z are rotated)
+            decoded_path = codecs.decode(val_name, "rot_13")
 
-            # Parse binary data — regipy may return bytes or hex-encoded string
+            # Parse binary data — bytes; a hex string from a key object that
+            # hands binary data over so is still read
             data = val.value
             if isinstance(data, str):
                 try:
                     data = bytes.fromhex(data)
                 except ValueError:
-                    LOGGER.debug("UserAssist value not valid hex: %s", val.name)
+                    LOGGER.debug("UserAssist value not valid hex: %s", val_name)
                     continue
             if not isinstance(data, bytes):
                 continue
@@ -1048,7 +1154,7 @@ def _process_user_assist(
                 last_run_filetime = struct.unpack_from('<Q', data, 8)[0]
                 last_run_dt = filetime_to_datetime(last_run_filetime)
             else:
-                LOGGER.debug("UserAssist value too short (%d bytes): %s", len(data), val.name)
+                LOGGER.debug("UserAssist value too short (%d bytes): %s", len(data), val_name)
                 continue
 
             # Detect forensic interest
@@ -1065,7 +1171,7 @@ def _process_user_assist(
             extra_data: Dict[str, Any] = {
                 "type": key_def.get("indicator", "execution:user_assist"),
                 "decoded_path": decoded_path,
-                "rot13_name": val.name,
+                "rot13_name": val_name,
                 "run_count": run_count,
                 "key_last_modified": str(key.header.last_modified),
             }
@@ -1090,11 +1196,336 @@ def _process_user_assist(
                 confidence=str(key_def.get("confidence", 0.90)),
                 provenance=action.get("provenance", "registry"),
                 hive=hive_path,
-                path=f"{key_path_str}\\{val.name}",
+                path=f"{key_path_str}\\{val_name}",
                 extra_json=json.dumps(extra_data, default=str),
             ))
     except Exception as e:
         LOGGER.debug("Failed to process UserAssist key %s: %s", key_path_str, e)
+
+
+# =============================================================================
+# BAM / DAM (Background and Desktop Activity Moderator)
+# =============================================================================
+
+# A key below the root of a SYSTEM hive that is a control set. The hive file
+# has no key CurrentControlSet (RegRipper's bam plugin, for one, finds the
+# control set in use through Select\Current; here every control set is read).
+_CONTROL_SET_NAME = re.compile(r"ControlSet[0-9]{3}", re.IGNORECASE)
+
+# Values of a UserSettings\<SID> key that are not entries (compared without
+# regard to case, as Windows compares value names). regipy gives the unnamed
+# default value the name "(default)"; a value named so is left out with it.
+_BAM_DAM_NOT_ENTRIES = frozenset({"version", "sequencenumber", "(default)"})
+
+# The data of a value comes from the evidence and can be large: extra_json
+# keeps at most this much of it (the 24 bytes the sources describe stay whole)
+_BAM_DAM_RAW_BYTES_LIMIT = 64
+_BAM_DAM_RAW_TEXT_LIMIT = 128
+
+# regipy hands data of at most 4 bytes, which the hive keeps in the value
+# record itself, over as a number made of that 4-byte field; for these types
+# the number is not the data
+_BAM_DAM_BYTES_TYPES = frozenset({"REG_BINARY", "REG_NONE"})
+
+_FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
+
+
+def _filetime_exact(filetime: int) -> Optional[datetime]:
+    """
+    FILETIME (100 ns since 1601-01-01 UTC) as a datetime in UTC, computed
+    with integers and cut to the microsecond, never rounded; None when it is
+    after 9999-12-31. ``filetime_to_datetime`` divides as a float and can
+    round into the next second; it is shared and stays as it is.
+    """
+    try:
+        return _FILETIME_EPOCH + timedelta(microseconds=filetime // 10)
+    except OverflowError:
+        return None
+
+
+def _bam_dam_raw_value(data: Any, value_type: Optional[str]) -> tuple:
+    """
+    ``(raw_value, raw_value_truncated, data_length, data_inline)`` of a
+    BAM/DAM value.
+
+    - Bytes: at most the first 64 as hex; ``data_length`` the full length.
+    - A text: at most its first 128 characters.
+    - A number of a ``REG_BINARY`` or ``REG_NONE`` value: data of at most 4
+      bytes that regipy hands over as a number; no raw value, no length,
+      ``data_inline`` true.
+    - Another number (``REG_DWORD``, ``REG_QWORD``): the number.
+    - Anything else (a list, a date): no raw value.
+
+    ``data_length`` is None when the data is not bytes.
+    """
+    if isinstance(data, (bytes, bytearray)):
+        return (
+            bytes(data[:_BAM_DAM_RAW_BYTES_LIMIT]).hex(),
+            len(data) > _BAM_DAM_RAW_BYTES_LIMIT,
+            len(data),
+            False,
+        )
+    if isinstance(data, str):
+        return (
+            data[:_BAM_DAM_RAW_TEXT_LIMIT],
+            len(data) > _BAM_DAM_RAW_TEXT_LIMIT,
+            None,
+            False,
+        )
+    if isinstance(data, (int, float)) and not isinstance(data, bool):
+        if value_type in _BAM_DAM_BYTES_TYPES:
+            return None, False, None, True
+        return data, False, None, False
+    return None, False, None, False
+
+
+def _process_bam_dam(
+    key,
+    key_def: Dict[str, Any],
+    target: Dict[str, Any],
+    action: Dict[str, Any],
+    hive_path: str,
+    findings: List[RegistryFinding],
+    key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
+) -> None:
+    """
+    Process one ``Services\\bam|dam\\[State\\]UserSettings\\<SID>`` key of a
+    SYSTEM hive: one finding per value that is an entry.
+
+    Format, as the sources below give it:
+
+    - The keys are ``<control set>\\Services\\bam\\State\\UserSettings\\<SID>``
+      and ``<control set>\\Services\\bam\\UserSettings\\<SID>``, and the same
+      below ``dam`` (Eric Zimmerman's BamDam plugin names three of the four,
+      the Kroll batch file of RECmd names ``dam\\State\\UserSettings``;
+      regipy's and plaso's bam plugins name both bam paths).
+    - The name of the subkey is a SID. The stored name of an entry is the
+      name of its value (for example a ``\\Device\\HarddiskVolume…`` path),
+      read as ``names.iter_named_values`` reads it (see below for U+FFFD).
+    - The data of an entry is binary and starts with a FILETIME (8 bytes,
+      offset 0). winreg-kb gives 24 bytes: the FILETIME, 8 bytes unknown,
+      4 bytes of a flag and 4 bytes unknown.
+    - The values ``Version`` and ``SequenceNumber`` of the key are not
+      entries (Zimmerman, regipy, plaso skip them).
+
+    Sources:
+    - https://github.com/EricZimmerman/RegistryPlugins/blob/master/RegistryPlugin.Bam/BamDam.cs
+    - https://github.com/EricZimmerman/RECmd/blob/master/BatchExamples/Kroll_Batch.reb
+    - https://github.com/mkorman90/regipy/blob/master/regipy/plugins/system/bam.py
+    - https://plaso.readthedocs.io/en/latest/_modules/plaso/parsers/winreg_plugins/bam.html
+    - https://winreg-kb.readthedocs.io/en/latest/sources/system-keys/Background-activity-moderator.html
+
+    The rule reaches the keys with ``*`` as its first part; only a key below
+    a key named like a control set (``ControlSet001``, ``ControlSet002``, ...)
+    is read, every control set on its own. The SID is stored as it is; it is
+    not resolved to a user name.
+
+    The values ``Version`` and ``SequenceNumber`` and the unnamed default
+    value are left out (a value named ``(default)`` too, since regipy gives
+    the unnamed value that name). Every other value that regipy can read is
+    an entry (Zimmerman and plaso do not filter by type). When regipy hands
+    over fewer values than the key has (it stops at a value record it cannot
+    read and skips some values without a word), or reading a value fails,
+    the entries that could be read are kept and a ``HiveProblem`` goes to
+    ``problems``: it says how many of the key's values could be read when
+    regipy stops early or hands over fewer values than the key has, and names
+    the value when a value cannot be processed; the ingestion reports it as
+    an error. The walk to the SID keys (``_expand_wildcard_parts``) does not
+    report a subkey list it cannot read.
+
+    An entry whose time cannot be read is stored without a time, with
+    ``time_readable`` false and the reason in ``time_unreadable_reason``: the
+    value is not ``REG_BINARY`` (``value_not_binary``; its data is not read as
+    a time), the data is shorter than 8 bytes (``data_too_short``), the
+    FILETIME is 0 (``filetime_zero``) or after 9999-12-31
+    (``filetime_out_of_range``), or the data cannot be read as bytes
+    (``data_not_readable``). When 8 bytes could be read, ``filetime`` holds
+    the stored number, and ``last_run_utc`` the time computed exactly and cut
+    to the microsecond (the display value cuts it to the second).
+
+    ``value_type`` holds the registry type of every entry.
+    ``name_has_replacement_character`` is true when the value name or the key
+    path holds U+FFFD. A name in the 1-byte form is read as Latin-1
+    (``names``) and holds no U+FFFD of its own; U+FFFD comes from a name in the
+    UTF-16 form that cannot be decoded (regipy puts it in place of what it
+    cannot decode), from a value name that keeps regipy's name because its
+    record could not be paired with it (regipy puts U+FFFD for every byte
+    above 0x7F of a name in the 1-byte form), or from a name that holds
+    U+FFFD as stored.
+    ``raw_value`` holds at most the first 64 bytes of binary data as hex, at
+    most the first 128 characters of a text, the number of a ``REG_DWORD`` or
+    ``REG_QWORD``, and nothing for a list, a date or binary data that regipy
+    hands over as a number (data of at most 4 bytes: ``data_inline`` true);
+    ``raw_value_truncated`` is true when there was more. ``data_length`` is
+    the full length of data handed over as bytes. ``key_last_modified_filetime``
+    is the key's time as regipy gives it, ``key_last_modified_utc`` the same
+    computed exactly.
+    """
+    parts = [p for p in key_path_str.split("\\") if p]
+    if len(parts) < 2 or not _CONTROL_SET_NAME.fullmatch(parts[0]):
+        return
+    control_set = parts[0]
+    sid = parts[-1]
+    indicator = key_def.get("indicator", "execution:bam")
+    subject = f"BAM/DAM key {key_path_str}"
+
+    def report(detail: str) -> None:
+        LOGGER.warning("%s: %s", subject, detail)
+        if problems is not None:
+            problems.append(HiveProblem(subject=subject, detail=detail))
+
+    key_filetime = getattr(getattr(key, "header", None), "last_modified", None)
+    if not isinstance(key_filetime, int) or isinstance(key_filetime, bool):
+        key_filetime = None
+    key_modified_dt = _filetime_exact(key_filetime) if key_filetime is not None else None
+    key_name_replaced = "\ufffd" in key_path_str
+
+    values_count = getattr(key, "values_count", None)
+    if not isinstance(values_count, int) or isinstance(values_count, bool):
+        values_count = None
+
+    handed_over = 0
+    try:
+        # trim_values=False: regipy hands binary data over as bytes, not as a
+        # hex string cut at a length
+        # Each value with its name as the hive stores it (#213)
+        for val, val_name in iter_named_values(key, trim_values=False):
+            handed_over += 1
+            try:
+                _bam_dam_entry(
+                    val, key_def, target, action, hive_path, findings, key_path_str,
+                    val_name=val_name,
+                    indicator=indicator,
+                    sid=sid,
+                    control_set=control_set,
+                    key_filetime=key_filetime,
+                    key_modified_dt=key_modified_dt,
+                    key_name_replaced=key_name_replaced,
+                )
+            except Exception as e:
+                report(
+                    f"value {val_name!r} could not be processed "
+                    f"({type(e).__name__}: {e}); no row was made for it"
+                )
+    except Exception as e:
+        of_count = f" of {values_count}" if values_count is not None else ""
+        report(
+            f"reading its values stopped after {handed_over}{of_count} "
+            f"({type(e).__name__}: {e}); the others were not read, and entries "
+            f"among them may be missing"
+        )
+        return
+
+    if values_count is not None and handed_over < values_count:
+        report(
+            f"{handed_over} of its {values_count} values could be read; the other "
+            f"{values_count - handed_over} were not read, and entries among them "
+            f"may be missing"
+        )
+
+
+def _bam_dam_entry(
+    val,
+    key_def: Dict[str, Any],
+    target: Dict[str, Any],
+    action: Dict[str, Any],
+    hive_path: str,
+    findings: List[RegistryFinding],
+    key_path_str: str,
+    *,
+    val_name: Optional[str],
+    indicator: str,
+    sid: str,
+    control_set: str,
+    key_filetime: Optional[int],
+    key_modified_dt: Optional[datetime],
+    key_name_replaced: bool,
+) -> None:
+    """
+    One value of a BAM/DAM key, ``val_name`` its name: a finding, or nothing
+    when it is no entry.
+    """
+    if not val_name or val_name.lower() in _BAM_DAM_NOT_ENTRIES:
+        return
+
+    value_type = getattr(val, "value_type", None)
+    value_type = None if value_type is None else str(value_type)
+    data = val.value
+    filetime: Optional[int] = None
+    last_run_dt: Optional[datetime] = None
+    unreadable_reason: Optional[str] = None
+
+    if value_type != "REG_BINARY":
+        # An entry by its name, with data of another type: stored without a
+        # time; the data is not read as a time (a text is not taken for hex)
+        unreadable_reason = "value_not_binary"
+    elif isinstance(data, str):
+        # with trim_values=True regipy would hand over a hex string; kept for
+        # a key object that does so
+        try:
+            data = bytes.fromhex(data)
+        except ValueError:
+            unreadable_reason = "data_not_readable"
+    raw_value, raw_value_truncated, data_length, data_inline = _bam_dam_raw_value(
+        data, value_type
+    )
+
+    if unreadable_reason is None:
+        if isinstance(data, (bytes, bytearray)):
+            if len(data) < 8:
+                unreadable_reason = "data_too_short"
+            else:
+                filetime = struct.unpack_from("<Q", data, 0)[0]
+                if filetime == 0:
+                    unreadable_reason = "filetime_zero"
+                else:
+                    last_run_dt = _filetime_exact(filetime)
+                    if last_run_dt is None:
+                        unreadable_reason = "filetime_out_of_range"
+        elif data_inline:
+            unreadable_reason = "data_too_short"
+        else:
+            unreadable_reason = "data_not_readable"
+
+    extra_data: Dict[str, Any] = {
+        "type": indicator,
+        "executable_path": val_name,
+        "sid": sid,
+        "control_set": control_set,
+        "name_has_replacement_character": key_name_replaced or "\ufffd" in val_name,
+        "value_type": value_type,
+        "data_length": data_length,
+        "data_inline": data_inline,
+        "raw_value": raw_value,
+        "raw_value_truncated": raw_value_truncated,
+        "key_last_modified_filetime": key_filetime,
+        "key_last_modified_utc": (
+            key_modified_dt.isoformat() if key_modified_dt is not None else None
+        ),
+        "filetime": filetime,
+        "time_readable": last_run_dt is not None,
+    }
+    if last_run_dt is not None:
+        extra_data["last_run_utc"] = last_run_dt.isoformat()
+    else:
+        extra_data["time_unreadable_reason"] = unreadable_reason
+
+    display_value = val_name
+    if last_run_dt is not None:
+        # format_datetime cuts to the second (strftime), it does not round
+        display_value = f"{val_name} (last: {format_datetime(last_run_dt)})"
+
+    findings.append(RegistryFinding(
+        detector_id=target.get("name"),
+        name=indicator,
+        value=display_value,
+        confidence=str(key_def.get("confidence", 0.90)),
+        provenance=action.get("provenance", "registry"),
+        hive=hive_path,
+        path=f"{key_path_str}\\{val_name}",
+        extra_json=json.dumps(extra_data, default=str),
+    ))
 
 
 # =============================================================================
@@ -1106,5 +1537,6 @@ CUSTOM_HANDLERS: Dict[str, Callable] = {
     "recent_docs_extension": _process_recent_docs_extension,
     "word_wheel_query": _process_word_wheel_query,
     "user_assist": _process_user_assist,
+    "bam_dam": _process_bam_dam,
 }
 

@@ -125,7 +125,7 @@ class TestSyncData:
         output_dir = tmp_path / "output"
 
         ok, manifest, callbacks = run(
-            extractor, partition, output_dir, conn, case_context, browsers=["firefox"]
+            extractor, partition, output_dir, conn, case_context
         )
 
         assert len(conn.queries) == 1
@@ -146,7 +146,6 @@ class TestSyncData:
 
         ok, manifest, callbacks = run(
             FirefoxSyncDataExtractor(), partition, tmp_path / "output", conn, case_context,
-            browsers=["firefox"],
         )
 
         assert ok is True
@@ -188,7 +187,7 @@ class TestSyncData:
         output_dir = tmp_path / "output"
 
         ok, manifest, callbacks = run(
-            extractor, partition, output_dir, evidence_db, case_context, browsers=["firefox"]
+            extractor, partition, output_dir, evidence_db, case_context
         )
 
         message = "File list discovery for sync data files failed: unexpected"
@@ -334,7 +333,7 @@ class TestSecondOfTwoQueries:
         output_dir = tmp_path / "output"
 
         ok, manifest, callbacks = run(
-            extractor, partition, output_dir, conn, case_context, browsers=["firefox"]
+            extractor, partition, output_dir, conn, case_context
         )
 
         assert len(conn.queries) == self.SECOND_DISCOVERY_QUERY
@@ -353,11 +352,13 @@ class TestSecondOfTwoQueries:
 
         ok, manifest, callbacks = run(
             extractor_class(), partition, tmp_path / "output", conn, case_context,
-            browsers=["firefox"],
         )
 
         assert ok is True
-        assert len(conn.queries) == self.SECOND_DISCOVERY_QUERY
+        # Bookmarks then looks up the -wal, -journal and -shm of places.sqlite,
+        # which it could not read, in the file list (#151)
+        companion_lookup = 1 if extractor_class is FirefoxBookmarksExtractor else 0
+        assert len(conn.queries) == self.SECOND_DISCOVERY_QUERY + companion_lookup
         assert [entry["logical_path"] for entry in manifest["files"]] == [f"/{listed_file}"]
         assert partition.read_paths != []
         callbacks.on_error.assert_not_called()

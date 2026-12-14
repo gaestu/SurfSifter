@@ -8,7 +8,6 @@ Subtabs extracted to separate modules.
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -19,8 +18,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QTabWidget,
     QPushButton,
-    QLabel,
 )
+from app.common.gui_text import RichLabel, markup
 
 from app.data.case_data import CaseDataAccess
 
@@ -34,8 +33,10 @@ from app.features.downloads.workers import (
     DownloadsListWorker,
 )
 from app.features.downloads.helpers import get_downloads_folder
+from app.services.query_loader import wait_or_retire
+from core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 __all__ = ["DownloadTab"]
 
@@ -90,7 +91,7 @@ class DownloadTab(QWidget):
         # Header with title and settings
         header_layout = QHBoxLayout()
 
-        header_label = QLabel("<b>DOWNLOAD MANAGER</b>")
+        header_label = RichLabel(markup("<b>DOWNLOAD MANAGER</b>"))
         header_layout.addWidget(header_label)
 
         header_layout.addStretch()
@@ -190,9 +191,9 @@ class DownloadTab(QWidget):
             logger.debug("Ignoring stale TabCountsWorker result (gen %d vs current %d)", generation, self._counts_worker_generation)
             return
 
-        self.subtabs.setTabText(0, f"Available ({available})")
-        self.subtabs.setTabText(1, f"Images ({images})")
-        self.subtabs.setTabText(2, f"Other Files ({other})")
+        self.subtabs.setTabText(0, f"Available ({available:d})")
+        self.subtabs.setTabText(1, f"Images ({images:d})")
+        self.subtabs.setTabText(2, f"Other Files ({other:d})")
 
     def _on_tab_counts_error(self, error: str, generation: int = 0):
         """Handle tab counts load error."""
@@ -296,13 +297,14 @@ class DownloadTab(QWidget):
                 self._counts_worker.error.disconnect()
             except (RuntimeError, TypeError):
                 pass
+            # The workers read through database connections: one that does
+            # not stop in time is kept until it has ended (``wait_or_retire``),
+            # not terminated, where a change of case and Remove Evidence wait
+            # for it (issue #185)
             if self._counts_worker.isRunning():
                 self._counts_worker.requestInterruption()
                 self._counts_worker.quit()
-                if not self._counts_worker.wait(2000):
-                    logger.warning("TabCountsWorker did not stop in 2s, terminating")
-                    self._counts_worker.terminate()
-                    self._counts_worker.wait(500)
+                wait_or_retire(self._counts_worker, 2000, "TabCountsWorker")
             self._counts_worker = None
 
         # Stop all pending counts workers
@@ -315,10 +317,7 @@ class DownloadTab(QWidget):
             if worker.isRunning():
                 worker.requestInterruption()
                 worker.quit()
-                if not worker.wait(1000):
-                    logger.warning("Pending TabCountsWorker did not stop, terminating")
-                    worker.terminate()
-                    worker.wait(500)
+                wait_or_retire(worker, 1000, "Pending TabCountsWorker")
         self._pending_counts_workers.clear()
 
         # Shutdown child panels

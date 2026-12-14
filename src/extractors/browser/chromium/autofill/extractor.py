@@ -36,19 +36,25 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from PySide6.QtWidgets import QWidget, QLabel
+from PySide6.QtWidgets import QWidget
 
+from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
-from ....widgets import BrowserConfigWidget
+from ...._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
+from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     require_file_list,
     glob_to_sql_like,
     open_listed_partition,
@@ -58,42 +64,34 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
 )
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
+from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     EmbeddedRootPathIndex,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from core.database import (
     insert_autofill_entries,
     insert_autofill_profiles,
     insert_credentials,
     insert_credit_cards,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_autofill_by_run,
-    delete_autofill_profiles_by_run,
-    delete_credentials_by_run,
-    delete_credit_cards_by_run,
-    delete_extraction_warnings_by_run,
 )
 from core.database.helpers.autofill_ibans import (
     insert_autofill_ibans,
-    delete_autofill_ibans_by_run,
 )
 from core.database.helpers.search_engines import (
     insert_search_engines,
-    delete_search_engines_by_run,
 )
 from core.database.helpers.autofill_profile_tokens import (
     insert_autofill_profile_tokens,
-    delete_autofill_profile_tokens_by_run,
 )
 from core.database.helpers.autofill_block_list import (
     insert_autofill_block_list_entries,
-    delete_autofill_block_list_by_run,
 )
 from ._schemas import (
     KNOWN_WEB_DATA_TABLES,
@@ -115,6 +113,7 @@ from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
     discover_unknown_tables,
 )
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.autofill")
 
@@ -129,6 +128,20 @@ class ChromiumAutofillExtractor(BaseExtractor):
 
     Supported browsers: Chrome, Edge, Opera, Brave
     """
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = (
+        "autofill",
+        "autofill_block_list",
+        "autofill_ibans",
+        "autofill_profile_tokens",
+        "autofill_profiles",
+        "credentials",
+        "credit_cards",
+        "search_engines",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     SUPPORTED_BROWSERS = list(CHROMIUM_BROWSERS.keys())
 
@@ -163,26 +176,8 @@ class ChromiumAutofillExtractor(BaseExtractor):
         return (output_dir / "manifest.json").exists()
 
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
-        """Return configuration widget (browser selection)."""
-        return BrowserConfigWidget(parent, supported_browsers=self.SUPPORTED_BROWSERS)
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int
-    ) -> QWidget:
-        """Return status widget showing extraction/ingestion state."""
-        manifest = output_dir / "manifest.json"
-        if manifest.exists():
-            data = json.loads(manifest.read_text())
-            file_count = len(data.get("files", []))
-            status_text = f"Chromium Autofill\nFiles extracted: {file_count}\nRun ID: {data.get('run_id', 'N/A')}"
-        else:
-            status_text = "Chromium Autofill\nNo extraction run yet"
-
-        return QLabel(status_text, parent)
+        """No options: a run searches every supported browser (#162)."""
+        return None
 
     def get_output_dir(self, case_root: Path, evidence_label: str, config: Optional[Dict[str, Any]] = None) -> Path:
         """Return output directory for this extractor."""
@@ -200,7 +195,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
         """
         callbacks.on_step("Initializing Chromium autofill extraction")
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
 
@@ -229,7 +224,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
 
         callbacks.on_step("Scanning for Chromium autofill databases")
 
-        browsers_to_search = config.get("browsers") or config.get("selected_browsers", self.SUPPORTED_BROWSERS)
+        browsers_to_search = self.SUPPORTED_BROWSERS
         evidence_conn = config.get("evidence_conn")
 
         # Find the files through the file list, the only source (#91)
@@ -239,8 +234,8 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 evidence_conn, evidence_id, browsers_to_search, callbacks,
                 discovery_notes=discovery_notes,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "autofill databases", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=stats,
@@ -263,6 +258,8 @@ class ChromiumAutofillExtractor(BaseExtractor):
         else:
             callbacks.on_progress(0, len(autofill_files), "Copying autofill databases")
             file_index = 0
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(output_dir, own_names=["manifest.json"])
             # Every file is read from the partition the file list gives for
             # it; a partition that cannot be read is skipped (#79, #90, #111)
             for partition_index, partition_files in files_by_partition.items():
@@ -287,6 +284,10 @@ class ChromiumAutofillExtractor(BaseExtractor):
                                     output_dir,
                                     callbacks,
                                     partition_index=partition_index,
+                                    output_names=output_names,
+                                    manifest_data=manifest_data,
+                                    evidence_conn=evidence_conn,
+                                    evidence_id=evidence_id,
                                 )
                                 manifest_data["files"].append(extracted_file)
                                 if extracted_file.get("copy_status") == "error":
@@ -362,6 +363,23 @@ class ChromiumAutofillExtractor(BaseExtractor):
         files = manifest_data.get("files", [])
         evidence_label = config.get("evidence_label", "")
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is deleted (#174)
+        missing = missing_files(
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
+            output_dir,
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=evidence_label, run_id=run_id,
+            )
+            return {"autofill": 0, "profiles": 0, "credentials": 0, "credit_cards": 0, "ibans": 0, "search_engines": 0, "profile_tokens": 0}
+
         # Create warning collector for schema discovery
         warning_collector = ExtractionWarningCollector(
             extractor_name=self.metadata.name,
@@ -394,8 +412,6 @@ class ChromiumAutofillExtractor(BaseExtractor):
         total_profile_tokens = 0
         total_block_list = 0
 
-        self._clear_previous_run(evidence_conn, evidence_id, run_id)
-
         callbacks.on_progress(0, len(files), "Parsing Chromium autofill databases")
 
         for i, file_entry in enumerate(files):
@@ -408,14 +424,19 @@ class ChromiumAutofillExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {file_entry['browser']} {file_entry['file_type']}")
 
+            inventory_id = None
             try:
+                # The stored path is relative to the output folder; one of an
+                # earlier version is absolute and is mapped to it (#174)
+                db_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+
                 inventory_id = insert_browser_inventory(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=file_entry["browser"],
                     artifact_type=f"autofill_{file_entry['file_type']}",
                     run_id=run_id,
-                    extracted_path=file_entry["extracted_path"],
+                    extracted_path=inventory_path(db_path, output_dir),
                     extraction_status="ok",
                     extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
                     logical_path=file_entry["logical_path"],
@@ -429,14 +450,15 @@ class ChromiumAutofillExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                db_path = Path(file_entry["extracted_path"])
-                if not db_path.is_absolute():
-                    db_path = output_dir / db_path
-
-                counts = self._parse_autofill_file(
-                    db_path, file_entry, run_id, evidence_id, evidence_conn, callbacks,
-                    warning_collector=warning_collector,
-                )
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    counts = self._parse_autofill_file(
+                        db_path, file_entry, run_id, evidence_id, conn, callbacks,
+                        warning_collector=warning_collector,
+                    )
+                    update_inventory_ingestion_status(
+                        conn, inventory_id=inventory_id, status="ok", records_parsed=sum(counts.values())
+                    )
 
                 total_autofill += counts.get("autofill", 0)
                 total_profiles += counts.get("profiles", 0)
@@ -447,17 +469,12 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 total_profile_tokens += counts.get("profile_tokens", 0)
                 total_block_list += counts.get("block_list", 0)
 
-                total_records = sum(counts.values())
-                update_inventory_ingestion_status(
-                    evidence_conn, inventory_id=inventory_id, status="ok", records_parsed=total_records
-                )
-
             except Exception as e:
                 error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
-                if 'inventory_id' in locals():
+                if inventory_id is not None:
                     update_inventory_ingestion_status(evidence_conn, inventory_id=inventory_id, status="error", notes=str(e))
 
         # Flush collected warnings to database before commit
@@ -491,12 +508,6 @@ class ChromiumAutofillExtractor(BaseExtractor):
     # -------------------------------------------------------------------------
     # Helper Methods
     # -------------------------------------------------------------------------
-
-    def _generate_run_id(self) -> str:
-        """Generate run ID: {timestamp}_{uuid4}."""
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        unique_id = str(uuid.uuid4())[:8]
-        return f"{timestamp}_{unique_id}"
 
     def _get_e01_context(self, evidence_fs) -> dict:
         """Extract E01 context from evidence filesystem."""
@@ -610,8 +621,20 @@ class ChromiumAutofillExtractor(BaseExtractor):
         output_dir: Path,
         callbacks: ExtractorCallbacks,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
+        *,
+        manifest_data: Optional[Dict[str, Any]] = None,
+        evidence_conn=None,
+        evidence_id: Optional[int] = None,
     ) -> Dict:
-        """Copy file from evidence to workspace and collect metadata."""
+        """Copy file from evidence to workspace and collect metadata.
+
+        ``output_names`` holds the names given in this run: two files of the
+        evidence never get the same copy. The ``-wal``, ``-journal`` and
+        ``-shm`` files of the database go beside the copy (#151); one that the
+        file list has and that cannot be copied is recorded in
+        ``manifest_data``.
+        """
         try:
             source_path = file_info["logical_path"]
             browser = file_info["browser"]
@@ -624,7 +647,10 @@ class ChromiumAutofillExtractor(BaseExtractor):
             # exists under different OS users (e.g., dual-boot, multiple Windows accounts)
             path_hash = hashlib.sha256(source_path.encode()).hexdigest()[:8]
             filename = f"{browser}_{safe_profile}{partition_suffix}_{path_hash}_{file_type}"
-            dest_path = output_dir / filename
+            # The hash is short: two paths with the same hash get numbered copies
+            if output_names is None:
+                output_names = OutputNames(output_dir, own_names=["manifest.json"])
+            dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
@@ -635,19 +661,28 @@ class ChromiumAutofillExtractor(BaseExtractor):
             sha256 = hashlib.sha256(file_content).hexdigest()
             size = len(file_content)
 
+            # The journal files of the database, beside its copy (#151)
+            companion_files = copy_sqlite_companions(
+                evidence_fs, source_path, dest_path, output_dir,
+                output_names=output_names, partition_index=partition_index,
+                manifest_data=manifest_data, callbacks=callbacks,
+                evidence_conn=evidence_conn, evidence_id=evidence_id,
+            )
+
             return {
                 "copy_status": "ok",
                 "size_bytes": size,
                 "file_size_bytes": size,
                 "md5": md5,
                 "sha256": sha256,
-                "extracted_path": str(dest_path),
+                "extracted_path": stored_path(dest_path, output_dir),
                 "browser": browser,
                 "profile": profile,
                 "file_type": file_type,
                 "logical_path": source_path,
                 "artifact_type": "autofill",
                 "partition_index": partition_index,
+                "companion_files": companion_files,
             }
 
         except Exception as e:
@@ -667,23 +702,6 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 "error_message": str(e),
             }
 
-    def _clear_previous_run(self, evidence_conn, evidence_id: int, run_id: str) -> None:
-        """Clear autofill data from a previous run."""
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        deleted = 0
-        deleted += delete_autofill_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_autofill_profiles_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_credentials_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_credit_cards_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_autofill_ibans_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_search_engines_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_autofill_profile_tokens_by_run(evidence_conn, evidence_id, run_id)
-        deleted += delete_autofill_block_list_by_run(evidence_conn, evidence_id, run_id)
-        if deleted > 0:
-            LOGGER.info("Cleared %d autofill records from previous run %s", deleted, run_id)
-        # Ingesting the run again replaces its warnings too (#132).
-        delete_extraction_warnings_by_run(evidence_conn, evidence_id, self.metadata.name, run_id)
-
     def _parse_autofill_file(
         self,
         db_path: Path,
@@ -697,8 +715,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
     ) -> Dict[str, int]:
         """Parse autofill file and insert records."""
         if not db_path.exists():
-            LOGGER.warning("Autofill file not found: %s", db_path)
-            return {"autofill": 0, "profiles": 0, "credentials": 0, "credit_cards": 0, "ibans": 0, "search_engines": 0, "profile_tokens": 0, "block_list": 0}
+            raise FileNotFoundError(f"Autofill file not found: {db_path}")
 
         file_type = file_entry["file_type"]
         browser = file_entry["browser"]
@@ -734,20 +751,21 @@ class ChromiumAutofillExtractor(BaseExtractor):
         counts = {"autofill": 0, "profiles": 0, "credentials": 0, "credit_cards": 0, "ibans": 0, "search_engines": 0, "profile_tokens": 0, "block_list": 0}
 
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
             conn.row_factory = sqlite3.Row
         except Exception as e:
             LOGGER.error("Failed to open Web Data: %s", e)
             if warning_collector:
                 warning_collector.add_file_corrupt(
-                    filename=str(db_path),
+                    filename=file_entry.get("logical_path") or db_path.name,
                     error=str(e),
                     artifact_type="autofill",
                 )
-            return counts
+            # Reported by the caller as a file that could not be ingested
+            raise
 
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
-        source_file = file_entry.get("logical_path", str(db_path))
+        source_file = file_entry.get("logical_path", db_path.name)
 
         try:
             # Discover unknown tables for schema tracking
@@ -846,20 +864,21 @@ class ChromiumAutofillExtractor(BaseExtractor):
     ) -> int:
         """Parse Chromium Login Data SQLite database using modular parser."""
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
             conn.row_factory = sqlite3.Row
         except Exception as e:
             LOGGER.error("Failed to open Login Data: %s", e)
             if warning_collector:
                 warning_collector.add_file_corrupt(
-                    filename=str(db_path),
+                    filename=file_entry.get("logical_path") or db_path.name,
                     error=str(e),
                     artifact_type="credentials",
                 )
-            return 0
+            # Reported by the caller as a file that could not be ingested
+            raise
 
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
-        source_file = file_entry.get("logical_path", str(db_path))
+        source_file = file_entry.get("logical_path", db_path.name)
 
         try:
             # Discover unknown tables for schema tracking

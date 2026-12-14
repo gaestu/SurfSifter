@@ -4,28 +4,32 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from core.database import (
-    delete_bookmarks_by_run,
-    delete_urls_by_run,
     insert_bookmarks,
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     insert_urls,
     update_inventory_ingestion_status,
 )
 from core.logging import get_logger
+from core.output_paths import OutputNames, OutputPathError, safe_name
+from extractors._shared.output_reuse import run_manifests_by_time
 from extractors._shared.extracted_files_audit import record_browser_files
+from extractors._shared.extracted_paths import (
+    inventory_path,
+    missing_files,
+    report_missing_files,
+    resolve_stored_path,
+    stored_path,
+)
 from extractors._shared.file_list_discovery import (
-    FileListError,
-    abort_on_file_list_error,
+    abort_on_discovery_error,
     record_skipped_partition,
     open_listed_partition,
     PartitionUnavailable,
@@ -36,12 +40,16 @@ from ....callbacks import ExtractorCallbacks
 from .._discovery import discover_safari_files
 from .._parsers import SafariReadingListItem, get_reading_list_stats, parse_reading_list
 from .._patterns import extract_user_from_path
+from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.safari.reading_list")
 
 
 class SafariReadingListExtractor(BaseExtractor):
     """Extract Safari Reading List entries from macOS evidence."""
+
+    # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_tables = ("bookmarks", "urls", "browser_cache_inventory")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -68,6 +76,10 @@ class SafariReadingListExtractor(BaseExtractor):
             manifest = json.loads(manifest_path.read_text())
         except Exception as exc:
             return False, f"Failed to read manifest: {exc}"
+        if not isinstance(manifest, dict):
+            # JSON, but not an object (#214)
+            name = manifest_path.relative_to(output_dir).as_posix()
+            return False, f"Manifest {name} is not a JSON object - re-run extraction"
         status = manifest.get("status", "ok")
         # A partial run (#79: files of a partition that cannot be opened were
         # skipped) still has the files that were copied
@@ -81,31 +93,6 @@ class SafariReadingListExtractor(BaseExtractor):
     def get_config_widget(self, parent: QWidget) -> Optional[QWidget]:
         """No configuration options."""
         return None
-
-    def get_status_widget(
-        self,
-        parent: QWidget,
-        output_dir: Path,
-        evidence_conn,
-        evidence_id: int,
-    ) -> QWidget:
-        manifest_path = self._find_latest_manifest(output_dir)
-        if not manifest_path:
-            return QLabel("Safari Reading List\nNo extraction run yet", parent)
-        try:
-            manifest = json.loads(manifest_path.read_text())
-            file_count = len(manifest.get("files", []))
-            parsed = manifest.get("parsed_counts", {})
-            text = (
-                "Safari Reading List\n"
-                f"Run ID: {manifest.get('run_id', 'N/A')}\n"
-                f"Bookmarks.plist Files: {file_count}\n"
-                f"Reading List Items: {parsed.get('total_items', 0)}\n"
-                f"Unique URLs: {parsed.get('unique_urls', 0)}"
-            )
-        except Exception:
-            text = "Safari Reading List\nFailed to read manifest"
-        return QLabel(text, parent)
 
     def get_output_dir(
         self,
@@ -124,7 +111,7 @@ class SafariReadingListExtractor(BaseExtractor):
     ) -> bool:
         from core.statistics_collector import StatisticsCollector
 
-        run_id = self._generate_run_id()
+        run_id = run_id_for(config)
         evidence_id = config.get("evidence_id", 1)
         evidence_label = config.get("evidence_label", "")
         callbacks.on_step("Initializing Safari reading list extraction")
@@ -159,8 +146,8 @@ class SafariReadingListExtractor(BaseExtractor):
                 artifact_names=["reading_list"],
                 callbacks=callbacks,
             )
-        except FileListError as exc:
-            return abort_on_file_list_error(
+        except Exception as exc:
+            return abort_on_discovery_error(
                 exc, "Safari reading list artifacts", manifest_data, output_dir, callbacks,
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
@@ -179,6 +166,8 @@ class SafariReadingListExtractor(BaseExtractor):
             manifest_data["notes"].append("No Safari Bookmarks.plist files found")
         else:
             multi = len(files_by_partition) > 1
+            # The names of the copies of this run: two files never share one
+            output_names = OutputNames(run_dir, own_names=["manifest.json"])
 
             for partition_idx in sorted(files_by_partition.keys()):
                 partition_files = files_by_partition[partition_idx]
@@ -196,6 +185,7 @@ class SafariReadingListExtractor(BaseExtractor):
                                 file_info = self._extract_file(
                                     fs_to_use, file_data["logical_path"], run_dir, output_dir,
                                     partition_index=partition_idx if multi else None,
+                                    output_names=output_names,
                                 )
                             except Exception as e:
                                 record_failed_copy(
@@ -260,6 +250,19 @@ class SafariReadingListExtractor(BaseExtractor):
             callbacks.on_error("Manifest missing run_id", str(manifest_path))
             return counts
 
+        # A file the manifest names and that is not there stops the run
+        # before anything is written (#174)
+        missing = missing_files(
+            (f.get("local_path") for f in manifest.get("files", [])), output_dir
+        )
+        if missing:
+            report_missing_files(
+                callbacks, missing,
+                extractor_name=self.metadata.name, evidence_id=evidence_id,
+                evidence_label=config.get("evidence_label", ""), run_id=run_id,
+            )
+            return counts
+
         evidence_label = config.get("evidence_label", "")
         collector = StatisticsCollector.get_instance()
         if collector:
@@ -273,34 +276,36 @@ class SafariReadingListExtractor(BaseExtractor):
             return counts
 
         callbacks.on_step("Initializing Safari reading list ingestion")
-        delete_browser_inventory_by_run(evidence_conn, evidence_id, run_id)
-        delete_bookmarks_by_run(evidence_conn, evidence_id, run_id)
-        delete_urls_by_run(evidence_conn, evidence_id, run_id)
 
         bookmark_records: List[Dict[str, Any]] = []
         url_records: List[Dict[str, Any]] = []
         all_items: List[SafariReadingListItem] = []
 
+        failed_files = 0
         for file_info in files:
+            if callbacks.is_cancelled():
+                break
             if file_info.get("artifact_type") != "reading_list_plist":
                 continue
 
             local_path = file_info.get("local_path")
             if not local_path:
                 continue
-            local_path_obj = Path(local_path)
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            local_path_obj = resolve_stored_path(local_path, output_dir)
             if not local_path_obj.exists():
                 continue
 
             profile = file_info.get("profile") or file_info.get("user") or "Default"
-            source_path = file_info.get("source_path") or str(local_path_obj)
+            source_path = file_info.get("source_path") or inventory_path(local_path_obj, output_dir)
             inventory_id = insert_browser_inventory(
                 evidence_conn,
                 evidence_id=evidence_id,
                 browser="safari",
                 artifact_type="reading_list",
                 run_id=run_id,
-                extracted_path=str(local_path_obj),
+                extracted_path=inventory_path(local_path_obj, output_dir),
                 extraction_status="ok",
                 extraction_timestamp_utc=manifest.get("extraction_timestamp_utc", ""),
                 logical_path=source_path,
@@ -317,7 +322,10 @@ class SafariReadingListExtractor(BaseExtractor):
             try:
                 callbacks.on_step(f"Parsing {local_path_obj.name}")
                 items = parse_reading_list(local_path_obj)
-                all_items.extend(items)
+                # The records of this file join the others only when all of
+                # it was read
+                file_bookmark_records: List[Dict[str, Any]] = []
+                file_url_records: List[Dict[str, Any]] = []
 
                 urls_parsed = 0
                 for item in items:
@@ -333,7 +341,7 @@ class SafariReadingListExtractor(BaseExtractor):
                         notes_data["date_last_viewed"] = item.date_last_viewed_utc
                     notes_str = json.dumps(notes_data) if notes_data else None
 
-                    bookmark_records.append({
+                    file_bookmark_records.append({
                         "browser": "safari",
                         "profile": profile,
                         "url": item.url,
@@ -359,7 +367,7 @@ class SafariReadingListExtractor(BaseExtractor):
                         first_seen_utc=item.date_added_utc,
                     )
                     if url_record:
-                        url_records.append(url_record)
+                        file_url_records.append(url_record)
                         urls_parsed += 1
 
                 update_inventory_ingestion_status(
@@ -369,8 +377,13 @@ class SafariReadingListExtractor(BaseExtractor):
                     urls_parsed=urls_parsed,
                     records_parsed=len(items),
                 )
+                all_items.extend(items)
+                bookmark_records.extend(file_bookmark_records)
+                url_records.extend(file_url_records)
             except Exception as exc:
                 LOGGER.error("Failed to parse %s: %s", local_path_obj, exc, exc_info=True)
+                callbacks.on_error(f"Failed to parse {local_path_obj.name}", str(exc))
+                failed_files += 1
                 update_inventory_ingestion_status(
                     evidence_conn,
                     inventory_id=inventory_id,
@@ -378,6 +391,10 @@ class SafariReadingListExtractor(BaseExtractor):
                     notes=str(exc),
                 )
 
+        if callbacks.is_cancelled():
+            return counts
+
+        # A write error ends the ingestion: it is rolled back
         if bookmark_records:
             counts["reading_list"] = insert_bookmarks(evidence_conn, evidence_id, bookmark_records)
         if url_records:
@@ -405,6 +422,7 @@ class SafariReadingListExtractor(BaseExtractor):
             status = "success" if counts["reading_list"] > 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
+        counts["failed_files"] = failed_files
         return counts
 
     def _extract_file(
@@ -414,6 +432,7 @@ class SafariReadingListExtractor(BaseExtractor):
         run_dir: Path,
         output_dir: Path,
         partition_index: Optional[int] = None,
+        output_names: Optional[OutputNames] = None,
     ) -> Optional[Dict[str, Any]]:
         content = evidence_fs.read_file(source_path)
 
@@ -423,15 +442,24 @@ class SafariReadingListExtractor(BaseExtractor):
             base_name = f"safari_{_safe_slug(profile)}_p{partition_index}_Bookmarks.plist"
         else:
             base_name = f"safari_{_safe_slug(profile)}_Bookmarks.plist"
-        dest_path = run_dir / base_name
-        if dest_path.exists():
+        # A name given in this run (``output_names``, compared without case)
+        # gets a hash of the path; a second source with that name too gets a
+        # numbered copy
+        if output_names is None:
+            output_names = OutputNames(run_dir, own_names=["manifest.json"])
+        try:
+            dest_path = output_names.claim(safe_name(base_name, 200), source_path)
+        except OutputPathError:
             suffix = hashlib.sha1(source_path.encode("utf-8", errors="ignore")).hexdigest()[:8]
-            dest_path = run_dir / f"safari_{_safe_slug(profile)}_{suffix}_Bookmarks.plist"
+            dest_path = output_names.unique(
+                safe_name(f"safari_{_safe_slug(profile)}_{suffix}_Bookmarks.plist", 200), source_path,
+            )
         dest_path.write_bytes(content)
 
-        extracted_path = str(dest_path.relative_to(output_dir.parent))
+        # Relative to the output folder (#174)
+        extracted_path = stored_path(dest_path, output_dir)
         return {
-            "local_path": str(dest_path),
+            "local_path": extracted_path,
             "extracted_path": extracted_path,
             "source_path": source_path,
             "artifact_type": "reading_list_plist",
@@ -489,18 +517,13 @@ class SafariReadingListExtractor(BaseExtractor):
 
     @staticmethod
     def _find_latest_manifest(output_dir: Path) -> Optional[Path]:
-        manifests = sorted(output_dir.glob("*/manifest.json"))
+        manifests = run_manifests_by_time(output_dir)
         if manifests:
             return manifests[-1]
         fallback = output_dir / "manifest.json"
         if fallback.exists():
             return fallback
         return None
-
-    @staticmethod
-    def _generate_run_id() -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        return f"{timestamp}_{str(uuid.uuid4())[:8]}"
 
     @staticmethod
     def _get_e01_context(evidence_fs) -> Dict[str, Any]:

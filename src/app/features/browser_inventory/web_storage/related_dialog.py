@@ -8,13 +8,13 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QPushButton,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
 )
+from app.common.gui_text import PlainLabel, shown_item
 
 
 class RelatedUrlsEmailsDialog(QDialog):
@@ -46,7 +46,7 @@ class RelatedUrlsEmailsDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Source context
-        context_label = QLabel(self.source_context)
+        context_label = PlainLabel(self.source_context)
         context_label.setWordWrap(True)
         context_label.setStyleSheet("QLabel { padding: 4px; background-color: #f0f0f0; border-radius: 4px; }")
         layout.addWidget(context_label)
@@ -70,12 +70,12 @@ class RelatedUrlsEmailsDialog(QDialog):
 
         self.urls_table.setRowCount(len(self.urls))
         for i, url_data in enumerate(self.urls):
-            self.urls_table.setItem(i, 0, QTableWidgetItem(url_data.get("url", "")))
-            self.urls_table.setItem(i, 1, QTableWidgetItem(url_data.get("context", "")))
+            self.urls_table.setItem(i, 0, shown_item(QTableWidgetItem(), url_data.get("url", "")))
+            self.urls_table.setItem(i, 1, shown_item(QTableWidgetItem(), url_data.get("context", "")))
             first_seen = url_data.get("first_seen_utc", "")
-            self.urls_table.setItem(i, 2, QTableWidgetItem(first_seen[:16] if first_seen else ""))
+            self.urls_table.setItem(i, 2, shown_item(QTableWidgetItem(), first_seen[:16] if first_seen else ""))
             last_seen = url_data.get("last_seen_utc", "")
-            self.urls_table.setItem(i, 3, QTableWidgetItem(last_seen[:16] if last_seen else ""))
+            self.urls_table.setItem(i, 3, shown_item(QTableWidgetItem(), last_seen[:16] if last_seen else ""))
 
         urls_layout.addWidget(self.urls_table)
         splitter.addWidget(urls_group)
@@ -94,8 +94,8 @@ class RelatedUrlsEmailsDialog(QDialog):
 
         self.emails_table.setRowCount(len(self.emails))
         for i, email_data in enumerate(self.emails):
-            self.emails_table.setItem(i, 0, QTableWidgetItem(email_data.get("email", "")))
-            self.emails_table.setItem(i, 1, QTableWidgetItem(email_data.get("context", "")))
+            self.emails_table.setItem(i, 0, shown_item(QTableWidgetItem(), email_data.get("email", "")))
+            self.emails_table.setItem(i, 1, shown_item(QTableWidgetItem(), email_data.get("context", "")))
 
         emails_layout.addWidget(self.emails_table)
         splitter.addWidget(emails_group)
@@ -104,7 +104,7 @@ class RelatedUrlsEmailsDialog(QDialog):
 
         # Summary
         summary = f"Found {len(self.urls)} URLs and {len(self.emails)} emails from this storage source."
-        summary_label = QLabel(summary)
+        summary_label = PlainLabel(summary)
         layout.addWidget(summary_label)
 
         # Buttons
