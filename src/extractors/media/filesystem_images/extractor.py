@@ -15,6 +15,9 @@ Responsive cancellation during file reads, log accuracy fixes.
 Cancellation propagation, enable_parallel honored, audit-accurate manifests.
 Parallel extraction using multiple PyEwfTskFS instances.
 Optimized to compute hashes during copy (single pass instead of two).
+An image is opened by the metadata address of its file list row where the
+evidence file system proves that the entry is the listed file, and by its
+path otherwise; the manifest says how each image was read (#224).
 """
 
 from __future__ import annotations
@@ -123,7 +126,7 @@ class FilesystemImagesExtractor(BaseExtractor):
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = ("image_discoveries",)
 
-    VERSION = "1.9.0"
+    VERSION = "1.10.0"
 
     @staticmethod
     def compute_flat_rel_path(
@@ -591,7 +594,8 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         query = f"""
             SELECT file_path, file_name, extension, size_bytes, created_ts,
-                   modified_ts, accessed_ts, inode, deleted, partition_index
+                   modified_ts, accessed_ts, inode, deleted, partition_index,
+                   import_source
             FROM file_list
             WHERE evidence_id = ?
               AND COALESCE(deleted, 0) = 0
@@ -651,6 +655,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                 atime_epoch=atime_epoch,
                 ctime_epoch=None,
                 inode=inode,
+                import_source=row[10],
             )
             tasks.append(task)
             tasks_by_partition.setdefault(entry_partition, []).append(task)
@@ -732,7 +737,7 @@ class FilesystemImagesExtractor(BaseExtractor):
         Multiple workers each open their own pyewf handle for true parallelism.
         """
         from .parallel_extractor import ParallelExtractor, ExtractionTask, MAX_WORKERS_CAP
-        from core.evidence_fs import PyEwfTskFS
+        from core.evidence_fs import PyEwfTskFS, READ_BY_METADATA_ADDRESS, READ_BY_PATH
         from core.config import ParallelConfig
         from extractors.image_signatures import SUPPORTED_IMAGE_EXTENSIONS
 
@@ -995,18 +1000,60 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         def failed_entry(
             task: ExtractionTask, error: Any, read_partition: Optional[int] = None,
+            read_by: Optional[str] = None,
         ) -> Dict[str, Any]:
-            return {
+            entry = {
                 "logical_path": task.fs_path,
                 **partition_fields(task, read_partition),
                 "inode": task.inode,
                 "reason": str(error),
             }
+            if read_by is not None:
+                # The image was opened; how it was read when the copy failed (#224)
+                entry["read_by"] = read_by
+            return entry
 
         # Calculate effective max_workers
         max_workers = parallel_workers or parallel_cfg.max_workers
         # Cap at system limit
         max_workers = min(max_workers, MAX_WORKERS_CAP) if max_workers else MAX_WORKERS_CAP
+
+        def listed_address(task: ExtractionTask) -> Optional[int]:
+            """Metadata address a task is read by, or None for the read by path.
+
+            Only the address of a row that ``fls`` wrote is used. A row of
+            a CSV import (older cases; the import was removed with #103) can
+            have the number of another tool in its ``inode`` column.
+
+            The address of a file list row belongs to the partition of the
+            row. A row without a partition number (-1) is read from the
+            partition that opening -1 selects, which need not be the one its
+            address was listed for: such a row is read by its path (#224).
+            """
+            if task.import_source != "fls":
+                return None
+            listed = task_partitions.get(id(task))
+            if listed is None or listed < 0:
+                return None
+            return task.inode
+
+        def read_by_counts(entries: List[Dict[str, Any]]) -> Dict[str, int]:
+            """How many of the copied images were read by which way."""
+            return {
+                READ_BY_METADATA_ADDRESS: sum(
+                    1 for entry in entries if entry.get("read_by") == READ_BY_METADATA_ADDRESS
+                ),
+                READ_BY_PATH: sum(1 for entry in entries if entry.get("read_by") == READ_BY_PATH),
+            }
+
+        def log_read_by(entries: List[Dict[str, Any]], label_suffix: str) -> None:
+            counts = read_by_counts(entries)
+            message = (
+                f"Read by metadata address: {counts[READ_BY_METADATA_ADDRESS]:,}, "
+                f"by path: {counts[READ_BY_PATH]:,}{label_suffix}"
+            )
+            callbacks.on_log(message)
+            LOGGER.info(message)
 
         # The output names of the run: two images never get one output file,
         # and no copy leaves the folder (shared by all partitions)
@@ -1052,6 +1099,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                     verify_signatures=use_signatures,
                     path_prefix=path_prefix,
                     output_names=output_names,
+                    metadata_address_of=listed_address,
                 )
 
                 def extract_progress(extracted: int, errors: int, total_bytes: int) -> None:
@@ -1101,6 +1149,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                             "atime_epoch": result.task.atime_epoch,
                             "ctime_epoch": result.task.ctime_epoch,
                             "inode": result.task.inode,
+                            "read_by": result.read_by,
                         }
                         if use_signatures:
                             entry["detected_type"] = result.detected_type
@@ -1116,7 +1165,11 @@ class FilesystemImagesExtractor(BaseExtractor):
                             f"Error: {result.task.fs_path} - {result.error}",
                             level="warning",
                         )
-                        failed.append(failed_entry(result.task, result.error, read_partition))
+                        failed.append(
+                            failed_entry(result.task, result.error, read_partition, result.read_by)
+                        )
+
+                log_read_by(files_manifest, label_suffix)
 
                 if summary.used_parallel:
                     elapsed = time.monotonic() - start_time
@@ -1168,6 +1221,8 @@ class FilesystemImagesExtractor(BaseExtractor):
                     callbacks.on_log("Extraction cancelled by user", level="warning")
                     break
 
+                read_by: Optional[str] = None  # set when the image is opened
+
                 try:
                     if preserve_structure:
                         rel_path = compute_preserved_rel_path(task.fs_path, path_prefix)
@@ -1197,8 +1252,17 @@ class FilesystemImagesExtractor(BaseExtractor):
                     all_zeros = True  # Track if content is all zeros
                     zero_check_limit = 64 * 1024  # Only check first 64KB for zeros
 
+                    # By the metadata address of the file list row where the
+                    # entry is proven to be the listed file, by the path
+                    # otherwise (#224)
+                    read_by, chunks = batch_fs.open_listed_for_stream(
+                        task.fs_path,
+                        metadata_address=listed_address(task),
+                        size=task.size_bytes,
+                    )
+
                     with open(dest_path, "wb") as out_file:
-                        for chunk in batch_fs.open_for_stream(task.fs_path):
+                        for chunk in chunks:
                             if use_signatures and first_chunk:
                                 header_bytes = chunk[:32] if len(chunk) >= 32 else chunk
                                 first_chunk = False
@@ -1317,6 +1381,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                         "atime_epoch": task.atime_epoch,
                         "ctime_epoch": task.ctime_epoch,
                         "inode": task.inode,
+                        "read_by": read_by,
                     }
                     if use_signatures:
                         entry["detected_type"] = detected_type
@@ -1329,7 +1394,9 @@ class FilesystemImagesExtractor(BaseExtractor):
                     error_count += 1
                     LOGGER.warning("Error extracting %s: %s", task.fs_path, e)
                     callbacks.on_log(f"Error: {task.fs_path} - {e}", level="warning")
-                    failed.append(failed_entry(task, e, read_partition))
+                    failed.append(failed_entry(task, e, read_partition, read_by))
+
+            log_read_by(files_manifest, label_suffix)
 
             return (
                 files_manifest,
@@ -1474,6 +1541,9 @@ class FilesystemImagesExtractor(BaseExtractor):
                 "enabled": use_signatures,
                 "mismatches": signature_mismatches,
             },
+            # How the copied images were opened (#224); each entry of
+            # "files" has its own "read_by"
+            "read_by": read_by_counts(files_manifest),
             # Sparse file detection stats
             "sparse_files": {
                 "count": sparse_count,

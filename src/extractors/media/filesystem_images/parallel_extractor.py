@@ -13,6 +13,9 @@ Performance characteristics:
 - Responsive cancellation via periodic checks during file streaming
 - Optional signature verification during extraction
 - Zero-content detection for OneDrive/sparse files
+- A file is opened by the metadata address of its file list row where the
+  evidence file system can prove that the entry is the listed file, and by
+  its path otherwise (#224)
 """
 
 from __future__ import annotations
@@ -49,6 +52,9 @@ class ExtractionTask:
     atime_epoch: Optional[float]
     ctime_epoch: Optional[float]
     inode: Optional[int]
+    # What wrote the file list row ("fls", "folder", or the name of a CSV
+    # import of an older case); None if not known
+    import_source: Optional[str] = None
 
 
 @dataclass
@@ -63,6 +69,9 @@ class ExtractionResult:
     # Signature verification
     detected_type: Optional[str] = None   # Detected image format from magic bytes
     signature_valid: Optional[bool] = None  # True if signature matches extension
+    # How the file was read: core.evidence_fs.READ_BY_METADATA_ADDRESS or
+    # READ_BY_PATH (#224); None if it was not opened
+    read_by: Optional[str] = None
     # Sparse file detection
     actual_bytes: Optional[int] = None  # Actual extracted size (may differ from task.size_bytes for sparse/OneDrive files)
     is_sparse: bool = False  # True if file had NTFS size but extracted as empty/smaller
@@ -107,6 +116,7 @@ class ParallelExtractor:
         verify_signatures: bool = True,
         path_prefix: Optional[str] = None,
         output_names: Optional[OutputNames] = None,
+        metadata_address_of: Optional[Callable[[ExtractionTask], Optional[int]]] = None,
     ):
         """
         Initialize parallel extractor.
@@ -121,6 +131,10 @@ class ParallelExtractor:
             path_prefix: Optional subdirectory prefix for extracted files
             output_names: The reserved output names of the run (shared by the
                 partitions of one run); default: a new set for this extractor
+            metadata_address_of: The metadata address a task is read by, or
+                None for a task that is read by its path. The caller knows
+                whether the ``inode`` of a task is an address of this
+                partition; default: every task is read by its path
         """
         self.ewf_paths = ewf_paths
         self.partition_index = partition_index
@@ -131,6 +145,9 @@ class ParallelExtractor:
         self.path_prefix = path_prefix.strip("/") if path_prefix else None
         # Two images never get one output file, and no copy leaves the folder
         self.output_names = output_names if output_names is not None else OutputNames(self.extracted_dir)
+        self.metadata_address_of = (
+            metadata_address_of if metadata_address_of is not None else (lambda task: None)
+        )
 
         # Calculate max workers: 0 = auto (CPU count - 2)
         if max_workers <= 0:
@@ -199,6 +216,8 @@ class ParallelExtractor:
         from .utils import compute_flat_rel_path, compute_preserved_rel_path
         from extractors.image_signatures import detect_image_type
 
+        read_by: Optional[str] = None  # set when the file is opened
+
         try:
             # Determine output path using shared helper for deterministic naming
             if self.preserve_structure:
@@ -230,8 +249,16 @@ class ParallelExtractor:
             all_zeros = True  # Track if content is all zeros
             ZERO_CHECK_LIMIT = 64 * 1024  # Only check first 64KB for zeros
 
+            # By the metadata address of the file list row where the entry
+            # is proven to be the listed file, by the path otherwise (#224)
+            read_by, chunks = evidence_fs.open_listed_for_stream(
+                task.fs_path,
+                metadata_address=self.metadata_address_of(task),
+                size=task.size_bytes,
+            )
+
             with open(dest_path, "wb") as out_file:
-                for chunk in evidence_fs.open_for_stream(task.fs_path):
+                for chunk in chunks:
                     # Capture header for signature verification
                     if first_chunk:
                         header_bytes = chunk[:32] if len(chunk) >= 32 else chunk
@@ -260,6 +287,7 @@ class ParallelExtractor:
                                 task=task,
                                 success=False,
                                 error="Cancelled during extraction",
+                                read_by=read_by,
                             )
                     out_file.write(chunk)
                     md5.update(chunk)
@@ -368,6 +396,7 @@ class ParallelExtractor:
                 rel_path=rel_path if not is_sparse else None,
                 detected_type=detected_type,
                 signature_valid=signature_valid,
+                read_by=read_by,
                 actual_bytes=actual_bytes_written,
                 is_sparse=is_sparse,
                 error="Sparse/OneDrive file - no actual content" if is_sparse else None,
@@ -381,6 +410,7 @@ class ParallelExtractor:
                 task=task,
                 success=False,
                 error=str(e),
+                read_by=read_by,
             )
 
     def _worker_loop(

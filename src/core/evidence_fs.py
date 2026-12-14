@@ -9,11 +9,16 @@ import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .logging import get_logger
 
 LOGGER = get_logger("core.evidence_fs")
+
+# How a file of the file list was read (``EvidenceFS.open_listed_for_stream``).
+# The values are written to manifests.
+READ_BY_METADATA_ADDRESS = "metadata_address"
+READ_BY_PATH = "path"
 
 _GLOB_WILDCARDS = re.compile(r"([*?\[])")
 # One level of a pattern in which every wildcard character is escaped
@@ -518,6 +523,41 @@ class EvidenceFS(ABC):
         Raises:
             FileNotFoundError: If path does not exist or is not a file
         """
+
+    def open_listed_for_stream(
+        self,
+        path: str,
+        *,
+        metadata_address: Optional[int] = None,
+        size: Optional[int] = None,
+        chunk_size: int = 65536,
+    ) -> Tuple[str, Iterator[bytes]]:
+        """
+        Read a file of the file list in chunks, and say how it was read.
+
+        The file list gives the metadata address of a file (on NTFS the
+        number of its MFT entry). An implementation that can open a file by
+        that address does so, because resolving a path reads every folder on
+        it (#224); it must first make sure that the entry at the address is
+        the listed file, and reads by path when it is not.
+
+        This implementation reads by path.
+
+        Args:
+            path: File path in evidence
+            metadata_address: Metadata address of the file list row, for the
+                partition this file system was opened for; None if the row
+                has none or its partition is not known
+            size: Size of the file list row in bytes
+            chunk_size: Bytes per chunk (default 64KB)
+
+        Returns:
+            ``(read_by, chunks)``: ``READ_BY_METADATA_ADDRESS`` or
+            ``READ_BY_PATH``, and the chunks of the file content. An error of
+            the read by path is raised while the chunks are read, as by
+            ``open_for_stream``.
+        """
+        return READ_BY_PATH, self.open_for_stream(path, chunk_size)
 
     @property
     def has_fast_stat_walk(self) -> bool:
@@ -1218,7 +1258,11 @@ class PyEwfTskFS(EvidenceFS):
         if meta is None or meta.size is None:
             raise FileNotFoundError(f"Unable to determine size for {path}")
 
-        size = meta.size
+        yield from self._stream_entry(file_obj, meta.size, chunk_size)
+
+    @staticmethod
+    def _stream_entry(file_obj: Any, size: int, chunk_size: int) -> Iterator[bytes]:
+        """Yield the content of an opened file (its default data) in chunks."""
         offset = 0
         while offset < size:
             read_size = min(chunk_size, size - offset)
@@ -1227,6 +1271,132 @@ class PyEwfTskFS(EvidenceFS):
                 break
             yield chunk
             offset += len(chunk)
+
+    def open_listed_for_stream(
+        self,
+        path: str,
+        *,
+        metadata_address: Optional[int] = None,
+        size: Optional[int] = None,
+        chunk_size: int = 65536,
+    ) -> Tuple[str, Iterator[bytes]]:
+        """
+        Read a file of the file list in chunks, by its metadata address
+        where the entry at that address is proven to be the listed file.
+
+        ``open_for_stream`` resolves the path, and for that The Sleuth Kit
+        reads every folder on it in full and keeps nothing between two
+        calls. A file below a folder with tens of thousands of entries
+        (``Windows/WinSxS``) then takes seconds to open (#224). The entry of
+        a metadata address is opened without reading a folder.
+
+        The address is used only if all of these hold; otherwise the file is
+        read by its path, as ``open_for_stream`` reads it:
+
+        - the address is an integer above 0 (0 is ``$MFT`` on NTFS, #119);
+        - the file system is NTFS (another file system keeps no name in the
+          entry, so the last check is not possible there);
+        - the entry is a regular file and allocated;
+        - its size is ``size``, the size of the file list row;
+        - one of the names in its ``$FILE_NAME`` attributes is the file name
+          of ``path``. A row of an alternate data stream (``name:stream``)
+          does not pass.
+
+        Where the path names exactly one file, both ways read the default
+        data of the same entry, so the content is the same. They differ
+        where two names of one folder differ only in case (a folder that is
+        case sensitive, as WSL makes them) or a name is in a folder twice:
+        The Sleuth Kit resolves a path without regard to case and takes the
+        first entry, so the read by path gives both rows the content of one
+        file; the read by address gives each row the content of its own
+        entry.
+
+        An error while the entry is opened or checked leads to the read by
+        path too; the first such error of this file system is logged as a
+        warning, the others at debug level.
+
+        Returns:
+            ``(read_by, chunks)``, see ``EvidenceFS.open_listed_for_stream``.
+        """
+        file_obj = self._open_listed_entry(path, metadata_address, size)
+        if file_obj is None:
+            return READ_BY_PATH, self.open_for_stream(path, chunk_size)
+        return READ_BY_METADATA_ADDRESS, self._stream_entry(file_obj, size, chunk_size)
+
+    def _open_listed_entry(
+        self, path: str, metadata_address: Optional[int], size: Optional[int],
+    ) -> Optional[Any]:
+        """The entry at a metadata address if it is the listed file, else None."""
+        for value in (metadata_address, size):
+            if not isinstance(value, int) or isinstance(value, bool):
+                return None
+        if metadata_address <= 0 or size < 0:
+            return None
+        name = self._normalize(path).rsplit("/", 1)[-1]
+        if not name:
+            return None
+        try:
+            pytsk3 = self._pytsk3
+            if int(self._fs.info.ftype) != int(pytsk3.TSK_FS_TYPE_NTFS):
+                return None
+            file_obj = self._fs.open_meta(inode=metadata_address)
+            meta = file_obj.info.meta
+            if meta is None:
+                return None
+            if int(meta.type) != int(pytsk3.TSK_FS_META_TYPE_REG):
+                return None
+            if not int(meta.flags) & int(pytsk3.TSK_FS_META_FLAG_ALLOC):
+                return None
+            if meta.size != size:
+                return None
+            if name not in self._ntfs_entry_names(file_obj):
+                return None
+        except Exception as exc:
+            # Not an error of the read: the file is read by its path. The
+            # first one is a warning, so that a fault which sends every file
+            # to the read by path does not stay unseen.
+            log = LOGGER.debug if getattr(self, "_listed_entry_error_logged", False) else LOGGER.warning
+            self._listed_entry_error_logged = True
+            log(
+                "Metadata address %s could not be opened or checked, reading by path: %s",
+                metadata_address, exc,
+            )
+            return None
+        return file_obj
+
+    def _ntfs_entry_names(self, file_obj: Any) -> Set[str]:
+        """
+        The names in the ``$FILE_NAME`` attributes of an NTFS entry.
+
+        An entry has one attribute per name: the long name, the short (8.3)
+        name, and one per hard link. The attribute is resident, so reading
+        it reads nothing further from the image.
+
+        Layout of the attribute: 64 bytes (parent, times, sizes, flags),
+        the length of the name in characters (1 byte), its namespace
+        (1 byte), the name in UTF-16LE.
+        Source: libfsntfs, "New Technologies File System (NTFS)" format
+        specification, the file name attribute; checked against the entries
+        of an image made by ``mkntfs`` and ``ntfscp``.
+        """
+        names: Set[str] = set()
+        file_name_type = int(self._pytsk3.TSK_FS_ATTR_TYPE_NTFS_FNAME)
+        for attribute in file_obj:
+            info = attribute.info
+            if int(info.type) != file_name_type:
+                continue
+            # At most 66 bytes and 255 characters of two bytes
+            raw = file_obj.read_random(0, min(info.size, 576), info.type, info.id)
+            if len(raw) < 66:
+                continue
+            encoded = raw[66:66 + 2 * raw[64]]
+            if len(encoded) != 2 * raw[64]:
+                continue
+            try:
+                names.add(encoded.decode("utf-16-le"))
+            except UnicodeDecodeError:
+                continue
+        return names
 
     def _walk(self, path: str) -> Iterator[str]:
         """

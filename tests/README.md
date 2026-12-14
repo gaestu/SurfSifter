@@ -114,7 +114,7 @@ poetry run python scripts/check_test_selection.py
 The check reads this list; each item is ``- `marker`: reason``.
 
 - `gui_live`: needs a live display; a CI runner has none. No test carries the marker today.
-- `e01`: needs an E01 image, and the PyEWF/PyTSK3 libraries have threading faults. No test carries the marker today.
+- `e01`: needs an E01 image, and the PyEWF/PyTSK3 libraries have threading faults. The tests that carry the marker make their image themselves with `ewfacquirestream` (and `mkntfs` and `ntfscp` for a file system) and are skipped where a program is missing.
 
 The benchmarks (`slow`; `tests/app/test_*_benchmark.py`,
 `tests/gui/app/test_*_benchmark.py`) are selected by the `slow` and `gui` jobs

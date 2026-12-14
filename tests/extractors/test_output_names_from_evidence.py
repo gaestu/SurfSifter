@@ -61,6 +61,9 @@ class FakeFS:
     def open_for_stream(self, path: str, chunk_size: int = 65536):
         return iter([self.read_file(path)])
 
+    def open_listed_for_stream(self, path: str, *, metadata_address=None, size=None, chunk_size: int = 65536):
+        return "path", self.open_for_stream(path, chunk_size)
+
     def walk_directory(self, root: str):
         prefix = root.strip("/") + "/"
         return [path for path in self.files if path.strip("/").startswith(prefix)]

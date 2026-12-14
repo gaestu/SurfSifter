@@ -20,6 +20,16 @@ it (a map by path gave both copies the last partition), and
 ``files_to_extract.csv`` takes it from the grouping (two tasks with equal
 fields gave both the first partition). Ingestion records the partition in
 ``image_discoveries``, so identical copies give two discovery rows.
+
+How an image is read (issue #224): by the metadata address of its file list
+row where the evidence file system opens by it, by its path otherwise. Every
+``files`` entry of the manifest says which (``read_by``), the manifest and the
+run log have the counts, and an image whose copy failed after it was opened
+says it under ``failed_files``. Only the address of a row that ``fls`` wrote
+is used, and a row without a partition number is read by its path: its
+address belongs to a partition that is not known. The guards of the read
+itself are in ``tests/core/test_evidence_fs_listed_read.py``, the run on a
+real image in ``test_filesystem_images_ntfs_image.py``.
 """
 from __future__ import annotations
 
@@ -32,7 +42,7 @@ from unittest.mock import Mock
 import pytest
 
 import core.evidence_fs
-from core.evidence_fs import MountedFS
+from core.evidence_fs import READ_BY_METADATA_ADDRESS, READ_BY_PATH, MountedFS
 from core.statistics_collector import StatisticsCollector
 from extractors._shared.output_reuse import has_reusable_output
 from extractors.media.filesystem_images import parallel_extractor
@@ -557,6 +567,254 @@ class TestSamePathOnTwoPartitions:
         assert entry["partition_index"] == 0
         assert "listed_partition_index" not in entry
         assert [row[:2] for row in audit_rows(evidence_db, case_context.evidence_id)] == [(0, "5")]
+
+
+class AddressFS(PartitionFS):
+    """A partition that opens a file by its metadata address, as ``PyEwfTskFS`` does on NTFS."""
+
+    def __init__(self, root: Path, partition_index: int, ewf_paths=None) -> None:
+        super().__init__(root, partition_index, ewf_paths)
+        self.listed_reads: list[tuple] = []
+
+    def open_listed_for_stream(self, path, *, metadata_address=None, size=None, chunk_size=65536):
+        self.listed_reads.append((path, metadata_address, size))
+        if metadata_address is None:
+            return READ_BY_PATH, self.open_for_stream(path, chunk_size)
+        return READ_BY_METADATA_ADDRESS, MountedFS.open_for_stream(self, path, chunk_size)
+
+
+def log_messages(callbacks) -> list[str]:
+    return [call.args[0] for call in callbacks.on_log.call_args_list]
+
+
+class TestReadByMetadataAddress:
+    @pytest.fixture
+    def listed_with_sizes(self, listed, case_context):
+        """The rows of ``listed`` as fls writes them: with the size of the files."""
+        listed.execute(
+            "UPDATE file_list SET size_bytes = ?, import_source = 'fls' WHERE evidence_id = ?",
+            (len(JPEG) + len("partition 1"), case_context.evidence_id),
+        )
+        return listed
+
+    def test_sequential_copy_reads_by_the_address_of_the_row(
+        self, listed_with_sizes, roots, ewf_image, collector,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        size = len(JPEG) + len("partition 1")
+        opened = patch_open(monkeypatch, lambda ewf_paths, index: AddressFS(roots[index], index, ewf_paths))
+        first = AddressFS(roots[1], 1, EWF_PATHS)
+
+        ok, manifest, callbacks, _, _ = run(first, extractor_registry, case_context, tmp_path)
+
+        assert ok is True
+        assert manifest["status"] == "ok"
+        assert first.listed_reads == [(IMAGE_P1, 11, size)]
+        [second] = opened
+        assert sorted(second.listed_reads) == sorted(
+            (rel_path, 20 + number, size) for number, rel_path in enumerate(IMAGES_P2)
+        )
+        assert first.read_paths == [] and second.read_paths == []  # nothing was opened by its path
+        assert [entry["read_by"] for entry in manifest["files"]] == ["metadata_address"] * 3
+        assert manifest["read_by"] == {"metadata_address": 3, "path": 0}
+        for entry in manifest["files"]:
+            content = (roots[entry["partition_index"]] / entry["fs_path"]).read_bytes()
+            assert entry["sha256"] == hashlib.sha256(content).hexdigest()
+        messages = log_messages(callbacks)
+        assert "Read by metadata address: 1, by path: 0 (partition 1)" in messages
+        assert "Read by metadata address: 2, by path: 0 (partition 2)" in messages
+
+    def test_parallel_copy_reads_by_the_address_of_the_row(
+        self, listed_with_sizes, roots, ewf_image, collector,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """The worker threads of the real ParallelExtractor, each with a file system of its own."""
+        monkeypatch.setenv("VMGO_PARALLEL_IMAGES", "1")
+        size = len(JPEG) + len("partition 1")
+        # Worker threads start from 20 images of one partition
+        more = [f"Users/bob/Pictures/more {number:02d}.jpg" for number in range(20)]
+        for number, rel_path in enumerate(more):
+            write_file(roots[2], rel_path, JPEG + b"partition 2")
+            add_to_file_list(
+                listed_with_sizes, case_context.evidence_id, f"/{rel_path}", 2,
+                inode=str(100 + number), import_source="fls",
+            )
+        listed_with_sizes.execute("UPDATE file_list SET size_bytes = ?", (size,))
+        patch_open(monkeypatch, lambda ewf_paths, index: AddressFS(roots[index], index, ewf_paths))
+        worker_filesystems = []
+
+        def create_evidence_fs(self):
+            worker_fs = AddressFS(roots[self.partition_index], self.partition_index, self.ewf_paths)
+            worker_filesystems.append(worker_fs)
+            return worker_fs
+
+        monkeypatch.setattr(parallel_extractor.ParallelExtractor, "_create_evidence_fs", create_evidence_fs)
+
+        ok, manifest, callbacks, _, _ = run(
+            AddressFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert manifest["extraction_mode"]["used_parallel"] is True
+        assert manifest["extraction_mode"]["effective_workers"] >= 2
+        assert sorted(read for worker_fs in worker_filesystems for read in worker_fs.listed_reads) == sorted([
+            (IMAGE_P1, 11, size),
+            *((rel_path, 20 + number, size) for number, rel_path in enumerate(IMAGES_P2)),
+            *((rel_path, 100 + number, size) for number, rel_path in enumerate(more)),
+        ])
+        assert [entry["read_by"] for entry in manifest["files"]] == ["metadata_address"] * 23
+        assert manifest["read_by"] == {"metadata_address": 23, "path": 0}
+        assert "Read by metadata address: 22, by path: 0 (partition 2)" in log_messages(callbacks)
+
+    @pytest.mark.parametrize("parallel", ["0", "1"])
+    def test_row_without_partition_number_is_read_by_its_path(
+        self, parallel, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """Opening -1 selects partition 2; address 22 of the row may be that of another partition."""
+        monkeypatch.setenv("VMGO_PARALLEL_IMAGES", parallel)
+        roots = same_path_roots(tmp_path)
+        add_to_file_list(
+            evidence_db, case_context.evidence_id, f"/{SAME_PATH}", -1, inode="22", import_source="fls",
+        )
+        filesystems = []
+
+        def partition_fs(ewf_paths, index):
+            number = 2 if index == -1 else index
+            filesystems.append(AddressFS(roots[number], number, ewf_paths))
+            return filesystems[-1]
+
+        patch_open(monkeypatch, partition_fs)
+        monkeypatch.setattr(
+            parallel_extractor.ParallelExtractor, "_create_evidence_fs",
+            lambda self: partition_fs(self.ewf_paths, self.partition_index),
+        )
+
+        ok, manifest, _, _, _ = run(
+            AddressFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        reads = [read for fs in filesystems for read in fs.listed_reads]
+        assert reads == [(SAME_PATH, None, 0)]
+        [entry] = manifest["files"]
+        assert (entry["inode"], entry["read_by"], entry["sha256"]) == (22, "path", sha256_of(roots[2]))
+        assert manifest["read_by"] == {"metadata_address": 0, "path": 1}
+
+    @pytest.mark.parametrize("import_source", ["generic", "ftk", "encase", "folder", None])
+    def test_row_that_fls_did_not_write_is_read_by_its_path(
+        self, import_source, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """A row of a CSV import of an older case can have the number of another tool as its inode."""
+        roots = same_path_roots(tmp_path)
+        add_to_file_list(
+            evidence_db, case_context.evidence_id, f"/{SAME_PATH}", 1, inode="22", import_source=import_source,
+        )
+        patch_open(monkeypatch, lambda ewf_paths, index: AddressFS(roots[index], index, ewf_paths))
+        first = AddressFS(roots[1], 1, EWF_PATHS)
+
+        ok, manifest, _, _, _ = run(first, extractor_registry, case_context, tmp_path)
+
+        assert ok is True
+        assert first.listed_reads == [(SAME_PATH, None, 0)]
+        [entry] = manifest["files"]
+        assert (entry["inode"], entry["read_by"], entry["sha256"]) == (22, "path", sha256_of(roots[1]))
+
+    @pytest.mark.parametrize("parallel", ["0", "1"])
+    @pytest.mark.parametrize("inode, read_by", [("11", "metadata_address"), (None, "path")])
+    def test_copy_that_fails_after_the_open_says_how_the_image_was_read(
+        self, parallel, inode, read_by, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setenv("VMGO_PARALLEL_IMAGES", parallel)
+        roots = same_path_roots(tmp_path)
+        add_to_file_list(
+            evidence_db, case_context.evidence_id, f"/{SAME_PATH}", 1, inode=inode, import_source="fls",
+        )
+
+        class BrokenFS(AddressFS):
+            """The image is opened, and reading its data fails."""
+
+            def open_listed_for_stream(self, path, *, metadata_address=None, size=None, chunk_size=65536):
+                way, _ = super().open_listed_for_stream(
+                    path, metadata_address=metadata_address, size=size, chunk_size=chunk_size,
+                )
+
+                def chunks():
+                    yield JPEG
+                    raise IOError("read error in the image")
+
+                return way, chunks()
+
+        patch_open(monkeypatch, lambda ewf_paths, index: BrokenFS(roots[index], index, ewf_paths))
+        monkeypatch.setattr(
+            parallel_extractor.ParallelExtractor, "_create_evidence_fs",
+            lambda self: BrokenFS(roots[self.partition_index], self.partition_index, self.ewf_paths),
+        )
+
+        ok, manifest, _, _, _ = run(
+            BrokenFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert manifest["status"] == "partial"
+        assert manifest["files"] == []
+        [failed] = manifest["failed_files"]
+        assert (failed["logical_path"], failed["read_by"]) == (SAME_PATH, read_by)
+        assert "read error in the image" in failed["reason"]
+
+    def test_image_that_was_not_opened_has_no_read_by_under_failed_files(
+        self, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        roots = same_path_roots(tmp_path)
+        add_to_file_list(
+            evidence_db, case_context.evidence_id, f"/{SAME_PATH}", 1, inode="11", import_source="fls",
+        )
+
+        class ClosedFS(AddressFS):
+            def open_listed_for_stream(self, path, **arguments):
+                raise IOError("the image cannot be read")
+
+        ok, manifest, _, _, _ = run(
+            ClosedFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        [failed] = manifest["failed_files"]
+        assert "read_by" not in failed
+        assert "the image cannot be read" in failed["reason"]
+
+    def test_file_system_that_reads_by_path_is_recorded_so(
+        self, listed, roots, ewf_image, collector,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """PartitionFS has the read of ``EvidenceFS``: by path, whatever the address."""
+        patch_open(monkeypatch, lambda ewf_paths, index: PartitionFS(roots[index], index, ewf_paths))
+
+        ok, manifest, callbacks, _, _ = run(
+            PartitionFS(roots[1], 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert [entry["read_by"] for entry in manifest["files"]] == ["path"] * 3
+        assert manifest["read_by"] == {"metadata_address": 0, "path": 3}
+        assert "Read by metadata address: 0, by path: 2 (partition 2)" in log_messages(callbacks)
+
+    def test_folder_evidence_is_read_by_path(
+        self, evidence_db, collector, extractor_registry, case_context, tmp_path,
+    ):
+        root = tmp_path / "evidence"
+        write_file(root, "img/a.jpg", JPEG)
+        add_to_file_list(evidence_db, case_context.evidence_id, "/img/a.jpg", 0, inode="5")
+
+        ok, manifest, _, _, _ = run(MountedFS(root), extractor_registry, case_context, tmp_path)
+
+        assert ok is True
+        [entry] = manifest["files"]
+        assert (entry["read_by"], entry["sha256"]) == ("path", hashlib.sha256(JPEG).hexdigest())
+        assert manifest["read_by"] == {"metadata_address": 0, "path": 1}
 
 
 def manifest_rel_path(manifest, partition_index: int) -> str:
