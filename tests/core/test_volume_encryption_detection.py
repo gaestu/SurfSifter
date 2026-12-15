@@ -5,6 +5,11 @@ the open pyewf handle; ``list_ewf_partitions`` gives every partition its
 ``encryption_type``, and ``PyEwfTskFS`` names a signature when the partition
 it was asked to open has one and cannot be opened.
 
+Issue #209: the one entry of an image without a partition table has the
+media size of the image and says whether its file system could be opened,
+and the three errors of such an image name a signature at its start. The
+same on real images: ``test_volume_image_partition_entry.py``.
+
 No test opens an image: pyewf and pytsk3 are replaced by small stand-ins
 over a byte buffer.
 """
@@ -83,8 +88,9 @@ class FakeHandle:
     The calls of a pyewf handle that the code uses; it has no write.
 
     After ``close`` it reads nothing: ``seek`` and ``read`` raise, and
-    ``get_media_size`` gives 0 (what list_ewf_partitions records for an image
-    without a partition table, which asks for it after the close).
+    ``get_media_size`` gives 0, as pyewf does (list_ewf_partitions asked for
+    the size of an image without a partition table after the close up to
+    issue #209, and recorded 0).
     """
 
     def __init__(self, data: bytes = b"", short_read: int | None = None, read_error: Exception | None = None):
@@ -357,7 +363,8 @@ def test_image_without_partition_table_is_checked_at_offset_zero(monkeypatch, tm
 
     assert only["index"] == 0
     assert only["description"] == "Direct Filesystem"
-    assert only["filesystem_readable"] is True  # as before: not changed by the check
+    # Issue #209: what the attempt to open the file system showed
+    assert only["filesystem_readable"] is False
     assert only["encryption_type"] == "bitlocker"
     assert (0, SECTOR) in handles[0].reads
 
@@ -368,6 +375,53 @@ def test_image_without_partition_table_and_without_signature(monkeypatch, tmp_pa
     (only,) = list_ewf_partitions([tmp_path / "volume.E01"])
 
     assert only["encryption_type"] == "none"
+    assert only["filesystem_readable"] is True
+    assert only["block_size"] == 4096
+
+
+# ---------------------------------------------------------------------------
+# The entry of an image without a partition table (issue #209)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("readable_offsets", [{0}, set()], ids=["readable", "not-readable"])
+def test_entry_of_an_image_without_partition_table_has_the_media_size(monkeypatch, tmp_path, readable_offsets):
+    """The size is read while the handle is open, whether the file system opens or not."""
+    image = _image((0, ntfs_header()), size_sectors=96)
+    handles = _fake_modules(monkeypatch, image, partitions=None, readable_offsets=readable_offsets)
+
+    (only,) = list_ewf_partitions([tmp_path / "volume.E01"])
+
+    assert only["length"] == 96 * SECTOR
+    assert only["filesystem_readable"] is bool(readable_offsets)
+    assert only["block_size"] == (4096 if readable_offsets else 512)
+    assert only["root_file_count"] is None
+    assert set(only) == {
+        "index", "addr", "offset", "length", "block_size", "description",
+        "filesystem_readable", "encryption_type", "root_file_count",
+    }
+    assert handles[0].closed is True
+
+
+def test_size_that_cannot_be_read_makes_the_listing_raise_and_closes_the_handle(monkeypatch, tmp_path):
+    """No fallback: a media size that cannot be read is no size 0 (the real
+    pytsk3 already asks for it in the constructor of its Img_Info)."""
+    handles = _fake_modules(monkeypatch, _image((0, luks_header())), partitions=None, readable_offsets=set())
+    closes = []
+
+    def size_fails(self):
+        raise OSError("pyewf_handle_get_media_size: unable to retrieve media size")
+
+    def counted_close(self):
+        closes.append(self)
+        self.closed = True
+
+    monkeypatch.setattr(FakeHandle, "get_media_size", size_fails)
+    monkeypatch.setattr(FakeHandle, "close", counted_close)
+
+    with pytest.raises(OSError, match="unable to retrieve media size"):
+        list_ewf_partitions([tmp_path / "volume.E01"])
+
+    assert closes == handles  # the one handle, closed once
 
 
 def test_failing_read_does_not_fail_the_listing(monkeypatch, tmp_path):
@@ -437,3 +491,120 @@ def test_error_of_a_partition_that_cannot_be_opened_names_the_signature(monkeypa
     if cause != UNKNOWN_CAUSE:
         assert UNKNOWN_CAUSE not in message
         assert "recovery key" not in message
+
+
+def test_handle_is_closed_when_the_check_raises(monkeypatch, tmp_path):
+    """detect_volume_encryption never raises; if it did, the handle is still closed."""
+    import core.evidence_fs as evidence_fs
+
+    handles = _fake_modules(monkeypatch, _image((0, luks_header())), partitions=None, readable_offsets=set())
+
+    def check_fails(handle, offset):
+        raise RuntimeError("check failed")
+
+    monkeypatch.setattr(evidence_fs, "detect_volume_encryption", check_fails)
+
+    with pytest.raises(RuntimeError, match="check failed"):
+        list_ewf_partitions([tmp_path / "volume.E01"])
+    assert handles[0].closed is True
+
+
+# ---------------------------------------------------------------------------
+# The errors of PyEwfTskFS for an image without a partition table (issue #209)
+# ---------------------------------------------------------------------------
+
+BITLOCKER_TEXT = "The image has a BitLocker signature at its start. SurfSifter cannot decrypt BitLocker volumes."
+LUKS_TEXT = "The image has a LUKS signature at its start. SurfSifter cannot decrypt LUKS volumes."
+FS_ERROR = "Unable to open file system at 0: Cannot determine file system type"
+VOLUME_ERROR = "Unable to open volume system"
+
+# The three errors as they were before #209 (kept for an image without a
+# signature, and when its start could not be read)
+HEAD_ERRORS = {
+    0: (
+        f"Unable to open E01 image as direct filesystem: {FS_ERROR}\n"
+        "The image may contain a partition table. Try auto-detection (partition_index=-1)."
+    ),
+    2: (
+        "Unable to open E01 image:\n"
+        f"  Direct filesystem: {FS_ERROR}\n"
+        f"  Partition detection: {VOLUME_ERROR}\n"
+        "The image may be corrupted or in an unsupported format."
+    ),
+    -1: (
+        f"Unable to open E01 image: {FS_ERROR}\n"
+        "The image is neither a direct filesystem nor a partitioned disk. "
+        "It may be corrupted or in an unsupported format."
+    ),
+}
+
+
+def _signature_errors(text):
+    return {
+        0: f"Unable to open E01 image as direct filesystem: {FS_ERROR}\n{text}",
+        2: (
+            "Unable to open E01 image:\n"
+            f"  Direct filesystem: {FS_ERROR}\n"
+            f"  Partition detection: {VOLUME_ERROR}\n"
+            f"{text}"
+        ),
+        -1: (
+            f"Unable to open E01 image: {FS_ERROR}\n"
+            "The image is neither a direct filesystem nor a partitioned disk.\n"
+            f"{text}"
+        ),
+    }
+
+
+@pytest.mark.parametrize("partition_index", [0, 2, -1], ids=["direct", "index-2", "auto"])
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        (bitlocker_header(), _signature_errors(BITLOCKER_TEXT)),
+        (bitlocker_to_go_header(), _signature_errors(BITLOCKER_TEXT)),
+        (luks_header(2), _signature_errors(LUKS_TEXT)),
+        (bytes(SECTOR), HEAD_ERRORS),
+    ],
+    ids=["bitlocker", "bitlocker-to-go", "luks", "no-signature"],
+)
+def test_error_of_an_image_without_partition_table_names_the_signature(
+    monkeypatch, tmp_path, partition_index, header, expected
+):
+    _fake_modules(monkeypatch, _image((0, header)), partitions=None, readable_offsets=set())
+
+    with pytest.raises(RuntimeError) as raised:
+        PyEwfTskFS([tmp_path / "volume.E01"], partition_index=partition_index)
+
+    message = str(raised.value)
+    assert message == expected[partition_index]
+    if expected is not HEAD_ERRORS:
+        # Not "is encrypted", and no hint that does not fit a volume header
+        assert "encrypted" not in message
+        assert "partition table" not in message
+        assert "corrupted" not in message
+
+
+@pytest.mark.parametrize("partition_index", [0, 2, -1], ids=["direct", "index-2", "auto"])
+def test_error_names_no_signature_when_the_start_could_not_be_read(monkeypatch, tmp_path, partition_index):
+    """The check gave "unreadable": the error is that of an image without a signature."""
+    _fake_modules(monkeypatch, _image((0, bitlocker_header())), partitions=None, readable_offsets=set())
+
+    def failing_read(self, size):
+        raise OSError("checksum error in chunk")
+
+    monkeypatch.setattr(FakeHandle, "read", failing_read)
+
+    with pytest.raises(RuntimeError) as raised:
+        PyEwfTskFS([tmp_path / "volume.E01"], partition_index=partition_index)
+
+    assert str(raised.value) == HEAD_ERRORS[partition_index]
+
+
+def test_signature_does_not_change_what_is_opened(monkeypatch, tmp_path):
+    """A BitLocker To Go volume that opens as FAT is opened as before, without a check."""
+    handles = _fake_modules(monkeypatch, _image((0, bitlocker_to_go_header())), partitions=None, readable_offsets={0})
+
+    for requested in (0, 2, -1):
+        fs = PyEwfTskFS([tmp_path / "volume.E01"], partition_index=requested)
+        assert fs.partition_index == 0
+    assert all(handle.reads == [] for handle in handles)

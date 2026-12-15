@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from core.evidence_fs import DIRECT_FILESYSTEM_DESCRIPTION
 from core.logging import get_logger
 
 LOGGER = get_logger(__name__)
@@ -235,6 +236,9 @@ class Comparison:
     found: Optional[str] = None
     reason: str = ""  # why not compared
     basis: str = BASIS_RECORD
+    # A match made on less than the whole value: ``found`` says what was
+    # compared, and summary() names the match with it, as line() does
+    qualified: bool = False
 
     def line(self, limit: Optional[int] = None) -> str:
         """
@@ -301,7 +305,9 @@ class RelinkCheck:
         if self.differences:
             parts.append("differs: " + "; ".join(c.line() for c in self.differences))
         if self.matches:
-            parts.append("same: " + ", ".join(c.name for c in self.matches))
+            parts.append("same: " + ", ".join(
+                f"{c.name} ({c.found})" if c.qualified else c.name for c in self.matches
+            ))
         if self.not_compared:
             parts.append("not compared: " + "; ".join(f"{c.name} ({c.reason})" for c in self.not_compared))
         computed = self.identity.get("computed_hashes") or {}
@@ -372,9 +378,37 @@ def _partition_places(rows: List[Tuple[Any, Any, Any]]) -> List[Tuple[Any, Any]]
 
     The description is pytsk3's text for the type of the partition, which a
     later version of the library can write otherwise; it is shown, not
-    compared.
+    compared. One record is compared otherwise: see _recorded_size_is_0().
     """
     return [(offset, length) for offset, length, _description in rows]
+
+
+def _is_zero(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == 0
+
+
+def _is_volume_entry(rows: List[Tuple[Any, Any, Any]]) -> bool:
+    """Exactly one entry, the one that list_ewf_partitions gives an image
+    without a partition table (offset 0, "Direct Filesystem"; SurfSifter's
+    own text, not pytsk3's), of any length."""
+    return (
+        len(rows) == 1
+        and _is_zero(rows[0][0])
+        and rows[0][2] == DIRECT_FILESYSTEM_DESCRIPTION
+    )
+
+
+def _recorded_size_is_0(rows: List[Tuple[Any, Any, Any]]) -> bool:
+    """
+    The recorded partitions are the one entry of an image without a
+    partition table with length 0.
+
+    list_ewf_partitions stored 0 for every such entry up to #209; since then
+    only an image whose media size is 0 gives 0. The 0 is not compared:
+    check_relink compares the place only: the selected image must give the
+    same one entry (_is_volume_entry); its length is not compared.
+    """
+    return _is_volume_entry(rows) and _is_zero(rows[0][1])
 
 
 def _partition_text(rows: List[Tuple[Any, Any, Any]]) -> str:
@@ -420,6 +454,12 @@ def check_relink(
     Compare what the case recorded about the image of an evidence with the
     selected image.
 
+    The partitions are compared by offset and length of each. Recorded
+    partitions that are the one entry of an image without a partition table
+    with the recorded size 0 (_recorded_size_is_0) are compared by their
+    place only: they match a selected image that gives that one entry too,
+    whatever its length.
+
     Args:
         recorded_size: ``evidences.size`` (size of the first segment file
             when the image was added)
@@ -443,7 +483,8 @@ def check_relink(
         _compare_number(FIRST_SEGMENT_SIZE, recorded_size, found_size, "no size is recorded"),
     ]
 
-    # Partition table: offset, length and description of each partition
+    # Partition table: offset and length of each partition (the description
+    # is shown, not compared)
     recorded_rows = None
     if recorded_partition_info:
         try:
@@ -462,6 +503,20 @@ def check_relink(
         if partition_error:
             reason += f": {partition_error}"
         comparisons.append(Comparison(PARTITION_TABLE, NOT_COMPARED, reason=reason))
+    elif _recorded_size_is_0(recorded_rows):
+        # The one entry of an image without a partition table, recorded with
+        # size 0 (up to #209 every such entry had 0). A recorded size of 0 is
+        # not compared, only the place; the media size of the image record
+        # has a line of its own.
+        recorded_text = f"{DIRECT_FILESYSTEM_DESCRIPTION} at 0 (recorded size 0)"
+        if _is_volume_entry(found_rows):
+            comparisons.append(Comparison(
+                PARTITION_TABLE, MATCH, recorded_text,
+                f"{DIRECT_FILESYSTEM_DESCRIPTION} at 0; the size is not compared, the recorded size is 0",
+                qualified=True,
+            ))
+        else:
+            comparisons.append(Comparison(PARTITION_TABLE, DIFFERS, recorded_text, _partition_text(found_rows)))
     else:
         status = MATCH if _partition_places(recorded_rows) == _partition_places(found_rows) else DIFFERS
         comparisons.append(

@@ -235,6 +235,17 @@ _SIGNATURE_PARTITION_TEXT = {
     "luks": "The partition has a LUKS signature. "
             "SurfSifter cannot decrypt LUKS volumes.",
 }
+# The same for an image without a partition table, checked at its start
+_SIGNATURE_IMAGE_TEXT = {
+    "bitlocker": "The image has a BitLocker signature at its start. "
+                 "SurfSifter cannot decrypt BitLocker volumes.",
+    "luks": "The image has a LUKS signature at its start. "
+            "SurfSifter cannot decrypt LUKS volumes.",
+}
+
+# Description of the one entry that list_ewf_partitions gives an image
+# without a partition table (also read by core.ewf_identity.check_relink)
+DIRECT_FILESYSTEM_DESCRIPTION = "Direct Filesystem"
 
 
 def open_ewf_handle(ewf_paths: Sequence[Path]) -> Any:
@@ -276,6 +287,12 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
     Note: block_size is detected from volume info (typically 512 or 4096).
     For direct filesystems (no partition table), block_size comes from FS_Info.
 
+    An image without a partition table gives one entry: index 0, offset 0,
+    description "Direct Filesystem", root_file_count None. Its length is the
+    media size of the image. filesystem_readable is True only when pytsk3 could
+    open a file system at offset 0, as for a partition of a partition table;
+    then block_size is that of the file system, else 512.
+
     encryption_type is the result of detect_volume_encryption() at the
     offset of the partition ("bitlocker", "luks", "none" or "unreadable";
     "none" means that the header was read and no signature was found,
@@ -307,24 +324,29 @@ def list_ewf_partitions(ewf_paths: List[Path]) -> List[Dict[str, Any]]:
             # No partition table - direct filesystem
             LOGGER.debug("No partition table found - direct filesystem")
 
-            # Try to get block_size from filesystem info
+            # Open the file system as for a partition of a partition table;
+            # its block size is that of the file system
             fs_block_size = 512  # Default fallback
+            fs_readable = False
             try:
                 fs = pytsk3.FS_Info(img_info, offset=0)
+                fs_readable = True
                 fs_block_size = fs.info.block_size
-            except Exception:
-                pass
+            except Exception as exc:
+                LOGGER.debug("Image without a partition table: file system not readable: %s", exc)
 
             encryption_type = detect_volume_encryption(handle, 0)
+            # Read while the handle is open: a closed pyewf handle gives 0
+            media_size = int(handle.get_media_size())
             handle.close()
             return [{
                 'index': 0,
                 'addr': 0,
                 'offset': 0,
-                'length': handle.get_media_size() if hasattr(handle, 'get_media_size') else 0,
+                'length': media_size,
                 'block_size': fs_block_size,
-                'description': 'Direct Filesystem',
-                'filesystem_readable': True,
+                'description': DIRECT_FILESYSTEM_DESCRIPTION,
+                'filesystem_readable': fs_readable,
                 'encryption_type': encryption_type,
                 'root_file_count': None
             }]
@@ -952,6 +974,15 @@ class PyEwfTskFS(EvidenceFS):
         LOGGER.debug("Initialized PyEwfTskFS with %s segments (partition: %s).",
                    len(ewf_paths), self._partition_index)
 
+    def _image_signature_text(self) -> Optional[str]:
+        """
+        The sentence that names a BitLocker or LUKS signature at the start of
+        the image, or None when there is none or the start could not be read
+        (detect_volume_encryption at offset 0). Only called when no file
+        system could be opened, so it changes nothing of what is opened.
+        """
+        return _SIGNATURE_IMAGE_TEXT.get(detect_volume_encryption(self._handle, 0))
+
     def _open_filesystem(self, partition_index: int):
         """
         Open the filesystem, handling both direct filesystems and partitioned disks.
@@ -976,10 +1007,16 @@ class PyEwfTskFS(EvidenceFS):
                 LOGGER.debug("Direct filesystem access failed: %s", exc)
                 direct_fs_error = exc
                 if partition_index == 0:
-                    # User explicitly requested direct access - don't try partitions
+                    # User explicitly requested direct access - don't try partitions.
+                    # A volume header at the start of the image takes the place
+                    # where a partition table would be: then the signature is
+                    # named in place of the hint.
+                    cause = self._image_signature_text() or (
+                        "The image may contain a partition table. Try auto-detection (partition_index=-1)."
+                    )
                     raise RuntimeError(
                         f"Unable to open E01 image as direct filesystem: {exc}\n"
-                        "The image may contain a partition table. Try auto-detection (partition_index=-1)."
+                        f"{cause}"
                     ) from exc
 
         # Try to open as partitioned disk
@@ -990,11 +1027,14 @@ class PyEwfTskFS(EvidenceFS):
             # Neither direct FS nor partitioned disk worked
             if direct_fs_error:
                 # We tried both - neither worked
+                cause = self._image_signature_text() or (
+                    "The image may be corrupted or in an unsupported format."
+                )
                 raise RuntimeError(
                     f"Unable to open E01 image:\n"
                     f"  Direct filesystem: {direct_fs_error}\n"
                     f"  Partition detection: {volume_exc}\n"
-                    "The image may be corrupted or in an unsupported format."
+                    f"{cause}"
                 ) from volume_exc
             else:
                 # Only tried partition detection - try direct FS now
@@ -1003,10 +1043,15 @@ class PyEwfTskFS(EvidenceFS):
                     self._partition_index = 0
                     return fs
                 except OSError as fs_exc:
+                    signature_text = self._image_signature_text()
+                    cause = (
+                        f"\n{signature_text}" if signature_text
+                        else " It may be corrupted or in an unsupported format."
+                    )
                     raise RuntimeError(
                         f"Unable to open E01 image: {fs_exc}\n"
-                        "The image is neither a direct filesystem nor a partitioned disk. "
-                        "It may be corrupted or in an unsupported format."
+                        "The image is neither a direct filesystem nor a partitioned disk."
+                        f"{cause}"
                     ) from fs_exc
 
         # Find partitions

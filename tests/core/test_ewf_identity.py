@@ -352,6 +352,126 @@ def test_partitions_that_could_not_be_read_are_not_compared():
     assert "Unable to open volume" in comparison.reason
 
 
+# ---------------------------------------------------------------------------
+# The entry of an image without a partition table (issue #209)
+# ---------------------------------------------------------------------------
+
+# The entry as list_ewf_partitions stored it before #209: length 0 and
+# always readable (encryption_type since #43; partition info stored before
+# that has none)
+STORED_VOLUME_ENTRY = {
+    "index": 0, "addr": 0, "offset": 0, "length": 0, "block_size": 4096,
+    "description": "Direct Filesystem", "filesystem_readable": True,
+    "encryption_type": "none", "root_file_count": None,
+}
+STORED_VOLUME_ENTRY_BEFORE_43 = {k: v for k, v in STORED_VOLUME_ENTRY.items() if k != "encryption_type"}
+# The same image detected since #209: its media size, and whether its file
+# system could be opened
+DETECTED_VOLUME_ENTRY = dict(STORED_VOLUME_ENTRY, length=len(DATA))
+
+RECORDED_SIZE_0 = "Direct Filesystem at 0 (recorded size 0)"
+PLACE_ONLY = "Direct Filesystem at 0; the size is not compared, the recorded size is 0"
+
+
+def _partition_comparison(check):
+    return next(c for c in check.comparisons if c.name == PARTITION_TABLE)
+
+
+@pytest.mark.parametrize("stored", [STORED_VOLUME_ENTRY, STORED_VOLUME_ENTRY_BEFORE_43], ids=["43", "before-43"])
+@pytest.mark.parametrize("readable", [True, False], ids=["readable", "not-readable"])
+def test_volume_entry_with_recorded_size_0_passes_against_the_new_detection(stored, readable):
+    """A recorded size of 0 is not compared: the place of the entry is."""
+    check = _check(
+        recorded_partition_info=json.dumps([stored]),
+        found_partitions=[dict(DETECTED_VOLUME_ENTRY, filesystem_readable=readable)],
+    )
+
+    assert check.passed
+    comparison = _partition_comparison(check)
+    assert (comparison.status, comparison.recorded, comparison.found) == (MATCH, RECORDED_SIZE_0, PLACE_ONLY)
+    assert comparison.basis == "record"
+    # line(), summary() and details() say what was compared
+    assert comparison.line() == f"Partition table: same ({PLACE_ONLY})"
+    assert f"Partition table ({PLACE_ONLY})" in check.summary()
+    assert "bytes" not in check.summary()
+    (logged,) = [c for c in check.details()["comparisons"] if c["name"] == PARTITION_TABLE]
+    assert (logged["recorded"], logged["found"]) == (RECORDED_SIZE_0, PLACE_ONLY)
+    # The media size is compared on its own line
+    assert _status(check, MEDIA_SIZE) == MATCH
+
+
+def test_volume_entry_with_recorded_size_0_counts_as_a_compared_value_as_before():
+    """
+    Without an image record only the first segment size and the partitions
+    are compared; the match of the place counts as a value of the record, as
+    0 against 0 did before #209.
+    """
+    check = _check(
+        recorded_identity=None,
+        recorded_partition_info=json.dumps([STORED_VOLUME_ENTRY]),
+        found_partitions=[DETECTED_VOLUME_ENTRY],
+    )
+    assert check.passed
+    assert _partition_comparison(check) in check.record_matches
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        PARTITIONS,  # an image with a partition table
+        [DETECTED_VOLUME_ENTRY, dict(DETECTED_VOLUME_ENTRY, index=1)],  # two entries
+        # A FAT volume that pytsk3 takes for a DOS partition table: index 1 at offset 0
+        [{"index": 1, "addr": 1, "offset": 0, "length": 8773632, "block_size": 512,
+          "description": "DOS FAT12 (0x01)", "filesystem_readable": True,
+          "encryption_type": "none", "root_file_count": 4}],
+        [dict(DETECTED_VOLUME_ENTRY, offset=512)],
+        [],
+    ],
+    ids=["partition-table", "two-entries", "fat-as-dos-table", "other-offset", "none"],
+)
+def test_volume_entry_with_recorded_size_0_against_other_partitions_differs(found):
+    check = _check(recorded_partition_info=json.dumps([STORED_VOLUME_ENTRY]), found_partitions=found)
+
+    assert not check.passed
+    comparison = _partition_comparison(check)
+    assert (comparison.status, comparison.recorded) == (DIFFERS, RECORDED_SIZE_0)
+    assert comparison.line().startswith(f"Partition table: recorded {RECORDED_SIZE_0}, selected image ")
+    assert comparison.line() in check.summary()
+    (logged,) = [c for c in check.details()["comparisons"] if c["name"] == PARTITION_TABLE]
+    assert (logged["status"], logged["recorded"]) == (DIFFERS, RECORDED_SIZE_0)
+
+
+def test_image_whose_media_size_is_0_against_itself_matches_on_the_place():
+    """The other source of a recorded size 0: an image whose media size is 0."""
+    empty = [dict(STORED_VOLUME_ENTRY, filesystem_readable=False)]
+    check = _check(recorded_partition_info=json.dumps(empty), found_partitions=empty)
+    comparison = _partition_comparison(check)
+    assert (comparison.status, comparison.found) == (MATCH, PLACE_ONLY)
+
+
+def test_volume_entry_with_a_size_is_compared_with_its_size():
+    """A recorded size other than 0 is compared as every partition's is."""
+    stored = [dict(STORED_VOLUME_ENTRY, length=len(DATA))]
+
+    same = _check(recorded_partition_info=json.dumps(stored), found_partitions=[DETECTED_VOLUME_ENTRY])
+    assert same.passed
+    assert _partition_comparison(same).line() == "Partition table: same (Direct Filesystem at 0 (16384 bytes))"
+
+    other = _check(
+        recorded_partition_info=json.dumps(stored),
+        found_partitions=[dict(DETECTED_VOLUME_ENTRY, length=len(DATA) - 512)],
+    )
+    assert not other.passed
+    assert _partition_comparison(other).status == DIFFERS
+
+
+def test_a_partition_of_a_table_with_length_0_is_compared_as_before():
+    """Only for the one Direct Filesystem entry at offset 0 is a recorded size 0 not compared."""
+    stored = [dict(PARTITIONS[0], length=0)]
+    check = _check(recorded_partition_info=json.dumps(stored), found_partitions=PARTITIONS)
+    assert _partition_comparison(check).status == DIFFERS
+
+
 def test_nothing_compared_is_refused():
     no_hashes = _identity(FakeHandle(hashes={}))
     check = _check(
@@ -447,3 +567,50 @@ def test_a_moved_copy_of_a_real_image_passes_and_another_image_is_refused(tmp_pa
     refused = check(other)
     assert not refused.passed
     assert {stored_hash_name("MD5"), HEADER_VALUES} <= {c.name for c in refused.differences}
+
+
+@pytest.mark.e01
+@pytest.mark.skipif(shutil.which("ewfacquirestream") is None, reason="ewfacquirestream (libewf-tools) is missing")
+@pytest.mark.parametrize("volume", ["ntfs", "zero"])
+def test_a_moved_volume_image_added_before_209_passes_with_the_new_detection(tmp_path, volume):
+    """
+    An image without a partition table whose partition info was stored as
+    list_ewf_partitions stored it before #209 (length 0, readable) passes
+    against the real detection of its moved copy (the media size; for the
+    zero volume also not readable).
+    """
+    pytest.importorskip("pyewf")
+    pytest.importorskip("pytsk3")
+    from core.evidence_fs import list_ewf_partitions
+    from tests.fixtures import ntfs_image, volume_images
+
+    if volume == "ntfs":
+        if ntfs_image.PROGRAMS_MISSING:
+            pytest.skip(ntfs_image.PROGRAMS_MISSING_REASON)
+        (tmp_path / "original").mkdir()
+        original = ntfs_image.make_ntfs_e01(tmp_path / "original", {"a.txt": b"a"})
+        block_size = 4096
+    else:
+        original = volume_images.make_e01(tmp_path / "original", volume_images.zero_volume())
+        block_size = 512
+    stored = [dict(STORED_VOLUME_ENTRY, block_size=block_size)]
+    moved = tmp_path / "moved" / "disk.E01"
+    moved.parent.mkdir()
+    shutil.copyfile(original, moved)
+
+    found_partitions = list_ewf_partitions([moved])
+    assert found_partitions[0]["length"] > 0
+
+    check = check_relink(
+        recorded_size=original.stat().st_size,
+        recorded_partition_info=json.dumps(stored),
+        recorded_identity=ewf_identity.read_ewf_identity([original]),
+        found_size=moved.stat().st_size,
+        found_partitions=found_partitions,
+        found_identity=ewf_identity.read_ewf_identity([moved]),
+        computed_hashes=ewf_identity.hash_ewf_media([moved]),
+    )
+
+    assert check.passed, check.summary()
+    assert _partition_comparison(check).found == PLACE_ONLY
+    assert _status(check, MEDIA_SIZE) == MATCH
