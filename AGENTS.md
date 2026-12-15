@@ -78,7 +78,7 @@ Text in the GUI is plain text. Qt guesses the format of a text in a label, a mes
 - `@plain_tooltips` on the `data` method of every model.
 - `setHtml` only with text made by `markup()`.
 
-A character that draws nothing or changes the reading order of a name (a direction override, a control character, a line or paragraph separator, a filler; the list is `MARKED_CHARACTERS`) is shown as a mark such as `⟦U+202E⟧` (`shown_text`). The helpers above apply it (`plain_text`, the values of `markup`, `PlainLabel`, `PlainMessageBox`; `@plain_tooltips` also for `Qt.DisplayRole`, and it keeps the stored text under `STORED_TEXT_ROLE`). Besides:
+A character that draws nothing or changes the reading order of a name (a direction override, a control character, a line or paragraph separator, a filler, a character without width such as U+200B or U+FEFF; the list is `MARKED_CHARACTERS`) is shown as a mark such as `⟦U+202E⟧` (`shown_text`). The helpers above apply it (`plain_text`, the values of `markup`, `PlainLabel`, `PlainMessageBox`; `@plain_tooltips` also for `Qt.DisplayRole`, and it keeps the stored text under `STORED_TEXT_ROLE`). Besides:
 
 - An item of a table, list or tree widget gets its text with `shown_item(QTableWidgetItem(), value)`; code that needs the value back reads `stored_text(item)`, not `item.text()`.
 - A window title, a tab title, a combo box entry (the value as `userData`; the Browser filter of a Browser Inventory sub-tab with `self._add_browser_options(self.browser_filter, browsers)`) and a read-only `QLineEdit` take `shown_text(value)`; a read-only text box takes `shown_text(value, several_lines=True)`. An editable field keeps what the user types.

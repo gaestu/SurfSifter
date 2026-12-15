@@ -45,6 +45,7 @@ from app.common.gui_text import (
     plain_text,
     plain_tooltips,
     shown_item,
+    shown_text,
     stored_text,
 )
 from app.features.browser_inventory.history.dialog import HistoryDetailsDialog
@@ -574,3 +575,150 @@ def test_the_sequence_filter_of_screenshots_shows_the_mark_and_keeps_the_selecti
 
     assert [combo.itemText(row) for row in range(combo.count())] == ["All", "one", "two⟦U+202E⟧"]
     assert combo.currentData() == "two\u202e"
+
+
+# The characters #218 added to the list: the fillers U+1160 and U+FFA0 and the
+# characters without width. Each runs through the table, the copy, the
+# export, the tooltip, the titles and the fields.
+
+ADDED_BY_218 = [0x1160, 0xFFA0, 0x200B, 0x2060, 0xFEFF, 0x2061, 0x2062, 0x2063, 0x2064, 0x180E]
+
+# What #218 keeps as it is: Arabic and Hebrew with direction marks, emoji with
+# a joiner and U+FE0F, the flag of Scotland (tag characters), a soft hyphen
+KEPT_BY_218 = [
+    "https://example.com/\u200f\u0645\u0631\u062d\u0628\u0627\u200e",
+    "https://example.com/\u200f\u05e9\u05dc\u05d5\u05dd\u200e",
+    "https://example.com/\U0001F468\u200d\U0001F469\u200d\U0001F467\u2764\ufe0f",
+    "https://example.com/\U0001F469\u200d\u2695\ufe0f",
+    "https://example.com/\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F",
+    "https://example.com/Wiki\u00adpedia",
+]
+
+
+def _stored_218(code: int) -> str:
+    return f"https://example.com/name{chr(code)}.txt"
+
+
+def _shown_218(code: int) -> str:
+    return f"https://example.com/name⟦U+{code:04X}⟧.txt"
+
+
+def _url_model_of(tmp_path: Path, urls) -> UrlsTableModel:
+    case_data, evidence_id = prepare_case_with_data(tmp_path)
+    conn = case_data.db_manager.get_evidence_conn(evidence_id, "EVID")
+    with conn:
+        conn.execute("DELETE FROM urls WHERE evidence_id = ?", (evidence_id,))
+        insert_urls(
+            conn,
+            evidence_id,
+            [
+                {
+                    "url": url,
+                    "domain": "example.com",
+                    "scheme": "https",
+                    "discovered_by": "regex",
+                    "first_seen_utc": f"2024-01-{position + 1:02d}T08:00:00",
+                    "last_seen_utc": f"2024-01-{position + 1:02d}T09:00:00",
+                    "source_path": "History",
+                }
+                for position, url in enumerate(urls)
+            ],
+        )
+    conn.close()
+    model = UrlsTableModel(case_data)
+    model.set_evidence(evidence_id)
+    return model
+
+
+def test_a_model_table_shows_the_characters_of_218_as_marks_and_copies_and_exports_them_stored(
+    qtbot, tmp_path, copy_filter
+):
+    at_start = "\ufeffhttps://example.com/start.txt"
+    model = _url_model_of(tmp_path, [*(_stored_218(code) for code in ADDED_BY_218), at_start, *KEPT_BY_218])
+    view = QTableView()
+    qtbot.addWidget(view)
+    view.setModel(model)
+    _focus(qtbot, view)
+
+    for code in ADDED_BY_218:
+        index = model.index(_row_of(model, _stored_218(code)), 0)
+        assert index.data(Qt.DisplayRole) == _shown_218(code), hex(code)
+        assert stored_text(index) == _stored_218(code)
+        view.setCurrentIndex(index)
+        assert _copy(qtbot, view) == _stored_218(code), hex(code)
+    # A byte order mark at the start of a value is a mark too
+    assert model.index(_row_of(model, at_start), 0).data(Qt.DisplayRole) == (
+        "⟦U+FEFF⟧https://example.com/start.txt"
+    )
+    for url in KEPT_BY_218:
+        assert model.index(_row_of(model, url), 0).data(Qt.DisplayRole) == url
+
+    out = tmp_path / "urls.csv"
+    model.export_to_csv(out)
+    with out.open(encoding="utf-8", newline="") as handle:
+        exported = {line[0] for line in csv.reader(handle)}
+    assert {_stored_218(code) for code in ADDED_BY_218} | {at_start} | set(KEPT_BY_218) <= exported
+    assert not any("⟦" in value for value in exported)
+
+
+def test_an_item_table_shows_the_characters_of_218_as_marks_and_copies_them_stored(qtbot, copy_filter):
+    table = QTableWidget(len(ADDED_BY_218) + len(KEPT_BY_218), 1)
+    qtbot.addWidget(table)
+    for row, code in enumerate(ADDED_BY_218):
+        table.setItem(row, 0, shown_item(QTableWidgetItem(), _stored_218(code)))
+    for row, url in enumerate(KEPT_BY_218, start=len(ADDED_BY_218)):
+        table.setItem(row, 0, shown_item(QTableWidgetItem(), url))
+    _focus(qtbot, table)
+
+    for row, code in enumerate(ADDED_BY_218):
+        assert table.item(row, 0).text() == _shown_218(code)
+        table.setCurrentCell(row, 0)
+        assert _copy(qtbot, table) == _stored_218(code), hex(code)
+    for row, url in enumerate(KEPT_BY_218, start=len(ADDED_BY_218)):
+        assert table.item(row, 0).text() == url
+
+
+@pytest.mark.parametrize("code", ADDED_BY_218)
+def test_a_tooltip_a_title_and_the_fields_show_a_character_of_218_as_a_mark(qtbot, code):
+    stored, shown = _stored_218(code), _shown_218(code)
+
+    class _Model:
+        @plain_tooltips
+        def data(self, index, role=Qt.DisplayRole):
+            return f"{stored}\n<b>Source</b>" if role == Qt.ToolTipRole else None
+
+    document = QTextDocument()
+    document.setHtml(_Model().data(object(), Qt.ToolTipRole))
+    assert document.toPlainText() == f"{shown}\n<b>Source</b>"
+    assert plain_text(stored) == shown
+
+    window = QWidget()
+    qtbot.addWidget(window)
+    window.setWindowTitle(shown_text(stored))
+    box = PlainMessageBox(PlainMessageBox.Warning, stored, f"Cannot open\n{stored}")
+    assert window.windowTitle() == shown
+    assert box.windowTitle() == shown and box.text() == f"Cannot open\n{shown}"
+
+    # A field of one line and a field of several lines: the character is no line character
+    line = QLineEdit(shown_text(f"{stored}\tx"))
+    text_box = QTextEdit()
+    text_box.setPlainText(shown_text(f"{stored}\nsecond line", several_lines=True))
+    label = PlainLabel(f"{stored}\nsecond line")
+    for widget in (line, text_box, label):
+        qtbot.addWidget(widget)
+    assert line.text() == f"{shown}⟦U+0009⟧x"
+    assert text_box.toPlainText() == f"{shown}\nsecond line"
+    assert label.text() == f"{shown}\nsecond line"
+
+
+@pytest.mark.parametrize("url", KEPT_BY_218)
+def test_a_tooltip_a_title_and_a_label_show_what_218_keeps_as_it_is(qtbot, url):
+    window = QWidget()
+    qtbot.addWidget(window)
+    window.setWindowTitle(shown_text(url))
+    label = PlainLabel(url)
+    qtbot.addWidget(label)
+    label.setToolTip(plain_text(url))
+
+    assert window.windowTitle() == url
+    assert label.text() == url and label.toolTip() == url

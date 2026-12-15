@@ -32,6 +32,35 @@ def test_a_value_shows_the_mark_in_running_text_and_in_a_table_cell(value, shown
     assert _render("<table><tr><td>{{ v }}</td></tr></table>", v=value) == f"<table><tr><td>{shown}</td></tr></table>"
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        # The characters of #218, each named
+        pytest.param(0x1160, id="U+1160"),
+        pytest.param(0xFFA0, id="U+FFA0"),
+        pytest.param(0x200B, id="U+200B"),
+        pytest.param(0x2060, id="U+2060"),
+        pytest.param(0xFEFF, id="U+FEFF"),
+        pytest.param(0x2061, id="U+2061"),
+        pytest.param(0x2062, id="U+2062"),
+        pytest.param(0x2063, id="U+2063"),
+        pytest.param(0x2064, id="U+2064"),
+        pytest.param(0x180E, id="U+180E"),
+    ],
+)
+def test_a_character_of_218_is_printed_as_its_mark(code):
+    printed = _render("<td>{{ v }}</td>", v=f"n{chr(code)}<b>")
+
+    assert printed == f"<td>n⟦U+{code:04X}⟧&lt;b&gt;</td>"
+    assert chr(code) not in printed
+
+
+def test_a_byte_order_mark_at_the_start_of_a_value_is_printed_as_its_mark():
+    printed = _render("<td>{{ v }}</td>", v=chr(0xFEFF) + "name.txt")
+
+    assert printed == "<td>⟦U+FEFF⟧name.txt</td>"
+
+
 def test_line_breaks_and_tabs_of_a_value_stay():
     assert _render("<td>{{ v }}</td>", v="first\r\nsecond\tthird") == "<td>first\r\nsecond\tthird</td>"
 
@@ -43,6 +72,25 @@ def test_a_printed_value_is_still_escaped():
 def test_names_that_need_their_marks_and_joiners_are_printed_unchanged():
     for name in ["مرحبا", "שלום\u200f", "\U0001F468\u200d\U0001F469❤\ufe0f", "Café"]:
         assert _render("{{ name }}", name=name) == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # #218 keeps: a profession emoji (joiner and U+FE0F), the flag of
+        # Scotland (tag characters), a soft hyphen
+        "\U0001F469\u200d\u2695\ufe0f",
+        "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F",
+        "Wiki\u00adpedia",
+    ],
+)
+def test_the_characters_218_keeps_are_printed_unchanged(name):
+    assert _render("{{ name }}", name=name) == name
+
+
+def test_the_text_of_a_template_is_printed_as_it_is():
+    # Only a value gets the marks; the text of the template itself is the application's own
+    assert _render("\ufeff<p>a\u200bb {{ v }}</p>", v="x\u200b") == "\ufeff<p>a\u200bb x⟦U+200B⟧</p>"
 
 
 def test_markup_made_by_the_report_code_is_printed_as_it_is():

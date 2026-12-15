@@ -31,13 +31,15 @@ Characters that show nothing or change the reading order
 
 A name from an evidence can hold characters that draw nothing or that change
 the order in which the characters around them are drawn: a direction
-override, a control character, a line or paragraph separator, a filler.
-Shown as they are, such a name
+override, a control character, a line or paragraph separator, a filler, a
+character without width (a zero width space, a word joiner, a byte order
+mark). Shown as they are, such a name
 reads differently from what is stored. ``shown_text()`` shows each of them
 as a visible mark of the form ``⟦U+202E⟧`` (the list is ``MARKED_CHARACTERS``);
 every other character, also the direction marks, the joiners and the
 variation selectors that Arabic, Hebrew, Persian or Indic names and emoji
-need, is left as it is. A field that shows several lines (a tooltip, a text
+need, the tag characters of flag emoji and the soft hyphen, is left as it
+is. A field that shows several lines (a tooltip, a text
 box, a label, a message box) keeps a line feed, a carriage return and a tab;
 a table cell and a single-line field show one line, and there these are
 marks too. The line and paragraph separators are marks everywhere.
@@ -93,8 +95,11 @@ __all__ = [
 ]
 
 
-# The characters shown as a mark (issue #167). The list is closed: a
-# character is added only by a decision, not because it looks alike.
+# The characters shown as a mark (issues #167 and #218). The list is closed:
+# a character is added only by a decision, not because it looks alike. Kept
+# as they are on purpose: the direction marks U+200E and U+200F, the zero
+# width non-joiner U+200C and joiner U+200D, the variation selectors, the
+# soft hyphen U+00AD and the tag characters U+E0020 to U+E007F (#218).
 MARKED_CHARACTERS: tuple[int, ...] = (
     # C0 and C1 control characters
     *range(0x0000, 0x0020),
@@ -105,9 +110,18 @@ MARKED_CHARACTERS: tuple[int, ...] = (
     *range(0x2066, 0x206A),
     # Fillers that show nothing
     0x115F,
+    0x1160,
     0x3164,
+    0xFFA0,
     0x2800,
     0x034F,
+    # Characters without width: zero width space, word joiner, zero width
+    # no-break space (also the byte order mark, wherever it stands), the
+    # invisible operators U+2061 to U+2064, Mongolian vowel separator
+    0x200B,
+    *range(0x2060, 0x2065),
+    0xFEFF,
+    0x180E,
     # Line and paragraph separator: a mark also where a field shows several
     # lines. They break a line like a line feed, so a cell would cut a name
     # at them and a copied list of tab-separated lines would get a row more;

@@ -252,9 +252,13 @@ GROUPS = {
     "C1 control characters": [*range(0x80, 0xA0)],
     "direction embeddings and overrides": [0x202A, 0x202B, 0x202C, 0x202D, 0x202E],
     "direction isolates": [0x2066, 0x2067, 0x2068, 0x2069],
-    "fillers": [0x115F, 0x3164, 0x2800, 0x034F],
+    "fillers": [0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800, 0x034F],
     "line and paragraph separator": [0x2028, 0x2029],
+    "characters without width": [0x200B, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xFEFF, 0x180E],
 }
+
+# The characters #218 added to the list
+ADDED_BY_218 = [0x1160, 0xFFA0, 0x200B, 0x2060, 0xFEFF, 0x2061, 0x2062, 0x2063, 0x2064, 0x180E]
 
 
 class TestShownText:
@@ -263,13 +267,51 @@ class TestShownText:
         for code in GROUPS[group]:
             assert shown_text(f"a{chr(code)}b") == f"a{_mark(code)}b", hex(code)
 
-    @pytest.mark.parametrize("code", [0x0000, 0x001F, 0x007F, 0x0080, 0x009F, 0x202A, 0x202E, 0x2066, 0x2069])
+    @pytest.mark.parametrize("code", [0x0000, 0x001F, 0x007F, 0x0080, 0x009F, 0x202A, 0x202E, 0x2066, 0x2069, 0x2060, 0x2064])
     def test_each_end_of_a_range_is_a_mark(self, code):
         assert shown_text(chr(code)) == _mark(code)
 
-    @pytest.mark.parametrize("code", [0x0020, 0x007E, 0x00A0, 0x2027, 0x202F, 0x2065, 0x206A, 0x115E, 0x3165, 0x2801, 0x034E])
+    @pytest.mark.parametrize(
+        "code",
+        [
+            0x0020, 0x007E, 0x00A0, 0x2027, 0x202F, 0x2065, 0x206A, 0x115E, 0x3165, 0x2801, 0x034E,
+            # Beside the characters of #218: a letter, a space, a Mongolian variation selector
+            0x1161, 0x3163, 0xFF9F, 0xFFA1, 0x200A, 0x205F, 0xFEFE, 0xFF00, 0x180D, 0x180F,
+        ],
+    )
     def test_the_neighbour_of_a_range_stays(self, code):
         assert shown_text(chr(code)) == chr(code)
+
+    def test_of_u200b_to_u200f_only_the_zero_width_space_is_a_mark(self):
+        # Side by side: a range written one too wide would take a joiner or a direction mark
+        assert shown_text("\u200b") == "⟦U+200B⟧"
+        assert shown_text("\u200c") == "\u200c"
+        assert shown_text("\u200d") == "\u200d"
+        assert shown_text("\u200e") == "\u200e"
+        assert shown_text("\u200f") == "\u200f"
+
+    @pytest.mark.parametrize("code", ADDED_BY_218)
+    @pytest.mark.parametrize("several_lines", [False, True])
+    def test_a_character_added_by_218_is_a_mark_on_one_line_and_on_several(self, code, several_lines):
+        text = f"first\nname{chr(code)}.txt"
+        line_feed = "\n" if several_lines else "⟦U+000A⟧"
+
+        assert shown_text(text, several_lines=several_lines) == f"first{line_feed}name{_mark(code)}.txt"
+
+    @pytest.mark.parametrize("code", ADDED_BY_218)
+    def test_a_character_added_by_218_is_a_mark_in_a_cell_a_tooltip_and_markup(self, code):
+        stored = f"name{chr(code)}.txt"
+        shown = f"name{_mark(code)}.txt"
+
+        assert Model(stored).data(object(), Qt.DisplayRole) == shown
+        assert Model(stored).data(object(), Qt.ToolTipRole) == shown
+        assert Model(stored).data(object(), STORED_TEXT_ROLE) == stored
+        assert plain_text(stored) == shown
+        assert markup("<b>{}</b>", stored) == f"<b>{shown}</b>"
+
+    def test_a_byte_order_mark_at_the_start_of_a_value_is_a_mark(self):
+        assert shown_text("\ufeffname.txt") == "⟦U+FEFF⟧name.txt"
+        assert shown_text("\ufeff", several_lines=True) == "⟦U+FEFF⟧"
 
     def test_the_list_is_the_one_of_the_rule(self):
         assert set(MARKED_CHARACTERS) == {code for codes in GROUPS.values() for code in codes}
@@ -292,11 +334,32 @@ class TestShownText:
             "Cafe\u0301.jpg",
             "\U0001F600 smile.png",
             "\U000E0041",
+            # Arabic with direction marks, a profession emoji (joiner and
+            # U+FE0F), the flag of Scotland (tag characters), a soft hyphen
+            "\u200f\u0645\u0631\u062d\u0628\u0627\u200e.txt",
+            "\U0001F469\u200d\u2695\ufe0f",
+            "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F",
+            "Wiki\u00adpedia",
         ],
     )
     def test_characters_that_names_need_stay(self, text):
         assert shown_text(text) == text
         assert shown_text(text, several_lines=True) == text
+
+    @pytest.mark.parametrize(
+        "codes",
+        [
+            pytest.param(range(0xFE00, 0xFE10), id="variation selectors U+FE00 to U+FE0F"),
+            pytest.param(range(0xE0100, 0xE01F0), id="variation selectors U+E0100 to U+E01EF"),
+            pytest.param(range(0xE0020, 0xE0080), id="tag characters U+E0020 to U+E007F"),
+            pytest.param([0x00AD], id="soft hyphen"),
+        ],
+    )
+    def test_the_characters_218_keeps_stay(self, codes):
+        for code in codes:
+            text = f"a{chr(code)}b"
+            assert shown_text(text) == text, hex(code)
+            assert shown_text(text, several_lines=True) == text, hex(code)
 
     def test_a_field_with_several_lines_keeps_line_breaks_and_tabs(self):
         text = "line one\r\nline two\tend"

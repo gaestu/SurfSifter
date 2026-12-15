@@ -232,6 +232,28 @@ def test_control_characters_of_a_file_name_are_shown_as_marks(qtbot) -> None:
     assert "⟦U+2028⟧⟦U+2029⟧end" in tooltip and "\u2028" not in tooltip
 
 
+def test_the_places_to_break_a_tooltip_stay_and_a_zero_width_space_of_a_name_is_a_mark(qtbot) -> None:
+    """The dialog's own zero width spaces are markup, not a value: no mark (#218).
+
+    A zero width space in the name is shown as its mark, in the cell and in
+    the tooltip; the cell keeps the stored name for a copy.
+    """
+    name = "a" * 100 + "\u200b" + "b" * 100 + ".jpg"
+    dialog = _dialog([(name, 3, "very similar")])
+    qtbot.addWidget(dialog)
+    item = dialog.table.item(0, 0)
+    tooltip = item.toolTip()
+
+    assert item.text() == "a" * 100 + "⟦U+200B⟧" + "b" * 100 + ".jpg"
+    assert stored_text(item) == name
+    # The places to break are the entity of the dialog's markup, drawn as the character
+    assert "\u200b" not in tooltip and tooltip.count("&#8203;") >= 4
+    document = QTextDocument()
+    document.setHtml(tooltip)
+    assert document.toPlainText().count("\u200b") == tooltip.count("&#8203;")
+    assert _shown_tooltip(tooltip) == "a" * 100 + "⟦U+200B⟧" + "b" * 100 + ".jpg"
+
+
 def test_ctrl_c_on_a_cell_copies_the_stored_name(qtbot) -> None:
     name = "name\u202e.txt"
     dialog = _dialog([(name, 4, "very similar")])

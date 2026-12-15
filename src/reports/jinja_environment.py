@@ -3,7 +3,8 @@ The Jinja environment of every report template.
 
 A value from an evidence can hold characters that draw nothing or that
 change the order in which the characters around them are drawn (a direction
-override, a control character, a filler). Printed as they are, such a value
+override, a control character, a filler, a character without width). Printed
+as they are, such a value
 reads differently in the report from what is stored. Every text value that
 is not markup goes through ``shown_text()`` of ``app.common.gui_text`` when
 a template prints it (Jinja's ``finalize``), so each of these characters is
