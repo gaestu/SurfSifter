@@ -232,9 +232,17 @@ class CacheFirefoxExtractor(BaseExtractor):
             error_msg = discovery_error_message(e, "cache files")
             LOGGER.error(error_msg, exc_info=None if isinstance(e, FileListError) else e)
             callbacks.on_error(file_list_error_title(e), error_msg)
-            manifest_writer.write_partial("error", notes=[error_msg])
-            if stats_collector:
-                stats_collector.finish_run(evidence_id, self.metadata.name, status="error")
+            # The run ends as the other extractors end since #153 (#229):
+            # manifest.json of this run with status error and the note. It
+            # is in the folder of this run; the folders of earlier runs are
+            # not touched. As in abort_extraction, the statistics end also
+            # when the manifest cannot be written; an error of that write
+            # passes on.
+            try:
+                manifest_writer.finalize({"status": "error", "notes": [error_msg]})
+            finally:
+                if stats_collector:
+                    stats_collector.finish_run(evidence_id, self.metadata.name, status="error")
             return False
 
         if discovery_cancelled:

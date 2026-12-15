@@ -30,6 +30,9 @@ from .run_status import (
 from .ui import FileListStatusWidget
 from ..._shared.run_id import run_id_for
 from ..._shared.tool_calls import ToolCallLog
+from core.logging import get_logger
+
+LOGGER = get_logger("extractors.system.file_list.extractor")
 
 UNSUPPORTED_EVIDENCE_TITLE = "No file list is available for this evidence"
 UNSUPPORTED_EVIDENCE_DETAILS = (
@@ -40,6 +43,20 @@ UNSUPPORTED_EVIDENCE_DETAILS = (
 # Entries of a kind named in the run log; manifest.json names up to
 # folder_generator.MAX_LEFT_OUT_EXAMPLES, and counts all
 _MAX_LEFT_OUT_IN_LOG = 20
+
+# Note of manifest.json after an exception from the generation (#229): the
+# generator handed over no record of the run
+GENERATION_EXCEPTION_NOTE = (
+    "The generation ended on an exception and handed over no record of the run: "
+    "what was listed and how many entries this run added are not known. "
+    "The entries written before the exception stay in the file list."
+)
+
+
+def generation_exception_text(exc: BaseException) -> str:
+    """The reason of a run that ended on an exception: its type and its text."""
+    text = str(exc)
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
 def _is_ewf_evidence(evidence_fs) -> bool:
@@ -182,8 +199,13 @@ class SystemFileListExtractor(BaseExtractor):
 
         manifest.json is written for every generation that got as far as
         the generator: status "ok", "partial", "error" or "cancelled". After
-        a cancellation or an error it names every partition, also the ones
-        that were not listed completely.
+        a cancellation or an error that the generator reports it names every
+        partition, also the ones that were not listed completely. An
+        exception from the generator that is not a cancel ends the run as a
+        failed generation (#229): manifest.json with status "error" and the
+        type and text of the exception, without partition records (which
+        partitions were listed is not known), the error through on_error,
+        statistics "failed"; the rows written before it stay.
 
         A run in which fls failed on a partition that can hold entries ends
         as "partial" (statistics and manifest.json) and returns True: the
@@ -319,6 +341,23 @@ class SystemFileListExtractor(BaseExtractor):
             if own_conn and evidence_conn:
                 evidence_conn.close()
             return False
+        except Exception as exc:
+            # Not a cancel: the run ends as a failed generation ends (#229).
+            # The rows written so far stay in the file list.
+            # As abort_extraction (#153): the error is reported first, and
+            # the statistics end and the connection is closed also when the
+            # manifest cannot be written; an error of that write passes on.
+            reason = generation_exception_text(exc)
+            callbacks.on_error("Generation failed", reason)
+            LOGGER.error("File list generation failed: %s", reason, exc_info=True)
+            try:
+                self._write_exception_manifest(output_dir, run_id, "fls_generation", reason)
+            finally:
+                if collector and evidence_id:
+                    collector.complete_run(self.metadata.name, evidence_id, "failed")
+                if own_conn and evidence_conn:
+                    evidence_conn.close()
+            return False
 
         # fls errors and partitions without entries, whatever the outcome
         self._log_warnings(result, callbacks)
@@ -379,8 +418,9 @@ class SystemFileListExtractor(BaseExtractor):
 
         The outcomes are those of the fls generation: manifest.json with
         status "ok", "partial", "error" or "cancelled", and the same statistics
-        status. A run is partial when a folder or entry could not be read or
-        a name could not be stored: files can then be missing from the list.
+        status; also after an exception from the walk that is not a cancel.
+        A run is partial when a folder or entry could not be read or a name
+        could not be stored: files can then be missing from the list.
         Links that were not followed and special files are named, and do not
         change the status.
 
@@ -432,6 +472,34 @@ class SystemFileListExtractor(BaseExtractor):
                 self._write_folder_manifest(output_dir, run_id, folder_info, partial, "cancelled")
             if collector and evidence_id:
                 collector.complete_run(self.metadata.name, evidence_id, "cancelled")
+            return False
+        except Exception as exc:
+            # Not a cancel: the run ends as a failed walk ends (#229). The
+            # rows written so far stay in the file list.
+            # As abort_extraction (#153): the error is reported first, and
+            # the statistics end also when the manifest cannot be written; an
+            # error of that write passes on. run_extraction closes the
+            # connection it opened.
+            reason = generation_exception_text(exc)
+            callbacks.on_error("Generation failed", reason)
+            LOGGER.error("File list generation failed: %s", reason, exc_info=True)
+            try:
+                self._write_exception_manifest(
+                    output_dir, run_id, FOLDER_SOURCE, reason,
+                    {
+                        "accessed_time_reason": None,
+                        **folder_info,
+                        # As the generator records them (folder_generator)
+                        "file_times": "stored" if store_file_times else "not_stored",
+                        "accessed_time": (
+                            "stored" if store_file_times and store_accessed_time else "not_stored"
+                        ),
+                        "links_followed": False,
+                    },
+                )
+            finally:
+                if collector and evidence_id:
+                    collector.complete_run(self.metadata.name, evidence_id, "failed")
             return False
 
         self._log_left_out(result, callbacks)
@@ -698,6 +766,35 @@ class SystemFileListExtractor(BaseExtractor):
             "partition_detection": result.partition_detection,
             "partitions": result.partitions,
             "notes": result.notes,
+        }
+        (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+    def _write_exception_manifest(
+        self,
+        output_dir: Path,
+        run_id: str,
+        source: str,
+        reason: str,
+        known: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """
+        Write manifest.json of a generation that ended on an exception (#229).
+
+        The generator handed over no result, so the manifest has the status
+        "error", the reason (type and text of the exception) and a note that
+        says what is not known. It has no partition records, no counts and
+        no record of what a folder walk left out. ``known``: what the
+        extractor knows of the run without the generator (for a folder: the
+        folder and whether the file times are stored).
+        """
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "source": source,
+            "run_id": run_id,
+            "status": "error",
+            "error": reason,
+            **(known or {}),
+            "notes": [GENERATION_EXCEPTION_NOTE],
         }
         (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 

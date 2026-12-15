@@ -72,14 +72,10 @@ OWN_INJECTION = {
 }
 
 # Extractors whose output folder keeps the earlier run as the last run after
-# a failed run, with the reason. The rest of the test holds for them.
-EARLIER_RUN_STAYS_LAST = {
-    "cache_firefox": (
-        "a run that ends with an error writes only manifest.partial.json in its "
-        "run folder (#97, #117), so an earlier run folder with a manifest.json "
-        "stays the last run"
-    ),
-}
+# a failed run, with the reason. The rest of the test holds for them. Firefox
+# Cache was one until #229: its failed discovery wrote only
+# manifest.partial.json, so an earlier run folder stayed the last run.
+EARLIER_RUN_STAYS_LAST: dict[str, str] = {}
 
 # Extractors without a discovery step, with the reason
 NO_DISCOVERY = {

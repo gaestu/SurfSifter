@@ -16,6 +16,10 @@ file list, or without a case and evidence database to open, ends with an
 error and the request to run the File List extractor. It used to log
 "file_list not available" and end with "No Firefox cache files found" and
 success.
+
+Such a run writes ``manifest.json`` of its run folder with status ``error``
+and the reason, as the other extractors do since #153 (issue #229; it used
+to write only ``manifest.partial.json``): it is neither ingested nor reused.
 """
 from __future__ import annotations
 
@@ -33,6 +37,7 @@ from extractors._shared.file_list_discovery import (
     FILE_LIST_REQUIRED_TITLE,
     FileListQueryError,
 )
+from extractors._shared.output_reuse import has_reusable_output, unusable_run_status
 from extractors.browser.firefox.cache import CacheFirefoxExtractor
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
@@ -120,13 +125,21 @@ def assert_ended_with_error(ok, callbacks, collector, partition, output_dir, tit
     assert not [text for text in texts if "No Firefox cache files found" in text]
     assert not [text for text in texts if "File list lookup" in text]
 
-    # No manifest that ingestion would take for a finished run; the partial
-    # manifest of the run says error and why
-    assert list(output_dir.rglob("manifest.json")) == []
-    partial = json.loads((output_dir / RUN_ID / "manifest.partial.json").read_text())
-    assert partial["status"] == "error"
-    assert partial["notes"] == [message]
-    assert partial["files"] == []
+    # The manifest of the run says error and why (#229, as the other
+    # extractors since #153); it is not ingested and not reused
+    assert list(output_dir.rglob("manifest.json")) == [output_dir / RUN_ID / "manifest.json"]
+    assert not (output_dir / RUN_ID / "manifest.partial.json").exists()
+    manifest = json.loads((output_dir / RUN_ID / "manifest.json").read_text())
+    assert manifest["status"] == "error"
+    assert manifest["notes"] == [message]
+    assert manifest["files"] == []
+    assert manifest["run_id"] == RUN_ID
+    extractor = CacheFirefoxExtractor()
+    assert extractor.can_run_ingestion(output_dir) == (
+        False, "Extraction status is 'error', not 'ok'. Re-run extraction."
+    )
+    assert unusable_run_status(output_dir) == "error"
+    assert has_reusable_output(extractor, output_dir) is False
 
     # The evidence is not read
     assert partition.scanned_patterns == []
