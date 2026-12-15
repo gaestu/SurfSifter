@@ -7,9 +7,9 @@ import re
 import stat as stat_module
 import sys
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from .logging import get_logger
 
@@ -448,6 +448,268 @@ def open_ewf_partition(
     )
 
 
+@dataclass
+class PathSearch:
+    """
+    What one search for many patterns found (``EvidenceFS.search_paths``).
+
+    ``paths`` has an entry for every pattern that was given, in the order
+    the patterns were given: the paths that ``iter_paths(pattern)`` gives. A
+    path that several patterns find is in the list of each of them. The
+    paths of a pattern are in the order in which the file system lists its
+    folders: for ``PyEwfTskFS`` that is the order of ``iter_paths``; for
+    ``MountedFS`` it is the order of the host, which ``iter_paths`` has with
+    Python 3.12 (how ``Path.rglob`` orders folders depends on the version).
+
+    ``errors`` has the patterns whose search ended with an error; such a
+    pattern has no paths. The errors are kept as they were raised, so a
+    result holds what they refer to until it is dropped.
+
+    ``folders_listed`` is the number of folders that the search by folder
+    levels opened and listed (0 where ``iter_paths`` did all the searching,
+    as in the base class).
+    """
+
+    paths: Dict[str, List[str]] = field(default_factory=dict)
+    errors: Dict[str, Exception] = field(default_factory=dict)
+    folders_listed: int = 0
+
+
+def _is_level_pattern(pattern: str) -> bool:
+    """
+    True for a pattern that ``PyEwfTskFS`` and ``MountedFS`` match level by
+    level: it has a ``/`` and no ``**``. Any other pattern is matched against
+    the whole path.
+    """
+    return "/" in pattern and "**" not in pattern
+
+
+def _search_one_by_one(fs: "EvidenceFS", patterns: Iterable[str], search: PathSearch) -> None:
+    """
+    ``iter_paths`` once for every pattern that ``search`` does not hold yet.
+
+    An error of a search is kept for its pattern; the other patterns are
+    still searched.
+    """
+    for pattern in patterns:
+        if pattern in search.paths:
+            continue
+        try:
+            search.paths[pattern] = list(fs.iter_paths(pattern))
+        except Exception as error:
+            search.paths[pattern] = []
+            search.errors[pattern] = error
+
+
+class _PatternLevel:
+    """One folder level of the patterns of a search, with the levels below it."""
+
+    __slots__ = ("text", "name", "below", "ends", "ends_as_folder", "ends_failed", "folders_failed")
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        # The name the level stands for; None if it holds a wildcard
+        self.name = _unescape_glob_level(text)
+        self.below: Dict[str, "_PatternLevel"] = {}
+        # Numbers of the searches whose last level this is: every kind of
+        # entry counts, or (the pattern ends with "/") folders only
+        self.ends: List[int] = []
+        self.ends_as_folder: List[int] = []
+        # The search of this level failed: for the patterns that end here
+        # (``ends``), or for those that need a folder here (``ends_as_folder``
+        # and all below)
+        self.ends_failed = False
+        self.folders_failed = False
+
+
+# What ``matches`` of ``_LevelSearch.run`` gives for one of its two answers:
+# the paths, or the error that ended the lookup
+_Matches = Union[List[str], Exception]
+
+
+class _LevelSearch:
+    """
+    The patterns of one search, grouped by their folder levels.
+
+    Patterns that have the same levels are one search: empty levels (a
+    leading or a doubled ``/``) do not count, as in ``iter_paths``. A level
+    that several patterns share is one ``_PatternLevel``, so the file system
+    class matches it once for every folder it is looked for in.
+    """
+
+    def __init__(self, folders_only_at_slash: bool) -> None:
+        # True: a pattern that ends with "/" finds folders only (PyEwfTskFS)
+        self._folders_only_at_slash = folders_only_at_slash
+        self.root = _PatternLevel("")
+        self._number_of: Dict[Tuple[Tuple[str, ...], bool], int] = {}
+        self._patterns: List[List[str]] = []
+        self.found: List[List[str]] = []
+        self.failed: List[Optional[Exception]] = []
+
+    def add(self, pattern: str) -> None:
+        levels = tuple(level for level in pattern.split("/") if level)
+        as_folder = self._folders_only_at_slash and pattern.endswith("/")
+        number = self._number_of.get((levels, as_folder))
+        if number is not None:
+            if pattern not in self._patterns[number]:
+                self._patterns[number].append(pattern)
+            return
+        number = len(self._patterns)
+        self._number_of[(levels, as_folder)] = number
+        self._patterns.append([pattern])
+        self.found.append([])
+        self.failed.append(None)
+        node = self.root
+        for level in levels:
+            below = node.below.get(level)
+            if below is None:
+                below = node.below[level] = _PatternLevel(level)
+            node = below
+        (node.ends_as_folder if as_folder else node.ends).append(number)
+
+    @property
+    def different(self) -> int:
+        """Number of searches the patterns are (patterns with the same levels are one)."""
+        return len(self._patterns)
+
+    def _fail(self, numbers: List[int], error: Exception) -> None:
+        for number in numbers:
+            if self.failed[number] is None:
+                self.failed[number] = error
+
+    def _fail_ends(self, level: _PatternLevel, error: Exception) -> None:
+        """The lookup of the entries of a level failed: the patterns that end at it have failed."""
+        level.ends_failed = True
+        self._fail(level.ends, error)
+
+    def _fail_folders(self, level: _PatternLevel, error: Exception) -> None:
+        """The lookup of the folders of a level failed: the patterns that end
+        at it with ``/`` and all that go on below it have failed."""
+        level.folders_failed = True
+        self._fail(level.ends_as_folder, error)
+        pending = list(level.below.values())
+        while pending:
+            current = pending.pop()
+            current.ends_failed = current.folders_failed = True
+            self._fail(current.ends + current.ends_as_folder, error)
+            pending.extend(current.below.values())
+
+    def run(
+        self,
+        matches: Callable[[_PatternLevel, str, bool, bool], Tuple[_Matches, _Matches]],
+    ) -> None:
+        """
+        Go down the folders level by level.
+
+        ``matches(level, folder, want_any, want_folders)`` gives two answers
+        about the entries of ``folder`` that the level matches: the paths of
+        all of them (for the patterns that end at the level) and the paths of
+        those that are folders (for the patterns that go on, or end with
+        ``/``); each only if it is asked for. An answer is a list of paths or
+        the error that ended its lookup, which ends the patterns the answer
+        is for. An error that ``matches`` raises ends both.
+
+        The folders are kept in a list, not on the call stack: a pattern
+        built from a path of the evidence can have any number of levels. A
+        folder and all below it are finished before the next folder of the
+        same level, so every pattern gets its paths in the order of the
+        listings.
+        """
+        pending: List[Tuple[_PatternLevel, str]] = [(self.root, "")]
+        while pending:
+            node, folder = pending.pop()
+            if node.folders_failed:
+                continue
+            found_below: List[Tuple[_PatternLevel, List[str]]] = []
+            for level in node.below.values():
+                want_any = bool(level.ends) and not level.ends_failed
+                want_folders = bool(level.below or level.ends_as_folder) and not level.folders_failed
+                if not (want_any or want_folders):
+                    continue
+                try:
+                    any_paths, folder_paths = matches(level, folder, want_any, want_folders)
+                except Exception as error:
+                    any_paths = folder_paths = error
+                if want_any:
+                    if isinstance(any_paths, Exception):
+                        self._fail_ends(level, any_paths)
+                    else:
+                        for number in level.ends:
+                            self.found[number].extend(any_paths)
+                if want_folders:
+                    if isinstance(folder_paths, Exception):
+                        self._fail_folders(level, folder_paths)
+                        continue
+                    for number in level.ends_as_folder:
+                        self.found[number].extend(folder_paths)
+                    if level.below:
+                        found_below.append((level, folder_paths))
+            # Last in, first out: the first folder of a level is next
+            for level, folder_paths in found_below:
+                pending.extend((level, path) for path in reversed(folder_paths))
+
+    def write_to(self, search: PathSearch) -> None:
+        """Put what was found, and what failed, into ``search`` for every pattern."""
+        for number, patterns in enumerate(self._patterns):
+            error = self.failed[number]
+            for pattern in patterns:
+                if error is not None:
+                    search.paths[pattern] = []
+                    search.errors[pattern] = error
+                else:
+                    search.paths[pattern] = list(self.found[number])
+
+
+def _search_by_levels(
+    fs: "EvidenceFS",
+    patterns: Iterable[str],
+    matches: Callable[[_PatternLevel, str, bool, bool], Tuple[_Matches, _Matches]],
+    *,
+    folders_only_at_slash: bool,
+    root_is_a_path: bool,
+    folders_listed: Callable[[], int],
+) -> PathSearch:
+    """
+    ``search_paths`` of a file system class that matches a pattern level by
+    level: the patterns of that kind (``_is_level_pattern``) are grouped by
+    their levels and answered by ``matches`` (see ``_LevelSearch.run``); any
+    other pattern is searched on its own with ``fs.iter_paths``.
+
+    Args:
+        folders_only_at_slash: A pattern that ends with ``/`` finds folders only
+        root_is_a_path: A pattern without a level (only ``/``) finds the root, as ``""``
+        folders_listed: Gives, after the search, the number of folders that were listed
+    """
+    patterns = list(patterns)
+    search = PathSearch()
+    levels = _LevelSearch(folders_only_at_slash=folders_only_at_slash)
+    others: List[str] = []
+    for pattern in patterns:
+        if _is_level_pattern(pattern):
+            levels.add(pattern)
+        else:
+            others.append(pattern)
+
+    if root_is_a_path:
+        for number in levels.root.ends + levels.root.ends_as_folder:
+            levels.found[number].append("")
+    levels.run(matches)
+    levels.write_to(search)
+    search.folders_listed = folders_listed()
+    _search_one_by_one(fs, others, search)
+    # In the order the patterns were given
+    search.paths = {pattern: search.paths[pattern] for pattern in patterns}
+
+    LOGGER.info(
+        "%s.search_paths: %d patterns (%d searches by folder levels, %d on their own), "
+        "%d folders listed, %d patterns with a result, %d failed",
+        type(fs).__name__, len(search.paths), levels.different, len(dict.fromkeys(others)),
+        search.folders_listed,
+        sum(1 for found in search.paths.values() if found), len(search.errors),
+    )
+    return search
+
+
 class EvidenceFS(ABC):
     """Abstract read-only view over an evidence filesystem."""
 
@@ -459,6 +721,25 @@ class EvidenceFS(ABC):
         A path from the evidence that is part of the pattern is passed
         through ``escape_glob`` first.
         """
+
+    def search_paths(self, patterns: Iterable[str]) -> PathSearch:
+        """
+        Search for many patterns at once.
+
+        The result holds, for every pattern, the paths that
+        ``iter_paths(pattern)`` gives (for their order see ``PathSearch``);
+        so it also says which patterns found a path. A caller with many patterns uses this
+        in place of one ``iter_paths`` call per pattern: ``PyEwfTskFS`` and
+        ``MountedFS`` open and list every folder once for all patterns (#225).
+
+        An error ends only the search of the patterns it concerns; it is
+        kept in ``PathSearch.errors`` and not raised.
+
+        This implementation calls ``iter_paths`` once per different pattern.
+        """
+        search = PathSearch()
+        _search_one_by_one(self, patterns, search)
+        return search
 
     @abstractmethod
     def open_for_read(self, path: str) -> BinaryIO:
@@ -600,6 +881,36 @@ class EvidenceFS(ABC):
         pattern = f"{escape_glob(normalized)}/**/*"
         for path in self.iter_paths(pattern):
             yield path
+
+
+class _TskFolderListing:
+    """The entries of one folder of a ``PyEwfTskFS``, read once per search."""
+
+    __slots__ = ("entries", "opened", "complete", "open_error", "read_error", "_lower_names")
+
+    def __init__(self) -> None:
+        self._lower_names: Optional[Set[str]] = None
+        # (name, name in lower case, short name in lower case, is a folder),
+        # in the order of the file system
+        self.entries: List[Tuple[str, str, str, bool]] = []
+        # False: the folder could not be opened (it is not there)
+        self.opened = False
+        # False: reading the entries ended early with an IOError or OSError
+        self.complete = True
+        # An error that is neither of the two, at opening or while reading
+        self.open_error: Optional[Exception] = None
+        self.read_error: Optional[Exception] = None
+
+    @property
+    def error(self) -> Optional[Exception]:
+        return self.open_error or self.read_error
+
+    def has_name(self, lower_name: str) -> bool:
+        """True if an entry has the name or the short name, compared without case."""
+        if self._lower_names is None:
+            self._lower_names = {lower for _name, lower, _short, _folder in self.entries}
+            self._lower_names.update(short for _name, _lower, short, _folder in self.entries if short)
+        return lower_name in self._lower_names
 
 
 class PyEwfTskFS(EvidenceFS):
@@ -998,6 +1309,194 @@ class PyEwfTskFS(EvidenceFS):
 
         LOGGER.debug("PyEwfTskFS.iter_paths(%s) walked %d paths, matched %d",
                     glob_pattern, walk_count, match_count)
+
+    def search_paths(self, patterns: Iterable[str]) -> PathSearch:
+        """
+        Search for many patterns at once (see ``EvidenceFS.search_paths``).
+
+        The patterns that ``iter_paths`` searches level by level (a ``/`` and
+        no ``**``) are grouped by their levels. Every folder is opened and
+        listed once, for all patterns that go through it, and a level that is
+        not there ends all patterns below it. Patterns that differ only in a
+        leading or a doubled ``/`` are one search. A folder is opened by its
+        path, as ``iter_paths`` opens it. A folder counts once per spelling
+        of its path: patterns that write a level in different case can list
+        it once each.
+
+        A level without a wildcard is opened by its name, as ``iter_paths``
+        does, unless the listing of its folder shows that no such name is
+        there (no name of it fits, also not in another case or as a short
+        name). A name with ``:`` and a name in a listing that could not be
+        read completely are always opened.
+
+        Any other pattern is searched on its own with ``iter_paths``.
+        """
+        listings: Dict[str, _TskFolderListing] = {}
+        return _search_by_levels(
+            self,
+            patterns,
+            lambda level, folder, want_any, want_folders: self._level_matches(
+                level, folder, want_any, want_folders, listings
+            ),
+            folders_only_at_slash=True,
+            # A pattern without a level (only "/") names the root
+            root_is_a_path=True,
+            folders_listed=lambda: sum(1 for listing in listings.values() if listing.opened),
+        )
+
+    def _folder_listing(
+        self, folder: str, listings: Dict[str, "_TskFolderListing"],
+    ) -> "_TskFolderListing":
+        """
+        The listing of a folder, read once per search.
+
+        ``IOError`` and ``OSError`` mean, as in ``iter_paths``, that the
+        folder is not there (it could not be opened) or that the listing ends
+        early. Any other error is kept in the listing.
+        """
+        listing = listings.get(folder)
+        if listing is not None:
+            return listing
+        listing = listings[folder] = _TskFolderListing()
+        dir_type = self._pytsk3.TSK_FS_META_TYPE_DIR
+        try:
+            directory = self._fs.open_dir(path="/" + folder if folder else "/")
+        except (IOError, OSError) as error:
+            LOGGER.debug("Cannot open directory %s: %s", folder, error)
+            return listing
+        except Exception as error:
+            listing.open_error = error
+            return listing
+        listing.opened = True
+        try:
+            for entry in directory:
+                name_info = entry.info.name
+                name = getattr(name_info, "name", b"").decode("utf-8", "ignore")
+                short_name = getattr(name_info, "shrt_name", None) or b""
+                meta = entry.info.meta
+                listing.entries.append((
+                    name,
+                    name.lower(),
+                    short_name.decode("utf-8", "ignore").lower() if isinstance(short_name, bytes) else "",
+                    bool(meta and meta.type == dir_type),
+                ))
+        except (IOError, OSError) as error:
+            LOGGER.debug("Listing of directory %s ended early: %s", folder, error)
+            listing.complete = False
+        except Exception as error:
+            listing.read_error = error
+        return listing
+
+    def _level_matches(
+        self,
+        level: _PatternLevel,
+        folder: str,
+        want_any: bool,
+        want_folders: bool,
+        listings: Dict[str, "_TskFolderListing"],
+    ) -> Tuple[_Matches, _Matches]:
+        """
+        The entries of ``folder`` that one level of a pattern matches, as
+        ``_targeted_glob`` finds them: all of them (the level is the last of
+        a pattern) and those that are folders (the pattern goes on, or ends
+        with ``/``). See ``_LevelSearch.run`` for the two answers.
+
+        A level with a wildcard reads the listing for both answers, so an
+        error of the listing ends both. A level that names one entry looks
+        it up once for each answer, as ``_targeted_glob`` does for a pattern
+        that ends at the level and for one that goes on; an error of one
+        lookup does not end the patterns of the other.
+        """
+        listing = self._folder_listing(folder, listings)
+
+        if level.name is None:
+            if listing.error is not None:
+                raise listing.error
+            any_paths: List[str] = []
+            folder_paths: List[str] = []
+            wildcard = level.text.lower()
+            for name, lower, _short, is_folder in listing.entries:
+                if name in {".", ".."} or not name:
+                    continue
+                if fnmatch.fnmatch(lower, wildcard):
+                    path = f"{folder}/{name}" if folder else name
+                    any_paths.append(path)
+                    if is_folder:
+                        folder_paths.append(path)
+            return any_paths, folder_paths
+
+        def lookup(as_folder: bool) -> _Matches:
+            try:
+                path = self._named_entry(level.name, folder, listing, listings, as_folder=as_folder)
+            except Exception as error:
+                return error
+            return [] if path is None else [path]
+
+        return (
+            lookup(False) if want_any else [],
+            lookup(True) if want_folders else [],
+        )
+
+    def _named_entry(
+        self,
+        name: str,
+        folder: str,
+        listing: "_TskFolderListing",
+        listings: Dict[str, "_TskFolderListing"],
+        *,
+        as_folder: bool,
+    ) -> Optional[str]:
+        """
+        The path of the entry ``name`` of ``folder``, or None if there is
+        none; with ``as_folder`` only a folder counts.
+
+        The steps are those of ``_targeted_glob``: the name is opened as
+        written, and if that fails, the first name of the listing that
+        differs only in case is taken. The listing of the folder, which is
+        read once, saves the steps for a name that is not there: if no name
+        of it fits, nothing is opened. Most levels of the patterns of a
+        browser are of that kind.
+        """
+        written_path = f"{folder}/{name}" if folder else name
+        lower_name = name.lower()
+
+        if (
+            listing.opened
+            and listing.complete
+            and listing.error is None
+            and name not in {".", ".."}
+            and ":" not in name
+            and not listing.has_name(lower_name)
+        ):
+            return None
+
+        # 1. The name as written. A folder that opens is listed here, once:
+        # the levels below it use this listing
+        if not as_folder:
+            try:
+                self._fs.open(path="/" + written_path)
+                return written_path
+            except (IOError, OSError):
+                pass
+        opened = self._folder_listing(written_path, listings)
+        if opened.open_error is not None:
+            raise opened.open_error
+        if opened.opened:
+            return written_path
+
+        # 2. The first name of the listing that differs only in case. An
+        # error while the listing was read counts only if no entry read
+        # before it has the name
+        if listing.open_error is not None:
+            raise listing.open_error
+        for entry_name, lower, _short, is_folder in listing.entries:
+            if lower == lower_name:
+                if as_folder and not is_folder:
+                    return None
+                return f"{folder}/{entry_name}" if folder else entry_name
+        if listing.read_error is not None:
+            raise listing.read_error
+        return None
 
     def _can_use_targeted_search(self, pattern: str) -> bool:
         """
@@ -1685,6 +2184,93 @@ class MountedFS(EvidenceFS):
                 fnmatch.fnmatch(name, level) for name, level in zip(names, levels)
             ):
                 yield rel
+
+    def search_paths(self, patterns: Iterable[str]) -> PathSearch:
+        """
+        Search for many patterns at once (see ``EvidenceFS.search_paths``).
+
+        The patterns that ``iter_paths`` matches level by level (a ``/`` and
+        no ``**``) are grouped by their levels, and only the folders that a
+        pattern leads into are listed, each once; ``iter_paths`` walks the
+        whole evidence folder for every pattern. As there, a symbolic link is
+        not followed, a folder that cannot be opened holds nothing, an entry
+        whose kind cannot be read is no folder, and a name is compared as the
+        host compares it. Patterns that differ only in a leading or a doubled
+        ``/`` are one search.
+
+        Two differences from ``iter_paths``, which meets every entry of the
+        evidence folder for every pattern:
+
+        - An error while the entries of a folder are read ends the patterns
+          that go through that folder, with the error; there it is raised
+          for every pattern.
+        - On Windows a junction is a link like a symbolic link and is not
+          followed (``_is_link_entry``, as in ``walk_files``); ``iter_paths``
+          goes into one.
+
+        Any other pattern is searched on its own with ``iter_paths``.
+        """
+        # folder -> its entries, or the error that reading them raised
+        listings: Dict[str, Any] = {}
+
+        def matches(level, folder, want_any, want_folders):  # noqa: ARG001
+            entries = listings.get(folder)
+            if entries is None:
+                try:
+                    entries = self._folder_entries(folder)
+                except Exception as error:
+                    entries = error
+                listings[folder] = entries
+            if isinstance(entries, Exception):
+                raise entries
+            any_paths: List[str] = []
+            folder_paths: List[str] = []
+            for name, is_folder in entries:
+                if fnmatch.fnmatch(name, level.text):
+                    path = f"{folder}/{name}" if folder else name
+                    any_paths.append(path)
+                    if is_folder:
+                        folder_paths.append(path)
+            return any_paths, folder_paths
+
+        return _search_by_levels(
+            self,
+            patterns,
+            matches,
+            folders_only_at_slash=False,
+            # A pattern without a level finds nothing, as in iter_paths
+            root_is_a_path=False,
+            folders_listed=lambda: len(listings),
+        )
+
+    def _folder_entries(self, folder: str) -> List[Tuple[str, bool]]:
+        """
+        (name, is a folder) of every entry of a folder of the evidence, in
+        the order of the host. ``folder`` is a path that a search found:
+        relative to the mount point, made of names of entries.
+
+        A link to a folder (a symbolic link, a junction) is not a folder
+        here, so the search never leaves the evidence folder through one.
+        An entry whose kind cannot be read is not a folder either, and a
+        folder that cannot be opened gives no entries, both as in
+        ``Path.rglob``. An error while the entries are read is raised.
+        """
+        host_folder = self.mount_point.joinpath(*folder.split("/")) if folder else self.mount_point
+        try:
+            listing = os.scandir(host_folder)
+        except OSError as error:
+            LOGGER.debug("Cannot list directory %s: %s", folder, error)
+            return []
+        entries: List[Tuple[str, bool]] = []
+        with listing:
+            for entry in listing:
+                try:
+                    is_folder = entry.is_dir(follow_symlinks=False) and not _is_link_entry(entry)
+                except OSError as error:
+                    LOGGER.debug("Kind of %s in directory %s not read: %s", entry.name, folder, error)
+                    is_folder = False
+                entries.append((entry.name, is_folder))
+        return entries
 
     def open_for_read(self, path: str) -> BinaryIO:
         resolved = self._resolve_under_mount(path)

@@ -286,10 +286,8 @@ class FailingSearchFS(PartitionFS):
         super().__init__(root, partition_index)
         self.fail_on = fail_on
 
-    def iter_paths(self, glob_pattern: str):
-        if self.fail_on in glob_pattern:
-            raise OSError("bad sector")
-        return super().iter_paths(glob_pattern)
+    def search_error(self, pattern: str):
+        return OSError("bad sector") if self.fail_on in pattern else None
 
 
 class TestFailedCacheStorageSearch:

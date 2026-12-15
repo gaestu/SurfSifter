@@ -9,12 +9,14 @@ Extracted from extractor.py, added partition tracking and warning support
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from .._patterns import (
     CHROMIUM_BROWSERS,
     get_artifact_patterns,
     get_patterns_for_root,
+    searched_patterns_label,
+    searched_patterns_line,
 )
 from .._parsers import extract_profile_from_path as _extract_profile_from_path_shared
 from ._schemas import (
@@ -26,6 +28,7 @@ from ._schemas import (
 from core.logging import get_logger
 
 if TYPE_CHECKING:
+    from core.evidence_fs import PathSearch
     from ....callbacks import ExtractorCallbacks
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
@@ -43,6 +46,11 @@ def discover_extensions(
     """
     Discover all Chromium browser extensions from evidence.
 
+    The filesystem is searched once for the manifest patterns of all
+    browsers and embedded roots (``EvidenceFS.search_paths``), not once per
+    pattern (#225). The browser of a manifest is the browser of the pattern
+    that found it.
+
     Args:
         evidence_fs: Evidence filesystem interface
         browsers: List of browser keys to search
@@ -54,55 +62,38 @@ def discover_extensions(
     """
     extensions = []
 
-    for browser_key in browsers:
-        if browser_key not in CHROMIUM_BROWSERS:
-            continue
+    keys: List[Tuple[str, Optional[List[str]]]] = [
+        (browser_key, None) for browser_key in browsers if browser_key in CHROMIUM_BROWSERS
+    ]
+    if embedded_roots:
+        keys.append(("chromium_embedded", embedded_roots))
+
+    search = evidence_fs.search_paths([
+        pattern
+        for browser_key, roots in keys
+        for pattern in manifest_patterns(browser_key, roots)
+    ])
+
+    for browser_key, roots in keys:
         extensions.extend(
             discover_browser_extensions(
                 evidence_fs,
                 browser_key,
                 callbacks,
-                embedded_roots=None,
+                embedded_roots=roots,
                 warning_collector=warning_collector,
-            )
-        )
-
-    if embedded_roots:
-        extensions.extend(
-            discover_browser_extensions(
-                evidence_fs,
-                "chromium_embedded",
-                callbacks,
-                embedded_roots=embedded_roots,
-                warning_collector=warning_collector,
+                search=search,
             )
         )
 
     return extensions
 
 
-def discover_browser_extensions(
-    evidence_fs,
-    browser: str,
-    callbacks: "ExtractorCallbacks",
-    *,
-    embedded_roots: Optional[List[str]] = None,
-    warning_collector: Optional["ExtractionWarningCollector"] = None,
-) -> List[Dict[str, Any]]:
+def manifest_patterns(browser: str, embedded_roots: Optional[List[str]] = None) -> List[str]:
     """
-    Discover extensions for a specific Chromium browser.
-
-    Args:
-        evidence_fs: Evidence filesystem interface
-        browser: Browser key (chrome, edge, brave, opera, etc.)
-        callbacks: Extractor callbacks for progress/logging
-        warning_collector: Optional warning collector for schema discovery
-
-    Returns:
-        List of extension info dicts
+    Patterns of the ``manifest.json`` files of the extensions of a browser
+    key, or of the embedded roots for ``chromium_embedded``.
     """
-    extensions = []
-
     patterns: List[str] = []
     if browser in CHROMIUM_BROWSERS:
         try:
@@ -115,8 +106,51 @@ def discover_browser_extensions(
             patterns.extend(get_patterns_for_root(root, "extensions", flat_profile=False))
             patterns.extend(get_patterns_for_root(root, "extensions", flat_profile=True))
 
+    # Add manifest.json suffix to extension directory patterns
+    return [
+        pattern if pattern.endswith("manifest.json") else f"{pattern}{EXTENSION_MANIFEST_PATTERN}"
+        for pattern in patterns
+    ]
+
+
+def discover_browser_extensions(
+    evidence_fs,
+    browser: str,
+    callbacks: "ExtractorCallbacks",
+    *,
+    embedded_roots: Optional[List[str]] = None,
+    warning_collector: Optional["ExtractionWarningCollector"] = None,
+    search: Optional["PathSearch"] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Discover extensions for a specific Chromium browser.
+
+    Args:
+        evidence_fs: Evidence filesystem interface
+        browser: Browser key (chrome, edge, brave, opera, etc.)
+        callbacks: Extractor callbacks for progress/logging
+        warning_collector: Optional warning collector for schema discovery
+        search: A search of ``evidence_fs`` that holds the patterns of
+            ``manifest_patterns(browser, embedded_roots)``
+            (``EvidenceFS.search_paths``); without it they are searched here
+
+    Returns:
+        List of extension info dicts
+    """
+    extensions = []
+
+    patterns = manifest_patterns(browser, embedded_roots)
     if not patterns:
         return extensions
+
+    if search is None:
+        search = evidence_fs.search_paths(patterns)
+    callbacks.on_log(
+        searched_patterns_line(
+            searched_patterns_label(browser), "extension manifest", patterns, search,
+        ),
+        "info",
+    )
 
     # Two patterns can find the same manifest (the patterns of a browser come
     # with and without a leading "/"): it is parsed, logged and checked for
@@ -124,37 +158,34 @@ def discover_browser_extensions(
     parsed_paths: set[str] = set()
 
     for pattern in patterns:
-        # Add manifest.json suffix to extension directory patterns
-        if not pattern.endswith("manifest.json"):
-            pattern = f"{pattern}{EXTENSION_MANIFEST_PATTERN}"
+        error = search.errors.get(pattern)
+        if error is not None:
+            LOGGER.debug("Pattern %s failed: %s", pattern, error)
+            continue
 
-        try:
-            for path_str in evidence_fs.iter_paths(pattern):
-                if path_str in parsed_paths:
-                    continue
-                parsed_paths.add(path_str)
-                try:
-                    ext_info = _parse_extension_manifest(
-                        evidence_fs,
-                        path_str,
-                        browser,
-                        warning_collector=warning_collector,
+        for path_str in search.paths[pattern]:
+            if path_str in parsed_paths:
+                continue
+            parsed_paths.add(path_str)
+            try:
+                ext_info = _parse_extension_manifest(
+                    evidence_fs,
+                    path_str,
+                    browser,
+                    warning_collector=warning_collector,
+                )
+                if ext_info:
+                    extensions.append(ext_info)
+                    callbacks.on_log(f"Found {browser} extension: {ext_info['name']}", "info")
+
+            except Exception as e:
+                LOGGER.debug("Failed to parse extension at %s: %s", path_str, e)
+                # Record parse error as warning
+                if warning_collector:
+                    warning_collector.add_json_parse_error(
+                        filename=path_str,
+                        error=str(e),
                     )
-                    if ext_info:
-                        extensions.append(ext_info)
-                        callbacks.on_log(f"Found {browser} extension: {ext_info['name']}", "info")
-
-                except Exception as e:
-                    LOGGER.debug("Failed to parse extension at %s: %s", path_str, e)
-                    # Record parse error as warning
-                    if warning_collector:
-                        warning_collector.add_json_parse_error(
-                            filename=path_str,
-                            error=str(e),
-                        )
-
-        except Exception as e:
-            LOGGER.debug("Pattern %s failed: %s", pattern, e)
 
     return extensions
 

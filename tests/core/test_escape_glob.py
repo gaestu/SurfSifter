@@ -212,8 +212,10 @@ def test_the_walk_of_the_base_class_escapes_the_folder():
 # -- no pattern is built from a path that is not escaped ----------------------
 #
 # A scan of the source code for one form this code base has used: a call of
-# iter_paths with an f-string as its argument (also as glob_pattern=). Every
-# value put into such a string must be a call of escape_glob.
+# iter_paths with an f-string as its argument (also as glob_pattern=), or of
+# search_paths with f-strings in its argument (a list or a comprehension of
+# them, #225). Every value put into such a string must be a call of
+# escape_glob.
 #
 # What it does not see: a pattern that is built first and passed as a variable
 # (get_patterns_for_root and the two places in Chromium Cache are of that
@@ -227,9 +229,16 @@ def unescaped_patterns(root: Path) -> list[str]:
         where = path.relative_to(root)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or getattr(node.func, "attr", "") != "iter_paths":
+            if not isinstance(node, ast.Call):
                 continue
-            for argument in node.args + [keyword.value for keyword in node.keywords]:
+            called = getattr(node.func, "attr", "")
+            if called not in ("iter_paths", "search_paths"):
+                continue
+            arguments = node.args + [keyword.value for keyword in node.keywords]
+            if called == "search_paths":
+                # The patterns are the elements of the argument
+                arguments = [inner for argument in arguments for inner in ast.walk(argument)]
+            for argument in arguments:
                 if not isinstance(argument, ast.JoinedStr):
                     continue
                 for value in argument.values:
@@ -257,10 +266,12 @@ def test_the_scan_finds_what_it_looks_for(tmp_path):
         "    b = fs.iter_paths(f'{escape_glob(folder)}/V01*.log')\n"
         "    c = fs.iter_paths('Users/*/History')\n"
         "    d = fs.iter_paths(f'{escape_glob(folder)}/{name}')\n"
-        "    e = fs.iter_paths(glob_pattern=f'{folder}/*')\n",
+        "    e = fs.iter_paths(glob_pattern=f'{folder}/*')\n"
+        "    g = fs.search_paths([f'{folder}/*', f'{escape_glob(folder)}/*', 'Users/*'])\n"
+        "    h = fs.search_paths(f'{escape_glob(folder)}/{name}' for name in names)\n",
         encoding="utf-8",
     )
 
     assert unescaped_patterns(tmp_path) == [
-        "old.py:3 folder", "old.py:6 name", "old.py:7 folder",
+        "old.py:3 folder", "old.py:6 name", "old.py:7 folder", "old.py:8 folder", "old.py:9 name",
     ]

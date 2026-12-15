@@ -35,7 +35,13 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_patterns_for_root
+from .._patterns import (
+    CHROMIUM_BROWSERS,
+    get_artifact_patterns,
+    get_patterns_for_root,
+    searched_patterns_label,
+    searched_patterns_line,
+)
 from ...._shared.listed_file_copy import remove_partial_output
 from .._parsers import extract_profile_from_path
 from ._schemas import (
@@ -50,6 +56,7 @@ from ._output_names import claim_name, output_prefix
 from core.logging import get_logger
 
 if TYPE_CHECKING:
+    from core.evidence_fs import PathSearch
     from ....callbacks import ExtractorCallbacks
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
@@ -216,6 +223,10 @@ def parse_all_preferences(
     """
     Parse the state files of all browsers on one partition.
 
+    The filesystem is searched once for the state file patterns of all
+    browsers and embedded roots (``EvidenceFS.search_paths``), not once per
+    pattern (#225).
+
     Args:
         evidence_fs: Evidence filesystem interface (one partition)
         browsers: List of browser keys to search
@@ -252,6 +263,12 @@ def parse_all_preferences(
     if embedded_roots:
         keys.append(("chromium_embedded", embedded_roots))
 
+    search = evidence_fs.search_paths([
+        pattern
+        for browser_key, roots in keys
+        for pattern, _kind in state_file_patterns(browser_key, roots)
+    ])
+
     for browser_key, roots in keys:
         browser_result = parse_browser_preferences(
             evidence_fs,
@@ -263,6 +280,7 @@ def parse_all_preferences(
             partition_index=partition_index,
             used_output_names=used_output_names,
             seen_paths=seen_paths,
+            search=search,
         )
         result["extensions"].update(browser_result.get("extensions", {}))
         result["files_parsed"].extend(browser_result.get("files_parsed", []))
@@ -287,6 +305,7 @@ def parse_browser_preferences(
     partition_index: Optional[int] = None,
     used_output_names: Optional[Set[str]] = None,
     seen_paths: Optional[Set[Tuple[str, str]]] = None,
+    search: Optional["PathSearch"] = None,
 ) -> Dict[str, Any]:
     """
     Parse the state files (``Secure Preferences``, ``Preferences``) of one
@@ -302,6 +321,9 @@ def parse_browser_preferences(
         used_output_names: Output names already used in this run
         seen_paths: (browser, path) of the files already parsed on this
             partition; a file in it is skipped, a parsed one is added
+        search: A search of ``evidence_fs`` that holds the patterns of
+            ``state_file_patterns(browser, embedded_roots)``
+            (``EvidenceFS.search_paths``); without it they are searched here
 
     Returns:
         Dict with ``extensions`` (the entry of ``Secure Preferences`` where
@@ -319,50 +341,63 @@ def parse_browser_preferences(
     if seen_paths is None:
         seen_paths = set()
 
-    for pattern, kind in state_file_patterns(browser, embedded_roots):
-        try:
-            for path_str in evidence_fs.iter_paths(pattern):
-                if callbacks.is_cancelled():
-                    return result
+    patterns = state_file_patterns(browser, embedded_roots)
+    if search is None:
+        search = evidence_fs.search_paths([pattern for pattern, _kind in patterns])
+    if patterns:
+        callbacks.on_log(
+            searched_patterns_line(
+                searched_patterns_label(browser), "extension state file",
+                [pattern for pattern, _kind in patterns], search,
+            ),
+            "info",
+        )
 
-                if (browser, path_str) in seen_paths:
-                    continue
-                seen_paths.add((browser, path_str))
+    for pattern, kind in patterns:
+        error = search.errors.get(pattern)
+        if error is not None:
+            LOGGER.debug("Pattern %s failed: %s", pattern, error)
+            continue
 
-                try:
-                    parsed = _parse_single_preferences_file(
-                        evidence_fs,
-                        path_str,
-                        browser,
-                        output_dir,
-                        callbacks,
-                        file_kind=kind,
-                        warning_collector=warning_collector,
-                        partition_index=partition_index,
-                        used_output_names=used_output_names,
-                    )
-                except Exception as e:
-                    # One file that fails does not stop the others
-                    LOGGER.debug("Failed to parse %s: %s", path_str, e, exc_info=True)
-                    parsed = {
-                        "extensions": {},
-                        "file_info": None,
-                        "failure": {
-                            "source_path": path_str,
-                            "partition_index": partition_index,
-                            "file_kind": kind,
-                            "error": f"the file could not be parsed: {e}",
-                        },
-                    }
+        for path_str in search.paths[pattern]:
+            if callbacks.is_cancelled():
+                return result
 
-                entries[kind].update(parsed["extensions"])
-                if parsed.get("file_info"):
-                    result["files_parsed"].append(parsed["file_info"])
-                if parsed.get("failure"):
-                    result["failed_files"].append(parsed["failure"])
+            if (browser, path_str) in seen_paths:
+                continue
+            seen_paths.add((browser, path_str))
 
-        except Exception as e:
-            LOGGER.debug("Pattern %s failed: %s", pattern, e)
+            try:
+                parsed = _parse_single_preferences_file(
+                    evidence_fs,
+                    path_str,
+                    browser,
+                    output_dir,
+                    callbacks,
+                    file_kind=kind,
+                    warning_collector=warning_collector,
+                    partition_index=partition_index,
+                    used_output_names=used_output_names,
+                )
+            except Exception as e:
+                # One file that fails does not stop the others
+                LOGGER.debug("Failed to parse %s: %s", path_str, e, exc_info=True)
+                parsed = {
+                    "extensions": {},
+                    "file_info": None,
+                    "failure": {
+                        "source_path": path_str,
+                        "partition_index": partition_index,
+                        "file_kind": kind,
+                        "error": f"the file could not be parsed: {e}",
+                    },
+                }
+
+            entries[kind].update(parsed["extensions"])
+            if parsed.get("file_info"):
+                result["files_parsed"].append(parsed["file_info"])
+            if parsed.get("failure"):
+                result["failed_files"].append(parsed["failure"])
 
     result["extensions"] = combine_state_entries(
         entries[KIND_SECURE_PREFERENCES],

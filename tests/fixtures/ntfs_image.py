@@ -16,12 +16,12 @@ from pathlib import Path
 from typing import Optional
 
 
-def _program(name: str) -> Optional[str]:
+def find_program(name: str) -> Optional[str]:
     """mkntfs and ntfscp are in an sbin folder, which is not on every search path."""
     return shutil.which(name) or shutil.which(name, path="/usr/sbin:/sbin:/usr/local/sbin")
 
 
-MKNTFS, NTFSCP, EWFACQUIRESTREAM = _program("mkntfs"), _program("ntfscp"), _program("ewfacquirestream")
+MKNTFS, NTFSCP, EWFACQUIRESTREAM = find_program("mkntfs"), find_program("ntfscp"), find_program("ewfacquirestream")
 PROGRAMS_MISSING = not (MKNTFS and NTFSCP and EWFACQUIRESTREAM)
 PROGRAMS_MISSING_REASON = "mkntfs, ntfscp (ntfs-3g) or ewfacquirestream (libewf-tools) is missing"
 
@@ -36,6 +36,11 @@ def make_ntfs_e01(folder: Path, files: dict[str, bytes], megabytes: int = 8) -> 
     for name, content in files.items():
         source.write_bytes(content)
         subprocess.run([NTFSCP, "-q", str(raw), str(source), name], check=True, capture_output=True)
+    return acquire_e01(folder, raw)
+
+
+def acquire_e01(folder: Path, raw: Path) -> Path:
+    """Acquire a file that holds a file system as ``disk.E01`` in ``folder`` (no partition table)."""
     subprocess.run(
         [EWFACQUIRESTREAM, "-q", "-t", str(folder / "disk"), "-C", "CASE-1", "-E", "EV-1"],
         input=raw.read_bytes(), check=True, capture_output=True,

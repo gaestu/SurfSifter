@@ -219,7 +219,32 @@ class PartitionFS(MountedFS):
 
     def iter_paths(self, glob_pattern: str):
         self.scanned_patterns.append(glob_pattern)
+        error = self.search_error(glob_pattern)
+        if error is not None:
+            raise error
         return super().iter_paths(glob_pattern)
+
+    def search_paths(self, patterns):
+        """The patterns of a search for many patterns are recorded like
+        those of ``iter_paths`` (#225). A subclass that makes a search fail
+        overrides ``search_error``, for both kinds of search. A pattern
+        without ``/`` or with ``**`` is recorded twice: ``MountedFS``
+        searches it with ``iter_paths``."""
+        patterns = list(patterns)
+        self.scanned_patterns.extend(patterns)
+        failing = {
+            pattern: error
+            for pattern in dict.fromkeys(patterns)
+            if (error := self.search_error(pattern)) is not None
+        }
+        search = MountedFS.search_paths(self, [p for p in patterns if p not in failing])
+        search.errors.update(failing)
+        search.paths = {pattern: search.paths.get(pattern, []) for pattern in patterns}
+        return search
+
+    def search_error(self, pattern: str):  # noqa: ARG002
+        """The error that ends the search of a pattern, in ``iter_paths`` and in ``search_paths``; None for none."""
+        return None
 
     def open_for_read(self, path: str):
         self.read_paths.append(path)

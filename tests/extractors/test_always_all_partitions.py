@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from core.evidence_fs import EvidenceFS
+
 SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 
 # Extractors that limited discovery to the open partition when the option
@@ -74,6 +76,9 @@ class _EmptyOpenPartition:
 
     def iter_paths(self, pattern):  # noqa: ARG002
         return iter(())
+
+    def search_paths(self, patterns):
+        return EvidenceFS.search_paths(self, patterns)
 
 
 class _EmptyOpenEwfPartition(_EmptyOpenPartition):

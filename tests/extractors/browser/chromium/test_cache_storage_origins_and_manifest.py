@@ -54,13 +54,15 @@ class RecordingFS(PartitionFS):
     def __init__(self, root: Path, fail_on=()) -> None:
         super().__init__(root, 1)
         self.fail_on = tuple(fail_on)
-        self.searches: list[str] = []
 
-    def iter_paths(self, glob_pattern: str):
-        self.searches.append(glob_pattern)
-        if self.fail_on and all(part in glob_pattern for part in self.fail_on):
-            raise OSError("bad sector")
-        return super().iter_paths(glob_pattern)
+    @property
+    def searches(self) -> list[str]:
+        return self.scanned_patterns
+
+    def search_error(self, pattern: str):
+        if self.fail_on and all(part in pattern for part in self.fail_on):
+            return OSError("bad sector")
+        return None
 
 
 def storage_partition(tmp_path: Path) -> Path:

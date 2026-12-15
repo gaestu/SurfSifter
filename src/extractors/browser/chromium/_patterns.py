@@ -48,7 +48,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List
 
-from core.evidence_fs import escape_glob
+from core.evidence_fs import PathSearch, escape_glob
 
 
 def _with_absolute_variants(paths: List[str]) -> List[str]:
@@ -785,6 +785,36 @@ def get_all_patterns(artifact: str) -> List[str]:
     for browser in CHROMIUM_BROWSERS:
         patterns.extend(get_patterns(browser, artifact))
     return patterns
+
+
+def searched_patterns_label(browser: str) -> str:
+    """Who the patterns of a browser key belong to, for ``searched_patterns_line``:
+    the name of the browser, or the embedded roots for ``chromium_embedded``."""
+    if browser in CHROMIUM_BROWSERS:
+        return get_browser_display_name(browser)
+    return "Embedded Chromium roots"
+
+
+def searched_patterns_line(label: str, what: str, patterns: Iterable[str], search: PathSearch) -> str:
+    """
+    One line for the run log about the patterns searched for one browser:
+    how many were searched, how many found something and how many could not
+    be searched (#225). The patterns that found something get lines of
+    their own where they are used.
+
+    Args:
+        label: Who the patterns belong to (the name of the browser)
+        what: What the patterns find ("cache folder", "extension manifest")
+        patterns: The patterns of the browser
+        search: The ``PathSearch`` that holds them
+    """
+    searched = list(dict.fromkeys(patterns))
+    with_result = sum(1 for pattern in searched if search.paths.get(pattern))
+    failed = sum(1 for pattern in searched if pattern in search.errors)
+    line = f"{label}: {len(searched):d} {what} patterns searched, {with_result:d} with a result"
+    if failed:
+        line += f", {failed:d} could not be searched"
+    return line
 
 
 def get_browser_display_name(browser: str) -> str:

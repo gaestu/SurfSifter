@@ -16,6 +16,8 @@ from unittest.mock import Mock, patch, MagicMock
 
 import pytest
 
+from core.evidence_fs import EvidenceFS
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytestmark = [pytest.mark.integration, pytest.mark.gui_offscreen]
@@ -461,6 +463,7 @@ class TestCacheStorageDiscoveryBehavior:
                 return iter([])
 
         mock_fs.iter_paths = mock_iter_paths
+        mock_fs.search_paths = lambda patterns: EvidenceFS.search_paths(mock_fs, patterns)
 
         # Mock callbacks
         mock_callbacks = Mock()
@@ -541,6 +544,7 @@ class TestCacheStorageDiscoveryBehavior:
             return iter([])
 
         mock_fs.iter_paths = mock_iter_paths
+        mock_fs.search_paths = lambda patterns: EvidenceFS.search_paths(mock_fs, patterns)
 
         mock_callbacks = Mock()
         mock_callbacks.on_log = Mock()
@@ -579,6 +583,7 @@ class TestCacheStorageDiscoveryBehavior:
             return iter([])
 
         mock_fs.iter_paths = mock_iter_paths
+        mock_fs.search_paths = lambda patterns: EvidenceFS.search_paths(mock_fs, patterns)
 
         mock_callbacks = Mock()
         mock_callbacks.on_log = Mock()
