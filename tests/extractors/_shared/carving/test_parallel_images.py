@@ -368,7 +368,7 @@ def test_exif_helpers_handle_decompression_bomb(monkeypatch, tmp_path):
         def __exit__(self, exc_type, exc, tb):
             return False
 
-    monkeypatch.setattr(exif_mod.Image, "open", lambda path: BombCtx())
+    monkeypatch.setattr(exif_mod, "open_picture", lambda path: BombCtx())
 
     assert exif_mod.extract_exif(bomb_path) == {}
     assert exif_mod.generate_thumbnail(bomb_path, tmp_path / "out.jpg") is None

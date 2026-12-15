@@ -8,9 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from PIL import Image
-
-from core.image_codecs import ensure_pillow_heif_registered
+from core.image_codecs import open_picture
 
 
 # Thumbnails kept per cache folder and requested size. Every size has its
@@ -188,12 +186,11 @@ def make_thumbnail(
         if image_path.suffix.lower() == ".svg":
             failure = _render_svg_thumbnail(image_path, thumb_path, size)
         else:
-            ensure_pillow_heif_registered()
             # The picture is made first and written after: an error of the
             # first step is one of the image file, of the second one of the
             # cache folder
             try:
-                with Image.open(image_path) as img:
+                with open_picture(image_path) as img:
                     img.thumbnail(size)
                     thumbnail = img.convert("RGB")
             except Exception as exc:

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from core.image_codecs import ensure_pillow_heif_registered
+from core.image_codecs import open_picture
 from core.phash import compute_phash
 
 
@@ -89,10 +89,7 @@ def parse_icon_file(path: Path, icon_type: int, *, icon_url: Optional[str] = Non
 
 def _parse_raster_dimensions(data: bytes) -> tuple[Optional[int], Optional[int]]:
     try:
-        from PIL import Image
-
-        ensure_pillow_heif_registered()
-        with Image.open(io.BytesIO(data)) as img:
+        with open_picture(io.BytesIO(data)) as img:
             width, height = img.size
             return int(width), int(height)
     except Exception:

@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PIL import Image
 
+import core.image_codecs as image_codecs
 import extractors._shared.carving.exif as exif_mod
 
 
@@ -23,7 +24,7 @@ def test_exif_helpers_bootstrap_heif_codec(monkeypatch, tmp_path: Path) -> None:
         calls["count"] += 1
         return True
 
-    monkeypatch.setattr(exif_mod, "ensure_pillow_heif_registered", fake_bootstrap)
+    monkeypatch.setattr(image_codecs, "ensure_pillow_heif_registered", fake_bootstrap)
 
     exif_data = exif_mod.extract_exif(image_path)
     out = exif_mod.generate_thumbnail(image_path, thumb_path)

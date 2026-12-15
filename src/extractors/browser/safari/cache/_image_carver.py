@@ -10,9 +10,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import List, Optional, Set
 
-from PIL import Image
-
-from core.image_codecs import ensure_pillow_heif_registered
+from core.image_codecs import open_picture
 from core.logging import get_logger
 from core.phash import compute_phash
 from ....image_signatures import detect_image_type
@@ -237,8 +235,7 @@ def _get_header_case_insensitive(headers: dict[str, str], target: str) -> Option
 
 def _get_dimensions(data: bytes) -> tuple[Optional[int], Optional[int]]:
     try:
-        ensure_pillow_heif_registered()
-        with Image.open(BytesIO(data)) as img:
+        with open_picture(BytesIO(data)) as img:
             return int(img.width), int(img.height)
     except Exception:
         return None, None

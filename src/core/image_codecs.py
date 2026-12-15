@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
-from typing import Optional, Tuple
+from typing import BinaryIO, Optional, Tuple, Union
 
 from core.logging import get_logger
 from core.safe_io import open_file_no_follow
@@ -18,14 +18,25 @@ DEFAULT_MAX_IMAGE_PIXELS = 175_000_000
 THUMBNAIL_MAX_IMAGE_PIXELS = 50_000_000
 
 try:
-    from PIL import Image
+    from PIL import Image, UnidentifiedImageError
     from PIL.Image import DecompressionBombError
 
     PIL_AVAILABLE = True
 except ImportError:  # pragma: no cover - exercised in dependency-light envs
     Image = None  # type: ignore[assignment]
     DecompressionBombError = Exception  # type: ignore[assignment]
+    UnidentifiedImageError = OSError  # type: ignore[assignment,misc]
     PIL_AVAILABLE = False
+
+# The Pillow formats a picture is opened in (#231): the formats the
+# application shows and hashes. Pillow chooses its decoder by the content of a
+# file, not by its name, and some of its plugins start a program (EPS starts
+# Ghostscript); a file from the evidence must never reach one of those. A JPEG
+# with several pictures (MPO) is opened by the JPEG plugin. HEIF and AVIF are
+# opened only where their plugin is registered.
+PICTURE_FORMATS: Tuple[str, ...] = (
+    "JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "ICO", "HEIF", "AVIF",
+)
 
 
 def ensure_pillow_heif_registered() -> bool:
@@ -65,6 +76,44 @@ def ensure_pillow_heif_registered() -> bool:
         return _HEIF_REGISTERED
 
 
+def picture_formats() -> Tuple[str, ...]:
+    """The formats of ``PICTURE_FORMATS`` whose plugin is registered.
+
+    Pillow raises ``KeyError`` for a format name it does not know, so a name
+    without a plugin (AVIF with Pillow before 11.2) is left out.
+    """
+    if Image is None:
+        return ()
+    ensure_pillow_heif_registered()
+    Image.init()
+    return tuple(name for name in PICTURE_FORMATS if name in Image.OPEN)
+
+
+def open_picture(source: Union[str, Path, BinaryIO]) -> "Image.Image":
+    """Open a picture with Pillow, in one of the formats of ``PICTURE_FORMATS``.
+
+    Every picture of the application is opened here (a test scans ``src/``
+    for other calls of ``Image.open``). ``source`` is a path or a binary file
+    object, as for ``Image.open``; the result is used the same way (``with
+    open_picture(path) as img:``).
+
+    Raises:
+        UnidentifiedImageError: the content is not a picture of one of the
+            formats, also a picture of another format Pillow could open; the
+            text names the formats that are opened
+        ImportError: Pillow is not installed
+    """
+    if Image is None:
+        raise ImportError("Pillow is not installed")
+    formats = picture_formats()
+    try:
+        return Image.open(source, formats=formats)
+    except UnidentifiedImageError as exc:
+        raise UnidentifiedImageError(
+            f"{exc} (formats opened: {', '.join(formats)})"
+        ) from exc
+
+
 def thumbnail_to_jpeg_bytes(
     image_path: Path,
     *,
@@ -83,14 +132,13 @@ def thumbnail_to_jpeg_bytes(
         return None
 
     try:
-        ensure_pillow_heif_registered()
         image_source = (
             open_file_no_follow(image_path, containment_root=containment_root)
             if containment_root is not None
             else nullcontext(Path(image_path))
         )
         with image_source as source:
-            with Image.open(source) as img:
+            with open_picture(source) as img:
                 return _thumbnail_image_to_jpeg_bytes(
                     img,
                     size=size,

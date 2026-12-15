@@ -17,10 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PIL import Image
-
 from core.hashing import hash_file
-from core.image_codecs import ensure_pillow_heif_registered
+from core.image_codecs import open_picture
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
 from core.logging import get_logger
 from ..extracted_paths import stored_path
@@ -41,8 +39,7 @@ def verify_image(path: Path) -> Tuple[Optional[bool], Optional[str]]:
     if not path.exists():
         return None, "file missing"
     try:
-        ensure_pillow_heif_registered()
-        with Image.open(path) as img:
+        with open_picture(path) as img:
             img.verify()
         return True, None
     except Exception as exc:

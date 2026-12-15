@@ -78,7 +78,7 @@ def test_ensure_thumbnail_calls_codec_bootstrap(monkeypatch: pytest.MonkeyPatch,
         calls["count"] += 1
         return False
 
-    monkeypatch.setattr(thumbnailer, "ensure_pillow_heif_registered", fake_bootstrap)
+    monkeypatch.setattr(image_codecs, "ensure_pillow_heif_registered", fake_bootstrap)
 
     thumbnail_path = thumbnailer.ensure_thumbnail(image_path, cache_dir, size=(48, 48))
     assert thumbnail_path is not None
@@ -97,7 +97,7 @@ def test_ensure_thumbnail_reuses_valid_cache(monkeypatch: pytest.MonkeyPatch, tm
     def fail_open(*args, **kwargs):  # noqa: ANN002, ANN003
         raise AssertionError("Image.open should not run for valid cached thumbnail")
 
-    monkeypatch.setattr(thumbnailer.Image, "open", fail_open)
+    monkeypatch.setattr(thumbnailer, "open_picture", fail_open)
 
     second = thumbnailer.ensure_thumbnail(image_path, cache_dir, size=(48, 48))
     assert second == first
@@ -260,7 +260,7 @@ def test_repeated_request_reuses_the_file_of_its_size(monkeypatch: pytest.Monkey
     def fail_prune(*args, **kwargs):  # noqa: ANN002, ANN003
         raise AssertionError("a cache hit adds no file: the folder must not be listed")
 
-    monkeypatch.setattr(thumbnailer.Image, "open", fail_open)
+    monkeypatch.setattr(thumbnailer, "open_picture", fail_open)
     monkeypatch.setattr(thumbnailer, "_prune_disk", fail_prune)
 
     assert thumbnailer.ensure_thumbnail(image_path, cache_dir, size=(100, 100)) == small
@@ -591,7 +591,7 @@ def test_a_thumbnail_that_cannot_be_written_was_not_written(monkeypatch: pytest.
     def full_disk(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(thumbnailer.Image.Image, "save", full_disk)
+    monkeypatch.setattr(Image.Image, "save", full_disk)
 
     outcome = thumbnailer.make_thumbnail(image_path, tmp_path / "thumbs")
 

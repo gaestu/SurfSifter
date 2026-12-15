@@ -6,11 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Tuple
 
-from .image_codecs import DEFAULT_MAX_IMAGE_PIXELS, ensure_pillow_heif_registered
+from .image_codecs import DEFAULT_MAX_IMAGE_PIXELS, open_picture
 
 try:
     import imagehash
-    from PIL import Image
     IMAGEHASH_AVAILABLE = True
 except ImportError:
     IMAGEHASH_AVAILABLE = False
@@ -40,8 +39,7 @@ def compute_phash(image_path_or_stream: Path | BinaryIO) -> Optional[str]:
         return None
 
     try:
-        ensure_pillow_heif_registered()
-        with Image.open(image_path_or_stream) as img:
+        with open_picture(image_path_or_stream) as img:
             if img.width * img.height > DEFAULT_MAX_IMAGE_PIXELS:
                 LOGGER.debug(
                     "Skipping phash for oversized image: %sx%s pixels",

@@ -46,6 +46,7 @@ Used in legal proceedings — integrity violations can invalidate evidence.
 - Create a `FileHandler` or `RotatingFileHandler` for a log file: a handler with a `backupCount` deletes the oldest file (see "Log Text")
 - Hand a file, a folder or an address to the operating system yourself (`QDesktopServices.openUrl`, `QUrl.fromLocalFile`, `QUrl.fromUserInput`, `os.startfile`): use `app.common.local_files` for a file or folder (a file is opened only if its type is one that is shown or played) and `app.common.web_links` for an address (only `http` and `https`)
 - Add timestamps or randomness to `core/`
+- Open a file with Pillow yourself (`Image.open`, `ImageFile.Parser`, a plugin module): use `core.image_codecs.open_picture` (see "Pictures")
 
 ---
 
@@ -97,6 +98,9 @@ One record of a log is one line. A log line can hold a file name, a path, a valu
 - `extractors._shared.log_text.log_safe` stays for a line from which the exact text must be readable (it also escapes `\`, `<`, `>` and `&` and cuts at a short limit). `manifest.json` and the databases keep the unchanged values.
 
 `tests/core/test_log_one_record_one_line.py` scans the source and fails on a formatter that is not a `OneLineFormatter`. `tests/core/test_log_files_are_kept.py` fails on a file handler that is not a `KeepAllRotatingFileHandler`, and on code that it finds deleting a log file or the `logs` folder or moving a log file away (the one place allowed is `core/logging.py::_keep_under_next_number`; what the scan cannot see is listed in the test). `tests/core/test_log_reaches_processing_log.py` fails on a logger that is not got from `get_logger`.
+
+### Pictures
+Pillow chooses its decoder by the content of a file, not by its name, and some of its plugins start a program (EPS starts Ghostscript). Every picture is opened with `core.image_codecs.open_picture`, which opens only the formats of `PICTURE_FORMATS` (JPEG, PNG, GIF, BMP, WebP, TIFF, ICO, and HEIF/AVIF where the plugin is registered). A file of another format raises `UnidentifiedImageError`, as an unreadable picture does. `tests/core/test_pictures_opened_with_fixed_formats.py` scans the source and fails on another way to open a file with Pillow.
 
 ### Network
 All downloads route through `app.services.net_download.py`. URLs sanitized before fetch. `DownloadTask` writes outcomes to per-evidence `download_audit`.
