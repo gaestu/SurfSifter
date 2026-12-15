@@ -368,12 +368,35 @@ def deduplicate_urls(
     """
     Deduplicate URLs based on uniqueness constraints.
 
-    Merges duplicate rows by:
-    - Keeping earliest first_seen_utc (if not unique by it)
-    - Keeping latest last_seen_utc (if not unique by it)
-    - Concatenating unique source_path values (comma-separated)
-    - Merging tags (union of all)
-    - Keeping match_list if any duplicate matched
+    Of each group of duplicates the row with the lowest id stays; the other
+    rows are deleted. The row that stays gets:
+    - the earliest first_seen_utc (if not unique by it)
+    - the latest last_seen_utc (if not unique by it)
+    - the unique source_path values of the group (comma-separated)
+    - the unique notes of the group (joined with "; ")
+    - the sum of the occurrence_count values (a row without one counts 1)
+    - in the ``tags`` column (text written by extractors), the sorted union
+      of the values of the group: the items of a JSON list, a JSON string,
+      and a value that is not JSON as it is. A JSON list that holds an
+      object or a list adds its whole text as one value (and the items
+      before that object or list). A column value that is any other JSON
+      value (an object, a number, true, false, null), also one of the row
+      that stays, is dropped; with no value left the column is NULL. A
+      number, true, false or null in a JSON list is kept as such (1 and
+      true, 0 and false are one value: the one met first is kept). When the
+      group has values that cannot be sorted together (a text beside a
+      number, true, false or null, or null beside a number, true or false),
+      the sort raises ``TypeError`` and the run stops before its commit
+      (nothing is changed once the caller rolls back).
+
+    The tags of the deleted rows (``tag_associations``) are not carried over:
+    the row that stays keeps only its own tags. The associations of a deleted
+    row are not deleted; they keep the id of that row, which no longer
+    exists, and ``tags.usage_count`` (the count of the Tags tab) still
+    counts them. The list matches of a deleted row (``url_matches``) are deleted
+    with it by ``ON DELETE CASCADE`` when the connection has foreign keys on
+    (the connections of the application to an evidence database have); the
+    row that stays keeps only its own matches.
 
     Args:
         conn: SQLite connection to evidence database
@@ -507,7 +530,8 @@ def deduplicate_urls(
             if timestamps:
                 keeper["last_seen_utc"] = max(timestamps)
 
-        # Merge tags (union)
+        # Merge the tags column (text of the extractors; union). The tags
+        # of tag_associations are not touched.
         all_tags = set()
         for r in rows:
             if r.get("tags"):

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Optional
-import webbrowser
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
@@ -25,9 +24,14 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from app.common.gui_text import PlainLabel, plain_text, shown_item, stored_text
+from app.common.web_links import open_web_url
 
 from core.tool_discovery import clear_tool_version_cache
 from core.tool_registry import ToolRegistry, ToolInfo
+
+# The page the Download Tools Guide button opens: the table of the external
+# tools and their licences in the repository (#230)
+TOOLS_GUIDE_URL = "https://github.com/gaestu/surfsifter/blob/main/docs/compliance/LICENSES.md"
 
 
 class ToolsTab(QWidget):
@@ -412,6 +416,4 @@ class ToolsTab(QWidget):
 
     def _open_tools_guide(self):
         """Open download/installation guide for missing tools."""
-        # Open LICENSES.md which has tool download guidance
-        guide_url = "https://github.com/gaestu/surfsifter/blob/main/docs/LICENSES.md"
-        webbrowser.open(guide_url)
+        open_web_url(TOOLS_GUIDE_URL)

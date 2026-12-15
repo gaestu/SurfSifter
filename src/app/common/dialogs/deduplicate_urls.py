@@ -2,8 +2,11 @@
 URL deduplication dialog.
 
 Provides UI for deduplicating URLs based on user-selected constraints.
-Merges duplicate entries by consolidating source_paths and aggregating
-visit counts, tags, and match information.
+Of each group of duplicates one row stays; the others are deleted, and their
+source_path values and occurrence counts are merged into the row that stays.
+The tags of the deleted rows (``tag_associations``) are not carried over to
+it; their associations stay and are still counted by the Tags tab (see
+``core.database.helpers.urls.deduplicate_urls``).
 
 Initial implementation for URL debloating.
 """
@@ -170,6 +173,10 @@ class DeduplicateUrlsDialog(QDialog):
 
     deduplication_complete = Signal()  # Emitted when deduplication finishes
 
+    # Lines of text the preview has room for when the dialog opens, with the
+    # progress bar below them
+    RESULT_LINES = 8
+
     def __init__(
         self,
         case_data,  # CaseDataAccess
@@ -198,9 +205,28 @@ class DeduplicateUrlsDialog(QDialog):
         self.setWindowTitle("Deduplicate URLs")
 
         self._init_ui()
-        # High enough for the analysis result.
-        limit_to_screen(self, 550, 660)
+        self._set_opening_size()
         self._load_sources()
+
+    def _set_opening_size(self) -> None:
+        """
+        Set the opening size from the content, high enough for a result.
+
+        The height is the one the dialog needs with ``RESULT_LINES`` lines
+        and the progress bar in the preview, so that the result of an
+        analysis fits, also when a text elsewhere in the dialog takes more
+        lines (#230). ``limit_to_screen`` keeps the size within the screen.
+        The preview shows its first text again afterwards.
+        """
+        self.preview_label.setText(markup("<br>").join(["…"] * self.RESULT_LINES))
+        self.progress_bar.setVisible(True)
+        # The layouts keep the heights of the texts they had; they are
+        # worked out again with the lines of the result
+        self.preview_label.parentWidget().layout().invalidate()
+        self.layout().invalidate()
+        limit_to_screen(self, 550, 0)
+        self.progress_bar.setVisible(False)
+        self.preview_label.setText(markup("Click 'Analyze' to see how many duplicates will be merged."))
 
     def _init_ui(self) -> None:
         """Initialize the UI."""
@@ -283,7 +309,8 @@ class DeduplicateUrlsDialog(QDialog):
 
         warning_text = RichLabel(markup(
             "This action is <b>permanent</b> and cannot be undone. "
-            "Duplicate rows will be deleted and their source_path values merged."
+            "Duplicate rows will be deleted and their source_path values merged. "
+            "The tags of the removed rows are not carried over: the row that stays keeps only its own tags."
         ))
         warning_text.setWordWrap(True)
         warning_layout.addWidget(warning_text, 1)
@@ -523,6 +550,7 @@ class DeduplicateUrlsDialog(QDialog):
             "Confirm Deduplication",
             plain_text(f"This will permanently remove {duplicates:,} duplicate rows.\n\n"
             f"Sources affected: {', '.join(config.sources)}\n\n"
+            "The tags of the removed rows are not carried over: the row that stays keeps only its own tags.\n\n"
             "This action cannot be undone.\n\n"
             "Continue?"),
             QMessageBox.Yes | QMessageBox.No,

@@ -302,7 +302,7 @@ class TestDeduplicateUrls:
         assert row["last_seen_utc"] == "2024-01-03T15:00:00"  # Latest
 
     def test_tags_merge(self, evidence_db, evidence_id):
-        """Tags are merged (union of all)."""
+        """The JSON lists of the tags column (text of the extractors) are merged (union)."""
         insert_test_urls(evidence_db, evidence_id, [
             {"url": "http://example.com/", "domain": "example.com", "discovered_by": "bulk_extractor:url",
              "tags": '["suspicious"]', "source_path": "url.txt:100"},

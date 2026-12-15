@@ -1401,8 +1401,10 @@ class UrlQueryMixin(BaseDataAccess):
         duplicates removed), ``cancelled`` (no URL was changed) or
         ``error`` (``stderr`` says whether URLs were changed).
 
-        Merges duplicate rows by consolidating source_paths, aggregating
-        timestamps, and merging tags.
+        Merges duplicate rows by consolidating source_paths and aggregating
+        timestamps and occurrence counts into the row that stays. The tags
+        of the deleted rows (``tag_associations``) are not carried over to
+        it; see ``core.database.helpers.urls.deduplicate_urls``.
 
         Args:
             evidence_id: Evidence ID

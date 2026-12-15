@@ -365,3 +365,35 @@ def test_the_row_of_a_failed_deduplication_is_an_error(case, monkeypatch):
         case.data.deduplicate_urls(case.evidence_id, ["dup"], run_id=RUN_ID)
 
     assert case.read(_STATUS_SQL) == [(RUN_ID, "error", 1, None)]
+
+
+# --- tags and list matches of the removed rows (issue #230) -----------------
+
+
+def test_the_tags_and_matches_of_a_removed_row_are_not_carried_over(case):
+    kept, removed = [
+        row[0] for row in case.read("SELECT id FROM urls WHERE url = 'https://example.com/a' ORDER BY id")
+    ]
+    case.data.tag_artifact(case.evidence_id, "kept tag", "url", kept)
+    case.data.tag_artifact(case.evidence_id, "removed tag", "url", removed)
+    for url_id, list_name in ((kept, "kept list"), (removed, "removed list")):
+        case.write(
+            "INSERT INTO url_matches(evidence_id, url_id, list_name, match_type) "
+            f"VALUES ({case.evidence_id}, {url_id}, '{list_name}', 'exact')"
+        )
+
+    case.deduplicate()
+
+    assert case.read("SELECT id FROM urls WHERE url = 'https://example.com/a'") == [(kept,)]
+    # The row that stays has only its own tag and its own match
+    assert [tag["name"] for tag in case.data.get_artifact_tags(case.evidence_id, "url", kept)] == ["kept tag"]
+    assert case.data.get_url_matches(case.evidence_id, kept) == "kept list"
+    # The tag association of the removed row is left with the id of that row;
+    # its match is deleted with it
+    assert case.read(
+        "SELECT t.name FROM tag_associations ta JOIN tags t ON t.id = ta.tag_id "
+        f"WHERE ta.artifact_type = 'url' AND ta.artifact_id = {removed}"
+    ) == [("removed tag",)]
+    assert case.read(f"SELECT COUNT(*) FROM url_matches WHERE url_id = {removed}") == [(0,)]
+    # The Tags tab (Usage Count) still counts the association of the removed row
+    assert case.read("SELECT usage_count FROM tags WHERE name = 'removed tag'") == [(1,)]

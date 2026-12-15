@@ -490,3 +490,27 @@ def test_closing_the_dialog_drops_the_pending_analysis(qtbot, dialog, case_data,
     QCoreApplication.processEvents()
     assert len(case_data.analyses) == 1
     assert boxes == []
+
+
+# The tags of the removed rows (#230)
+
+TAGS_NOT_CARRIED_OVER = "The tags of the removed rows are not carried over: the row that stays keeps only its own tags."
+
+
+def test_the_warning_and_the_confirmation_say_that_the_tags_of_removed_rows_are_not_carried_over(
+    qtbot, dialog, case_data, boxes
+):
+    from app.common.gui_text import RichLabel
+
+    warnings = [label for label in dialog.findChildren(RichLabel) if "cannot be undone" in label.text()]
+    assert len(warnings) == 1
+    assert warnings[0].isVisible()
+    assert TAGS_NOT_CARRIED_OVER in warnings[0].text()
+
+    call = _start_deduplication(qtbot, dialog, case_data)
+
+    kind, title, text = boxes[0]
+    assert (kind, title) == ("warning", "Confirm Deduplication")
+    assert f"\n\n{TAGS_NOT_CARRIED_OVER}\n\n" in text
+    call.gate.release.set()
+    qtbot.waitUntil(lambda: len(boxes) == 2, timeout=TIMEOUT_MS)
