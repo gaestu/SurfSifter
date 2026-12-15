@@ -31,6 +31,20 @@ from .logging import KeepAllRotatingFileHandler, OneLineFormatter, get_logger
 
 LOGGER = get_logger("core.audit_logging")
 
+# The logger of the case that is open in this process, for code that has no
+# reference to the AuditLogger of the main window (a dialog opened from a
+# tab). Set by AuditLogger.set_case and taken back by AuditLogger.close.
+_open_case_logger: Optional["CaseLogger"] = None
+
+
+def open_case_logger() -> Optional["CaseLogger"]:
+    """Return the audit logger of the open case, or None when no case is open.
+
+    It is the ``CaseLogger`` that ``AuditLogger.set_case`` made last; after
+    ``AuditLogger.close`` of that logger there is none.
+    """
+    return _open_case_logger
+
 
 class ExtractorLoggerAdapter(logging.LoggerAdapter):
     """
@@ -164,6 +178,8 @@ class AuditLogger:
             max_bytes=self.config.get("case_log_max_mb", 50) * 1024 * 1024,
         )
         self._case_logger.log_case_opened()
+        global _open_case_logger
+        _open_case_logger = self._case_logger
         return self._case_logger
 
     @property
@@ -264,6 +280,9 @@ class AuditLogger:
     def close(self):
         """Close all loggers (call on case close or app shutdown)."""
         if self._case_logger:
+            global _open_case_logger
+            if _open_case_logger is self._case_logger:
+                _open_case_logger = None
             self._case_logger.log_case_closed()
             self._case_logger.close()
             self._case_logger = None
@@ -560,6 +579,32 @@ class CaseLogger:
         self._logger.info(msg)
         self._write_to_db("INFO", "report", "generated", "report", evidence_id,
                           {"report_type": report_type, "output_path": output_path})
+
+    def log_certificate_accepted(
+        self,
+        evidence_id: Optional[int],
+        url: str,
+        host: str,
+        error_type: str,
+        sha256: str,
+    ):
+        """
+        Log that the investigator opened a page in the Sandbox Viewer although
+        its certificate is not trusted (issue #184).
+
+        The page shown from then on cannot be shown to come from ``host``.
+        ``sha256`` is the fingerprint of the certificate the server sent,
+        ``error_type`` what the verification found. The caller gives ``url``
+        and ``host`` in their encoded ASCII form (an international name as
+        ``xn--...``), so that the record cannot be read as another host.
+        """
+        self._logger.warning(
+            "Sandbox Viewer: certificate accepted although not trusted: "
+            "evidence_id=%s, url=%s, host=%s, error=%s, sha256=%s",
+            evidence_id, url, host, error_type, sha256,
+        )
+        self._write_to_db("WARNING", "sandbox", "certificate_accepted", "evidence", evidence_id,
+                          {"url": url, "host": host, "error": error_type, "sha256": sha256})
 
     def _format_size(self, size_bytes: int) -> str:
         for unit in ["B", "KB", "MB", "GB", "TB"]:

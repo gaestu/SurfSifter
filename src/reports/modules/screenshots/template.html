@@ -35,6 +35,12 @@
                             <span class="source-badge">({{ t.screenshot_uploaded | default('Uploaded') }})</span>
                             {% endif %}
                         </div>
+                        {% if screenshot.certificate_not_verified %}
+                        <div class="screenshot-certificate">
+                            <span class="certificate-label">{{ t.screenshot_certificate_not_verified | default('Certificate not verified') }}:</span>
+                            <span class="certificate-note">{{ t.screenshot_certificate_not_verified_note | default('The page was opened although its TLS certificate is not trusted. It may not come from the host in the URL.') }}</span>
+                        </div>
+                        {% endif %}
                     </td>
                 </tr>
             {% endfor %}
@@ -76,6 +82,12 @@
                             <span class="source-badge">({{ t.screenshot_uploaded | default('Uploaded') }})</span>
                             {% endif %}
                         </div>
+                        {% if screenshot.certificate_not_verified %}
+                        <div class="screenshot-certificate">
+                            <span class="certificate-label">{{ t.screenshot_certificate_not_verified | default('Certificate not verified') }}:</span>
+                            <span class="certificate-note">{{ t.screenshot_certificate_not_verified_note | default('The page was opened although its TLS certificate is not trusted. It may not come from the host in the URL.') }}</span>
+                        </div>
+                        {% endif %}
                     </td>
                 </tr>
             {% endfor %}
@@ -204,6 +216,16 @@
 .source-badge {
     color: #666;
     font-style: italic;
+}
+
+.screenshot-certificate {
+    font-size: 0.9em;
+    color: #b71c1c;
+    margin-top: 0.5em;
+}
+
+.certificate-label {
+    font-weight: 600;
 }
 
 .screenshot-count {

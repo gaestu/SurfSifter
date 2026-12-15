@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QSize
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPixmap
+from app.common.certificate_mark import (
+    CERTIFICATE_NOT_VERIFIED_SENTENCE,
+    certificate_mark,
+)
 from app.common.gui_text import plain_tooltips
 
 from core.database.manager import slugify_label
@@ -30,6 +34,8 @@ class ScreenshotsTableModel(QAbstractTableModel):
     - Sequence
     - Source
     - Date
+    - Certificate ("Certificate not verified" for a page that was opened in
+      the Sandbox Viewer although its certificate is not trusted)
     """
 
     COLUMNS = [
@@ -40,6 +46,7 @@ class ScreenshotsTableModel(QAbstractTableModel):
         ("Sequence", "sequence_name"),  # 4: Sequence
         ("Source", "source"),       # 5: Source
         ("Captured", "captured_at_utc"),  # 6: Date
+        ("Certificate", "tls_verified"),  # 7: mark of a certificate that was not verified
     ]
 
     THUMB_SIZE = QSize(60, 60)
@@ -119,8 +126,15 @@ class ScreenshotsTableModel(QAbstractTableModel):
                 if ts:
                     return ts[:19].replace("T", " ")  # YYYY-MM-DD HH:MM:SS
                 return ""
+            elif col_key == "tls_verified":
+                return certificate_mark(record.get("tls_verified"))
             else:
                 return record.get(col_key) or ""
+
+        if role == Qt.ForegroundRole and col_key == "tls_verified":
+            if certificate_mark(record.get("tls_verified")):
+                return QColor("#b71c1c")
+            return None
 
         if role == Qt.UserRole:
             return record
@@ -130,6 +144,8 @@ class ScreenshotsTableModel(QAbstractTableModel):
                 return record.get("caption")
             elif col_key == "title":
                 return record.get("captured_url")
+            elif col_key == "tls_verified" and certificate_mark(record.get("tls_verified")):
+                return CERTIFICATE_NOT_VERIFIED_SENTENCE
 
         return None
 

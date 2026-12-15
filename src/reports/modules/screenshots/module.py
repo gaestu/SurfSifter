@@ -302,6 +302,10 @@ class ScreenshotsModule(BaseReportModule):
                 "source": screenshot.get("source", "unknown"),
                 "captured_at": captured_at,
                 "thumbnail_b64": None,
+                # The page was opened in the Sandbox Viewer although its
+                # certificate is not trusted (tls_verified = 0, issue #184).
+                # No mark for 1 and for a row without a value.
+                "certificate_not_verified": screenshot.get("tls_verified") == 0,
             }
 
             # Try to load thumbnail
@@ -385,6 +389,9 @@ class ScreenshotsModule(BaseReportModule):
                     <p class="screenshot-notes"><em>{{ t.notes | default('Notes') }}: {{ screenshot.notes }}</em></p>
                     {% endif %}
                     <small>{{ t.screenshot_captured | default('Captured') }}: {{ screenshot.captured_at }}</small>
+                    {% if screenshot.certificate_not_verified %}
+                    <p class="screenshot-certificate"><strong>{{ t.screenshot_certificate_not_verified | default('Certificate not verified') }}</strong>: {{ t.screenshot_certificate_not_verified_note | default('The page was opened although its TLS certificate is not trusted. It may not come from the host in the URL.') }}</p>
+                    {% endif %}
                 </div>
             </div>
             {% endfor %}
@@ -411,6 +418,9 @@ class ScreenshotsModule(BaseReportModule):
                     <p class="screenshot-notes"><em>{{ t.notes | default('Notes') }}: {{ screenshot.notes }}</em></p>
                     {% endif %}
                     <small>{{ t.screenshot_captured | default('Captured') }}: {{ screenshot.captured_at }}</small>
+                    {% if screenshot.certificate_not_verified %}
+                    <p class="screenshot-certificate"><strong>{{ t.screenshot_certificate_not_verified | default('Certificate not verified') }}</strong>: {{ t.screenshot_certificate_not_verified_note | default('The page was opened although its TLS certificate is not trusted. It may not come from the host in the URL.') }}</p>
+                    {% endif %}
                 </div>
             </div>
             {% endfor %}

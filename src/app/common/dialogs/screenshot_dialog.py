@@ -28,6 +28,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.common.certificate_mark import (
+    CERTIFICATE_NOT_VERIFIED,
+    CERTIFICATE_NOT_VERIFIED_SENTENCE,
+)
 from app.common.gui_text import PlainLabel, plain_text, shown_text
 
 from app.common.screen_fit import limit_to_screen
@@ -57,6 +61,7 @@ class ScreenshotCaptureDialog(QDialog):
         parent: Optional[QWidget] = None,
         *,
         existing_screenshot: Optional[dict] = None,
+        tls_verified: Optional[bool] = None,
     ):
         """
         Initialize the screenshot capture dialog.
@@ -67,6 +72,11 @@ class ScreenshotCaptureDialog(QDialog):
             forensic_context: ForensicContext with evidence info and db connection
             parent: Parent widget
             existing_screenshot: For edit mode, the existing screenshot record
+            tls_verified: For a new screenshot, what the Sandbox Viewer says
+                about the certificate of the page: True verified, False
+                accepted although not trusted, None no certificate. Stored
+                with the screenshot. In edit mode the stored value is shown
+                and not changed.
         """
         super().__init__(parent)
 
@@ -77,6 +87,10 @@ class ScreenshotCaptureDialog(QDialog):
         self._saved_screenshot_id: Optional[int] = None
 
         self._is_edit_mode = existing_screenshot is not None
+        if self._is_edit_mode:
+            stored = existing_screenshot.get("tls_verified")
+            tls_verified = None if stored is None else bool(stored)
+        self.tls_verified = tls_verified
 
         self.setWindowTitle("📷 Edit Screenshot" if self._is_edit_mode else "📷 Save Screenshot")
         self.setMinimumWidth(600)
@@ -133,6 +147,16 @@ class ScreenshotCaptureDialog(QDialog):
             url_layout.addWidget(url_label)
             url_layout.addWidget(self.url_display)
             layout.addLayout(url_layout)
+
+        # The page was opened although its certificate is not trusted (#184)
+        if self.tls_verified is False:
+            self.certificate_label = PlainLabel(
+                f"⚠ {CERTIFICATE_NOT_VERIFIED}. {CERTIFICATE_NOT_VERIFIED_SENTENCE} "
+                "The screenshot is marked so in the Screenshots tab and in the report."
+            )
+            self.certificate_label.setWordWrap(True)
+            self.certificate_label.setStyleSheet("color: #721c24; font-weight: bold;")
+            layout.addWidget(self.certificate_label)
 
         # Metadata form
         form_group = QGroupBox("Metadata")
@@ -317,6 +341,7 @@ class ScreenshotCaptureDialog(QDialog):
                 sequence_order=sequence_order,
                 source="sandbox",
                 captured_at_utc=now_utc,
+                tls_verified=self.tls_verified,
             )
 
             self._saved_screenshot_id = screenshot_id

@@ -147,12 +147,14 @@ class ScreenshotsTab(QWidget):
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)  # Sequence
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)  # Source
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)  # Date
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)  # Certificate
 
         self.table_view.setColumnWidth(0, 30)  # Checkbox
         self.table_view.setColumnWidth(1, 80)  # Thumbnail
         self.table_view.setColumnWidth(2, 200)  # Title
         self.table_view.setColumnWidth(5, 70)  # Source
         self.table_view.setColumnWidth(6, 140)  # Date
+        self.table_view.setColumnWidth(7, 170)  # Certificate
 
         self.table_view.setIconSize(QSize(60, 60))
         self.table_view.verticalHeader().setDefaultSectionSize(70)

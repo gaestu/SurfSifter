@@ -588,6 +588,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_browser_history_context_annotation_columns(conn)
         # The file the state of a Chromium extension came from (issue #160)
         _ensure_browser_extensions_state_source_column(conn)
+        # Whether the page of a Sandbox Viewer screenshot had a verified TLS certificate (issue #184)
+        _ensure_screenshots_tls_verified_column(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -1233,6 +1235,29 @@ def _ensure_download_tls_verified_columns(conn: sqlite3.Connection) -> None:
             needs_commit = True
 
     if needs_commit:
+        conn.commit()
+
+
+def _ensure_screenshots_tls_verified_column(conn: sqlite3.Connection) -> None:
+    """
+    Ensure screenshots has ``tls_verified`` (marker migration 0023, issue
+    #184).
+
+    1 = an https page whose certificate was verified, 0 = an https page of a
+    host whose certificate was accepted in the Sandbox Viewer although it is
+    not trusted. NULL for a page without a certificate, an upload and every
+    row written before the migration.
+    """
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "screenshots" not in tables:
+        return
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(screenshots)")}
+    if "tls_verified" not in existing:
+        conn.execute("ALTER TABLE screenshots ADD COLUMN tls_verified INTEGER DEFAULT NULL")
+        LOGGER.info("Added tls_verified column to screenshots")
         conn.commit()
 
 

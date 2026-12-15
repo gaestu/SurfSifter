@@ -206,7 +206,10 @@ class ToolsTab(QWidget):
 
     def _populate_tables(self):
         """Populate both tables with tool information."""
-        forensic_tools = ["bulk_extractor", "swiftbeaver", "foremost", "scalpel", "firejail", "ewfmount", "fusermount"]
+        forensic_tools = [
+            "bulk_extractor", "swiftbeaver", "foremost", "scalpel", "firejail", "ewfmount", "fusermount",
+            "certutil", "modutil",
+        ]
         python_tools = ["pytsk3", "pyewf"]
 
         self._populate_table(self.forensic_table, forensic_tools)

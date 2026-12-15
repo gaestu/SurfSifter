@@ -15,7 +15,7 @@ python = ">=3.10,<3.14"
 # Note: Python 3.13 requires building from source (no binary wheels available)
 # System dependencies needed: libewf-dev, libtsk-dev, build-essential, python3.13-dev
 pytsk3 = "^20250801"
-PySide6 = "^6.9.0"
+PySide6 = "^6.10"
 PyYAML = "^6.0.1"
 jsonschema = "^4.21.0"
 sqlalchemy = "^2.0.25"

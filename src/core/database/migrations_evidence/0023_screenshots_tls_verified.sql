@@ -1,0 +1,23 @@
+-- Whether the page of a Sandbox Viewer screenshot had a verified TLS
+-- certificate (issue #184).
+--
+-- The Sandbox Viewer can open a page whose certificate is not trusted, after
+-- the investigator answers its question with "Open anyway". A screenshot of
+-- such a page cannot be shown to come from the server named in its URL, so
+-- the row says so:
+--
+--   screenshots.tls_verified
+--
+-- 1 = an https page whose certificate was verified, 0 = an https page of a
+-- host whose certificate was accepted although it is not trusted. NULL where
+-- there is nothing to say: a page without a certificate (http), a page that
+-- was not loaded, an uploaded screenshot, and every row written before this
+-- migration.
+--
+-- Marker migration: SQLite has no ADD COLUMN IF NOT EXISTS. The column is
+-- added by core.database.manager._ensure_screenshots_tls_verified_column,
+-- which runs after the migrations whenever an evidence database is opened.
+--
+-- Migration 0023: screenshots_tls_verified
+
+SELECT 1;

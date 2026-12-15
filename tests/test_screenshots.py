@@ -49,7 +49,8 @@ class TestScreenshotsDatabaseHelpers:
                 source TEXT NOT NULL DEFAULT 'sandbox',
                 captured_at_utc TEXT NOT NULL,
                 created_at_utc TEXT NOT NULL,
-                updated_at_utc TEXT
+                updated_at_utc TEXT,
+                tls_verified INTEGER
             )
         """)
         conn.commit()
@@ -416,7 +417,8 @@ class TestScreenshotsTableModel:
         model = ScreenshotsTableModel()
 
         assert model.rowCount() == 0
-        assert model.columnCount() == 7  # checkbox, thumbnail, title, caption, sequence, source, date
+        # checkbox, thumbnail, title, caption, sequence, source, date, certificate
+        assert model.columnCount() == 8
 
     def test_model_load_data(self, qapp):
         """Test loading data into model."""
@@ -485,6 +487,33 @@ class TestScreenshotsTableModel:
         assert model.headerData(2, Qt.Horizontal, Qt.DisplayRole) == "Title"
 
 
+    def test_model_certificate_column(self, qapp):
+        """The Certificate column marks only a screenshot with tls_verified = 0 (#184)."""
+        from app.common.certificate_mark import CERTIFICATE_NOT_VERIFIED_SENTENCE
+        from app.features.screenshots.models import ScreenshotsTableModel
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QColor
+
+        model = ScreenshotsTableModel()
+        column = [key for _header, key in model.COLUMNS].index("tls_verified")
+        assert model.headerData(column, Qt.Horizontal, Qt.DisplayRole) == "Certificate"
+        model.load_data([
+            {"id": 1, "title": "accepted", "tls_verified": 0},
+            {"id": 2, "title": "verified", "tls_verified": 1},
+            {"id": 3, "title": "http, upload or older", "tls_verified": None},
+            {"id": 4, "title": "a row read without the column"},
+        ])
+
+        shown = [model.data(model.index(row, column), Qt.DisplayRole) for row in range(4)]
+        assert shown == ["Certificate not verified", "", "", ""]
+        tooltips = [model.data(model.index(row, column), Qt.ToolTipRole) for row in range(4)]
+        assert tooltips == [CERTIFICATE_NOT_VERIFIED_SENTENCE, None, None, None]
+        colours = [model.data(model.index(row, column), Qt.ForegroundRole) for row in range(4)]
+        assert colours == [QColor("#b71c1c"), None, None, None]
+        # The other columns keep the colour of the style
+        assert model.data(model.index(0, 2), Qt.ForegroundRole) is None
+
+
 # =============================================================================
 # Report Module Tests
 # =============================================================================
@@ -518,7 +547,8 @@ class TestScreenshotsReportModule:
                 source TEXT NOT NULL DEFAULT 'sandbox',
                 captured_at_utc TEXT NOT NULL,
                 created_at_utc TEXT NOT NULL,
-                updated_at_utc TEXT
+                updated_at_utc TEXT,
+                tls_verified INTEGER
             )
         """)
         conn.commit()
@@ -657,7 +687,8 @@ class TestScreenshotsIntegration:
                 source TEXT NOT NULL DEFAULT 'sandbox',
                 captured_at_utc TEXT NOT NULL,
                 created_at_utc TEXT NOT NULL,
-                updated_at_utc TEXT
+                updated_at_utc TEXT,
+                tls_verified INTEGER
             )
         """)
         conn.commit()

@@ -65,7 +65,10 @@ def test_the_tools_tab_lists_fusermount_and_not_exiftool(qtbot, tmp_path, home, 
     qtbot.addWidget(tab)
 
     names = _column(tab.forensic_table, 0)
-    assert names == ["bulk_extractor", "swiftbeaver", "foremost", "scalpel", "firejail", "ewfmount", "fusermount"]
+    assert names == [
+        "bulk_extractor", "swiftbeaver", "foremost", "scalpel", "firejail", "ewfmount", "fusermount",
+        "certutil", "modutil",
+    ]
     paths = dict(zip(names, _column(tab.forensic_table, 3)))
     assert paths["fusermount"] == find_tool("fusermount") == str(search_path / "fusermount3")
     assert paths["firejail"] == find_tool("firejail") == str(custom_firejail)

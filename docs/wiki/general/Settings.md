@@ -33,6 +33,8 @@ Supported tools:
 | firejail | 0.9.60 | Sandboxed browser preview |
 | ewfmount | 20140608 | E01 image mounting (carving fallback) |
 | fusermount | — | Unmounts the E01 image mounted by ewfmount (`fusermount3`, then `fusermount`) |
+| certutil | — | Firefox as external browser trusts the CA store of the system (Linux) |
+| modutil | — | Firefox as external browser trusts the CA store of the system (Linux) |
 
 A tool whose version is below the minimum is shown with the status Error. A custom path is used if it is an absolute path that exists; otherwise the tool is looked up on `PATH`. The path shown is found by the same rule as the path the tool is started with.
 
@@ -91,6 +93,8 @@ Controls for the secure URL preview feature (right-click → "Open in Sandbox Br
 - **Log opens** — write an audit log entry each time a URL is opened in the sandbox (default: enabled).
 
 The sandbox opens only `http` and `https` addresses. For any other text of the evidence (a file path, another scheme) a message says so and nothing is opened.
+
+The built-in viewer trusts the CA certificates of the system and asks before it opens a page whose certificate is not trusted; the answer **Open anyway** is recorded. No setting accepts certificates in general. See [[general/troubleshooting|Troubleshooting]] → Certificate errors.
 
 ### External browser starts
 An external browser is started with one of two methods: inside Firejail with a temporary profile, or with only a temporary profile and without Firejail. In both methods the browser gets a new temporary profile folder.

@@ -120,7 +120,12 @@ def open_in_embedded_sandbox(
 
     try:
         audit_sandbox_open(url, "embedded-webengine", "QtWebEngine", evidence_id)
-        dialog = SandboxBrowserDialog(url, parent=parent, forensic_context=forensic_context)
+        dialog = SandboxBrowserDialog(
+            url,
+            parent=parent,
+            forensic_context=forensic_context,
+            evidence_id=evidence_id,
+        )
         dialog.exec()
         return True
     except Exception as e:

@@ -1989,6 +1989,9 @@ SCREENSHOTS_SCHEMA = TableSchema(
         Column("captured_at_utc", "TEXT", nullable=False),
         Column("created_at_utc", "TEXT", nullable=False),
         Column("updated_at_utc", "TEXT"),
+        # The certificate of the page in the Sandbox Viewer (#184): 1 verified,
+        # 0 accepted although not trusted, NULL no certificate or not known
+        Column("tls_verified", "INTEGER"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["id", "title", "filename", "captured_at_utc", "created_at_utc", "sequence_name", "sequence_order"],

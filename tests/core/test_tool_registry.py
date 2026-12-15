@@ -316,3 +316,39 @@ def test_custom_path_takes_precedence(registry):
                 # which() should not be called since custom path exists
                 # (it might still be called once in the actual implementation,
                 # but the custom path should be used)
+
+
+@pytest.mark.parametrize("tool_name", ["certutil", "modutil"])
+def test_the_nss_tools_are_known_as_optional_and_found_without_a_version(registry, tool_name):
+    """certutil and modutil give an external Firefox the CA store of the system (#184).
+
+    Neither has an option that prints a version: the tool is found when its
+    program is there, and Test takes its usage text as the answer.
+    """
+    spec = ToolRegistry.KNOWN_TOOLS[tool_name]
+    assert spec["executable"] == tool_name
+    assert "min_version" not in spec
+    assert all(text.startswith("optional: ") for text in spec["required_by"])
+
+    usage = Mock(stdout="", stderr=f"{tool_name} - Utility\n\nUsage: {tool_name} <command>", returncode=1)
+    with patch("core.executable_lookup.find_executable", return_value=f"/usr/bin/{tool_name}"), \
+            patch("core.tool_registry.subprocess.run", return_value=usage) as run:
+        info = registry.discover_tool(tool_name)
+        registry._tools[tool_name] = info
+        ok, message = registry.test_tool(tool_name)
+
+    assert info.status == "found"
+    assert info.version is None
+    assert str(info.path) == f"/usr/bin/{tool_name}"
+    # Called without an argument, both times
+    assert [call.args[0] for call in run.call_args_list] == [[f"/usr/bin/{tool_name}"]] * 2
+    assert ok is True
+    assert message == f"Successfully executed {tool_name}"
+
+
+@pytest.mark.parametrize("tool_name", ["certutil", "modutil"])
+def test_a_missing_nss_tool_is_missing(registry, tool_name):
+    with patch("core.executable_lookup.find_executable", return_value=None):
+        info = registry.discover_tool(tool_name)
+
+    assert info.status == "missing"

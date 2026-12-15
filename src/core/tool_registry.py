@@ -158,6 +158,32 @@ class ToolRegistry:
             ],
             "required_by": ["sandbox browser feature"],
         },
+        # The two NSS tools give the profile of an external Firefox the CA
+        # store of the system (Linux, issue #184). Neither has an option
+        # that prints a version; called without arguments both print their
+        # usage, which the Test button of the Tools tab takes as an answer.
+        "certutil": {
+            "executable": "certutil",
+            "version_command": [],
+            "version_parser": lambda out: None,
+            "capabilities": [
+                "nss_database",
+            ],
+            "required_by": [
+                "optional: Firefox as external browser trusts the CA store of the system (Linux)",
+            ],
+        },
+        "modutil": {
+            "executable": "modutil",
+            "version_command": [],
+            "version_parser": lambda out: None,
+            "capabilities": [
+                "nss_module_registration",
+            ],
+            "required_by": [
+                "optional: Firefox as external browser trusts the CA store of the system (Linux)",
+            ],
+        },
     }
 
     def __init__(self, config_path: Optional[Path] = None):
@@ -527,6 +553,9 @@ class ToolRegistry:
             )
             output = (result.stdout or result.stderr or "").strip()
             if result.returncode == 0 or output:
+                if not tool_info.version:
+                    # A tool without a version option (certutil, modutil)
+                    return True, f"Successfully executed {tool_name}"
                 return True, f"Successfully executed {tool_name} v{tool_info.version}"
             else:
                 return False, f"Tool returned exit code {result.returncode} with no output"
@@ -539,7 +568,7 @@ def find_tool(tool_name: str) -> Optional[str]:
     """Return the full path of the program of a tool of ``KNOWN_TOOLS``, or None.
 
     For code that starts a tool outside the tool discovery of the carvers
-    (firejail, ewfmount, fusermount). The custom path saved in
+    (firejail, ewfmount, fusermount, certutil, modutil). The custom path saved in
     ``tool_paths.json`` is used as described in ``ToolRegistry.find_path``,
     the code that also gives the path shown in the Tools tab of Preferences.
     ``tool_paths.json`` is read on each call; no program is started.

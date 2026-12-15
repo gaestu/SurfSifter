@@ -359,6 +359,8 @@ TRANSLATIONS: Dict[str, TranslationDict] = {
         # ===================
         "screenshot_captured": "Captured",
         "screenshot_uploaded": "Uploaded",
+        "screenshot_certificate_not_verified": "Certificate not verified",
+        "screenshot_certificate_not_verified_note": "The page was opened although its TLS certificate is not trusted. It may not come from the host in the URL.",
         "screenshot_additional": "Additional Screenshots",
         "screenshots": "screenshot(s)",
         "no_screenshots_found": "No screenshots found.",
@@ -1065,6 +1067,8 @@ TRANSLATIONS: Dict[str, TranslationDict] = {
         # ===================
         "screenshot_captured": "Aufgenommen",
         "screenshot_uploaded": "Hochgeladen",
+        "screenshot_certificate_not_verified": "Zertifikat nicht geprüft",
+        "screenshot_certificate_not_verified_note": "Die Seite wurde geöffnet, obwohl ihrem TLS-Zertifikat nicht vertraut wird. Sie stammt möglicherweise nicht vom Host in der URL.",
         "screenshot_additional": "Weitere Screenshots",
         "screenshots": "Screenshot(s)",
         "no_screenshots_found": "Keine Screenshots gefunden.",

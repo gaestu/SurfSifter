@@ -46,6 +46,7 @@ def insert_screenshot(
     sequence_order: int = 0,
     source: str = "sandbox",
     captured_at_utc: Optional[str] = None,
+    tls_verified: Optional[bool] = None,
 ) -> int:
     """
     Insert a screenshot record.
@@ -68,6 +69,11 @@ def insert_screenshot(
         sequence_order: Order within sequence
         source: Source type ('sandbox' or 'upload')
         captured_at_utc: Capture timestamp (defaults to now)
+        tls_verified: The certificate of the page in the Sandbox Viewer:
+            True for an https page whose certificate was verified, False
+            for an https page of a host whose certificate was accepted
+            although it is not trusted, None where there is no certificate
+            (an http page, a page that was not loaded, an upload)
 
     Returns:
         ID of inserted screenshot
@@ -92,6 +98,7 @@ def insert_screenshot(
         "captured_at_utc": captured_at_utc or now_utc,
         "created_at_utc": now_utc,
         "updated_at_utc": None,
+        "tls_verified": None if tls_verified is None else int(bool(tls_verified)),
     }
 
     insert_row(conn, TABLE_SCHEMAS["screenshots"], evidence_id, record)
