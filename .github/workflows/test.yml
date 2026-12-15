@@ -34,6 +34,7 @@ jobs:
             libegl1
 
       - name: Set up Python ${{ matrix.python-version }}
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -46,16 +47,41 @@ jobs:
           poetry config virtualenvs.create true
           poetry config virtualenvs.in-project true
 
+      # The key names the runner image by ImageOS (for example ubuntu24), not
+      # by the label: "ubuntu-latest" moves to a newer image some day.
+      - name: Name the runner image
+        id: image
+        run: echo "name=${ImageOS:-unknown-image}" >> "$GITHUB_OUTPUT"
+
+      # test, compat, slow and gui install alike (same runner image, same
+      # system packages, same command) and share the key of a Python version.
+      # lint installs without the system packages and has a key of its own.
       - name: Cache dependencies
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('poetry.lock') }}
+          key: venv-${{ steps.image.outputs.name }}-syspkgs-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock') }}
           restore-keys: |
-            venv-${{ runner.os }}-${{ matrix.python-version }}-
+            venv-${{ steps.image.outputs.name }}-syspkgs-py${{ steps.setup-python.outputs.python-version }}-
 
       - name: Install dependencies
-        run: poetry install --no-interaction
+        # Up to three attempts: poetry fetches two dependencies from GitHub
+        # with git, and a refused fetch fails an attempt (issue #226).
+        run: |
+          for attempt in 1 2 3; do
+            status=0
+            poetry install --no-interaction || status=$?
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              pause=$((attempt * 30))
+              echo "::warning::poetry install failed (attempt $attempt of 3, exit code $status); trying again in $pause s"
+              sleep "$pause"
+            fi
+          done
+          echo "::error::poetry install failed 3 times; the last exit code was $status"
+          exit "$status"
 
       # Which job runs which marker: tests/README.md ("Test Selection in CI").
       # scripts/check_test_selection.py (compat job) fails on a test no job selects.
@@ -86,6 +112,7 @@ jobs:
             libegl1
 
       - name: Set up Python
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -93,8 +120,46 @@ jobs:
       - name: Install Poetry
         run: pipx install poetry
 
+      - name: Configure Poetry
+        run: |
+          poetry config virtualenvs.create true
+          poetry config virtualenvs.in-project true
+
+      # The key names the runner image by ImageOS (for example ubuntu24), not
+      # by the label: "ubuntu-latest" moves to a newer image some day.
+      - name: Name the runner image
+        id: image
+        run: echo "name=${ImageOS:-unknown-image}" >> "$GITHUB_OUTPUT"
+
+      # test, compat, slow and gui install alike (same runner image, same
+      # system packages, same command) and share the key of a Python version.
+      # lint installs without the system packages and has a key of its own.
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ steps.image.outputs.name }}-syspkgs-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock') }}
+          restore-keys: |
+            venv-${{ steps.image.outputs.name }}-syspkgs-py${{ steps.setup-python.outputs.python-version }}-
+
       - name: Install dependencies
-        run: poetry install --no-interaction
+        # Up to three attempts: poetry fetches two dependencies from GitHub
+        # with git, and a refused fetch fails an attempt (issue #226).
+        run: |
+          for attempt in 1 2 3; do
+            status=0
+            poetry install --no-interaction || status=$?
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              pause=$((attempt * 30))
+              echo "::warning::poetry install failed (attempt $attempt of 3, exit code $status); trying again in $pause s"
+              sleep "$pause"
+            fi
+          done
+          echo "::error::poetry install failed 3 times; the last exit code was $status"
+          exit "$status"
 
       - name: Run compatibility tests
         run: poetry run pytest -m compat --override-ini addopts= -q
@@ -126,6 +191,7 @@ jobs:
             libegl1
 
       - name: Set up Python
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -133,8 +199,46 @@ jobs:
       - name: Install Poetry
         run: pipx install poetry
 
+      - name: Configure Poetry
+        run: |
+          poetry config virtualenvs.create true
+          poetry config virtualenvs.in-project true
+
+      # The key names the runner image by ImageOS (for example ubuntu24), not
+      # by the label: "ubuntu-latest" moves to a newer image some day.
+      - name: Name the runner image
+        id: image
+        run: echo "name=${ImageOS:-unknown-image}" >> "$GITHUB_OUTPUT"
+
+      # test, compat, slow and gui install alike (same runner image, same
+      # system packages, same command) and share the key of a Python version.
+      # lint installs without the system packages and has a key of its own.
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ steps.image.outputs.name }}-syspkgs-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock') }}
+          restore-keys: |
+            venv-${{ steps.image.outputs.name }}-syspkgs-py${{ steps.setup-python.outputs.python-version }}-
+
       - name: Install dependencies
-        run: poetry install --no-interaction
+        # Up to three attempts: poetry fetches two dependencies from GitHub
+        # with git, and a refused fetch fails an attempt (issue #226).
+        run: |
+          for attempt in 1 2 3; do
+            status=0
+            poetry install --no-interaction || status=$?
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              pause=$((attempt * 30))
+              echo "::warning::poetry install failed (attempt $attempt of 3, exit code $status); trying again in $pause s"
+              sleep "$pause"
+            fi
+          done
+          echo "::error::poetry install failed 3 times; the last exit code was $status"
+          exit "$status"
 
       - name: Run slow tests
         run: poetry run pytest -m "slow and not gui_offscreen" --override-ini addopts= -q
@@ -164,6 +268,7 @@ jobs:
             libegl1
 
       - name: Set up Python
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -171,8 +276,46 @@ jobs:
       - name: Install Poetry
         run: pipx install poetry
 
+      - name: Configure Poetry
+        run: |
+          poetry config virtualenvs.create true
+          poetry config virtualenvs.in-project true
+
+      # The key names the runner image by ImageOS (for example ubuntu24), not
+      # by the label: "ubuntu-latest" moves to a newer image some day.
+      - name: Name the runner image
+        id: image
+        run: echo "name=${ImageOS:-unknown-image}" >> "$GITHUB_OUTPUT"
+
+      # test, compat, slow and gui install alike (same runner image, same
+      # system packages, same command) and share the key of a Python version.
+      # lint installs without the system packages and has a key of its own.
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ steps.image.outputs.name }}-syspkgs-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock') }}
+          restore-keys: |
+            venv-${{ steps.image.outputs.name }}-syspkgs-py${{ steps.setup-python.outputs.python-version }}-
+
       - name: Install dependencies
-        run: poetry install --no-interaction
+        # Up to three attempts: poetry fetches two dependencies from GitHub
+        # with git, and a refused fetch fails an attempt (issue #226).
+        run: |
+          for attempt in 1 2 3; do
+            status=0
+            poetry install --no-interaction || status=$?
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              pause=$((attempt * 30))
+              echo "::warning::poetry install failed (attempt $attempt of 3, exit code $status); trying again in $pause s"
+              sleep "$pause"
+            fi
+          done
+          echo "::error::poetry install failed 3 times; the last exit code was $status"
+          exit "$status"
 
       - name: Run GUI tests
         # faulthandler_timeout prints the stack of a test that runs longer than 5 min.
@@ -186,6 +329,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up Python
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -193,8 +337,45 @@ jobs:
       - name: Install Poetry
         run: pipx install poetry
 
+      - name: Configure Poetry
+        run: |
+          poetry config virtualenvs.create true
+          poetry config virtualenvs.in-project true
+
+      # The key names the runner image by ImageOS (for example ubuntu24), not
+      # by the label: "ubuntu-latest" moves to a newer image some day.
+      - name: Name the runner image
+        id: image
+        run: echo "name=${ImageOS:-unknown-image}" >> "$GITHUB_OUTPUT"
+
+      # lint installs without the system packages of the other jobs, so its key
+      # ("nosyspkgs") is its own; the other jobs share "syspkgs".
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ steps.image.outputs.name }}-nosyspkgs-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock') }}
+          restore-keys: |
+            venv-${{ steps.image.outputs.name }}-nosyspkgs-py${{ steps.setup-python.outputs.python-version }}-
+
       - name: Install dependencies
-        run: poetry install --no-interaction
+        # Up to three attempts: poetry fetches two dependencies from GitHub
+        # with git, and a refused fetch fails an attempt (issue #226).
+        run: |
+          for attempt in 1 2 3; do
+            status=0
+            poetry install --no-interaction || status=$?
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              pause=$((attempt * 30))
+              echo "::warning::poetry install failed (attempt $attempt of 3, exit code $status); trying again in $pause s"
+              sleep "$pause"
+            fi
+          done
+          echo "::error::poetry install failed 3 times; the last exit code was $status"
+          exit "$status"
 
       - name: Type check scoped modules with mypy
         run: |

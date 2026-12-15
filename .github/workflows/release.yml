@@ -73,7 +73,23 @@ jobs:
         run: pipx install poetry
 
       - name: Install dependencies
-        run: poetry install --no-interaction
+        # Up to three attempts: poetry fetches two dependencies from GitHub
+        # with git, and a refused fetch fails an attempt (issue #226).
+        run: |
+          for attempt in 1 2 3; do
+            status=0
+            poetry install --no-interaction || status=$?
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              pause=$((attempt * 30))
+              echo "::warning::poetry install failed (attempt $attempt of 3, exit code $status); trying again in $pause s"
+              sleep "$pause"
+            fi
+          done
+          echo "::error::poetry install failed 3 times; the last exit code was $status"
+          exit "$status"
 
       - name: Run tests before build
         run: poetry run pytest -m "not gui_offscreen and not gui_live and not slow and not compat and not e01" -q --tb=short
@@ -154,7 +170,25 @@ jobs:
         run: pip install poetry
 
       - name: Install dependencies
-        run: poetry install --no-interaction
+        # Up to three attempts: poetry fetches two dependencies from GitHub
+        # with git, and a refused fetch fails an attempt (issue #226).
+        # The Windows runner runs a step in PowerShell unless it names a shell.
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            status=0
+            poetry install --no-interaction || status=$?
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              pause=$((attempt * 30))
+              echo "::warning::poetry install failed (attempt $attempt of 3, exit code $status); trying again in $pause s"
+              sleep "$pause"
+            fi
+          done
+          echo "::error::poetry install failed 3 times; the last exit code was $status"
+          exit "$status"
 
       - name: Fetch SleuthKit tools (Windows)
         shell: pwsh
