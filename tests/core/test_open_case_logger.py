@@ -109,3 +109,53 @@ def test_an_accepted_certificate_is_one_line_in_the_log_and_one_row_in_the_table
     assert json.loads(row[5]) == {
         "url": url, "host": "bad.example", "error": "CertificateAuthorityInvalid", "sha256": fingerprint,
     }
+
+
+def test_an_opened_address_is_one_line_in_the_log_and_one_row_in_the_table(case_context) -> None:
+    """Issue #207: the record of an address opened from the case."""
+    audit_logger = AuditLogger()
+    case_logger = audit_logger.set_case(case_context.case_dir, "CASE-1", case_context.case_db_path)
+    url = "https://example.com/a\n2026-01-01T00:00:00Z INFO  [case.CASE-1] Case opened"
+    trust = "done; run: /usr/bin/certutil -N -d sql:/tmp/p --empty-password; /usr/bin/modutil -dbdir sql:/tmp/p"
+    try:
+        case_logger.log_sandbox_url_opened(
+            5, url, "firejail", "firefox", firejail_path="/usr/bin/firejail", firefox_system_trust=trust
+        )
+        case_logger.log_sandbox_url_opened(None, "https://example.org/", "embedded-webengine", "QtWebEngine")
+    finally:
+        audit_logger.close()
+
+    lines = (case_context.case_dir / "case_audit.log").read_text(encoding="utf-8").splitlines()
+    opened = [line for line in lines if "Sandbox URL open:" in line]
+    assert len(opened) == 2
+    assert " INFO " in opened[0]
+    assert opened[0].endswith(
+        "Sandbox URL open: method=firejail, browser=firefox, evidence_id=5, firejail=/usr/bin/firejail, "
+        f"firefox_system_trust={trust}, "
+        "url=https://example.com/a\\n2026-01-01T00:00:00Z INFO  [case.CASE-1] Case opened"
+    )
+    assert opened[1].endswith(
+        "Sandbox URL open: method=embedded-webengine, browser=QtWebEngine, evidence_id=None, url=https://example.org/"
+    )
+    assert not any(line.startswith("2026-01-01T00:00:00Z") for line in lines)
+    assert len(lines) == 4  # opened, two entries, closed
+
+    conn = sqlite3.connect(case_context.case_db_path)
+    try:
+        rows = conn.execute(
+            "SELECT level, category, action, target_type, target_id, details_json FROM case_audit_log "
+            "WHERE action = 'url_opened' ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert [row[:5] for row in rows] == [
+        ("INFO", "sandbox", "url_opened", "evidence", 5),
+        ("INFO", "sandbox", "url_opened", "evidence", None),
+    ]
+    assert json.loads(rows[0][5]) == {
+        "url": url, "method": "firejail", "browser": "firefox",
+        "firejail": "/usr/bin/firejail", "firefox_system_trust": trust,
+    }
+    assert json.loads(rows[1][5]) == {
+        "url": "https://example.org/", "method": "embedded-webengine", "browser": "QtWebEngine",
+    }

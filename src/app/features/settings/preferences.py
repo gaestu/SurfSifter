@@ -1510,7 +1510,6 @@ class PreferencesDialog(QDialog):
             window=self._original.window,
             tools=tools,
             network=network,
-            sandbox=self._original.sandbox,
             reports=reports,
         )
         self.accept()

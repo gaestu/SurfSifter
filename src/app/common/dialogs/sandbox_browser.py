@@ -6,14 +6,14 @@ This module provides a safe way to open URLs found in forensic evidence:
 2. Firejail external browser launcher (Linux, enhanced isolation)
 
 Usage:
-    from app.common.dialogs import SandboxBrowserDialog, open_url_sandboxed
+    from app.common.dialogs import SandboxBrowserDialog
 
     # In-app viewer
     dialog = SandboxBrowserDialog(url, parent)
     dialog.exec()
 
-    # Auto-select best method
-    open_url_sandboxed(url, parent, prefer_external=False)
+An address of a case is opened through ``app.common.sandbox_helpers``,
+which records each opened address.
 
 Initial implementation.
 """
@@ -27,6 +27,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -88,12 +89,13 @@ except ImportError:
 
 @dataclass
 class SandboxSettings:
-    """Settings for sandbox browser behavior."""
+    """How a viewer or an external browser is started.
 
-    # Prefer external browser with Firejail (Linux only)
-    prefer_external: bool = False
+    Not a setting of the user (there is none for the sandbox): the code
+    and the tests choose the values. Every opened address is recorded.
+    """
 
-    # JavaScript enabled in embedded viewer (security vs functionality tradeoff)
+    # JavaScript enabled when the viewer opens (its toggle changes it)
     javascript_enabled: bool = False
 
     # External browser command (auto-detected if empty)
@@ -101,9 +103,6 @@ class SandboxSettings:
 
     # Firejail options
     firejail_net_none: bool = False  # Block network (for offline analysis of cached content)
-
-    # Audit logging
-    log_opens: bool = True
 
 
 def _is_snap_wrapper(browser_path: str) -> bool:
@@ -187,8 +186,9 @@ def detect_browser(for_firejail: bool = False) -> Optional[str]:
     for browser in candidates:
         browser_path = executable_lookup.find_executable(browser)
         if browser_path:
-            # For firejail, skip snap wrappers
-            if for_firejail and _is_snap_wrapper(browser_path):
+            # For firejail, skip a snap: the wrapper script, or a link that
+            # leads to the program snap (/snap/bin/firefox)
+            if for_firejail and is_snap_browser(browser_path):
                 logger.debug("Skipping snap-wrapped browser for firejail: %s", browser)
                 continue
             return browser
@@ -226,6 +226,11 @@ class ExternalStart:
     browser: str  # the browser as named in the settings or detected
     browser_path: str
     firejail_path: Optional[str]  # the firejail program started, None without firejail
+    # The temporary profile folder of the browser; removed when the browser ends
+    profile_folder: str = ""
+    # What the Firefox trust step did (FirefoxSystemTrust.text()); None for
+    # a browser that is not Firefox
+    firefox_system_trust: Optional[str] = None
 
 
 def firejail_for_external_start(settings: Optional[SandboxSettings] = None) -> Optional[str]:
@@ -342,6 +347,23 @@ def _run_nss_tool(command: List[str]) -> Optional[str]:
     return None
 
 
+@dataclass(frozen=True)
+class FirefoxSystemTrust:
+    """What the trust step did for the profile of one Firefox start."""
+
+    done: bool
+    # The two command lines that were run, when done
+    commands: tuple = ()
+    # Why it was not done
+    problem: str = ""
+
+    def text(self) -> str:
+        """For the record of the start: ``done; run: <line>; <line>`` or ``not done: <reason>``."""
+        if self.done:
+            return "done; run: " + "; ".join(self.commands)
+        return f"not done: {self.problem}"
+
+
 def add_system_trust_to_firefox_profile(
     profile_folder: str,
     firefox_path: Optional[str] = None,
@@ -366,8 +388,16 @@ def add_system_trust_to_firefox_profile(
     profile as it is. On a system that is not Linux nothing is done and
     nothing is logged.
     """
+    return _add_system_trust_to_firefox_profile(profile_folder, firefox_path).done
+
+
+def _add_system_trust_to_firefox_profile(
+    profile_folder: str,
+    firefox_path: Optional[str] = None,
+) -> FirefoxSystemTrust:
+    """``add_system_trust_to_firefox_profile``, returning what was done."""
     if platform.system() != "Linux":
-        return False
+        return FirefoxSystemTrust(done=False, problem="the system is not Linux")
 
     needed = _FIREFOX_SYSTEM_TRUST_NEEDS
     commands: List[List[str]] = []
@@ -408,43 +438,43 @@ def add_system_trust_to_firefox_profile(
             problem,
             needed,
         )
-        return False
+        return FirefoxSystemTrust(done=False, problem=problem)
 
     # The two command lines are in the log as they were run
+    lines = (shlex.join(commands[0]), shlex.join(commands[1]))
     logger.info(
         "Firefox profile %s trusts the CA store of the system; run: %s; %s",
-        profile_folder, shlex.join(commands[0]), shlex.join(commands[1]),
+        profile_folder, lines[0], lines[1],
     )
-    return True
+    return FirefoxSystemTrust(done=True, commands=lines)
 
 
 def open_url_external_sandboxed(
     url: str,
     settings: Optional[SandboxSettings] = None,
-    audit_callback: Optional[callable] = None,
 ) -> bool:
     """
     Open URL in external browser with sandbox isolation.
 
     As ``start_external_browser``: inside firejail when
     ``firejail_for_external_start`` returns a firejail, otherwise with
-    only a temporary browser profile.
+    only a temporary browser profile. Writes no record of the start: a
+    caller that opens an address of a case records it from the
+    ``ExternalStart`` that ``start_external_browser`` returns.
 
     Args:
         url: URL to open
         settings: Sandbox settings (uses defaults if None)
-        audit_callback: Optional callback for audit logging (url, method, browser)
 
     Returns:
         True if browser was launched, False on error.
     """
-    return start_external_browser(url, settings, audit_callback) is not None
+    return start_external_browser(url, settings) is not None
 
 
 def start_external_browser(
     url: str,
     settings: Optional[SandboxSettings] = None,
-    audit_callback: Optional[callable] = None,
 ) -> Optional[ExternalStart]:
     """
     Start the external browser for a URL, with the method of
@@ -453,21 +483,19 @@ def start_external_browser(
     Args:
         url: URL to open
         settings: Sandbox settings (uses defaults if None)
-        audit_callback: Optional callback for audit logging (url, method, browser)
 
     Returns:
         What was started, or None if nothing was started.
     """
     if settings is None:
         settings = SandboxSettings()
-    return _start_browser(url, settings, audit_callback, firejail_for_external_start(settings))
+    return _start_browser(url, settings, firejail_for_external_start(settings))
 
 
 def start_browser_in_firejail(
     url: str,
     firejail_path: str,
     settings: Optional[SandboxSettings] = None,
-    audit_callback: Optional[callable] = None,
 ) -> Optional[ExternalStart]:
     """
     Start the external browser for a URL inside the firejail at ``firejail_path``.
@@ -479,7 +507,6 @@ def start_browser_in_firejail(
         url: URL to open
         firejail_path: Full path of the firejail program to start
         settings: Sandbox settings (uses defaults if None)
-        audit_callback: Optional callback for audit logging (url, method, browser)
 
     Returns:
         What was started, or None if nothing was started.
@@ -489,17 +516,20 @@ def start_browser_in_firejail(
         return None
     if settings is None:
         settings = SandboxSettings()
-    return _start_browser(url, settings, audit_callback, firejail_path)
+    return _start_browser(url, settings, firejail_path)
 
 
 def _start_browser(
     url: str,
     settings: SandboxSettings,
-    audit_callback: Optional[callable],
     firejail_path: Optional[str],
 ) -> Optional[ExternalStart]:
     """Start the browser inside the firejail at ``firejail_path``, or with
-    only a temporary profile if it is None. Returns what was started, or None."""
+    only a temporary profile if it is None. Returns what was started, or None.
+
+    The temporary profile folder is removed when the browser ends
+    (``_remove_profile_when_the_browser_ends``), and at once when the start fails.
+    """
     # The address is text from the evidence and becomes an argument of the
     # browser. Only an http or https address is passed on, in the encoded
     # form of the address that was checked: it starts with "http", so the
@@ -533,14 +563,15 @@ def _start_browser(
         logger.error("Browser for external sandbox not found: %s", browser)
         return None
 
+    temp_profile: Optional[str] = None
     try:
         if use_firejail:
             # Build firejail command with temporary profile for browser isolation
             # We use a temp directory for the browser profile to ensure:
             # 1. No contamination of investigator's main browser profile
             # 2. Network access works (unlike --private which can break it)
-            # 3. Session data is isolated and can be deleted after
-            temp_profile = tempfile.mkdtemp(prefix="forensic-sandbox-")
+            # 3. Session data is isolated and removed when the browser ends
+            temp_profile = tempfile.mkdtemp(prefix=EXTERNAL_PROFILE_PREFIX)
 
             # Use --noprofile to avoid system firejail profiles that may block networking
             # This still provides namespace isolation but without restrictive defaults
@@ -571,7 +602,7 @@ def _start_browser(
             method = FIREJAIL
         else:
             # Disposable profile fallback
-            temp_profile = tempfile.mkdtemp(prefix="forensic-sandbox-")
+            temp_profile = tempfile.mkdtemp(prefix=EXTERNAL_PROFILE_PREFIX)
 
             if "firefox" in browser.lower():
                 cmd = [
@@ -596,25 +627,99 @@ def _start_browser(
         # A certificate error is never switched off for the external browser:
         # its own warning page is the way to open a site with a certificate
         # that is not trusted. Firefox only gets the CA store of the system.
+        firefox_system_trust: Optional[str] = None
         if "firefox" in browser.lower():
-            add_system_trust_to_firefox_profile(temp_profile, browser_path)
+            firefox_system_trust = _add_system_trust_to_firefox_profile(temp_profile, browser_path).text()
 
-        logger.info("Opening URL in sandbox: %s (method=%s, browser=%s)", url[:100], method, browser_path)
-        subprocess.Popen(cmd, start_new_session=True, env=clean_subprocess_env())
-
-        if audit_callback and settings.log_opens:
-            audit_callback(url, method, browser)
+        logger.info("Opening URL in sandbox: %s (method=%s, browser=%s)", url, method, browser_path)
+        process = subprocess.Popen(cmd, start_new_session=True, env=clean_subprocess_env())
+        _remove_profile_when_the_browser_ends(process, temp_profile)
 
         return ExternalStart(
             method=method,
             browser=browser,
             browser_path=browser_path,
             firejail_path=firejail_path,
+            profile_folder=temp_profile,
+            firefox_system_trust=firefox_system_trust,
         )
 
     except Exception as e:
         logger.error("Failed to open URL in external sandbox: %s", e)
+        if temp_profile is not None:
+            _remove_external_profile_folder(temp_profile)
         return None
+
+
+# The start of the name of the temporary profile folder of an external browser
+EXTERNAL_PROFILE_PREFIX = "forensic-sandbox-"
+
+# The profile folders of external browsers that may still run, for the log
+# line when the program ends
+_external_profiles_in_use: set = set()
+_external_profiles_lock = threading.Lock()
+
+
+def _remove_external_profile_folder(folder: str) -> None:
+    """Remove the profile folder of an external browser; a log line names it if that fails."""
+    shutil.rmtree(folder, ignore_errors=True)
+    if os.path.lexists(folder):
+        logger.warning("The profile folder of the external browser could not be removed: %s", folder)
+
+
+def _remove_profile_when_the_browser_ends(process: Any, folder: str) -> None:
+    """Remove ``folder`` once ``process`` has ended, waiting in a background thread.
+
+    The browser is started detached, so its folder can only go once it has
+    ended. With firejail the process is firejail, which ends with the
+    browser. A browser that still runs when the program ends keeps its
+    folder; ``name_external_profiles_still_in_use`` names it in the log.
+    """
+    def _wait_and_remove() -> None:
+        try:
+            process.wait()
+        except Exception as error:
+            logger.warning(
+                "The end of the external browser could not be awaited (%s); its profile folder is kept: %s",
+                error, folder,
+            )
+            with _external_profiles_lock:
+                _external_profiles_in_use.discard(folder)
+            return
+        _remove_external_profile_folder(folder)
+        with _external_profiles_lock:
+            _external_profiles_in_use.discard(folder)
+
+    with _external_profiles_lock:
+        _external_profiles_in_use.add(folder)
+    try:
+        threading.Thread(target=_wait_and_remove, name="external-browser-profile", daemon=True).start()
+    except Exception as error:
+        # The browser runs already: the start stands, the folder stays
+        with _external_profiles_lock:
+            _external_profiles_in_use.discard(folder)
+        logger.warning(
+            "The end of the external browser cannot be awaited (%s); its profile folder is kept: %s",
+            error, folder,
+        )
+
+
+def name_external_profiles_still_in_use() -> None:
+    """When the program ends: name the profile folders of external browsers that still run.
+
+    Registered with atexit, and called by ``app.main._end_process`` before a
+    process that ends with ``os._exit`` (where atexit does not run). A
+    second call names the folders again; nothing else happens.
+    """
+    with _external_profiles_lock:
+        folders = sorted(_external_profiles_in_use)
+    for folder in folders:
+        logger.warning(
+            "The external browser still runs; its profile folder is not removed: %s", folder
+        )
+
+
+atexit.register(name_external_profiles_still_in_use)
 
 
 # The start of the name of the temporary folder of a viewer profile. A folder
@@ -904,9 +1009,6 @@ class SandboxBrowserDialog(QDialog):
       trusted is opened only after a question, and the answer is recorded
     """
 
-    # Signal emitted when URL is opened (for audit logging)
-    url_opened = Signal(str)  # url
-
     def __init__(
         self,
         url: str,
@@ -929,7 +1031,8 @@ class SandboxBrowserDialog(QDialog):
         self.url = url
         self.settings = settings or SandboxSettings()
         self.forensic_context = forensic_context
-        # The evidence the address comes from, for the record of an accepted certificate
+        # The evidence the address comes from, for the record of an accepted
+        # certificate and of a start of Open External
         if evidence_id is None and forensic_context is not None:
             evidence_id = getattr(forensic_context, "evidence_id", None)
         self.evidence_id = evidence_id
@@ -960,7 +1063,6 @@ class SandboxBrowserDialog(QDialog):
 
         # Navigate to URL
         self.webview.setUrl(checked)
-        self.url_opened.emit(url)
 
     def _setup_ui(self) -> None:
         """Set up the dialog UI."""
@@ -1479,7 +1581,15 @@ class SandboxBrowserDialog(QDialog):
             QMessageBox.warning(self, "Error", "Failed to save screenshot")
 
     def _open_external(self) -> None:
-        """Open current URL in external sandboxed browser."""
+        """Open current URL in external sandboxed browser.
+
+        A start is recorded as an address opened from the evidence of the
+        viewer (``audit_sandbox_open``), with the address the viewer shows;
+        a start that fails is not.
+        """
+        # Imported here: the helpers import this module when they open a viewer
+        from app.common.sandbox_helpers import audit_sandbox_open
+
         current_url = self.webview.url().toString()
         if web_url(current_url) is None:
             # An error page or an empty view
@@ -1487,6 +1597,14 @@ class SandboxBrowserDialog(QDialog):
             return
         started = start_external_browser(current_url, self.settings)
         if started is not None:
+            audit_sandbox_open(
+                current_url,
+                started.method,
+                started.browser,
+                self.evidence_id,
+                firejail_path=started.firejail_path,
+                firefox_system_trust=started.firefox_system_trust,
+            )
             self.status_label.setText(
                 "Opened in external browser " + external_method_text(started.method == FIREJAIL)
             )
@@ -1575,68 +1693,6 @@ class SandboxBrowserDialog(QDialog):
             self.profile.deleteLater()
             _being_deleted.append(self.profile)
             self.profile = None
-
-
-def open_url_sandboxed(
-    url: str,
-    parent: Optional[QWidget] = None,
-    settings: Optional[SandboxSettings] = None,
-    audit_callback: Optional[callable] = None,
-) -> bool:
-    """
-    Open URL in sandbox - auto-selects best method.
-
-    Decision logic:
-    1. If settings.prefer_external and external browser available -> external
-    2. If QtWebEngine available -> in-app dialog
-    3. Otherwise -> external browser fallback
-
-    Args:
-        url: URL to open
-        parent: Parent widget for dialog
-        settings: Sandbox settings
-        audit_callback: Callback for audit logging (url, method, browser_or_dialog)
-
-    Returns:
-        True if URL was opened, False on error.
-    """
-    if settings is None:
-        settings = SandboxSettings()
-
-    # Check if external is preferred and available
-    use_external = settings.prefer_external and (has_firejail() or detect_browser())
-
-    if use_external:
-        return open_url_external_sandboxed(url, settings, audit_callback)
-
-    # Try in-app QtWebEngine
-    if HAS_WEBENGINE:
-        try:
-            dialog = SandboxBrowserDialog(url, parent, settings)
-            if audit_callback and settings.log_opens:
-                audit_callback(url, "embedded-webengine", "QtWebEngine")
-            dialog.exec()
-            return True
-        except Exception as e:
-            logger.error("Failed to open QtWebEngine dialog: %s", e)
-
-    # Fallback to external
-    if detect_browser():
-        return open_url_external_sandboxed(url, settings, audit_callback)
-
-    # No option available
-    logger.error("No sandbox method available for URL: %s", url)
-    if parent:
-        QMessageBox.warning(
-            parent,
-            "Sandbox Unavailable",
-            "No sandbox browser available.\n\n"
-            "Options:\n"
-            "• Install QtWebEngine (pip install PyQt6-WebEngine)\n"
-            "• Install a browser (Firefox, Chrome, etc.)\n"
-            "• On Linux: Install firejail for enhanced isolation",
-        )
-    return False
 
 
 def get_sandbox_availability() -> dict:

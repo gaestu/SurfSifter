@@ -51,7 +51,7 @@ def start(address, *, firejail: bool, browser: str):
         programs["firejail"] = PROGRAMS["firejail"]
     with patch("platform.system", return_value="Linux"), \
             patch("core.executable_lookup.find_executable", side_effect=programs.get), \
-            patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False), \
+            patch.object(sandbox_browser, "is_snap_browser", return_value=False), \
             patch("subprocess.Popen") as popen, \
             patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
         result = open_url_external_sandboxed(address, settings=SandboxSettings())
@@ -89,21 +89,20 @@ def test_a_web_address_is_the_last_argument_in_its_encoded_form(address, argumen
     assert [part for part in command if "example" in part.lower()] == [argument]
 
 
-def test_the_audit_record_keeps_the_text_of_the_evidence():
+def test_the_audit_record_keeps_the_text_of_the_evidence(monkeypatch, tmp_path):
+    """The browser gets the encoded form; the record keeps the text of the evidence."""
     recorded = []
-    programs = {"google-chrome": PROGRAMS["google-chrome"]}
+    monkeypatch.setattr(sandbox_helpers, "audit_sandbox_open", lambda url, *a, **k: recorded.append(url))
+    programs = {"firejail": PROGRAMS["firejail"], "google-chrome": PROGRAMS["google-chrome"]}
     with patch("platform.system", return_value="Linux"), \
             patch("core.executable_lookup.find_executable", side_effect=programs.get), \
-            patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False), \
-            patch("subprocess.Popen"), \
-            patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
-        open_url_external_sandboxed(
-            "https://example.com/a b",
-            settings=SandboxSettings(),
-            audit_callback=lambda url, method, browser: recorded.append(url),
-        )
+            patch.object(sandbox_browser, "is_snap_browser", return_value=False), \
+            patch("subprocess.Popen") as popen, \
+            patch("tempfile.mkdtemp", return_value=str(tmp_path / "profile")):
+        assert sandbox_helpers.open_with_firejail("https://example.com/a b") is True
 
     assert recorded == ["https://example.com/a b"]
+    assert popen.call_args[0][0][-1] == "https://example.com/a%20b"
 
 
 @pytest.mark.gui_offscreen

@@ -22,12 +22,6 @@
     "default_logo_path": "branding/logo.jpg",
     "default_org_name": ""
   },
-  "sandbox": {
-    "external_browser": "",
-    "javascript_enabled": false,
-    "log_opens": true,
-    "prefer_external": false
-  },
   "tools": {
     "bulk_extractor": "",
     "ewfmount": "",

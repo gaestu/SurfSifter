@@ -79,7 +79,8 @@ class System:
 
         def _popen(command, **_options):
             self.calls.append(list(command))
-            return SimpleNamespace()
+            # A browser that has ended: its profile folder is removed
+            return SimpleNamespace(wait=lambda: 0)
 
         monkeypatch.setattr(sandbox_browser.platform, "system", lambda: system)
         monkeypatch.setattr(sandbox_browser.executable_lookup, "find_executable", lambda name: programs.get(name))
@@ -344,3 +345,52 @@ def test_the_module_is_looked_for_in_the_usual_places_in_their_order(monkeypatch
 
     there.clear()
     assert sandbox_browser.find_p11_kit_trust() is None
+
+
+# ---------------------------------------------------------------- the outcome for the record of the start
+def test_the_start_holds_what_the_trust_step_did_when_it_was_done(monkeypatch, tmp_path):
+    """Issue #207: the record of the start says done, with the two command lines."""
+    system = System(monkeypatch, tmp_path, programs=ALL)
+
+    started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+
+    database = f"sql:{system.profile}"
+    assert started.firefox_system_trust == (
+        f"done; run: {CERTUTIL} -N -d {database} --empty-password; "
+        f"{MODUTIL} -dbdir {database} -add p11-kit-trust -libfile {MODULE} -force"
+    )
+    assert started.profile_folder == system.profile
+
+
+@pytest.mark.parametrize(
+    "kwargs, programs, expected",
+    [
+        ({}, {k: v for k, v in ALL.items() if k != "certutil"}, "not done: certutil not found"),
+        ({"module": None}, ALL, "not done: p11-kit-trust.so not found"),
+        ({"exit_codes": {MODUTIL: 1}}, ALL, "not done: modutil ended with exit code 1 (it failed)"),
+        ({"system": "Windows"}, ALL, "not done: the system is not Linux"),
+    ],
+    ids=["tool missing", "module missing", "tool failed", "not Linux"],
+)
+def test_the_start_holds_why_the_trust_step_was_not_done(monkeypatch, tmp_path, kwargs, programs, expected):
+    System(monkeypatch, tmp_path, programs=programs, **kwargs)
+
+    started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+
+    assert started.firefox_system_trust == expected
+
+
+def test_the_start_of_a_snap_firefox_holds_that_it_is_a_snap(monkeypatch, tmp_path):
+    System(monkeypatch, tmp_path, programs=ALL, snap=True)
+
+    started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+
+    assert started.firefox_system_trust.startswith(f"not done: {FIREFOX} is a snap")
+
+
+def test_the_start_of_a_chromium_browser_holds_no_trust_step(monkeypatch, tmp_path):
+    System(monkeypatch, tmp_path, programs=dict(ALL, chromium=CHROMIUM))
+
+    started = start_external_browser(ADDRESS, SandboxSettings(external_browser="chromium"))
+
+    assert started.firefox_system_trust is None

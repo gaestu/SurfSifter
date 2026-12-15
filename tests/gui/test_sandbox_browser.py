@@ -126,11 +126,33 @@ class TestSandboxAvailability:
             return "firefox" in path
 
         with patch("core.executable_lookup.find_executable", side_effect=mock_which):
-            with patch.object(sandbox_browser, "_is_snap_wrapper", side_effect=mock_is_snap):
+            with patch.object(sandbox_browser, "is_snap_browser", side_effect=mock_is_snap):
                 # Without firejail flag, should return firefox (first in list)
                 assert detect_browser(for_firejail=False) == "firefox"
                 # With firejail flag, should skip firefox and return chromium
                 assert detect_browser(for_firejail=True) == "chromium"
+
+    def test_a_snap_reached_through_a_link_is_not_offered_for_firejail(self, tmp_path):
+        """/snap/bin/firefox is a link to the program snap, which is large (issue #207)."""
+        from app.common.dialogs.sandbox_browser import detect_browser
+
+        folder = tmp_path / "bin"
+        folder.mkdir()
+        snap = folder / "snap"
+        snap.write_bytes(b"\0" * 20000)  # too large for the test of the wrapper script
+        firefox = folder / "firefox"
+        firefox.symlink_to("snap")
+        chromium = folder / "chromium"
+        chromium.write_bytes(b"\0" * 20000)
+
+        only_firefox = {"firefox": str(firefox)}
+        with patch("core.executable_lookup.find_executable", side_effect=only_firefox.get):
+            assert detect_browser(for_firejail=True) is None
+            assert detect_browser(for_firejail=False) == "firefox"
+
+        both = {"firefox": str(firefox), "chromium": str(chromium)}
+        with patch("core.executable_lookup.find_executable", side_effect=both.get):
+            assert detect_browser(for_firejail=True) == "chromium"
 
     def test_get_sandbox_availability_all_available(self):
         """Test availability check with all methods available."""
@@ -142,7 +164,7 @@ class TestSandboxAvailability:
                 with patch("core.executable_lookup.find_executable") as mock_which:
                     mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "firefox") else None
                     # Mock snap wrapper detection to return False (not a snap)
-                    with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
+                    with patch.object(sandbox_browser, "is_snap_browser", return_value=False):
                         result = get_sandbox_availability()
 
                         assert result["webengine"] is True
@@ -162,7 +184,7 @@ class TestSandboxAvailability:
                 with patch("core.executable_lookup.find_executable") as mock_which:
                     mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "firefox") else None
                     # Mock snap wrapper detection to return False (not a snap)
-                    with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
+                    with patch.object(sandbox_browser, "is_snap_browser", return_value=False):
                         result = get_sandbox_availability()
 
                         assert result["webengine"] is False
@@ -211,7 +233,7 @@ class TestProgramsStartedByFullPath:
 
         with patch("platform.system", return_value="Linux"), \
                 patch("core.executable_lookup.find_executable", side_effect=programs.get), \
-                patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False), \
+                patch.object(sandbox_browser, "is_snap_browser", return_value=False), \
                 patch("subprocess.Popen") as mock_popen, \
                 patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
             result = open_url_external_sandboxed("https://example.com", settings=settings)
@@ -269,23 +291,27 @@ class TestSandboxSettings:
 
         settings = SandboxSettings()
 
-        assert settings.prefer_external is False
         assert settings.javascript_enabled is False
         assert settings.external_browser == ""
         assert settings.firejail_net_none is False
-        assert settings.log_opens is True
+
+    def test_the_record_of_an_opened_address_cannot_be_switched_off(self):
+        """Issue #207: there is no setting that turns the record off."""
+        from dataclasses import fields
+
+        from app.common.dialogs.sandbox_browser import SandboxSettings
+
+        assert "log_opens" not in {f.name for f in fields(SandboxSettings)}
 
     def test_custom_settings(self):
         """Test custom sandbox settings."""
         from app.common.dialogs.sandbox_browser import SandboxSettings
 
         settings = SandboxSettings(
-            prefer_external=True,
             javascript_enabled=True,
             external_browser="brave-browser",
         )
 
-        assert settings.prefer_external is True
         assert settings.javascript_enabled is True
         assert settings.external_browser == "brave-browser"
 
@@ -302,7 +328,7 @@ class TestExternalSandboxLauncher:
             with patch("core.executable_lookup.find_executable") as mock_which:
                 mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "google-chrome") else None
                 # Mock snap wrapper detection to return False (not a snap)
-                with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
+                with patch.object(sandbox_browser, "is_snap_browser", return_value=False):
                     with patch("subprocess.Popen") as mock_popen:
                         with patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
                             settings = SandboxSettings()
@@ -332,7 +358,7 @@ class TestExternalSandboxLauncher:
             with patch("core.executable_lookup.find_executable") as mock_which:
                 mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "google-chrome") else None
                 # Mock snap wrapper detection to return False (not a snap)
-                with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
+                with patch.object(sandbox_browser, "is_snap_browser", return_value=False):
                     with patch("subprocess.Popen") as mock_popen:
                         with patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
                             settings = SandboxSettings(firejail_net_none=True)
@@ -390,113 +416,45 @@ class TestExternalSandboxLauncher:
             result = open_url_external_sandboxed("https://example.com")
             assert result is False
 
-    def test_open_url_external_audit_callback(self):
-        """Test audit callback is called on successful launch."""
-        from app.common.dialogs import sandbox_browser
-        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
 
-        audit_calls = []
+class TestAppSettingsWithoutSandbox:
+    """The sandbox settings of the config are gone (issue #207): they were never used."""
 
-        def audit_callback(url, method, browser):
-            audit_calls.append((url, method, browser))
+    def test_app_settings_have_no_sandbox_settings(self):
+        from app.config import settings as config_settings
+        from app.config.settings import AppSettings
 
-        with patch("platform.system", return_value="Linux"):
-            with patch("core.executable_lookup.find_executable") as mock_which:
-                mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "google-chrome") else None
-                # Mock snap wrapper detection to return False (not a snap)
-                with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
-                    with patch("subprocess.Popen"):
-                        with patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
-                            settings = SandboxSettings(log_opens=True)
-                            open_url_external_sandboxed(
-                                "https://example.com",
-                                settings=settings,
-                                audit_callback=audit_callback,
-                            )
+        assert not hasattr(AppSettings(), "sandbox")
+        assert not hasattr(config_settings, "SandboxSettings")
 
-                            assert len(audit_calls) == 1
-                            assert audit_calls[0][0] == "https://example.com"
-                            assert audit_calls[0][1] == "firejail"
-                            assert audit_calls[0][2] == "google-chrome"
-
-    def test_open_url_external_audit_callback_disabled(self):
-        """Test audit callback not called when log_opens is False."""
-        from app.common.dialogs import sandbox_browser
-        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
-
-        audit_calls = []
-
-        def audit_callback(url, method, browser):
-            audit_calls.append((url, method, browser))
-
-        with patch("platform.system", return_value="Linux"):
-            with patch("core.executable_lookup.find_executable") as mock_which:
-                mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "google-chrome") else None
-                # Mock snap wrapper detection to return False (not a snap)
-                with patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False):
-                    with patch("subprocess.Popen"):
-                        with patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
-                            settings = SandboxSettings(log_opens=False)
-                            open_url_external_sandboxed(
-                                "https://example.com",
-                                settings=settings,
-                                audit_callback=audit_callback,
-                            )
-
-                            assert len(audit_calls) == 0
-
-
-class TestAppSettingsSandbox:
-    """Tests for SandboxSettings integration with AppSettings."""
-
-    def test_app_settings_includes_sandbox(self):
-        """Test AppSettings includes sandbox settings."""
-        from app.config.settings import AppSettings, SandboxSettings
-
-        settings = AppSettings()
-
-        assert hasattr(settings, "sandbox")
-        assert isinstance(settings.sandbox, SandboxSettings)
-
-    def test_app_settings_save_load_sandbox(self, tmp_path):
-        """Test sandbox settings persist through save/load cycle."""
-        from app.config.settings import AppSettings, SandboxSettings
-
-        settings = AppSettings()
-        settings.sandbox.prefer_external = True
-        settings.sandbox.javascript_enabled = True
-        settings.sandbox.external_browser = "brave-browser"
-
-        settings_file = tmp_path / "settings.json"
-        settings.save(settings_file)
-
-        loaded = AppSettings.load(settings_file)
-
-        assert loaded.sandbox.prefer_external is True
-        assert loaded.sandbox.javascript_enabled is True
-        assert loaded.sandbox.external_browser == "brave-browser"
-
-    def test_app_settings_load_without_sandbox_uses_defaults(self, tmp_path):
-        """Test loading old config without sandbox section uses defaults."""
+    def test_a_config_with_sandbox_settings_loads_and_is_saved_without_them(self, tmp_path):
         import json
         from app.config.settings import AppSettings
 
-        # Simulate old config without sandbox
         old_config = {
-            "general": {"thumbnail_size": 180},
-            "tools": {},
-            "network": {},
-            "hash": {},
+            "general": {"thumbnail_size": 200},
+            "sandbox": {
+                "external_browser": "brave-browser",
+                "javascript_enabled": True,
+                "log_opens": False,
+                "prefer_external": True,
+            },
         }
-
         settings_file = tmp_path / "settings.json"
         settings_file.write_text(json.dumps(old_config))
 
         loaded = AppSettings.load(settings_file)
+        assert loaded.general.thumbnail_size == 200
 
-        # Should have default sandbox settings
-        assert loaded.sandbox.prefer_external is False
-        assert loaded.sandbox.javascript_enabled is False
+        saved_file = tmp_path / "saved.json"
+        loaded.save(saved_file)
+        assert "sandbox" not in json.loads(saved_file.read_text())
+
+    def test_the_defaults_have_no_sandbox_settings(self):
+        import json
+
+        defaults = Path(__file__).resolve().parents[2] / "config" / "settings.defaults.json"
+        assert "sandbox" not in json.loads(defaults.read_text(encoding="utf-8"))
 
 
 class TestDialogsExports:
@@ -506,7 +464,6 @@ class TestDialogsExports:
         """Test sandbox browser components are exported."""
         from app.common.dialogs import (
             SandboxBrowserDialog,
-            open_url_sandboxed,
             open_url_external_sandboxed,
             get_sandbox_availability,
             has_firejail,
@@ -514,7 +471,6 @@ class TestDialogsExports:
         )
 
         # Just verify imports work
-        assert callable(open_url_sandboxed)
         assert callable(open_url_external_sandboxed)
         assert callable(get_sandbox_availability)
         assert callable(has_firejail)

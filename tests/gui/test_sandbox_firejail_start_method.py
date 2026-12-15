@@ -71,7 +71,7 @@ class Starts:
 def _patched(lookups, starts, tmp_path, *, system="Linux", snap=False):
     with patch("platform.system", return_value=system), \
             patch("core.executable_lookup.find_executable", side_effect=lookups), \
-            patch.object(sandbox_browser, "_is_snap_wrapper", return_value=snap), \
+            patch.object(sandbox_browser, "is_snap_browser", return_value=snap), \
             patch("subprocess.Popen", side_effect=starts), \
             patch("tempfile.mkdtemp", return_value=str(tmp_path / "profile")):
         yield
@@ -170,7 +170,7 @@ class TestOpenWithFirejail:
         entries = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Sandbox URL open:")]
         assert len(entries) == 1
         assert "method=firejail" in entries[0]
-        assert entries[0].endswith(f"firejail={FIREJAIL}")
+        assert f", firejail={FIREJAIL}, url={ADDRESS}" in entries[0]
         assert starts.commands[0][0] == FIREJAIL
 
 

@@ -85,22 +85,33 @@ Hash Lists and URL Lists also support **Import Folder**:
 - URL List folder import asks once for shared category, description, and wildcard/regex pattern mode. These values are written as metadata for plain text URL lists.
 - URL List files that already contain SurfSifter URL-list metadata keep their existing metadata where practical.
 
-## Sandbox settings
-Controls for the secure URL preview feature (right-click → "Open in Sandbox Browser"):
-- **Prefer external browser** — use an external browser instead of the built-in WebEngine: inside Firejail when the system is Linux, Firejail is found and no **External browser** is set, otherwise with only a temporary profile (see **External browser starts** below).
-- **JavaScript enabled** — enable JavaScript in the built-in preview (disabled by default for security).
-- **External browser** — path to the browser executable for sandboxed preview (auto-detected if empty).
-- **Log opens** — write an audit log entry each time a URL is opened in the sandbox (default: enabled).
+## Sandbox
+The Sandbox Viewer (context menu of an address → **Open in Sandbox Viewer**) and the external browser (**Open with Firejail** in the context menu, **Open External** in the viewer) have no settings. The viewer opens with JavaScript off; its **JavaScript** check box turns it on for that viewer. The external browser is the first one found on `PATH` (see **External browser starts** below). Versions up to 0.5.1-beta had four sandbox entries in the settings file (`prefer_external`, `javascript_enabled`, `external_browser`, `log_opens`) and listed them here, but nothing used them; an old settings file with them still loads, and the next save leaves them out.
 
 The sandbox opens only `http` and `https` addresses. For any other text of the evidence (a file path, another scheme) a message says so and nothing is opened.
 
 The built-in viewer trusts the CA certificates of the system and asks before it opens a page whose certificate is not trusted; the answer **Open anyway** is recorded. No setting accepts certificates in general. See [[general/troubleshooting|Troubleshooting]] → Certificate errors.
 
 ### External browser starts
-An external browser is started with one of two methods: inside Firejail with a temporary profile, or with only a temporary profile and without Firejail. In both methods the browser gets a new temporary profile folder.
+An external browser is started with one of two methods: inside Firejail with a temporary profile, or with only a temporary profile and without Firejail. In both methods the browser gets a new temporary profile folder `forensic-sandbox-...` in the temporary folder of the system. It holds what the browser writes for that window (cache, history) and is removed when the browser ends; a folder made for a start that fails is removed at once. If it cannot be removed, `processing.log` names it: `The profile folder of the external browser could not be removed: <folder>`. A browser that still runs when SurfSifter ends keeps its folder, and `processing.log` names it: `The external browser still runs; its profile folder is not removed: <folder>`. Such a folder can be deleted once that browser is closed. A Firefox that runs as a snap (started without Firejail) has a `/tmp` of its own: it writes its profile to a folder of the same name in that temporary folder of the snap, which SurfSifter cannot see and does not remove (not checked on a real system: the folder made by SurfSifter stays empty and is removed). Versions up to 0.5.1-beta removed none of these folders.
 
-- **Open with Firejail** (context menu of an address) starts the browser inside Firejail or not at all. Firejail is looked up once for the start, as the Tools tab shows it (the custom path, else the program on `PATH`), and that program is started. When the system is not Linux, Firejail is not found, no browser that works with Firejail is found (a browser whose program is a small wrapper script that starts a snap is skipped), or the start fails, a message says so and nothing is started. The log entry of the start (`Sandbox URL open:` in `processing.log`) names the method `firejail` and ends with `firejail=` and the path of the Firejail program that was started.
+- **Open with Firejail** (context menu of an address) starts the browser inside Firejail or not at all. Firejail is looked up once for the start, as the Tools tab shows it (the custom path, else the program on `PATH`), and that program is started. When the system is not Linux, Firejail is not found, no browser that works with Firejail is found (a browser that runs as a snap is skipped: the small wrapper script of Ubuntu, and a program that leads, link by link, to the program `snap`, such as `/snap/bin/firefox`), or the start fails, a message says so and nothing is started. The entry of the start (see **What is recorded** below) names the method `firejail` and has `firejail=` with the path of the Firejail program that was started.
 - **Open External** (button of the Sandbox Viewer) starts the browser inside Firejail when the system is Linux and Firejail is found, otherwise with only a temporary profile. When the button is enabled, its tooltip names the method a start uses, as found when the viewer opens and again after each start. After a start, the status line names the method that was used.
+
+### What is recorded
+Each address opened from a case is recorded, and the record cannot be switched off. **Open in Sandbox Viewer**, **Open with Firejail** and **Open External** each write one line to the audit log of the case (`case_audit.log`, and a row in the table `case_audit_log` with the category `sandbox`, the action `url_opened` and the evidence as target) and the same line to `processing.log`:
+
+`Sandbox URL open: method=<method>, browser=<browser>, evidence_id=<id>, url=<address>`
+
+- `method` is `embedded-webengine` (the Sandbox Viewer, `browser=QtWebEngine`), `firejail` or `disposable-profile` (the external browser with only a temporary profile); `browser` names the external browser as it was found.
+- `, firejail=<path>` comes before `url` when the browser was started inside Firejail: the path of the Firejail program that was started.
+- `, firefox_system_trust=...` comes before `url` when the external browser is Firefox: `done; run: <certutil command line>; <modutil command line>` when its profile got the CA store of the system, else `not done: <reason>` (for example `not done: certutil not found`). See [[general/troubleshooting|Troubleshooting]] → Certificate errors → External browser.
+- `url` is the address as it is, and comes last, so that a very long address (a line is cut after 10,000 characters) cuts nothing but itself: for the two context menu entries the text of the evidence, for **Open External** the address the viewer shows at that moment, which can be another one than the address the viewer was opened with. In the two log files a character that is not printable (for example a line break) is written as an escape (`\n`); the table keeps the text unchanged. The browser itself gets the address in its encoded form.
+- `evidence_id` is the evidence of the tab the address was opened from (`None` where it is not known).
+- **Open in Sandbox Viewer** writes the line once the viewer is open; **Open with Firejail** and **Open External** once the browser was started. A start that fails writes no line.
+- Only the address a viewer is opened with is recorded. A page the viewer loads after it (a link followed, an address typed, a redirect, back and forward) is not; **Open External** records the address it hands to the external browser. What is done in the external browser after its start is not recorded either.
+- If no case is open, only `processing.log` gets the line, followed by `No case is open: the opened address is not in an audit log of a case`.
+- Versions up to 0.5.1-beta wrote the line to `processing.log` only, with the first 100 characters of the address, and wrote none for **Open External**.
 
 ## Restoring defaults
 Click **Restore Defaults** in the Preferences dialog to reset all settings to their default values. The defaults are defined in `config/settings.defaults.json`.

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QMenu, QMessageBox, QWidget
 from app.common.gui_text import plain_text
 
 from app.common.web_links import NOT_A_WEB_ADDRESS, web_url
+from core.audit_logging import open_case_logger, sandbox_url_opened_record
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -51,34 +52,44 @@ def audit_sandbox_open(
     browser: str,
     evidence_id: Optional[int] = None,
     firejail_path: Optional[str] = None,
+    firefox_system_trust: Optional[str] = None,
 ) -> None:
     """
-    Log sandbox URL open for audit trail.
+    Record an address opened from the case, in ``processing.log`` and in
+    the audit log of the case (issue #207).
+
+    Written for Open in Sandbox Viewer, Open with Firejail and Open External
+    of the viewer, after the viewer or the browser was started. The values
+    are passed to the log writers as they are.
 
     Args:
-        url: URL being opened
-        method: Method used (embedded-webengine, firejail)
+        url: The address as it is: the text of the evidence for the two
+            menu entries, the address the viewer shows for Open External
+        method: Method used (embedded-webengine, firejail, disposable-profile)
         browser: Browser name
-        evidence_id: Optional evidence ID for context
+        evidence_id: The evidence the address comes from, if known
         firejail_path: Path of the firejail program started; when given,
-            the line ends with ``firejail=<path>``
+            the line has ``firejail=<path>``
+        firefox_system_trust: What the Firefox trust step did
+            (``done; run: ...`` or ``not done: ...``); when given, the line
+            has ``firefox_system_trust=<it>``. The address comes last.
     """
-    if firejail_path:
-        logger.info(
-            "Sandbox URL open: url=%s, method=%s, browser=%s, evidence_id=%s, firejail=%s",
-            url[:100] if url else "",
-            method,
-            browser,
-            evidence_id,
-            firejail_path,
-        )
+    msg, args, _details = sandbox_url_opened_record(
+        url, method, browser, evidence_id, firejail_path, firefox_system_trust
+    )
+    logger.info(msg, *args)
+
+    case_logger = open_case_logger()
+    if case_logger is None:
+        logger.warning("No case is open: the opened address is not in an audit log of a case")
         return
-    logger.info(
-        "Sandbox URL open: url=%s, method=%s, browser=%s, evidence_id=%s",
-        url[:100] if url else "",
+    case_logger.log_sandbox_url_opened(
+        evidence_id,
+        url,
         method,
         browser,
-        evidence_id,
+        firejail_path=firejail_path,
+        firefox_system_trust=firefox_system_trust,
     )
 
 
@@ -119,13 +130,14 @@ def open_in_embedded_sandbox(
         return False
 
     try:
-        audit_sandbox_open(url, "embedded-webengine", "QtWebEngine", evidence_id)
         dialog = SandboxBrowserDialog(
             url,
             parent=parent,
             forensic_context=forensic_context,
             evidence_id=evidence_id,
         )
+        # Recorded once the viewer exists and loads the address
+        audit_sandbox_open(url, "embedded-webengine", "QtWebEngine", evidence_id)
         dialog.exec()
         return True
     except Exception as e:
@@ -218,11 +230,17 @@ def open_with_firejail(
             )
         return False
 
-    def _audit_callback(url: str, method: str, browser: str) -> None:
-        # The firejail handed to the start below is the one it starts
-        audit_sandbox_open(url, method, browser, evidence_id, firejail_path=firejail_path)
-
-    success = start_browser_in_firejail(url, firejail_path, audit_callback=_audit_callback) is not None
+    started = start_browser_in_firejail(url, firejail_path)
+    success = started is not None
+    if started is not None:
+        audit_sandbox_open(
+            url,
+            started.method,
+            started.browser,
+            evidence_id,
+            firejail_path=started.firejail_path,
+            firefox_system_trust=started.firefox_system_trust,
+        )
 
     if not success:
         QMessageBox.warning(

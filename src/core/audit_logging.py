@@ -46,6 +46,38 @@ def open_case_logger() -> Optional["CaseLogger"]:
     return _open_case_logger
 
 
+def sandbox_url_opened_record(
+    url: str,
+    method: str,
+    browser: str,
+    evidence_id: Optional[int],
+    firejail_path: Optional[str] = None,
+    firefox_system_trust: Optional[str] = None,
+) -> tuple:
+    """The line of an address opened from the case, and its values (issue #207).
+
+    Returns ``(message, args, details)``: the format and its arguments for a
+    logger, and the values for ``details_json``. ``processing.log`` and the
+    audit log of the case get the same line from here. The address comes
+    last: it is text of the evidence and can be long, and a line over the
+    limit of the formatter is cut at its end, not in the other values.
+    """
+    msg = "Sandbox URL open: method=%s, browser=%s, evidence_id=%s"
+    args: List[Any] = [method, browser, evidence_id]
+    details: Dict[str, Any] = {"url": url, "method": method, "browser": browser}
+    if firejail_path:
+        msg += ", firejail=%s"
+        args.append(firejail_path)
+        details["firejail"] = firejail_path
+    if firefox_system_trust is not None:
+        msg += ", firefox_system_trust=%s"
+        args.append(firefox_system_trust)
+        details["firefox_system_trust"] = firefox_system_trust
+    msg += ", url=%s"
+    args.append(url)
+    return msg, args, details
+
+
 class ExtractorLoggerAdapter(logging.LoggerAdapter):
     """
     LoggerAdapter that provides default 'extractor' field.
@@ -605,6 +637,32 @@ class CaseLogger:
         )
         self._write_to_db("WARNING", "sandbox", "certificate_accepted", "evidence", evidence_id,
                           {"url": url, "host": host, "error": error_type, "sha256": sha256})
+
+    def log_sandbox_url_opened(
+        self,
+        evidence_id: Optional[int],
+        url: str,
+        method: str,
+        browser: str,
+        firejail_path: Optional[str] = None,
+        firefox_system_trust: Optional[str] = None,
+    ):
+        """
+        Log that an address was opened from the case: in the Sandbox Viewer,
+        with Open with Firejail or with Open External of the viewer (issue #207).
+
+        ``url`` is the address as it is (the text of the evidence, or the
+        address the viewer shows); the formatter of the log writes a
+        character that is not printable as an escape, the table keeps the
+        text unchanged. ``firejail_path`` is the firejail program that was
+        started, ``firefox_system_trust`` what the Firefox trust step did;
+        each is left out of the line when it is None.
+        """
+        msg, args, details = sandbox_url_opened_record(
+            url, method, browser, evidence_id, firejail_path, firefox_system_trust
+        )
+        self._logger.info(msg, *args)
+        self._write_to_db("INFO", "sandbox", "url_opened", "evidence", evidence_id, details)
 
     def _format_size(self, size_bytes: int) -> str:
         for unit in ["B", "KB", "MB", "GB", "TB"]:

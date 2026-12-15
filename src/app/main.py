@@ -4653,6 +4653,11 @@ def _end_process(exit_code: int) -> int:
     if wait_for_retiring_threads(0):
         return exit_code
     LOGGER.warning("Tab workers are still running at exit; the process ends without waiting for them")
+    # atexit does not run after os._exit: the profile folders of external
+    # browsers that still run are named here (issue #207)
+    from app.common.dialogs.sandbox_browser import name_external_profiles_still_in_use
+
+    name_external_profiles_still_in_use()
     logging.shutdown()
     for stream in (sys.stdout, sys.stderr):
         try:

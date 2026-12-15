@@ -12,7 +12,7 @@ This page describes the app's general behavior and forensic workflow assumptions
 
 ## Offline extraction
 - Extraction and parsing are performed locally.
-- Optional browser preview (when enabled) is sandboxed for safer URL inspection.
+- An address from the evidence is opened only in the Sandbox Viewer or in a sandboxed external browser; each opened address is recorded in the audit log of the case (see [[general/Settings|Settings]] → Sandbox → What is recorded).
 
 ## Partitions
 - When SurfSifter opens an image, it selects one partition automatically (normally the largest one with a Windows folder).

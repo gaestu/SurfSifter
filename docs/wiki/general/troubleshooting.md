@@ -110,8 +110,8 @@ SurfSifter opens an address in four ways, and each has its own trust store:
 | --- | --- | --- |
 | Downloads | Trusted. | **Do not verify TLS certificates** in the download dialog, per run; recorded with every download. |
 | Sandbox Viewer | Trusted: the viewer hands the CAs of the system to its browser engine. | The viewer asks; **Open anyway** is recorded in the audit log of the case, shown in the viewer and stored with a screenshot. |
-| External browser, Firefox | Trusted if `certutil`, `modutil` and `p11-kit-trust.so` are installed (Linux). | The warning page of Firefox ("Accept the Risk and Continue"). SurfSifter records nothing of it. |
-| External browser, Chromium family (Chrome, Chromium, Brave, Edge) | Not by SurfSifter: these browsers read the NSS database of the user. One step by hand, below. | The warning page of the browser. SurfSifter records nothing of it. |
+| External browser, Firefox | Trusted if `certutil`, `modutil` and `p11-kit-trust.so` are installed (Linux). | The warning page of Firefox ("Accept the Risk and Continue"). SurfSifter records the start, not what is done in the browser. |
+| External browser, Chromium family (Chrome, Chromium, Brave, Edge) | Not by SurfSifter: these browsers read the NSS database of the user. One step by hand, below. | The warning page of the browser. SurfSifter records the start, not what is done in the browser. |
 
 Downloads are described in [[features/downloads/Overview|Downloads]] → Certificates. The other three ways:
 
@@ -125,11 +125,11 @@ Downloads are described in [[features/downloads/Overview|Downloads]] → Certifi
 - **Screenshots.** A screenshot taken in the viewer stores whether the certificate of its page was verified; see [[features/screenshots/Overview|Screenshots]].
 
 ### External browser
-SurfSifter never starts a browser with an option that ignores certificate errors: such an option would hide every error of the session. A site with a bad certificate is opened with the warning page of the browser. SurfSifter cannot see what is done in the external browser, so nothing of it is recorded: a screenshot that needs a record is taken in the Sandbox Viewer.
+SurfSifter never starts a browser with an option that ignores certificate errors: such an option would hide every error of the session. A site with a bad certificate is opened with the warning page of the browser. Each start is recorded in the audit log of the case, with the address, the method and, for Firefox, whether its profile got the CA store of the system (see [[general/Settings|Settings]] → Sandbox → What is recorded). SurfSifter cannot see what is done in the external browser after the start, so nothing of it is recorded: a screenshot that needs a record is taken in the Sandbox Viewer.
 
 **Symptom:** Firefox, started by **Open with Firejail** or **Open External**, shows a certificate warning for every HTTPS site behind the proxy.
 - Firefox on Linux trusts only the CAs it brings along, and SurfSifter starts it with a new, empty profile each time. Before the start, SurfSifter makes that profile trust the CA store of the system: it creates the certificate database of the profile (`certutil -N`) and registers the module `p11-kit-trust` in it (`modutil -add`). This needs `certutil` and `modutil` (Debian/Ubuntu: package `libnss3-tools`, Fedora: `nss-tools`) and the file `p11-kit-trust.so` (Debian/Ubuntu: `p11-kit-modules`, Fedora: `p11-kit-trust`).
-- If one of them is missing or a call fails, Firefox starts as before and `processing.log` has one line that names what is missing: `Firefox trusts only the Mozilla CAs in this window, not the CA store of the system: ...`. Install the packages and open the address again. **Preferences → Tools** shows whether `certutil` and `modutil` are found. When it worked, `processing.log` has the line `Firefox profile <folder> trusts the CA store of the system; run: ...` with the two command lines.
+- If one of them is missing or a call fails, Firefox starts as before and `processing.log` has one line that names what is missing: `Firefox trusts only the Mozilla CAs in this window, not the CA store of the system: ...`. Install the packages and open the address again. **Preferences → Tools** shows whether `certutil` and `modutil` are found. When it worked, `processing.log` has the line `Firefox profile <folder> trusts the CA store of the system; run: ...` with the two command lines. The entry of the start in the audit log of the case says it too: `firefox_system_trust=done; run: ...` with the two command lines, or `firefox_system_trust=not done: <reason>`.
 - A Firefox that is installed as a snap (the default of Ubuntu) cannot be prepared this way: a snap sees neither the profile folder nor the module of the system. Nothing is written for it, and the same line says `... is a snap ...`. Use a Firefox installed as a package of the distribution (for example `firefox-esr`), or the Sandbox Viewer.
 - This is done on Linux only.
 

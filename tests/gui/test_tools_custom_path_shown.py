@@ -94,7 +94,7 @@ def test_the_sandbox_starts_the_firejail_of_the_custom_path(tmp_path, home, sear
     _custom_paths(home, {"firejail": custom_firejail})
 
     with patch("platform.system", return_value="Linux"), \
-            patch.object(sandbox_browser, "_is_snap_wrapper", return_value=False), \
+            patch.object(sandbox_browser, "is_snap_browser", return_value=False), \
             patch("subprocess.Popen") as popen, \
             patch("tempfile.mkdtemp", return_value=str(tmp_path / "profile")):
         assert has_firejail() is True

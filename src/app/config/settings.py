@@ -70,23 +70,6 @@ class WindowSettings:
 
 
 @dataclass
-class SandboxSettings:
-    """Settings for sandbox browser behavior."""
-
-    # Prefer external browser with Firejail (Linux only)
-    prefer_external: bool = False
-
-    # JavaScript enabled in embedded viewer (security vs functionality tradeoff)
-    javascript_enabled: bool = False
-
-    # External browser command (auto-detected if empty)
-    external_browser: str = ""
-
-    # Audit logging for sandbox opens
-    log_opens: bool = True
-
-
-@dataclass
 class ReportSettings:
     """Default branding settings for reports.
 
@@ -125,7 +108,6 @@ class AppSettings:
     window: WindowSettings = field(default_factory=WindowSettings)
     tools: ToolPaths = field(default_factory=ToolPaths)
     network: NetworkSettings = field(default_factory=NetworkSettings)
-    sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     reports: ReportSettings = field(default_factory=ReportSettings)
 
     @classmethod
@@ -145,9 +127,8 @@ class AppSettings:
         tools_fields = {f.name for f in ToolPaths.__dataclass_fields__.values()}
         tools = ToolPaths(**{k: v for k, v in tools_data.items() if k in tools_fields})
         network = NetworkSettings(**data.get("network", {}))
-        sandbox_data = data.get("sandbox", {})
-        sandbox_fields = {f.name for f in SandboxSettings.__dataclass_fields__.values()}
-        sandbox = SandboxSettings(**{k: v for k, v in sandbox_data.items() if k in sandbox_fields})
+        # A "sandbox" entry of an earlier version is dropped: its settings
+        # were never used (issue #207)
         reports_data = data.get("reports", {})
         reports_fields = {f.name for f in ReportSettings.__dataclass_fields__.values()}
         reports = ReportSettings(**{k: v for k, v in reports_data.items() if k in reports_fields})
@@ -156,7 +137,6 @@ class AppSettings:
             window=window,
             tools=tools,
             network=network,
-            sandbox=sandbox,
             reports=reports,
         )
 
@@ -167,7 +147,6 @@ class AppSettings:
             "window": asdict(self.window),
             "tools": asdict(self.tools),
             "network": asdict(self.network),
-            "sandbox": asdict(self.sandbox),
             "reports": asdict(self.reports),
         }
         path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
