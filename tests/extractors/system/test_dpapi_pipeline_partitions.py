@@ -1875,3 +1875,205 @@ class TestRowsOfTheBrowserExtractors:
         assert summary["rows_without_partition"] == 0
         assert (summary["decrypted"], summary["failed"], summary["no_key"]) == (3, 0, 0)
         assert summary["other_user_key"] == 0
+
+
+# ---------------------------------------------------------------------------
+# The key of each browser of the Chromium table (#215)
+# ---------------------------------------------------------------------------
+
+# Profile folders of the image below: (user, browser) -> folder of the
+# databases. Opera GX in the older layout, the others in Default/.
+BROWSER_PROFILES = {
+    ("alice", "chrome"): "Users/alice/AppData/Local/Google/Chrome/User Data/Default",
+    ("alice", "chrome_beta"): "Users/alice/AppData/Local/Google/Chrome Beta/User Data/Default",
+    ("alice", "opera"): "Users/alice/AppData/Roaming/Opera Software/Opera Stable/Default",
+    ("alice", "opera_gx"): "Users/alice/AppData/Roaming/Opera Software/Opera GX Stable",
+    ("bob", "chrome_beta"): "Users/bob/AppData/Local/Google/Chrome Beta/User Data/Default",
+    ("bob", "yandex"): "Users/bob/AppData/Local/Yandex/YandexBrowser/User Data/Default",
+}
+LOCAL_STATE_OF_PROFILE = {
+    ("alice", "chrome"): "Users/alice/AppData/Local/Google/Chrome/User Data/Local State",
+    ("alice", "chrome_beta"): "Users/alice/AppData/Local/Google/Chrome Beta/User Data/Local State",
+    ("alice", "opera"): "Users/alice/AppData/Roaming/Opera Software/Opera Stable/Local State",
+    ("alice", "opera_gx"): "Users/alice/AppData/Roaming/Opera Software/Opera GX Stable/Local State",
+    ("bob", "chrome_beta"): "Users/bob/AppData/Local/Google/Chrome Beta/User Data/Local State",
+    ("bob", "yandex"): "Users/bob/AppData/Local/Yandex/YandexBrowser/User Data/Local State",
+}
+SID_OF_USER = {"alice": SID_ALICE, "bob": SID_BOB}
+
+
+class TestEachBrowserItsOwnKey:
+    """From the image to the decrypted value, for browsers of one family
+    (Chrome and Chrome Beta, Opera and Opera GX) and two users of one browser
+    (Chrome Beta): every user and browser has a key of its own. The rows of a
+    browser are decrypted with the key of that browser and user at the first
+    try, and ``chromium_app_key_id`` names it."""
+
+    @pytest.fixture
+    def collector(self, monkeypatch):
+        recorder = Mock()
+        monkeypatch.setattr(StatisticsCollector, "_instance", recorder)
+        return recorder
+
+    @staticmethod
+    def plaintext(user: str, browser: str, table: str) -> str:
+        return f"{table} of {browser} of {user}"
+
+    @staticmethod
+    def key_of(user: str, browser: str) -> bytes:
+        return aes(f"{browser} of {user}")
+
+    @pytest.fixture
+    def image(self, tmp_path, monkeypatch, fake, collector, extractor_registry, case_context, evidence_db, evidence_id):
+        roots = make_partition_roots(tmp_path, count=1)
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        files = {
+            "Windows/System32/config/SYSTEM": system_hive("p1"),
+            "Windows/System32/config/SAM": sam_hive("p1", {SID_ALICE: "alice", SID_BOB: "bob"}),
+            "Windows/System32/config/SECURITY": security_hive("p1"),
+        }
+        for user, guid in (("alice", GUID_A), ("bob", GUID_B)):
+            sid = SID_OF_USER[user]
+            files[f"Users/{user}/AppData/Roaming/Microsoft/Protect/{sid}/{guid}"] = master_key_file(
+                "p1", guid, ntlm_of("p1", sid), f"masterkey-{user}",
+            )
+        for (user, browser), profile in BROWSER_PROFILES.items():
+            guid = GUID_A if user == "alice" else GUID_B
+            key = self.key_of(user, browser)
+            files[LOCAL_STATE_OF_PROFILE[(user, browser)]] = local_state_file(
+                "p1", guid, f"masterkey-{user}", key,
+            )
+            folder = scratch / f"{user}-{browser}"
+            folder.mkdir()
+            files[f"{profile}/Network/Cookies"] = cookies_database(
+                folder / "Cookies", v10(key, self.plaintext(user, browser, "cookies")),
+            )
+            files[f"{profile}/Login Data"] = login_database(
+                folder / "Login Data", v10(key, self.plaintext(user, browser, "credentials")),
+            )
+            files[f"{profile}/Web Data"] = web_database(
+                folder / "Web Data", v10(key, self.plaintext(user, browser, "credit_cards")),
+            )
+        for path, content in files.items():
+            write_file(roots[1], path, content)
+            add_to_file_list(evidence_db, evidence_id, f"/{path}", 1)
+        open_fs = PartitionFS(roots[1], 1, EWF_PATHS)
+        config = {
+            "evidence_id": evidence_id,
+            "evidence_label": case_context.evidence_label,
+            "evidence_conn": evidence_db,
+        }
+        for name in ("chromium_cookies", "chromium_autofill", "system_dpapi_decrypt"):
+            extractor = extractor_registry.get(name)
+            output_dir = tmp_path / "case" / "evidences" / "EVID" / name
+            assert extractor.run_extraction(open_fs, output_dir, config, mock_callbacks()) is True, name
+            ingested = extractor.run_ingestion(output_dir, evidence_db, evidence_id, config, mock_callbacks())
+            assert ingested not in (False, None), name
+        return evidence_db
+
+    def test_one_key_per_user_and_browser(self, image):
+        keys = image.execute("SELECT sid, browser, status FROM chromium_app_keys").fetchall()
+
+        assert sorted(tuple(row) for row in keys) == sorted(
+            (SID_OF_USER[user], browser, "decrypted") for user, browser in BROWSER_PROFILES
+        )
+
+    @pytest.mark.parametrize("table", TABLES)
+    def test_rows_have_the_browser_key_of_the_table(self, table, image):
+        """The Chromium extractors store the key of ``CHROMIUM_BROWSERS`` as
+        the browser, the name the key of DPAPI Decrypt has."""
+        rows = image.execute(f"SELECT browser, source_path FROM {table}").fetchall()
+
+        assert sorted((row[0], row[1].split("/")[2]) for row in rows) == sorted(
+            (browser, user) for user, browser in BROWSER_PROFILES
+        )
+
+    @pytest.mark.parametrize("table", TABLES)
+    def test_each_row_is_decrypted_with_the_key_of_its_browser_and_user(self, table, image, fake):
+        rows = image.execute(
+            f"SELECT id, browser, source_path, decrypt_status, {DECRYPTED_COLUMN[table]} FROM {table}"
+        ).fetchall()
+
+        assert len(rows) == len(BROWSER_PROFILES)
+        for row_id, browser, source_path, status, decrypted in rows:
+            user = source_path.split("/")[2]
+            assert (status, decrypted) == ("decrypted", self.plaintext(user, browser, table))
+            assert audit_of(image, table, row_id) == (
+                "decrypted", app_key_id(image, 1, SID_OF_USER[user], browser),
+            )
+            # The first key tried is the key of the row's browser and user
+            value = v10(self.key_of(user, browser), self.plaintext(user, browser, table))
+            assert fake.keys_tried_on(value) == [self.key_of(user, browser)]
+
+
+def windows_row_paths(browser: str, user: str) -> list[str]:
+    """Paths of a password database below every Windows root of ``browser``
+    (both layouts for a browser with ``older_flat_layout``)."""
+    from extractors.browser.chromium._patterns import CHROMIUM_BROWSERS
+    from extractors.system.dpapi_decrypt._collector import is_windows_profile_root
+
+    info = CHROMIUM_BROWSERS[browser]
+    paths = []
+    for root in dict.fromkeys(root.strip("/") for root in info["profile_roots"]):
+        if is_windows_profile_root(root):
+            base = root.replace("*", user)
+            paths.append(f"{base}/Default/Login Data")
+            if info.get("older_flat_layout"):
+                paths.append(f"{base}/Login Data")
+    return paths
+
+
+class TestKeyMatchOfEveryBrowser:
+    """``_find_aes_key`` with a key of every browser of the table (#215)."""
+
+    @staticmethod
+    def keys_of(browsers, users=("alice", "bob")) -> list:
+        return [
+            ChromiumKey(1, browser, SID_OF_USER[user], user, aes(f"{browser} of {user}"), index)
+            for index, (browser, user) in enumerate((b, u) for b in browsers for u in users)
+        ]
+
+    def test_rows_of_every_windows_root_get_the_key_of_their_browser_and_user(self):
+        from extractors.browser.chromium._parsers import detect_browser_from_path
+        from extractors.browser.chromium._patterns import CHROMIUM_BROWSERS
+
+        keys = self.keys_of(CHROMIUM_BROWSERS)
+        checked = set()
+        for browser in CHROMIUM_BROWSERS:
+            for user in ("alice", "bob"):
+                for path in windows_row_paths(browser, user):
+                    # The name the Chromium extractors store for the row
+                    stored = detect_browser_from_path(path)
+                    assert stored == browser, path
+                    key = _pipeline._find_aes_key(stored, path, keys)
+                    assert (key.browser, key.username) == (browser, user), path
+                    checked.add(browser)
+        assert checked == set(CHROMIUM_BROWSERS) - {"vivaldi_snapshot"}
+
+    def test_no_row_gets_the_key_of_another_browser_as_first_choice(self):
+        """Without a key of its own browser, a row gets no key: not that of
+        another browser of its family by a normalised name."""
+        from extractors.browser.chromium._patterns import CHROMIUM_BROWSERS
+
+        for browser in CHROMIUM_BROWSERS:
+            others = self.keys_of([other for other in CHROMIUM_BROWSERS if other != browser])
+            for user in ("alice", "bob"):
+                for path in windows_row_paths(browser, user) or [f"Users/{user}/x"]:
+                    assert _pipeline._find_aes_key(browser, path, others) is None, (browser, path)
+
+    def test_names_that_are_no_key_of_the_table_match_as_before(self):
+        from extractors.browser.chromium._patterns import CHROMIUM_BROWSERS
+
+        keys = self.keys_of(CHROMIUM_BROWSERS)
+        path = "Users/alice/AppData/Local/Some App/User Data/Default/Login Data"
+        # Rows of an embedded Chromium root, and of Firefox
+        assert _pipeline._find_aes_key("chromium_embedded", path, keys) is None
+        assert _pipeline._find_aes_key("firefox", path, keys) is None
+        # The aliases of the names of the five browsers of before
+        for name, browser in (
+            ("Google Chrome", "chrome"), ("Microsoft Edge", "edge"), ("Brave Browser", "brave"),
+            ("Opera Stable", "opera"), ("Vivaldi", "vivaldi"),
+        ):
+            key = _pipeline._find_aes_key(name, path, keys)
+            assert (key.browser, key.username) == (browser, "alice"), name

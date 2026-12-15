@@ -15,9 +15,9 @@ from extractors._shared.file_list_discovery import (
     discover_root_globs,
 )
 from extractors.system.dpapi_decrypt._collector import (
-    CHROMIUM_LOCAL_STATE_PATTERNS,
     DPAPI_PROTECT_PATTERN,
     HIVE_PATTERNS,
+    chromium_local_state_patterns,
 )
 from extractors.system.macos_plist.extractor import PLIST_SEARCH_PATTERNS
 from extractors.system.registry.worker import STANDARD_HIVE_PATTERNS
@@ -535,7 +535,7 @@ class TestErrors:
 DPAPI_PATTERNS = [
     *HIVE_PATTERNS.values(),
     DPAPI_PROTECT_PATTERN,
-    *(pattern for _browser, pattern in CHROMIUM_LOCAL_STATE_PATTERNS),
+    *(pattern for _browser, pattern in chromium_local_state_patterns()),
 ]
 PLIST_PATTERNS = [pattern for pattern, _parser in PLIST_SEARCH_PATTERNS]
 

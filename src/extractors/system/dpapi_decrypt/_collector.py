@@ -4,7 +4,8 @@ DPAPI evidence collector — gather DPAPI-related files from evidence image.
 Collects, for every partition of the image:
 - SYSTEM/SAM/SECURITY registry hives
 - DPAPI master key files from each user profile
-- Chromium Local State files for each supported browser
+- Chromium Local State files of every Windows profile root of the Chromium
+  browser table (``CHROMIUM_BROWSERS``, #215)
 
 The files are found through the file list and each one is read from the
 partition the file list gives for it (#93). A partition is one unit: its
@@ -50,13 +51,47 @@ _GUID_RE = re.compile(
 )
 
 # --- Chromium Local State paths ---
-CHROMIUM_LOCAL_STATE_PATTERNS = [
-    ("chrome", "Users/*/AppData/Local/Google/Chrome/User Data/Local State"),
-    ("edge", "Users/*/AppData/Local/Microsoft/Edge/User Data/Local State"),
-    ("brave", "Users/*/AppData/Local/BraveSoftware/Brave-Browser/User Data/Local State"),
-    ("opera", "Users/*/AppData/Roaming/Opera Software/Opera Stable/Local State"),
-    ("vivaldi", "Users/*/AppData/Local/Vivaldi/User Data/Local State"),
-]
+# A profile root of CHROMIUM_BROWSERS is a Windows root when it starts with
+# this folder: the profile folder of a Windows user, which also holds the
+# user's DPAPI master keys (DPAPI_PROTECT_PATTERN). The other roots of the
+# table are below Users/*/Library (macOS) or home/* (Linux); DPAPI is Windows
+# only, so they give no Local State path.
+WINDOWS_PROFILE_PREFIX = "users/*/appdata/"
+
+
+def is_windows_profile_root(root: str) -> bool:
+    """True for a profile root of ``CHROMIUM_BROWSERS`` below ``Users/*/AppData``."""
+    return root.strip("/").lower().startswith(WINDOWS_PROFILE_PREFIX)
+
+
+def chromium_local_state_patterns() -> List[Tuple[str, str]]:
+    """
+    ``(browser key, pattern)`` of the Local State file of every Windows
+    profile root of ``CHROMIUM_BROWSERS`` (#215): one pattern per root, so a
+    browser with two Windows roots has two and a browser without one has
+    none. The browser key is the name the Chromium extractors store in the
+    ``browser`` column of their rows.
+
+    The table is imported here and not at module level: the Chromium
+    package imports its extractors, and the import of this module stays
+    without them.
+    """
+    from ...browser.chromium._patterns import CHROMIUM_BROWSERS, get_root_relative_patterns
+
+    relative_paths = get_root_relative_patterns("local_state")
+    patterns: List[Tuple[str, str]] = []
+    seen: set[str] = set()
+    for browser, info in CHROMIUM_BROWSERS.items():
+        for root in info["profile_roots"]:
+            if not is_windows_profile_root(root):
+                continue
+            # The table has each root with and without a leading "/"
+            for relative in relative_paths:
+                pattern = f"{root.strip('/')}/{relative}"
+                if pattern not in seen:
+                    seen.add(pattern)
+                    patterns.append((browser, pattern))
+    return patterns
 
 ARTIFACT_HIVE = "Registry Hive"
 ARTIFACT_MASTER_KEY = "DPAPI Master Key"
@@ -143,7 +178,7 @@ def collect_dpapi_evidence(
     count = require_file_list(evidence_conn, evidence_id)
     callbacks.on_log(f"Using file_list for discovery ({count} files indexed)", "info")
 
-    browser_by_pattern = {pattern: browser for browser, pattern in CHROMIUM_LOCAL_STATE_PATTERNS}
+    browser_by_pattern = {pattern: browser for browser, pattern in chromium_local_state_patterns()}
     hive_by_pattern = {pattern: name for name, pattern in HIVE_PATTERNS.items()}
     found = discover_root_globs(
         evidence_conn, evidence_id,
@@ -231,9 +266,15 @@ def collect_dpapi_evidence(
                 "profile_path": root + "/".join(parts[:2]),
                 "profile_root": profile_root,
                 "artifact_type": ARTIFACT_LOCAL_STATE,
-                "local_filename": (
-                    f"p{partition}/local_state/{browser}_{safe_name(username)}/Local State"
-                ),
+                # The path below Users/, folder by folder: every profile root
+                # has a folder path of its own, so two browsers, two roots of
+                # one browser and two users each have a copy of their own
+                # (#215; the folder "<browser>_<user>" would not: "chrome"
+                # with user "beta_x" and "chrome_beta" with user "x"). Paths
+                # that the comparison of destinations takes for the same
+                # (name_key) get one place: the second is refused, as before
+                "local_filename": f"p{partition}/local_state/"
+                + "/".join(safe_name(part) for part in parts[1:]),
             })
 
     cancelled = False

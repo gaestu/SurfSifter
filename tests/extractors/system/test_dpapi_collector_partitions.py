@@ -260,7 +260,7 @@ class TestTwoPartitions:
             "chromium_profiles": [{
                 "browser": "chrome",
                 "profile_root": CHROME_ROOT,
-                "local_state_path": f"p{partition}/local_state/chrome_alice/Local State",
+                "local_state_path": f"p{partition}/local_state/alice/AppData/Local/Google/Chrome/User Data/Local State",
                 "local_state_source_path": LOCAL_STATE,
                 "local_state_hash": f"sha256:{sha256_of(LOCAL_STATE, partition)}",
             }],
@@ -289,12 +289,12 @@ class TestTwoPartitions:
             "chromium_profiles": [{
                 "browser": "edge",
                 "profile_root": "/Users/bob/AppData/Local/Microsoft/Edge/User Data",
-                "local_state_path": "p2/local_state/edge_bob/Local State",
+                "local_state_path": "p2/local_state/bob/AppData/Local/Microsoft/Edge/User Data/Local State",
                 "local_state_source_path": LOCAL_STATE_BOB,
                 "local_state_hash": f"sha256:{sha256_of(LOCAL_STATE_BOB, 2)}",
             }],
         }
-        assert (run.output_dir / "p2/local_state/edge_bob/Local State").read_bytes() == content_of(
+        assert (run.output_dir / "p2/local_state/bob/AppData/Local/Microsoft/Edge/User Data/Local State").read_bytes() == content_of(
             LOCAL_STATE_BOB, 2
         )
 
@@ -332,11 +332,11 @@ class TestTwoPartitions:
         for partition in (1, 2):
             expected += [
                 f"p{partition}/hives/SAM", f"p{partition}/hives/SECURITY", f"p{partition}/hives/SYSTEM",
-                f"p{partition}/local_state/chrome_alice/Local State",
+                f"p{partition}/local_state/alice/AppData/Local/Google/Chrome/User Data/Local State",
                 f"p{partition}/master_keys/alice/{SID}/{GUID}",
                 f"p{partition}/master_keys/alice/{SID}/Preferred",
             ]
-        expected.append("p2/local_state/edge_bob/Local State")
+        expected.append("p2/local_state/bob/AppData/Local/Microsoft/Edge/User Data/Local State")
 
         assert files_below(run.output_dir) == sorted(expected)
 
@@ -459,7 +459,9 @@ class TestGrouping:
         assert sorted(key["guid"] for key in alice["master_keys"]) == sorted([GUID, GUID_2])
         profiles = {profile["browser"]: profile for profile in alice["chromium_profiles"]}
         assert sorted(profiles) == ["brave", "chrome", "edge", "opera", "vivaldi"]
-        assert profiles["edge"]["local_state_path"] == "p1/local_state/edge_alice/Local State"
+        assert profiles["edge"]["local_state_path"] == (
+            "p1/local_state/alice/AppData/Local/Microsoft/Edge/User Data/Local State"
+        )
         # Opera has no "User Data" folder: the folder of the file
         assert profiles["opera"]["profile_root"] == "/Users/alice/AppData/Roaming/Opera Software/Opera Stable"
         assert profiles["vivaldi"]["profile_root"] == "/Users/alice/AppData/Local/Vivaldi/User Data"
@@ -479,7 +481,7 @@ class TestGrouping:
         assert sum(len(user["chromium_profiles"]) for user in users) == 1
         assert counts["users"] == 2 and counts["local_states"] == 1
         assert files_below(output_dir) == sorted([
-            "p1/local_state/chrome_alice/Local State",
+            "p1/local_state/alice/AppData/Local/Google/Chrome/User Data/Local State",
             f"p1/master_keys/alice/{SID}/{GUID}",
             f"p1/master_keys/alice/{SID_DOMAIN}/{GUID_2}",
         ])
@@ -498,7 +500,9 @@ class TestGrouping:
         assert users["bob"]["master_keys"][0]["local_path"] == f"p1/master_keys/bob/{SID_DOMAIN}/{GUID}"
         assert users["alice"]["chromium_profiles"][0]["local_state_source_path"] == LOCAL_STATE
         assert users["bob"]["chromium_profiles"][0]["local_state_source_path"] == bob_state
-        assert (output_dir / "p1/local_state/chrome_bob/Local State").read_bytes() == content_of(bob_state, 1)
+        assert (output_dir / "p1/local_state/bob/AppData/Local/Google/Chrome/User Data/Local State").read_bytes() == (
+            content_of(bob_state, 1)
+        )
 
     def test_paths_in_another_case(self, add, open_fs, output_dir, config):
         add("/WINDOWS/system32/CONFIG/system", 1)
@@ -550,9 +554,12 @@ class TestGrouping:
         # ... with a hash of the name, so that another user "a_b_c" gets another folder
         folder = f"a_b_c~{hashlib.sha256(user.encode()).hexdigest()[:8]}"
         assert found["master_keys"][0]["local_path"] == f"p1/master_keys/{folder}/{SID}/{GUID}"
-        assert found["chromium_profiles"][0]["local_state_path"] == f"p1/local_state/chrome_{folder}/Local State"
+        assert found["chromium_profiles"][0]["local_state_path"] == (
+            f"p1/local_state/{folder}/AppData/Local/Google/Chrome/User Data/Local State"
+        )
         assert files_below(output_dir) == [
-            f"p1/local_state/chrome_{folder}/Local State", f"p1/master_keys/{folder}/{SID}/{GUID}",
+            f"p1/local_state/{folder}/AppData/Local/Google/Chrome/User Data/Local State",
+            f"p1/master_keys/{folder}/{SID}/{GUID}",
         ]
 
     def test_folder_paths_have_the_form_of_the_file_list_paths(self, add, open_fs, output_dir, config):
@@ -688,12 +695,21 @@ class TestSinglePartition:
             output_dir=output_dir, collector=collector,
         )
 
-    def test_all_five_browsers_are_in_the_test(self):
-        from extractors.system.dpapi_decrypt._collector import CHROMIUM_LOCAL_STATE_PATTERNS
+    def test_the_five_browsers_of_before_have_their_paths_of_before(self):
+        """The patterns of the five browsers before #215, as literals."""
+        from extractors.system.dpapi_decrypt._collector import chromium_local_state_patterns
 
-        # A new browser needs a file here
-        assert sorted(BROWSER_FILES) == sorted(browser for browser, _pattern in CHROMIUM_LOCAL_STATE_PATTERNS)
-        assert len(BROWSER_FILES) == 5
+        patterns = chromium_local_state_patterns()
+        for browser, pattern in [
+            ("chrome", "Users/*/AppData/Local/Google/Chrome/User Data/Local State"),
+            ("edge", "Users/*/AppData/Local/Microsoft/Edge/User Data/Local State"),
+            ("brave", "Users/*/AppData/Local/BraveSoftware/Brave-Browser/User Data/Local State"),
+            ("opera", "Users/*/AppData/Roaming/Opera Software/Opera Stable/Local State"),
+            ("vivaldi", "Users/*/AppData/Local/Vivaldi/User Data/Local State"),
+        ]:
+            assert [key for key, found in patterns if found == pattern] == [browser]
+            assert [found for key, found in patterns if key == browser] == [pattern]
+        assert sorted(BROWSER_FILES) == ["brave", "chrome", "edge", "opera", "vivaldi"]
 
     def test_run_ends_ok_with_one_partition_unit(self, run):
         assert run.ok is True
@@ -757,7 +773,10 @@ class TestSinglePartition:
         for user in unit["users"]:
             for profile in user["chromium_profiles"]:
                 browser, source = profile["browser"], profile["local_state_source_path"]
-                assert profile["local_state_path"] == f"p1/local_state/{browser}_{user['username']}/Local State"
+                # The copy is at the path below Users/ (#215)
+                below_users = source.split("/Users/", 1)[1]
+                assert below_users.startswith(user["username"] + "/"), browser
+                assert profile["local_state_path"] == f"p1/local_state/{below_users}"
                 assert profile["local_state_hash"] == f"sha256:{sha256_of(source, 1)}"
                 assert (run.output_dir / profile["local_state_path"]).read_bytes() == content_of(source, 1)
 
@@ -941,3 +960,158 @@ class TestManifestPartitions:
 
     def test_old_manifest_without_hives_and_users(self):
         assert manifest_partitions({"run_id": "r0"}) == [{"partition_index": None, "hives": {}, "users": []}]
+
+
+# ---------------------------------------------------------------------------
+# The Local State file of every browser of the Chromium table (#215)
+# ---------------------------------------------------------------------------
+
+OPERA_GX_STATE = "/Users/alice/AppData/Roaming/Opera Software/Opera GX Stable/Local State"
+CHROME_BETA_STATE = "/Users/alice/AppData/Local/Google/Chrome Beta/User Data/Local State"
+YANDEX_STATE = "/Users/bob/AppData/Local/Yandex/YandexBrowser/User Data/Local State"
+# Comet has two Windows roots
+COMET_STATE = "/Users/bob/AppData/Local/Comet/User Data/Local State"
+COMET_PERPLEXITY_STATE = "/Users/bob/AppData/Local/Perplexity/Comet/User Data/Local State"
+
+
+def system_of_root(root: str) -> str:
+    """The system of a profile root of the Chromium table, by the folder it starts with."""
+    lower = root.strip("/").lower()
+    for prefix, system in (
+        ("users/*/appdata/", "windows"),
+        ("users/*/library/", "macos"),
+        ("home/*/", "linux"),
+    ):
+        if lower.startswith(prefix):
+            return system
+    raise AssertionError(f"profile root of no known system: {root}")
+
+
+class TestLocalStateOfEveryBrowser:
+    def collect(self, open_fs, output_dir, config):
+        manifest = new_manifest("run-1", "1.0")
+        counts = collect_dpapi_evidence(open_fs, output_dir, manifest, config, mock_callbacks())
+        return manifest, counts
+
+    def profiles_of(self, manifest) -> dict:
+        """username -> chromium_profiles of the one partition unit."""
+        [unit] = manifest["partitions"]
+        return {user["username"]: user["chromium_profiles"] for user in unit["users"]}
+
+    def test_opera_gx_chrome_beta_yandex_and_both_roots_of_comet(self, add, open_fs, output_dir, config):
+        for path in (
+            MASTER_KEY, f"{PROTECT_BOB}/{GUID}",
+            OPERA_GX_STATE, CHROME_BETA_STATE, YANDEX_STATE, COMET_STATE, COMET_PERPLEXITY_STATE,
+        ):
+            add(path, 1)
+
+        manifest, counts = self.collect(open_fs, output_dir, config)
+
+        def profile(browser, source):
+            root = source.rsplit("/", 1)[0]
+            return {
+                "browser": browser,
+                "profile_root": root,
+                "local_state_path": "p1/local_state/" + source.split("/Users/", 1)[1],
+                "local_state_source_path": source,
+                "local_state_hash": f"sha256:{sha256_of(source, 1)}",
+            }
+
+        assert manifest["status"] == "ok"
+        assert self.profiles_of(manifest) == {
+            "alice": [
+                profile("chrome_beta", CHROME_BETA_STATE),
+                profile("opera_gx", OPERA_GX_STATE),
+            ],
+            "bob": [
+                profile("comet", COMET_STATE),
+                profile("comet", COMET_PERPLEXITY_STATE),
+                profile("yandex", YANDEX_STATE),
+            ],
+        }
+        [unit] = manifest["partitions"]
+        assert {user["username"]: user["sid"] for user in unit["users"]} == {"alice": SID, "bob": SID_BOB}
+        for profiles in self.profiles_of(manifest).values():
+            for found in profiles:
+                copy = output_dir / found["local_state_path"]
+                assert copy.read_bytes() == content_of(found["local_state_source_path"], 1)
+        assert counts["local_states"] == 5
+
+    def test_browser_and_user_that_gave_the_same_folder_name(self, add, open_fs, output_dir, config):
+        """"chrome" with user "beta_x" and "chrome_beta" with user "x" were both
+        copied to "chrome_beta_x": each has a copy of its own."""
+        chrome_state = "/Users/beta_x/AppData/Local/Google/Chrome/User Data/Local State"
+        chrome_beta_state = "/Users/x/AppData/Local/Google/Chrome Beta/User Data/Local State"
+        add(chrome_state, 1)
+        add(chrome_beta_state, 1)
+
+        manifest, counts = self.collect(open_fs, output_dir, config)
+
+        assert manifest["status"] == "ok" and manifest["notes"] == []
+        profiles = self.profiles_of(manifest)
+        assert [(p["browser"], p["local_state_path"]) for p in profiles["beta_x"]] == [
+            ("chrome", "p1/local_state/beta_x/AppData/Local/Google/Chrome/User Data/Local State"),
+        ]
+        assert [(p["browser"], p["local_state_path"]) for p in profiles["x"]] == [
+            ("chrome_beta", "p1/local_state/x/AppData/Local/Google/Chrome Beta/User Data/Local State"),
+        ]
+        assert (output_dir / profiles["beta_x"][0]["local_state_path"]).read_bytes() == content_of(chrome_state, 1)
+        assert (output_dir / profiles["x"][0]["local_state_path"]).read_bytes() == content_of(chrome_beta_state, 1)
+        assert {f["copy_status"] for f in manifest["files"]} == {"ok"}
+        assert counts["local_states"] == 2 and counts["failed"] == 0
+
+    def test_every_windows_root_of_the_table_has_its_local_state_path(self):
+        """A key of the table with a Windows root and no Local State path fails
+        here, also a key added to the table later."""
+        from extractors.browser.chromium._patterns import CHROMIUM_BROWSERS
+        from extractors.system.dpapi_decrypt._collector import chromium_local_state_patterns
+
+        patterns = chromium_local_state_patterns()
+        without_windows_root = []
+        for browser, info in CHROMIUM_BROWSERS.items():
+            windows_roots = {
+                root.strip("/") for root in info["profile_roots"] if system_of_root(root) == "windows"
+            }
+            if not windows_roots:
+                without_windows_root.append(browser)
+            assert sorted(pattern for key, pattern in patterns if key == browser) == sorted(
+                f"{root}/Local State" for root in windows_roots
+            ), browser
+        # The one key of the table without a Windows root (#13)
+        assert without_windows_root == ["vivaldi_snapshot"]
+        assert {key for key, _pattern in patterns} == set(CHROMIUM_BROWSERS) - {"vivaldi_snapshot"}
+        # One browser per pattern
+        assert len({pattern.lower() for _key, pattern in patterns}) == len(patterns)
+
+    def test_local_state_of_every_windows_root_is_collected_for_its_browser(
+        self, add, open_fs, output_dir, config,
+    ):
+        from extractors.browser.chromium._patterns import CHROMIUM_BROWSERS
+
+        expected = {}
+        for browser, info in CHROMIUM_BROWSERS.items():
+            for root in info["profile_roots"]:
+                if system_of_root(root) == "windows":
+                    path = "/" + root.strip("/").replace("*", "alice") + "/Local State"
+                    expected[path] = browser
+        add(MASTER_KEY, 1)
+        for path in expected:
+            add(path, 1)
+
+        manifest, counts = self.collect(open_fs, output_dir, config)
+
+        [profiles] = self.profiles_of(manifest).values()
+        assert {p["local_state_source_path"]: p["browser"] for p in profiles} == expected
+        assert len(profiles) == len(expected) == counts["local_states"]
+        assert len({p["local_state_path"] for p in profiles}) == len(profiles)
+
+    def test_local_state_of_a_macos_or_linux_root_is_not_collected(self, add, open_fs, output_dir, config):
+        add(MASTER_KEY, 1)
+        add("/Users/alice/Library/Application Support/Google/Chrome/Local State", 1)
+        add("/home/alice/.config/google-chrome/Local State", 1)
+        add("/Users/alice/Library/Application Support/Vivaldi Snapshot/Local State", 1)
+
+        manifest, counts = self.collect(open_fs, output_dir, config)
+
+        assert self.profiles_of(manifest) == {"alice": []}
+        assert counts["local_states"] == 0
