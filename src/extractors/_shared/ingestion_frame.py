@@ -466,7 +466,7 @@ def run_framed_ingestion(
         elif recorder.error_count or failed_files:
             reported = recorder.reported()
             if failed_files and not reported:
-                reported.append(f"{failed_files} file(s) could not be ingested; the log names them")
+                reported.append(f"{failed_files} file(s) could not be ingested in full; the log names them")
             # Rows that are more than the list of the files of the run
             read = sum(
                 count for table, count in result.written.items()

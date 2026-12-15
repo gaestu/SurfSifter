@@ -18,6 +18,7 @@ from core.database import get_browser_history_by_id, insert_browser_history_rows
 from core.database.helpers.ingestion_rows import ExtractorRows
 from extractors.browser.chromium.history import ChromiumHistoryExtractor
 from extractors.browser.chromium.history._parser import (
+    HistoryTableNotRead,
     _microseconds_to_ms,
     parse_history_visits,
 )
@@ -193,15 +194,15 @@ def test_parser_reads_the_visits_when_context_annotations_is_damaged(tmp_path: P
 
 def test_parser_gives_no_warning_when_the_visits_cannot_be_read(tmp_path: Path, caplog) -> None:
     """When visits is damaged too, the query without the join fails as well:
-    no visit, as before #9, and no line that blames context_annotations."""
+    the visits are not read (#208), and no line blames context_annotations."""
     history = _history_db(tmp_path / "History")
     _damage_table(history, "context_annotations")
     _damage_table(history, "visits")
 
     with caplog.at_level("WARNING", logger="surfsifter.extractors.browser.chromium.history.parser"):
-        visits = _parse(history)
+        with pytest.raises(HistoryTableNotRead, match="also without context_annotations"):
+            _parse(history)
 
-    assert visits == {}
     assert [r for r in caplog.records if "context_annotations" in r.getMessage()] == []
 
 

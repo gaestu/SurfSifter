@@ -34,10 +34,43 @@ from datetime import datetime
 from typing import Any, Dict, Iterator, Optional, Tuple
 
 from extractors._shared.timestamps import webkit_to_datetime, webkit_to_iso
-from extractors._shared.sqlite_helpers import safe_execute, table_exists
+from extractors._shared.sqlite_helpers import SQLiteReadError, safe_execute, table_exists
 from core.logging import get_logger
 
 LOGGER = get_logger("extractors.browser.chromium.history.parser")
+
+
+class HistoryTableNotRead(SQLiteReadError):
+    """
+    A table of a History database could not be read (#208).
+
+    Raised by ``parse_history_visits``, ``parse_history_urls`` and
+    ``parse_keyword_search_terms`` instead of ending without a row, so that
+    a caller cannot take a table that was not read for an empty one. The
+    text says what the check found: the file has no such table, the check
+    for the table failed, the query failed, or a row could not be read.
+    """
+
+
+def _error_text(error: BaseException) -> str:
+    """The text of the SQLite error behind ``error`` (``safe_execute`` puts
+    "Query execution failed: " before it)."""
+    cause = error.__cause__ if isinstance(error, SQLiteReadError) else None
+    return str(cause if cause is not None else error)
+
+
+def _require_tables(conn: sqlite3.Connection, *names: str) -> None:
+    """Raise ``HistoryTableNotRead`` when one of the tables is not in the
+    database or the check for it fails."""
+    missing = []
+    for name in names:
+        try:
+            if not table_exists(conn, name):
+                missing.append(name)
+        except SQLiteReadError as error:
+            raise HistoryTableNotRead(f"the check for table {name} failed: {_error_text(error)}") from error
+    if missing:
+        raise HistoryTableNotRead("the file has no table " + " and no table ".join(missing))
 
 
 # =============================================================================
@@ -101,6 +134,14 @@ def parse_history_visits(conn: sqlite3.Connection) -> Iterator[HistoryVisit]:
     Yields:
         HistoryVisit records ordered by visit_time DESC
 
+    Raises:
+        HistoryTableNotRead: The file has no table ``visits`` or ``urls``,
+            the check for one of them failed, the query on them failed
+            (after a failed query with the ``context_annotations`` join:
+            the query without it too), or a row could not be read (after
+            the rows before it were yielded). A database with both tables
+            and no visit yields nothing and raises nothing.
+
     Note:
         Chromium stores timestamps in WebKit format (microseconds since 1601-01-01).
 
@@ -115,12 +156,11 @@ def parse_history_visits(conn: sqlite3.Connection) -> Iterator[HistoryVisit]:
         column is not joined; a warning is logged when the visits have been
         read. When the query with the join fails and the query without it
         succeeds, the visits are read without it (both values None) and a
-        warning is logged; when that query fails too, no
-        visit is read and no such warning is logged.
+        warning is logged; when that query fails too, ``HistoryTableNotRead``
+        is raised and no such warning is logged.
     """
-    # Verify required tables exist
-    if not table_exists(conn, "visits") or not table_exists(conn, "urls"):
-        return
+    # A table that is not there or cannot be read is never "no visit" (#208)
+    _require_tables(conn, "visits", "urls")
 
     # Chromium added total_foreground_duration to context_annotations after
     # the table, so an older database can have the table without the column
@@ -152,13 +192,17 @@ def parse_history_visits(conn: sqlite3.Connection) -> Iterator[HistoryVisit]:
         rows = safe_execute(conn, _visits_query(foreground_expr, page_end_expr, annotation_join))
     except Exception as error:
         if not annotation_join:
-            # If query fails (corrupted DB), return empty
-            return
+            raise HistoryTableNotRead(
+                f"the query on visits and urls failed: {_error_text(error)}"
+            ) from error
         # A damaged context_annotations must not cost the visits (#9)
         try:
             rows = safe_execute(conn, _visits_query("NULL", "NULL", ""))
-        except Exception:
-            return
+        except Exception as second_error:
+            raise HistoryTableNotRead(
+                "the query on visits and urls failed, also without context_annotations: "
+                f"{_error_text(second_error)}"
+            ) from second_error
         LOGGER.warning(
             "Chromium History %s: context_annotations could not be read (%s); "
             "visits read without foreground duration and page end reason",
@@ -174,26 +218,46 @@ def parse_history_visits(conn: sqlite3.Connection) -> Iterator[HistoryVisit]:
         )
 
     for row in rows:
-        visit_time_webkit = row["visit_time"]
-        visit_dt = webkit_to_datetime(visit_time_webkit)
-        visit_iso = webkit_to_iso(visit_time_webkit)
+        try:
+            visit = _visit_from_row(row)
+        except Exception as error:
+            raise HistoryTableNotRead(
+                f"a row of visits and urls could not be read: {type(error).__name__}: {error}"
+            ) from error
+        yield visit
 
-        yield HistoryVisit(
-            url=row["url"],
-            title=row["title"],
-            visit_time=visit_dt,
-            visit_time_iso=visit_iso,
-            visit_count=row["visit_count"],
-            typed_count=row["typed_count"],
-            from_visit=row["from_visit"] or 0,
-            transition=row["transition"] or 0,
-            visit_duration_ms=row["visit_duration"] // 1000,  # μs → ms
-            hidden=bool(row["hidden"]),
-            url_id=row["url_id"],
-            visit_id=row["visit_id"],
-            foreground_duration_ms=_microseconds_to_ms(row["total_foreground_duration"]),
-            page_end_reason=_integer_or_none(row["page_end_reason"]),
-        )
+
+def _visit_from_row(row: sqlite3.Row) -> HistoryVisit:
+    """The visit of a row of the visits query."""
+    visit_time_webkit = row["visit_time"]
+    # The extractor computes with these values after the parser (the
+    # transition with "&", the title in json.dumps, the url in the insert
+    # into columns that refuse NULL): a value it cannot use ends the visits
+    # here, not the whole file there (#208)
+    if row["url"] is None:
+        raise TypeError("url is NULL")
+    transition = row["transition"] or 0
+    if not isinstance(transition, int):
+        raise TypeError(f"transition is {type(transition).__name__}, not an integer")
+    title = row["title"]
+    if isinstance(title, bytes):
+        raise TypeError("title is a blob, not a text")
+    return HistoryVisit(
+        url=row["url"],
+        title=title,
+        visit_time=webkit_to_datetime(visit_time_webkit),
+        visit_time_iso=webkit_to_iso(visit_time_webkit),
+        visit_count=row["visit_count"],
+        typed_count=row["typed_count"],
+        from_visit=row["from_visit"] or 0,
+        transition=transition,
+        visit_duration_ms=row["visit_duration"] // 1000,  # μs → ms
+        hidden=bool(row["hidden"]),
+        url_id=row["url_id"],
+        visit_id=row["visit_id"],
+        foreground_duration_ms=_microseconds_to_ms(row["total_foreground_duration"]),
+        page_end_reason=_integer_or_none(row["page_end_reason"]),
+    )
 
 
 def _visits_query(foreground_expr: str, page_end_expr: str, annotation_join: str) -> str:
@@ -292,9 +356,13 @@ def parse_history_urls(conn: sqlite3.Connection) -> Iterator[Dict[str, Any]]:
 
     Yields:
         Dict with url, title, visit_count, typed_count, last_visit_time_iso
+
+    Raises:
+        HistoryTableNotRead: The file has no table ``urls``, the check for
+            it or the query on it failed, or a row could not be read (after
+            the rows before it were yielded).
     """
-    if not table_exists(conn, "urls"):
-        return
+    _require_tables(conn, "urls")
 
     query = """
         SELECT
@@ -312,21 +380,25 @@ def parse_history_urls(conn: sqlite3.Connection) -> Iterator[Dict[str, Any]]:
 
     try:
         rows = safe_execute(conn, query)
-    except Exception:
-        return
+    except Exception as error:
+        raise HistoryTableNotRead(f"the query on urls failed: {_error_text(error)}") from error
 
     for row in rows:
-        last_visit_iso = webkit_to_iso(row["last_visit_time"])
-
-        yield {
-            "url_id": row["id"],
-            "url": row["url"],
-            "title": row["title"],
-            "visit_count": row["visit_count"],
-            "typed_count": row["typed_count"],
-            "last_visit_time_iso": last_visit_iso,
-            "hidden": bool(row["hidden"]),
-        }
+        try:
+            url = {
+                "url_id": row["id"],
+                "url": row["url"],
+                "title": row["title"],
+                "visit_count": row["visit_count"],
+                "typed_count": row["typed_count"],
+                "last_visit_time_iso": webkit_to_iso(row["last_visit_time"]),
+                "hidden": bool(row["hidden"]),
+            }
+        except Exception as error:
+            raise HistoryTableNotRead(
+                f"a row of urls could not be read: {type(error).__name__}: {error}"
+            ) from error
+        yield url
 
 
 def get_history_stats(conn: sqlite3.Connection) -> Dict[str, int]:
@@ -378,15 +450,23 @@ def parse_keyword_search_terms(conn: sqlite3.Connection) -> Iterator[SearchTerm]
     Yields:
         SearchTerm records ordered by visit time DESC
 
+    Raises:
+        HistoryTableNotRead: The file has no table ``keyword_search_terms``,
+            the check for it or for ``urls`` failed, the query failed, or a
+            row could not be read (after the rows before it were yielded).
+            A table with no row yields nothing and raises nothing.
+
     Note:
         Requires joining with urls table to get timestamps.
         The keyword_id references the keyword (search engine) table.
     """
-    if not table_exists(conn, "keyword_search_terms"):
-        return
+    _require_tables(conn, "keyword_search_terms")
 
     # Check if urls table exists for timestamp lookup
-    has_urls = table_exists(conn, "urls")
+    try:
+        has_urls = table_exists(conn, "urls")
+    except SQLiteReadError as error:
+        raise HistoryTableNotRead(f"the check for table urls failed: {_error_text(error)}") from error
 
     if has_urls:
         # Join with urls to get the search timestamp
@@ -416,25 +496,34 @@ def parse_keyword_search_terms(conn: sqlite3.Connection) -> Iterator[SearchTerm]
             ORDER BY keyword_id
         """
 
+    queried = "keyword_search_terms and urls" if has_urls else "keyword_search_terms"
     try:
         rows = safe_execute(conn, query)
-    except Exception:
-        return
+    except Exception as error:
+        raise HistoryTableNotRead(f"the query on {queried} failed: {_error_text(error)}") from error
 
     for row in rows:
-        visit_time = row["last_visit_time"]
-        search_dt = webkit_to_datetime(visit_time) if visit_time else None
-        search_iso = webkit_to_iso(visit_time) if visit_time else None
+        try:
+            term = _search_term_from_row(row)
+        except Exception as error:
+            raise HistoryTableNotRead(
+                f"a row of {queried} could not be read: {type(error).__name__}: {error}"
+            ) from error
+        yield term
 
-        yield SearchTerm(
-            term=row["term"] or "",
-            normalized_term=row["normalized_term"],
-            url=row["url"],
-            search_time=search_dt,
-            search_time_iso=search_iso,
-            keyword_id=row["keyword_id"] or 0,
-            url_id=row["url_id"] or 0,
-        )
+
+def _search_term_from_row(row: sqlite3.Row) -> SearchTerm:
+    """The search term of a row of the keyword_search_terms query."""
+    visit_time = row["last_visit_time"]
+    return SearchTerm(
+        term=row["term"] or "",
+        normalized_term=row["normalized_term"],
+        url=row["url"],
+        search_time=webkit_to_datetime(visit_time) if visit_time else None,
+        search_time_iso=webkit_to_iso(visit_time) if visit_time else None,
+        keyword_id=row["keyword_id"] or 0,
+        url_id=row["url_id"] or 0,
+    )
 
 
 def get_search_terms_stats(conn: sqlite3.Connection) -> Dict[str, int]:

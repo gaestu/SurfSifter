@@ -342,7 +342,7 @@ def test_failed_files_and_no_row_written_end_error(conn):
     result, _ = ingest(conn, lambda c, cb: {"urls": 0, "failed_files": 2})
 
     assert result.status == "error"
-    assert result.error == "2 file(s) could not be ingested; the log names them"
+    assert result.error == "2 file(s) could not be ingested in full; the log names them"
     assert urls(conn) == EARLIER
 
 
@@ -438,9 +438,9 @@ def test_a_rollback_of_the_extractor_does_not_bring_the_earlier_rows_back(conn):
 
 
 @pytest.mark.parametrize("counts, missing", [
-    ({"urls": 1, "failed_files": 2}, "2 file(s) could not be ingested; the log names them"),
+    ({"urls": 1, "failed_files": 2}, "2 file(s) could not be ingested in full; the log names them"),
     ({"urls": 1, "errors": ["a.sqlite", "b.sqlite", "c.sqlite"]},
-     "3 file(s) could not be ingested; the log names them"),
+     "3 file(s) could not be ingested in full; the log names them"),
 ])
 def test_failed_files_in_the_result_and_rows_written_end_partial(conn, counts, missing):
     def body(c, callbacks):
