@@ -15,13 +15,11 @@ import pytest
 
 from app.common import sandbox_helpers
 from app.common.dialogs import sandbox_browser
-from app.common.dialogs.sandbox_browser import SandboxSettings
 
 pytestmark = pytest.mark.gui_offscreen
 
 FIREJAIL = "/opt/jail/bin/firejail"
 CHROMIUM = "/usr/bin/chromium"
-MY_BROWSER = "/opt/browser/my-browser"
 ADDRESS = "https://example.com/page"
 
 
@@ -187,10 +185,10 @@ class _View:
 
 
 class TestOpenExternal:
-    def _dialog(self, qtbot, tmp_path, settings, lookups, starts):
+    def _dialog(self, qtbot, tmp_path, lookups, starts):
         pytest.importorskip("PySide6.QtWebEngineWidgets")
         with _patched(lookups, starts, tmp_path):
-            dialog = sandbox_browser.SandboxBrowserDialog("http://127.0.0.1:9/", settings=settings)
+            dialog = sandbox_browser.SandboxBrowserDialog("http://127.0.0.1:9/")
         qtbot.addWidget(dialog)
         return dialog
 
@@ -207,35 +205,12 @@ class TestOpenExternal:
             dialog.webview = real_view
         assert shown == []
 
-    def test_with_an_external_browser_set_the_tooltip_and_the_status_do_not_name_firejail(
-        self, qtbot, tmp_path, monkeypatch
-    ):
-        lookups = Lookups({"firejail": FIREJAIL, "my-browser": MY_BROWSER})
-        starts = Starts()
-        settings = SandboxSettings(external_browser="my-browser")
-        dialog = self._dialog(qtbot, tmp_path, settings, lookups, starts)
-
-        assert dialog.external_btn.isEnabled()
-        assert "firejail" not in dialog.external_btn.toolTip().lower()
-        assert "temporary profile" in dialog.external_btn.toolTip()
-
-        self._click(dialog, tmp_path, lookups, starts, monkeypatch)
-
-        assert len(starts.commands) == 1
-        assert starts.commands[0][0] == MY_BROWSER
-        assert FIREJAIL not in starts.commands[0]
-        status = dialog.status_label.text()
-        assert status.startswith("Opened in external browser")
-        assert "firejail" not in status.lower()
-        assert "temporary profile" in status
-        assert "firejail" not in dialog.external_btn.toolTip().lower()
-
     def test_without_firejail_the_tooltip_and_the_status_do_not_name_firejail(
         self, qtbot, tmp_path, monkeypatch
     ):
         lookups = Lookups({"chromium": CHROMIUM})
         starts = Starts()
-        dialog = self._dialog(qtbot, tmp_path, SandboxSettings(), lookups, starts)
+        dialog = self._dialog(qtbot, tmp_path, lookups, starts)
 
         assert "firejail" not in dialog.external_btn.toolTip().lower()
 
@@ -247,7 +222,7 @@ class TestOpenExternal:
     def test_with_firejail_the_tooltip_and_the_status_name_firejail(self, qtbot, tmp_path, monkeypatch):
         lookups = Lookups({"firejail": FIREJAIL, "chromium": CHROMIUM})
         starts = Starts()
-        dialog = self._dialog(qtbot, tmp_path, SandboxSettings(), lookups, starts)
+        dialog = self._dialog(qtbot, tmp_path, lookups, starts)
 
         assert "Firejail" in dialog.external_btn.toolTip()
 
@@ -260,7 +235,7 @@ class TestOpenExternal:
         """Firejail was found when the viewer opened and is gone at the start."""
         starts = Starts()
         dialog = self._dialog(
-            qtbot, tmp_path, SandboxSettings(), Lookups({"firejail": FIREJAIL, "chromium": CHROMIUM}), starts
+            qtbot, tmp_path, Lookups({"firejail": FIREJAIL, "chromium": CHROMIUM}), starts
         )
         assert "Firejail" in dialog.external_btn.toolTip()
 

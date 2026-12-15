@@ -73,7 +73,6 @@ from .extraction import (
 # Sandbox browser
 from .sandbox_browser import (
     SandboxBrowserDialog,
-    SandboxSettings as DialogSandboxSettings,  # Alias: the config once had a SandboxSettings too
     open_url_external_sandboxed,
     start_browser_in_firejail,
     get_sandbox_availability,
@@ -140,7 +139,6 @@ __all__ = [
     "CaseWideExtractIngestDialog",
     # Sandbox browser
     "SandboxBrowserDialog",
-    "DialogSandboxSettings",
     "open_url_external_sandboxed",
     "start_browser_in_firejail",
     "get_sandbox_availability",

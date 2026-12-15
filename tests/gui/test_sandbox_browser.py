@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import platform
 import shutil
-import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -227,93 +226,59 @@ class TestSandboxAvailability:
 class TestProgramsStartedByFullPath:
     """A program is started with the path it was found at, or not at all."""
 
-    def _open(self, settings, programs):
+    def _open(self, programs, detected="my-browser"):
         from app.common.dialogs import sandbox_browser
         from app.common.dialogs.sandbox_browser import open_url_external_sandboxed
 
         with patch("platform.system", return_value="Linux"), \
                 patch("core.executable_lookup.find_executable", side_effect=programs.get), \
-                patch.object(sandbox_browser, "is_snap_browser", return_value=False), \
+                patch.object(sandbox_browser, "detect_browser", return_value=detected), \
                 patch("subprocess.Popen") as mock_popen, \
                 patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
-            result = open_url_external_sandboxed("https://example.com", settings=settings)
+            result = open_url_external_sandboxed("https://example.com")
         return result, mock_popen
 
-    def test_a_browser_name_from_the_settings_is_looked_up(self):
-        from app.common.dialogs.sandbox_browser import SandboxSettings
-
-        result, mock_popen = self._open(
-            SandboxSettings(external_browser="my-browser"), {"my-browser": "/opt/browser/my-browser"}
-        )
+    def test_the_detected_browser_is_started_with_its_full_path(self):
+        result, mock_popen = self._open({"my-browser": "/opt/browser/my-browser"})
 
         assert result is True
         assert mock_popen.call_args[0][0][0] == "/opt/browser/my-browser"
 
-    def test_a_browser_from_the_settings_that_is_not_found_is_not_started(self):
-        from app.common.dialogs.sandbox_browser import SandboxSettings
-
-        result, mock_popen = self._open(SandboxSettings(external_browser="my-browser"), {})
+    def test_a_detected_browser_that_is_not_found_at_the_start_is_not_started(self):
+        result, mock_popen = self._open({})
 
         assert result is False
         mock_popen.assert_not_called()
 
-    def test_a_relative_browser_path_from_the_settings_is_not_started(self, tmp_path, monkeypatch):
-        """It would be read below the folder the application was started from."""
-        from app.common.dialogs.sandbox_browser import SandboxSettings, open_url_external_sandboxed
 
-        planted = tmp_path / "browser"
-        planted.write_text("#!/bin/sh\nexit 0\n")
-        planted.chmod(0o755)
-        monkeypatch.chdir(tmp_path)
-        # The profile folder of the started browser is made below the test folder
-        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+class TestNoSandboxSettings:
+    """There is no setting for the sandbox (issues #206 and #207)."""
 
-        with patch("platform.system", return_value="Windows"), patch("subprocess.Popen") as mock_popen:
-            relative = open_url_external_sandboxed(
-                "https://example.com", settings=SandboxSettings(external_browser="./browser")
-            )
-            absolute = open_url_external_sandboxed(
-                "https://example.com", settings=SandboxSettings(external_browser=str(planted))
-            )
+    def test_the_dialog_module_has_no_settings_class(self):
+        from app.common import dialogs
+        from app.common.dialogs import sandbox_browser
 
-        assert relative is False
-        assert absolute is True
-        mock_popen.assert_called_once()
-        assert mock_popen.call_args[0][0][0] == str(planted)
+        assert not hasattr(sandbox_browser, "SandboxSettings")
+        assert not hasattr(dialogs, "DialogSandboxSettings")
 
+    def test_a_viewer_opens_with_javascript_off(self):
+        from app.common.dialogs import sandbox_browser
 
-class TestSandboxSettings:
-    """Tests for SandboxSettings dataclass."""
+        assert sandbox_browser.JAVASCRIPT_WHEN_A_VIEWER_OPENS is False
 
-    def test_default_settings(self):
-        """Test default sandbox settings."""
-        from app.common.dialogs.sandbox_browser import SandboxSettings
+    def test_no_start_takes_settings(self):
+        import inspect
 
-        settings = SandboxSettings()
+        from app.common.dialogs import sandbox_browser
 
-        assert settings.javascript_enabled is False
-        assert settings.external_browser == ""
-        assert settings.firejail_net_none is False
-
-    def test_the_record_of_an_opened_address_cannot_be_switched_off(self):
-        """Issue #207: there is no setting that turns the record off."""
-        from dataclasses import fields
-
-        from app.common.dialogs.sandbox_browser import SandboxSettings
-
-        assert "log_opens" not in {f.name for f in fields(SandboxSettings)}
-
-    def test_custom_settings(self):
-        """Test custom sandbox settings."""
-        from app.common.dialogs.sandbox_browser import SandboxSettings
-
-        settings = SandboxSettings(
-            javascript_enabled=True,
-            external_browser="brave-browser",
-        )
-
-        assert settings.javascript_enabled is True
-        assert settings.external_browser == "brave-browser"
+        for function in (
+            sandbox_browser.SandboxBrowserDialog.__init__,
+            sandbox_browser.start_external_browser,
+            sandbox_browser.start_browser_in_firejail,
+            sandbox_browser.open_url_external_sandboxed,
+            sandbox_browser.firejail_for_external_start,
+        ):
+            assert "settings" not in inspect.signature(function).parameters, function
 
 
 class TestExternalSandboxLauncher:
@@ -322,7 +287,7 @@ class TestExternalSandboxLauncher:
     def test_open_url_external_with_firejail(self):
         """Test launching URL with firejail on Linux."""
         from app.common.dialogs import sandbox_browser
-        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
+        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed
 
         with patch("platform.system", return_value="Linux"):
             with patch("core.executable_lookup.find_executable") as mock_which:
@@ -331,11 +296,7 @@ class TestExternalSandboxLauncher:
                 with patch.object(sandbox_browser, "is_snap_browser", return_value=False):
                     with patch("subprocess.Popen") as mock_popen:
                         with patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
-                            settings = SandboxSettings()
-                            result = open_url_external_sandboxed(
-                                "https://example.com",
-                                settings=settings,
-                            )
+                            result = open_url_external_sandboxed("https://example.com")
 
                             assert result is True
                             mock_popen.assert_called_once()
@@ -349,31 +310,9 @@ class TestExternalSandboxLauncher:
                             assert "--user-data-dir=/tmp/forensic-sandbox-12345" in cmd
                             assert "https://example.com" in cmd
 
-    def test_open_url_external_with_firejail_net_none(self):
-        """Test launching URL with firejail --net=none option."""
-        from app.common.dialogs import sandbox_browser
-        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
-
-        with patch("platform.system", return_value="Linux"):
-            with patch("core.executable_lookup.find_executable") as mock_which:
-                mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ("firejail", "google-chrome") else None
-                # Mock snap wrapper detection to return False (not a snap)
-                with patch.object(sandbox_browser, "is_snap_browser", return_value=False):
-                    with patch("subprocess.Popen") as mock_popen:
-                        with patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
-                            settings = SandboxSettings(firejail_net_none=True)
-                            result = open_url_external_sandboxed(
-                                "https://example.com",
-                                settings=settings,
-                            )
-
-                            assert result is True
-                            cmd = mock_popen.call_args[0][0]
-                            assert "--net=none" in cmd
-
     def test_open_url_external_disposable_profile_firefox(self):
         """Test launching Firefox with disposable profile (no firejail)."""
-        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
+        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed
 
         with patch("platform.system", return_value="Windows"):  # No firejail on Windows
             with patch("core.executable_lookup.find_executable") as mock_which:
@@ -392,7 +331,7 @@ class TestExternalSandboxLauncher:
 
     def test_open_url_external_disposable_profile_chrome(self):
         """Test launching Chrome with disposable profile (no firejail)."""
-        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed, SandboxSettings
+        from app.common.dialogs.sandbox_browser import open_url_external_sandboxed
 
         with patch("platform.system", return_value="Windows"):
             with patch("core.executable_lookup.find_executable") as mock_which:
@@ -500,11 +439,9 @@ class TestSandboxBrowserDialogGUI:
         pytest.importorskip("PySide6.QtWebEngineWidgets")
 
         from app.common.dialogs import SandboxBrowserDialog
-        from app.common.dialogs.sandbox_browser import SandboxSettings
         from PySide6.QtWebEngineCore import QWebEngineSettings
 
-        settings = SandboxSettings(javascript_enabled=False)
-        dialog = SandboxBrowserDialog("https://example.com", settings=settings)
+        dialog = SandboxBrowserDialog("https://example.com")
         qtbot.addWidget(dialog)
 
         # Check JavaScript is disabled

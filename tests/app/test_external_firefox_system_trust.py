@@ -24,7 +24,6 @@ import pytest
 from app.common.dialogs import sandbox_browser
 from app.common.dialogs.sandbox_browser import (
     P11_KIT_TRUST_PATHS,
-    SandboxSettings,
     add_system_trust_to_firefox_profile,
     start_browser_in_firejail,
     start_external_browser,
@@ -61,6 +60,7 @@ class System:
         module: Optional[str] = MODULE,
         system: str = "Linux",
         snap: bool = False,
+        browser: str = "firefox",
         exit_codes: Optional[dict] = None,
         raises: Optional[dict] = None,
     ):
@@ -89,6 +89,11 @@ class System:
         monkeypatch.setattr(sandbox_browser, "_is_snap_wrapper", lambda _path: False)
         # Whether Firefox is a snap is the word of the test, not of this machine
         monkeypatch.setattr(sandbox_browser, "is_snap_browser", lambda _path: snap)
+        # The browser the start uses is the word of the test (#206: there is no setting for it)
+        monkeypatch.setattr(sandbox_browser, "detect_browser", lambda for_firejail=False: browser)
+        # start_external_browser starts with only a temporary profile; the
+        # tests inside Firejail hand it to start_browser_in_firejail
+        monkeypatch.setattr(sandbox_browser, "find_firejail", lambda: None)
         monkeypatch.setattr(sandbox_browser.subprocess, "run", _run)
         monkeypatch.setattr(sandbox_browser.subprocess, "Popen", _popen)
         monkeypatch.setattr(sandbox_browser.tempfile, "mkdtemp", lambda prefix="": self.profile)
@@ -114,9 +119,9 @@ def test_the_firefox_profile_gets_the_trust_module_before_firefox_starts(
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
         if with_firejail:
-            started = start_browser_in_firejail(ADDRESS, FIREJAIL, SandboxSettings(external_browser="firefox"))
+            started = start_browser_in_firejail(ADDRESS, FIREJAIL)
         else:
-            started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+            started = start_external_browser(ADDRESS)
 
     assert started is not None
     database = f"sql:{system.profile}"
@@ -149,7 +154,7 @@ def test_for_a_firefox_that_is_a_snap_nothing_is_prepared_and_one_log_line_says_
     system = System(monkeypatch, tmp_path, programs=ALL, snap=True)
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+        started = start_external_browser(ADDRESS)
 
     assert started is not None
     assert system.programs_called == [FIREFOX], "neither certutil nor modutil is run for a snap"
@@ -191,7 +196,7 @@ def test_a_missing_tool_starts_firefox_as_before_with_one_log_line(monkeypatch, 
     system = System(monkeypatch, tmp_path, programs=programs)
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+        started = start_external_browser(ADDRESS)
 
     assert started is not None
     assert system.programs_called == [FIREFOX], "nothing but Firefox is run when a tool is missing"
@@ -204,7 +209,7 @@ def test_a_missing_module_starts_firefox_as_before_with_one_log_line(monkeypatch
     system = System(monkeypatch, tmp_path, programs=ALL, module=None)
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+        started = start_external_browser(ADDRESS)
 
     assert started is not None
     assert system.programs_called == [FIREFOX]
@@ -217,7 +222,7 @@ def test_certutil_that_fails_runs_no_modutil_and_firefox_still_starts(monkeypatc
     system = System(monkeypatch, tmp_path, programs=ALL, exit_codes={CERTUTIL: 255})
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+        started = start_external_browser(ADDRESS)
 
     assert started is not None
     assert system.programs_called == [CERTUTIL, FIREFOX]
@@ -229,7 +234,7 @@ def test_modutil_that_fails_still_starts_firefox(monkeypatch, tmp_path, caplog):
     system = System(monkeypatch, tmp_path, programs=ALL, exit_codes={MODUTIL: 1})
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+        started = start_external_browser(ADDRESS)
 
     assert started is not None
     assert system.programs_called == [CERTUTIL, MODUTIL, FIREFOX]
@@ -249,7 +254,7 @@ def test_a_tool_that_does_not_run_still_starts_firefox(monkeypatch, tmp_path, ca
     system = System(monkeypatch, tmp_path, programs=ALL, raises={CERTUTIL: error})
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+        started = start_external_browser(ADDRESS)
 
     assert started is not None
     assert system.programs_called == [CERTUTIL, FIREFOX]
@@ -263,7 +268,7 @@ def test_on_a_system_that_is_not_linux_nothing_is_run_and_nothing_is_logged(monk
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
         assert add_system_trust_to_firefox_profile(system.profile) is False
-        started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+        started = start_external_browser(ADDRESS)
 
     assert started is not None
     assert system.programs_called == [FIREFOX]
@@ -274,13 +279,13 @@ def test_on_a_system_that_is_not_linux_nothing_is_run_and_nothing_is_logged(monk
 @pytest.mark.parametrize("with_firejail", [False, True], ids=["temporary profile only", "inside Firejail"])
 def test_a_chromium_browser_is_started_without_the_two_tools(monkeypatch, tmp_path, caplog, with_firejail):
     programs = dict(ALL, chromium=CHROMIUM)
-    system = System(monkeypatch, tmp_path, programs=programs)
+    system = System(monkeypatch, tmp_path, programs=programs, browser="chromium")
 
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
         if with_firejail:
-            started = start_browser_in_firejail(ADDRESS, FIREJAIL, SandboxSettings(external_browser="chromium"))
+            started = start_browser_in_firejail(ADDRESS, FIREJAIL)
         else:
-            started = start_external_browser(ADDRESS, SandboxSettings(external_browser="chromium"))
+            started = start_external_browser(ADDRESS)
 
     assert started is not None
     assert len(system.calls) == 1
@@ -303,13 +308,12 @@ FORBIDDEN_OPTIONS = (
 @pytest.mark.parametrize("browser", ["firefox", "chromium"])
 @pytest.mark.parametrize("with_firejail", [False, True], ids=["temporary profile only", "inside Firejail"])
 def test_no_command_line_switches_certificate_errors_off(monkeypatch, tmp_path, browser, with_firejail):
-    system = System(monkeypatch, tmp_path, programs=dict(ALL, chromium=CHROMIUM))
-    settings = SandboxSettings(external_browser=browser)
+    system = System(monkeypatch, tmp_path, programs=dict(ALL, chromium=CHROMIUM), browser=browser)
 
     if with_firejail:
-        assert start_browser_in_firejail(ADDRESS, FIREJAIL, settings) is not None
+        assert start_browser_in_firejail(ADDRESS, FIREJAIL) is not None
     else:
-        assert start_external_browser(ADDRESS, settings) is not None
+        assert start_external_browser(ADDRESS) is not None
 
     for command in system.calls:
         for argument in command[:-1] if command[-1] == ADDRESS else command:
@@ -352,7 +356,7 @@ def test_the_start_holds_what_the_trust_step_did_when_it_was_done(monkeypatch, t
     """Issue #207: the record of the start says done, with the two command lines."""
     system = System(monkeypatch, tmp_path, programs=ALL)
 
-    started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+    started = start_external_browser(ADDRESS)
 
     database = f"sql:{system.profile}"
     assert started.firefox_system_trust == (
@@ -375,7 +379,7 @@ def test_the_start_holds_what_the_trust_step_did_when_it_was_done(monkeypatch, t
 def test_the_start_holds_why_the_trust_step_was_not_done(monkeypatch, tmp_path, kwargs, programs, expected):
     System(monkeypatch, tmp_path, programs=programs, **kwargs)
 
-    started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+    started = start_external_browser(ADDRESS)
 
     assert started.firefox_system_trust == expected
 
@@ -383,14 +387,14 @@ def test_the_start_holds_why_the_trust_step_was_not_done(monkeypatch, tmp_path, 
 def test_the_start_of_a_snap_firefox_holds_that_it_is_a_snap(monkeypatch, tmp_path):
     System(monkeypatch, tmp_path, programs=ALL, snap=True)
 
-    started = start_external_browser(ADDRESS, SandboxSettings(external_browser="firefox"))
+    started = start_external_browser(ADDRESS)
 
     assert started.firefox_system_trust.startswith(f"not done: {FIREFOX} is a snap")
 
 
 def test_the_start_of_a_chromium_browser_holds_no_trust_step(monkeypatch, tmp_path):
-    System(monkeypatch, tmp_path, programs=dict(ALL, chromium=CHROMIUM))
+    System(monkeypatch, tmp_path, programs=dict(ALL, chromium=CHROMIUM), browser="chromium")
 
-    started = start_external_browser(ADDRESS, SandboxSettings(external_browser="chromium"))
+    started = start_external_browser(ADDRESS)
 
     assert started.firefox_system_trust is None

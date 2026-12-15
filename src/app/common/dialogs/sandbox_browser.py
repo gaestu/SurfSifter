@@ -87,22 +87,10 @@ except ImportError:
     logger.warning("QtWebEngine not available - embedded sandbox browser disabled")
 
 
-@dataclass
-class SandboxSettings:
-    """How a viewer or an external browser is started.
-
-    Not a setting of the user (there is none for the sandbox): the code
-    and the tests choose the values. Every opened address is recorded.
-    """
-
-    # JavaScript enabled when the viewer opens (its toggle changes it)
-    javascript_enabled: bool = False
-
-    # External browser command (auto-detected if empty)
-    external_browser: str = ""
-
-    # Firejail options
-    firejail_net_none: bool = False  # Block network (for offline analysis of cached content)
+# A viewer opens with JavaScript off; its JavaScript check box turns it on.
+# There is no setting for the sandbox (issue #206): this is a constant of
+# the code, which tests of pages that need JavaScript at the first load set.
+JAVASCRIPT_WHEN_A_VIEWER_OPENS = False
 
 
 def _is_snap_wrapper(browser_path: str) -> bool:
@@ -223,7 +211,7 @@ class ExternalStart:
     """What a start of the external browser started."""
 
     method: str  # FIREJAIL or DISPOSABLE_PROFILE
-    browser: str  # the browser as named in the settings or detected
+    browser: str  # the browser as detect_browser named it
     browser_path: str
     firejail_path: Optional[str]  # the firejail program started, None without firejail
     # The temporary profile folder of the browser; removed when the browser ends
@@ -233,18 +221,14 @@ class ExternalStart:
     firefox_system_trust: Optional[str] = None
 
 
-def firejail_for_external_start(settings: Optional[SandboxSettings] = None) -> Optional[str]:
-    """Return the firejail that ``start_external_browser`` starts with these settings, or None.
+def firejail_for_external_start() -> Optional[str]:
+    """Return the firejail that ``start_external_browser`` starts, or None.
 
-    None when an external browser is set in the settings, when the system
-    is not Linux and when firejail is not found: the browser is then started
-    with a temporary profile and without firejail. The decision of a start
-    and the tooltip of Open External both come from here.
+    None when the system is not Linux and when firejail is not found: the
+    browser is then started with a temporary profile and without firejail.
+    The decision of a start and the tooltip of Open External both come
+    from here.
     """
-    if settings is None:
-        settings = SandboxSettings()
-    if settings.external_browser:
-        return None
     return find_firejail()
 
 
@@ -449,10 +433,7 @@ def _add_system_trust_to_firefox_profile(
     return FirefoxSystemTrust(done=True, commands=lines)
 
 
-def open_url_external_sandboxed(
-    url: str,
-    settings: Optional[SandboxSettings] = None,
-) -> bool:
+def open_url_external_sandboxed(url: str) -> bool:
     """
     Open URL in external browser with sandbox isolation.
 
@@ -464,39 +445,28 @@ def open_url_external_sandboxed(
 
     Args:
         url: URL to open
-        settings: Sandbox settings (uses defaults if None)
 
     Returns:
         True if browser was launched, False on error.
     """
-    return start_external_browser(url, settings) is not None
+    return start_external_browser(url) is not None
 
 
-def start_external_browser(
-    url: str,
-    settings: Optional[SandboxSettings] = None,
-) -> Optional[ExternalStart]:
+def start_external_browser(url: str) -> Optional[ExternalStart]:
     """
     Start the external browser for a URL, with the method of
     ``firejail_for_external_start``.
 
     Args:
         url: URL to open
-        settings: Sandbox settings (uses defaults if None)
 
     Returns:
         What was started, or None if nothing was started.
     """
-    if settings is None:
-        settings = SandboxSettings()
-    return _start_browser(url, settings, firejail_for_external_start(settings))
+    return _start_browser(url, firejail_for_external_start())
 
 
-def start_browser_in_firejail(
-    url: str,
-    firejail_path: str,
-    settings: Optional[SandboxSettings] = None,
-) -> Optional[ExternalStart]:
+def start_browser_in_firejail(url: str, firejail_path: str) -> Optional[ExternalStart]:
     """
     Start the external browser for a URL inside the firejail at ``firejail_path``.
 
@@ -506,7 +476,6 @@ def start_browser_in_firejail(
     Args:
         url: URL to open
         firejail_path: Full path of the firejail program to start
-        settings: Sandbox settings (uses defaults if None)
 
     Returns:
         What was started, or None if nothing was started.
@@ -514,16 +483,10 @@ def start_browser_in_firejail(
     if not firejail_path:
         logger.error("Not opened with firejail, no firejail program given")
         return None
-    if settings is None:
-        settings = SandboxSettings()
-    return _start_browser(url, settings, firejail_path)
+    return _start_browser(url, firejail_path)
 
 
-def _start_browser(
-    url: str,
-    settings: SandboxSettings,
-    firejail_path: Optional[str],
-) -> Optional[ExternalStart]:
+def _start_browser(url: str, firejail_path: Optional[str]) -> Optional[ExternalStart]:
     """Start the browser inside the firejail at ``firejail_path``, or with
     only a temporary profile if it is None. Returns what was started, or None.
 
@@ -543,10 +506,7 @@ def _start_browser(
     use_firejail = firejail_path is not None
 
     # For firejail, use firejail-compatible browser detection (skip snap wrappers)
-    if use_firejail:
-        browser = settings.external_browser or detect_browser(for_firejail=True)
-    else:
-        browser = settings.external_browser or detect_browser(for_firejail=False)
+    browser = detect_browser(for_firejail=use_firejail)
 
     if not browser:
         if use_firejail:
@@ -555,9 +515,8 @@ def _start_browser(
             logger.error("No browser found for external sandbox")
         return None
 
-    # Programs are started with their full path. A bare name, or a relative
-    # path from the settings, would also be looked up in the folder the
-    # application was started from.
+    # Programs are started with their full path. A bare name would also be
+    # looked up in the folder the application was started from.
     browser_path = executable_lookup.find_executable(browser)
     if not browser_path:
         logger.error("Browser for external sandbox not found: %s", browser)
@@ -576,9 +535,6 @@ def _start_browser(
             # Use --noprofile to avoid system firejail profiles that may block networking
             # This still provides namespace isolation but without restrictive defaults
             cmd: List[str] = [firejail_path, "--noprofile"]
-
-            if settings.firejail_net_none:
-                cmd.append("--net=none")
 
             # Add browser with temporary profile
             if "firefox" in browser.lower():
@@ -1013,7 +969,7 @@ class SandboxBrowserDialog(QDialog):
         self,
         url: str,
         parent: Optional[QWidget] = None,
-        settings: Optional[SandboxSettings] = None,
+        *,
         forensic_context=None,  # Optional[ForensicContext] - avoid circular import
         evidence_id: Optional[int] = None,
     ):
@@ -1029,7 +985,6 @@ class SandboxBrowserDialog(QDialog):
             raise RuntimeError("QtWebEngine not available")
 
         self.url = url
-        self.settings = settings or SandboxSettings()
         self.forensic_context = forensic_context
         # The evidence the address comes from, for the record of an accepted
         # certificate and of a start of Open External
@@ -1086,7 +1041,7 @@ class SandboxBrowserDialog(QDialog):
         warning_layout.addStretch()
 
         self.js_checkbox = QCheckBox("JavaScript")
-        self.js_checkbox.setChecked(self.settings.javascript_enabled)
+        self.js_checkbox.setChecked(JAVASCRIPT_WHEN_A_VIEWER_OPENS)
         self.js_checkbox.setToolTip(
             "Enable JavaScript (may be needed for some sites, but increases risk)"
         )
@@ -1189,7 +1144,7 @@ class SandboxBrowserDialog(QDialog):
         settings = self.page.settings()
         settings.setAttribute(
             QWebEngineSettings.WebAttribute.JavascriptEnabled,
-            self.settings.javascript_enabled
+            JAVASCRIPT_WHEN_A_VIEWER_OPENS
         )
         settings.setAttribute(
             QWebEngineSettings.WebAttribute.PluginsEnabled,
@@ -1595,7 +1550,7 @@ class SandboxBrowserDialog(QDialog):
             # An error page or an empty view
             QMessageBox.information(self, "Not Opened", plain_text(NOT_A_WEB_ADDRESS))
             return
-        started = start_external_browser(current_url, self.settings)
+        started = start_external_browser(current_url)
         if started is not None:
             audit_sandbox_open(
                 current_url,
@@ -1621,7 +1576,7 @@ class SandboxBrowserDialog(QDialog):
 
         Set when the dialog is built and after each start of Open External.
         """
-        firejail = firejail_for_external_start(self.settings) is not None
+        firejail = firejail_for_external_start() is not None
         self.external_btn.setToolTip(
             plain_text("Open in external browser " + external_method_text(firejail))
         )

@@ -37,7 +37,6 @@ from app.common.dialogs import sandbox_browser
 from app.common.dialogs.sandbox_browser import (
     VIEWER_PROFILE_PREFIX,
     SandboxBrowserDialog,
-    SandboxSettings,
     ascii_host,
     blocked_resources_text,
     certificate_failure_text,
@@ -138,11 +137,17 @@ def answer(monkeypatch):
 
 
 @pytest.fixture
-def viewer(qtbot):
-    """Open viewers; each is closed as the application closes it (``done``)."""
+def viewer(qtbot, monkeypatch):
+    """Open viewers; each is closed as the application closes it (``done``).
+
+    ``javascript=True`` opens a viewer with JavaScript on at its first load
+    (a page that makes a page needs it; a viewer of the application opens
+    with JavaScript off).
+    """
     opened = []
 
-    def _open(url: str, **kwargs) -> SandboxBrowserDialog:
+    def _open(url: str, javascript: bool = False, **kwargs) -> SandboxBrowserDialog:
+        monkeypatch.setattr(sandbox_browser, "JAVASCRIPT_WHEN_A_VIEWER_OPENS", javascript)
         dialog = SandboxBrowserDialog(url, **kwargs)
         qtbot.addWidget(dialog)
         dialog.loads = []
@@ -790,7 +795,7 @@ def test_a_page_made_by_a_page_of_the_accepted_host_keeps_the_warning_and_the_ma
     certificate was accepted: the warning stays and a screenshot gets the mark."""
     answer(True)
 
-    dialog = viewer(servers.unknown.url("/to-blob"), settings=SandboxSettings(javascript_enabled=True))
+    dialog = viewer(servers.unknown.url("/to-blob"), javascript=True)
 
     _wait_for_the_made_page(qtbot, dialog)
     assert dialog.webview.url().scheme() == "blob"
@@ -802,7 +807,7 @@ def test_a_page_made_by_a_page_of_the_accepted_host_keeps_the_warning_and_the_ma
 def test_a_page_made_by_a_verified_page_counts_as_verified(qtbot, viewer, servers, system_cas, answer):
     asked = answer(None)
 
-    dialog = viewer(servers.trusted.url("/to-blob"), settings=SandboxSettings(javascript_enabled=True))
+    dialog = viewer(servers.trusted.url("/to-blob"), javascript=True)
 
     _wait_for_the_made_page(qtbot, dialog)
     assert dialog.webview.url().scheme() == "blob"
@@ -821,7 +826,7 @@ def test_a_page_without_a_host_in_its_address_keeps_the_warning_once_a_certifica
     answer(True)
 
     dialog = viewer(
-        servers.unknown.url("/to-blob-in-sandbox"), settings=SandboxSettings(javascript_enabled=True)
+        servers.unknown.url("/to-blob-in-sandbox"), javascript=True
     )
 
     _wait_for_the_made_page(qtbot, dialog)
@@ -847,7 +852,7 @@ def test_a_page_without_a_host_in_its_address_says_nothing_where_no_certificate_
     asked = answer(None)
 
     dialog = viewer(
-        servers.trusted.url("/to-blob-in-sandbox"), settings=SandboxSettings(javascript_enabled=True)
+        servers.trusted.url("/to-blob-in-sandbox"), javascript=True
     )
 
     _wait_for_the_made_page(qtbot, dialog)

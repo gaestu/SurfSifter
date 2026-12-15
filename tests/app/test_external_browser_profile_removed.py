@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from app.common.dialogs import sandbox_browser
-from app.common.dialogs.sandbox_browser import SandboxSettings, start_external_browser
+from app.common.dialogs.sandbox_browser import start_external_browser
 
 LOGGER_NAME = "surfsifter.app.common.dialogs.sandbox_browser"
 ADDRESS = "https://example.com/page"
@@ -75,6 +75,9 @@ def system(monkeypatch, tmp_path):
         return browser
 
     monkeypatch.setattr(sandbox_browser.platform, "system", lambda: "Linux")
+    # Chromium, without firejail: the start with only a temporary profile
+    monkeypatch.setattr(sandbox_browser, "find_firejail", lambda: None)
+    monkeypatch.setattr(sandbox_browser, "detect_browser", lambda for_firejail=False: "chromium")
     monkeypatch.setattr(
         sandbox_browser.executable_lookup, "find_executable", lambda name: {"chromium": CHROMIUM}.get(name)
     )
@@ -88,7 +91,7 @@ def system(monkeypatch, tmp_path):
 
 
 def _start():
-    return start_external_browser(ADDRESS, SandboxSettings(external_browser="chromium"))
+    return start_external_browser(ADDRESS)
 
 
 def _wait_until(condition, timeout=10.0):

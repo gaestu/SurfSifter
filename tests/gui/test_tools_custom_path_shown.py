@@ -87,7 +87,7 @@ def test_preferences_without_registry_have_no_exiftool_row(qtbot, home):
 
 def test_the_sandbox_starts_the_firejail_of_the_custom_path(tmp_path, home, search_path):
     from app.common.dialogs import sandbox_browser
-    from app.common.dialogs.sandbox_browser import SandboxSettings, has_firejail, open_url_external_sandboxed
+    from app.common.dialogs.sandbox_browser import has_firejail, open_url_external_sandboxed
 
     browser = _program(search_path, "firefox")
     custom_firejail = _program(tmp_path / "custom", "my-firejail")
@@ -98,7 +98,7 @@ def test_the_sandbox_starts_the_firejail_of_the_custom_path(tmp_path, home, sear
             patch("subprocess.Popen") as popen, \
             patch("tempfile.mkdtemp", return_value=str(tmp_path / "profile")):
         assert has_firejail() is True
-        assert open_url_external_sandboxed("https://example.com/", settings=SandboxSettings()) is True
+        assert open_url_external_sandboxed("https://example.com/") is True
 
     command = popen.call_args.args[0]
     assert command[0] == str(custom_firejail)

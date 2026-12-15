@@ -8,7 +8,7 @@ import pytest
 
 from app.common import sandbox_helpers
 from app.common.dialogs import sandbox_browser
-from app.common.dialogs.sandbox_browser import SandboxSettings, open_url_external_sandboxed
+from app.common.dialogs.sandbox_browser import open_url_external_sandboxed
 from app.common.web_links import NOT_A_WEB_ADDRESS
 
 
@@ -54,7 +54,7 @@ def start(address, *, firejail: bool, browser: str):
             patch.object(sandbox_browser, "is_snap_browser", return_value=False), \
             patch("subprocess.Popen") as popen, \
             patch("tempfile.mkdtemp", return_value="/tmp/forensic-sandbox-12345"):
-        result = open_url_external_sandboxed(address, settings=SandboxSettings())
+        result = open_url_external_sandboxed(address)
     return result, [call.args[0] for call in popen.call_args_list]
 
 
