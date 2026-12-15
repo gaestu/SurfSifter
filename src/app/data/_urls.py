@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from core.database.helpers.sql_utils import LIKE_ESCAPE_CHAR, escape_like
+from core.database.helpers.sql_utils import LIKE_ESCAPE_CHAR, escape_like, id_chunks
 from core.database.helpers.url_search_index import (
     URL_SEARCH_BUILD_BATCH_SIZE,
     URL_SEARCH_INDEX_BUILD_TASK,
@@ -1086,11 +1086,16 @@ class UrlQueryMixin(BaseDataAccess):
         url_ids: Iterable[int],
     ) -> Dict[int, str]:
         """
-        Get matched list names for multiple URLs in a single query.
+        Get matched list names for multiple URLs, one query per chunk of ids.
 
         Issue #47: Batch loading to avoid N+1 query pattern.
-        Loads all matches for a page of URLs in one query instead of
-        calling get_url_matches() individually per row.
+        Loads the matches of many URLs with one query per chunk of ids
+        instead of calling get_url_matches() individually per row.
+
+        Issue #65: a chunk holds the parameter limit of the evidence
+        connection less the one other parameter in ids (``id_chunks``), so
+        the number of ids is not bound by that limit. Each query joins all
+        list names of a URL it asks for.
 
         Args:
             evidence_id: Evidence ID
@@ -1104,22 +1109,23 @@ class UrlQueryMixin(BaseDataAccess):
         if not url_ids_list:
             return {}
 
-        placeholders = ",".join("?" for _ in url_ids_list)
-        sql = f"""
-            SELECT url_id, GROUP_CONCAT(DISTINCT list_name) AS matched_lists
-            FROM url_matches
-            WHERE evidence_id = ? AND url_id IN ({placeholders})
-            GROUP BY url_id
-        """
-        params = [evidence_id, *url_ids_list]
-
+        result: Dict[int, str] = {}
         with self._use_evidence_conn(evidence_id):
             with self._connect() as conn:
-                cursor = conn.execute(sql, params)
-                return {
-                    row["url_id"]: row["matched_lists"] or ""
-                    for row in cursor.fetchall()
-                }
+                # One parameter besides the ids: evidence_id
+                for chunk in id_chunks(conn, url_ids_list, 1):
+                    placeholders = ",".join("?" for _ in chunk)
+                    sql = f"""
+                        SELECT url_id, GROUP_CONCAT(DISTINCT list_name) AS matched_lists
+                        FROM url_matches
+                        WHERE evidence_id = ? AND url_id IN ({placeholders})
+                        GROUP BY url_id
+                    """
+                    cursor = conn.execute(sql, [evidence_id, *chunk])
+                    result.update(
+                        {row["url_id"]: row["matched_lists"] or "" for row in cursor.fetchall()}
+                    )
+        return result
 
     # -------------------------------------------------------------------------
     # URL Filter Helpers (Cached)

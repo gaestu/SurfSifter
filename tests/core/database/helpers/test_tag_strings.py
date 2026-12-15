@@ -1,7 +1,8 @@
 """
 Tests for the Tags-column helpers get_artifact_tags_str() and
 get_tag_strings_for_artifacts(): only tags of the evidence count, the
-definition of the "Untagged" filters (issues #72, #73).
+definition of the "Untagged" filters (issues #72, #73); more ids than the
+parameter limit of SQLite (issue #65).
 """
 from __future__ import annotations
 
@@ -77,3 +78,159 @@ def test_several_tags_are_joined(evidence_db):
 
     assert sorted(get_artifact_tags_str(conn, EVIDENCE_ID, "file_list", 5).split(", ")) == ["A", "B"]
     assert sorted(get_tag_strings_for_artifacts(conn, EVIDENCE_ID, "file_list", [5])[5].split(", ")) == ["A", "B"]
+
+
+# --- More ids than the parameter limit of SQLite (issue #65) ---
+
+needs_setlimit = pytest.mark.skipif(
+    not hasattr(sqlite3.Connection, "setlimit"), reason="Connection.setlimit needs Python 3.11"
+)
+
+TAG_QUERY_MARK = "GROUP_CONCAT(t.name"
+
+
+def _tags_in_one_query(conn, ids):
+    """The query as it was before issue #65: one placeholder per id."""
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""
+        SELECT ta.artifact_id, GROUP_CONCAT(t.name, ', ') AS tags
+        FROM tag_associations ta
+        JOIN tags t ON ta.tag_id = t.id
+        WHERE ta.evidence_id = ?
+          AND ta.artifact_type = ?
+          AND ta.artifact_id IN ({placeholders})
+          AND t.evidence_id = ta.evidence_id
+        GROUP BY ta.artifact_id
+        """,
+        [EVIDENCE_ID, "file_list", *ids],
+    ).fetchall()
+    return {row["artifact_id"]: row["tags"] or "" for row in rows}
+
+
+def _tag_artifacts(conn, count: int) -> None:
+    """``count`` artifacts; every third has several tags, in an order of its own."""
+    names = ["Zeta", "Alpha", "Mid", "Beta"]
+    tag_ids = [_tag(conn, name) for name in names]
+    for artifact_id in range(1, count + 1):
+        if artifact_id % 3 == 0:
+            continue
+        chosen = [tag_ids[(artifact_id + step) % 4] for step in range(artifact_id % 4 + 1)]
+        for tag_id in reversed(chosen):
+            _associate(conn, tag_id, artifact_id)
+    conn.commit()
+
+
+def _traced(conn, call):
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        result = call()
+    finally:
+        conn.set_trace_callback(None)
+    return result, [s for s in statements if TAG_QUERY_MARK in s]
+
+
+@needs_setlimit
+def test_more_ids_than_the_limit_give_the_mapping_of_one_query(evidence_db):
+    conn = evidence_db
+    _tag_artifacts(conn, 30)
+    ids = list(range(30, 0, -1)) + [99]  # not in id order, one without tags
+    expected = _tags_in_one_query(conn, ids)
+    assert any(", " in tags for tags in expected.values())
+
+    original = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 10)
+    try:
+        result, queries = _traced(
+            conn, lambda: get_tag_strings_for_artifacts(conn, EVIDENCE_ID, "file_list", ids)
+        )
+    finally:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, original)
+
+    assert result == expected
+    assert len(queries) == 4  # 31 ids, 8 per query
+
+
+@needs_setlimit
+@pytest.mark.parametrize("limit, queries", [(8, 1), (7, 2), (9, 1)])
+def test_limit_at_below_and_above_the_number_of_parameters(evidence_db, limit, queries):
+    """Six ids and the two other parameters make eight."""
+    conn = evidence_db
+    _tag_artifacts(conn, 6)
+    ids = [1, 2, 3, 4, 5, 6]
+    expected = _tags_in_one_query(conn, ids)
+
+    original = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+    try:
+        result, run = _traced(
+            conn, lambda: get_tag_strings_for_artifacts(conn, EVIDENCE_ID, "file_list", ids)
+        )
+    finally:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, original)
+
+    assert result == expected
+    assert len(run) == queries
+
+
+@needs_setlimit
+def test_no_ids_ask_nothing(evidence_db):
+    conn = evidence_db
+    result, run = _traced(conn, lambda: get_tag_strings_for_artifacts(conn, EVIDENCE_ID, "file_list", []))
+    assert result == {}
+    assert run == []
+
+
+@needs_setlimit
+def test_ids_twice_and_input_that_is_no_list(evidence_db):
+    conn = evidence_db
+    _tag_artifacts(conn, 12)
+    ids = list(range(1, 13))
+    expected = _tags_in_one_query(conn, ids)
+
+    original = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 5)
+    try:
+        # The same id in two chunks
+        assert get_tag_strings_for_artifacts(conn, EVIDENCE_ID, "file_list", ids + ids) == expected
+        assert get_tag_strings_for_artifacts(conn, EVIDENCE_ID, "file_list", tuple(ids)) == expected
+        assert get_tag_strings_for_artifacts(conn, EVIDENCE_ID, "file_list", range(1, 13)) == expected
+    finally:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, original)
+
+
+class _ConnWithoutGetlimit:
+    """A connection as Python 3.10 has it (no ``getlimit``); records the queries."""
+
+    def __init__(self, conn, fail_at: int = 0):
+        self._conn = conn
+        self._fail_at = fail_at
+        self.parameter_counts = []
+
+    def execute(self, sql, params=()):
+        self.parameter_counts.append(len(params))
+        if len(self.parameter_counts) == self._fail_at:
+            raise sqlite3.OperationalError("disk I/O error")
+        return self._conn.execute(sql, params)
+
+
+def test_without_getlimit_the_chunks_stay_below_the_fallback(evidence_db):
+    conn = evidence_db
+    _tag_artifacts(conn, 30)
+    ids = list(range(1, 2501))
+    expected = _tags_in_one_query(conn, ids)
+
+    stand_in = _ConnWithoutGetlimit(conn)
+    assert get_tag_strings_for_artifacts(stand_in, EVIDENCE_ID, "file_list", ids) == expected
+    assert stand_in.parameter_counts == [999, 999, 508]  # 2,500 ids, 997 per query
+
+
+def test_a_chunk_that_fails_raises_and_returns_no_part(evidence_db):
+    conn = evidence_db
+    _tag_artifacts(conn, 30)
+    stand_in = _ConnWithoutGetlimit(conn, fail_at=2)
+
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        get_tag_strings_for_artifacts(stand_in, EVIDENCE_ID, "file_list", list(range(1, 2001)))
+    assert len(stand_in.parameter_counts) == 2

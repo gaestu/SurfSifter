@@ -11,6 +11,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Dict, List, Optional, Sequence
 
+from .sql_utils import id_chunks
+
 
 # -----------------------------------------------------------------------------
 # Tag CRUD Operations
@@ -316,9 +318,13 @@ def get_tag_strings_for_artifacts(
     artifact_ids: Sequence[int],
 ) -> Dict[int, str]:
     """
-    Get tags for multiple artifacts in a single query.
+    Get tags for multiple artifacts, one query per chunk of ids.
 
     Only tags of this evidence count, as in ``get_artifact_tags_str``.
+    A chunk holds the parameter limit of ``conn`` less the two other
+    parameters in ids (``id_chunks``), so the number of ids is not bound by
+    that limit (issue #65). Each query joins all tags of an artifact it
+    asks for.
 
     Args:
         conn: Evidence database connection
@@ -329,23 +335,29 @@ def get_tag_strings_for_artifacts(
     Returns:
         Mapping of artifact_id -> comma-separated tag names
     """
-    if not artifact_ids:
+    ids = list(artifact_ids)
+    if not ids:
         return {}
 
-    placeholders = ",".join("?" for _ in artifact_ids)
-    sql = f"""
-        SELECT ta.artifact_id, GROUP_CONCAT(t.name, ', ') AS tags
-        FROM tag_associations ta
-        JOIN tags t ON ta.tag_id = t.id
-        WHERE ta.evidence_id = ?
-          AND ta.artifact_type = ?
-          AND ta.artifact_id IN ({placeholders})
-          AND t.evidence_id = ta.evidence_id
-        GROUP BY ta.artifact_id
-    """
-    params = [evidence_id, artifact_type, *artifact_ids]
-    rows = conn.execute(sql, params).fetchall()
-    return {row["artifact_id"]: row["tags"] or "" for row in rows}
+    result: Dict[int, str] = {}
+    # Two parameters besides the ids: evidence_id and artifact_type
+    for chunk in id_chunks(conn, ids, 2):
+        placeholders = ",".join("?" for _ in chunk)
+        # No ORDER BY inside the group, as before: the tags of a cell come in the order SQLite reads them. With planner statistics in the database (SurfSifter never makes them) that order can depend on the number of ids in the list.
+        sql = f"""
+            SELECT ta.artifact_id, GROUP_CONCAT(t.name, ', ') AS tags
+            FROM tag_associations ta
+            JOIN tags t ON ta.tag_id = t.id
+            WHERE ta.evidence_id = ?
+              AND ta.artifact_type = ?
+              AND ta.artifact_id IN ({placeholders})
+              AND t.evidence_id = ta.evidence_id
+            GROUP BY ta.artifact_id
+        """
+        params = [evidence_id, artifact_type, *chunk]
+        rows = conn.execute(sql, params).fetchall()
+        result.update({row["artifact_id"]: row["tags"] or "" for row in rows})
+    return result
 
 
 def get_artifacts_by_tag_id(

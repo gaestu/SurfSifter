@@ -293,7 +293,8 @@ class TagQueryMixin(BaseDataAccess):
         artifact_ids: Sequence[int],
     ) -> Dict[int, str]:
         """
-        Get tags for multiple artifacts in a single query.
+        Get tags for multiple artifacts, one query per chunk of ids
+        (``tag_helpers.get_tag_strings_for_artifacts``).
 
         Args:
             evidence_id: Evidence ID

@@ -4,7 +4,42 @@ Small SQL building utilities shared by helpers and the UI data layer.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict
+import sqlite3
+from typing import Any, Dict, Iterator, Sequence
+
+# Host parameters per statement where the connection cannot be asked
+# (``Connection.getlimit`` came with Python 3.11): the default limit of
+# SQLite before 3.32.0, the lowest default any version of SQLite has had.
+FALLBACK_VARIABLE_LIMIT = 999
+
+
+def variable_limit(conn: sqlite3.Connection) -> int:
+    """The number of host parameters one statement on ``conn`` may bind.
+
+    Read from the connection at each call, so a limit lowered with
+    ``Connection.setlimit`` counts; ``FALLBACK_VARIABLE_LIMIT`` where the
+    connection has no ``getlimit``.
+    """
+    getlimit = getattr(conn, "getlimit", None)
+    if getlimit is None:
+        return FALLBACK_VARIABLE_LIMIT
+    return getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+
+
+def id_chunks(
+    conn: sqlite3.Connection, ids: Sequence[Any], other_params: int
+) -> Iterator[Sequence[Any]]:
+    """``ids`` in consecutive slices of ``variable_limit(conn)`` less ``other_params`` ids, at least one.
+
+    A statement with one slice and ``other_params`` other parameters fits
+    the limit of ``conn`` when that limit is above ``other_params`` (for a
+    connection without ``getlimit``: when the SQLite library allows at
+    least ``FALLBACK_VARIABLE_LIMIT``).
+    """
+    size = max(1, variable_limit(conn) - other_params)
+    for start in range(0, len(ids), size):
+        yield ids[start:start + size]
+
 
 # Escape character for LIKE patterns built with ``escape_like``; use it as
 # ``... LIKE ? ESCAPE '\'``.
