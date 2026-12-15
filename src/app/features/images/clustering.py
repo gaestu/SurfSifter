@@ -8,7 +8,7 @@ Extracted from case_data.py for separation of algorithmic logic from data access
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, NamedTuple, Tuple, TYPE_CHECKING
 
 from core.database.helpers.image_names import image_name_sql
 from core.logging import get_logger
@@ -20,19 +20,41 @@ if TYPE_CHECKING:
     from app.data.case_data import CaseDataAccess
 
 
+class ClusterLoad(NamedTuple):
+    """The clusters of an evidence, and how many images were left out of them
+    because their perceptual hash is not valid (#192).
+
+    ``not_valid`` is the number of images whose perceptual hash is not
+    16 hex digits (``phash_to_int``); they are in no cluster.
+    """
+
+    clusters: List[Dict[str, Any]]
+    not_valid: int
+
+
 def cluster_images(
     case_data: "CaseDataAccess",
     evidence_id: int,
     threshold: int = 10,
 ) -> List[Dict[str, Any]]:
+    """The clusters of ``load_clusters``, without the count of hashes that are not valid."""
+    return load_clusters(case_data, evidence_id, threshold=threshold).clusters
+
+
+def load_clusters(
+    case_data: "CaseDataAccess",
+    evidence_id: int,
+    threshold: int = 10,
+) -> ClusterLoad:
     """
     Group images into clusters based on perceptual hash similarity.
 
     Uses a greedy clustering algorithm:
     1. Fetch all images with phash from database
-    2. Sort by phash for deterministic order
-    3. For each unassigned image, create a cluster with it as representative
-    4. Add all unassigned images within threshold Hamming distance
+    2. Leave out the images whose hash is not 16 hex digits (#192)
+    3. Sort the others by phash for deterministic order
+    4. For each unassigned image, create a cluster with it as representative
+    5. Add all unassigned images within threshold Hamming distance
 
     Args:
         case_data: CaseDataAccess instance for database queries
@@ -40,12 +62,19 @@ def cluster_images(
         threshold: Maximum Hamming distance to include in cluster (default 10)
 
     Returns:
-        List of cluster dicts with keys:
+        A ``ClusterLoad``: the clusters, and the number of images whose
+        hash is not valid. Each cluster is a dict with keys:
         - cluster_id: Sequential cluster number (1-indexed)
-        - count: Number of images in cluster
-        - representative: The first image in the cluster
-        - members: List of all images with hamming_distance field
+        - count: Number of images in cluster (the length of ``members``)
+        - representative: The image the others were compared with
+        - members: The images of the cluster with a hamming_distance field,
+          the representative among them once, first, with distance 0
         - has_browser_source: True if any member came from browser cache
+
+    An image with a perceptual hash that is not 16 hex digits
+    (``phash_to_int`` returns None) is in no cluster: it is not compared,
+    and is counted in ``not_valid``. An image with no hash (NULL or empty)
+    is not read here.
 
     ``discovered_by`` is ``images.first_discovered_by``, the extractor that
     stored the image first and whose copy ``rel_path`` names, as in the Grid
@@ -69,18 +98,21 @@ def cluster_images(
             cursor = conn.execute(sql, (evidence_id,))
             images = [dict(row) for row in cursor.fetchall()]
 
-    if not images:
-        return []
-
-    # One line for all of them: hamming_distance() writes none per pair
-    not_valid = sum(1 for img in images if phash_to_int(img['phash']) is None)
+    # 2. An image whose hash is not valid is in no cluster (#192); one line for all of them
+    fetched = len(images)
+    images = [img for img in images if phash_to_int(img['phash']) is not None]
+    not_valid = fetched - len(images)
     if not_valid:
         LOGGER.warning(
-            "Clusters: %d of %d images have a perceptual hash that is not 16 hex digits",
-            not_valid, len(images),
+            "Clusters: %d of %d images have a perceptual hash that is not 16 hex digits; "
+            "they are not compared and are in no cluster",
+            not_valid, fetched,
         )
 
-    # 2. Greedy clustering
+    if not images:
+        return ClusterLoad([], not_valid)
+
+    # 3. Greedy clustering
     clusters: List[Dict[str, Any]] = []
     # Sort by phash to have deterministic order
     images.sort(key=lambda x: x['phash'])
@@ -128,29 +160,32 @@ def cluster_images(
     # Sort clusters by size (descending)
     clusters.sort(key=lambda c: c['count'], reverse=True)
 
-    return clusters
+    return ClusterLoad(clusters, not_valid)
 
 
-def cluster_counts(clusters: List[Dict[str, Any]]) -> Tuple[int, int]:
-    """The number of images in the clusters, and how many of them have a hash that is not valid.
+def cluster_counts(load: ClusterLoad) -> Tuple[int, int]:
+    """The number of images compared, and the number with a hash that is not valid.
 
-    Each image with a perceptual hash is a member of one cluster, so the
-    first number is the number of images that were compared (#165). A hash
-    that is not 16 hex digits is counted as not valid.
+    Each image with a valid perceptual hash is a member of exactly one
+    cluster, so the first number is the number of members of all clusters
+    (#165). The images whose hash is not valid are in no cluster; the
+    second number is ``load.not_valid`` (#192).
     """
-    members = [member for cluster in clusters for member in cluster.get("members", [])]
-    not_valid = sum(1 for member in members if phash_to_int(member.get("phash")) is None)
-    return len(members), not_valid
+    compared = sum(len(cluster.get("members", [])) for cluster in load.clusters)
+    return compared, load.not_valid
 
 
 def cluster_count_line(compared: int, without_phash: int, not_valid: int) -> str:
     """The count line of the Clusters view (#165).
 
     ``1,234 images compared, 12 without a perceptual hash (not in a
-    cluster)``; the number of hashes that are not valid is added only when
-    there are some.
+    cluster)``; the images with a hash that is not valid, which are in no
+    cluster either (#192), are named between the two only when there are
+    some: ``1,230 images compared, 4 with a perceptual hash that is not
+    valid (not in a cluster), 12 without a perceptual hash (not in a
+    cluster)``.
     """
     text = f"{compared:,} image{'' if compared == 1 else 's'} compared"
     if not_valid:
-        text += f" ({not_valid:,} of them with a perceptual hash that is not valid)"
+        text += f", {not_valid:,} with a perceptual hash that is not valid (not in a cluster)"
     return text + f", {without_phash:,} without a perceptual hash (not in a cluster)"

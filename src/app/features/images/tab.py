@@ -1275,15 +1275,15 @@ class ImagesTab(QWidget):
         if not cluster:
             return
 
-        # Get all member image IDs
-        members = cluster.get("members", [])
-        representative = cluster.get("representative", {})
-        all_members = [representative] + members if representative else members
+        # The members hold the representative once (#192)
+        all_members = list(cluster.get("members", []))
 
         # Update the members label
         count = len(all_members)
-        cluster_id = cluster.get("cluster_id", "?")
-        self.cluster_members_label.setText(f"Cluster {cluster_id} — {count} similar images:")
+        cluster_id = int(cluster.get("cluster_id", index.row() + 1))
+        self.cluster_members_label.setText(
+            f"Cluster {cluster_id:d} — {count:,} similar image{'' if count == 1 else 's'}:"
+        )
 
         # Load member images into the members model
         # Need to clear thumb cache and set rows properly for thumbnail loading
@@ -2230,17 +2230,14 @@ class ImagesTab(QWidget):
         elif self._view_mode == "table":
             return list(self.table_model._rows)
         elif self._view_mode == "clusters":
-            # Include cluster members model rows if populated, else cluster representative rows
+            # The rows of the member view if it is filled, else the members of
+            # every cluster (the representative among them once, #192)
             rows: List[Dict[str, Any]] = []
             if self.cluster_members_model._rows:
                 rows.extend(self.cluster_members_model._rows)
             else:
                 for cluster in self.cluster_model._clusters:
-                    rep = cluster.get("representative")
-                    if rep:
-                        rows.append(rep)
-                    for member in cluster.get("members", []):
-                        rows.append(member)
+                    rows.extend(cluster.get("members", []))
             return rows
         return []
 

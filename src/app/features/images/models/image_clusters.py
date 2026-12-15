@@ -134,15 +134,8 @@ class ImageClustersModel(QAbstractListModel):
         return False
 
     def _get_cluster_image_ids(self, cluster: Dict[str, Any]) -> List[int]:
-        """Get all image IDs in a cluster (representative + members)."""
-        ids = []
-        representative = cluster.get("representative", {})
-        if representative.get("id"):
-            ids.append(representative["id"])
-        for member in cluster.get("members", []):
-            if member.get("id"):
-                ids.append(member["id"])
-        return ids
+        """The image IDs of a cluster: those of its members, the representative among them once (#192)."""
+        return [member["id"] for member in cluster.get("members", []) if member.get("id")]
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:  # noqa: N802
         # Note: We don't set ItemIsUserCheckable because the custom delegate
@@ -194,7 +187,13 @@ class ImageClustersModel(QAbstractListModel):
         return self._clusters[index.row()]
 
     def export_to_csv(self, output_path: Path) -> None:
-        """Export clusters to CSV with representative and all members.
+        """Export clusters to CSV, one row for each image of a cluster.
+
+        The representative's row comes first, with the role
+        ``representative`` and distance 0; the other members follow in their
+        order, with the role ``member``. ``cluster_size`` is the number of
+        rows of the cluster (#192). The representative is found among the
+        members by its id.
 
         The ``filename`` column holds the name shown (issue #158); ``rel_path``
         and the hashes identify the copy in the case folder.
@@ -220,33 +219,21 @@ class ImageClustersModel(QAbstractListModel):
             # Write each cluster
             for cluster in self._clusters:
                 cluster_id = cluster.get("cluster_id", 0)
-                count = cluster.get("count", 0)
-                representative = cluster.get("representative", {})
+                representative_id = cluster.get("representative", {}).get("id")
                 members = cluster.get("members", [])
+                # The representative first, the others in their order (a stable sort)
+                ordered = sorted(members, key=lambda member: member.get("id") != representative_id)
 
-                # Write representative
-                writer.writerow([
-                    cluster_id,
-                    count,
-                    "representative",
-                    display_name(representative),
-                    representative.get("rel_path", ""),
-                    representative.get("phash", ""),
-                    0,  # distance to itself is 0
-                    representative.get("md5", ""),
-                    representative.get("sha256", ""),
-                ])
-
-                # Write members
-                for member in members:
+                for member in ordered:
+                    is_representative = member.get("id") == representative_id
                     writer.writerow([
                         cluster_id,
-                        count,
-                        "member",
+                        len(ordered),
+                        "representative" if is_representative else "member",
                         display_name(member),
                         member.get("rel_path", ""),
                         member.get("phash", ""),
-                        member.get("hamming_distance", ""),
+                        0 if is_representative else member.get("hamming_distance", ""),
                         member.get("md5", ""),
                         member.get("sha256", ""),
                     ])

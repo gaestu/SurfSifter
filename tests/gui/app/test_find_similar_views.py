@@ -426,8 +426,9 @@ def test_the_count_line_of_clusters_names_hashes_that_are_not_valid(qtbot, tab) 
     assert worker is not None and worker.wait(TIMEOUT_MS)
     qtbot.waitUntil(lambda: tab.page_label.text() != "Loading clusters...", timeout=TIMEOUT_MS)
 
+    # The image with the hash that is not valid is in no cluster (#192)
     assert tab.page_label.text() == (
-        "6 images compared (1 of them with a perceptual hash that is not valid), "
+        "5 images compared, 1 with a perceptual hash that is not valid (not in a cluster), "
         "1 without a perceptual hash (not in a cluster)"
     )
 

@@ -413,6 +413,7 @@ def test_shutdown_leaves_a_running_cluster_load_to_be_waited_for(qtbot, make_tab
     import threading
 
     import app.features.images.workers as workers_module
+    from app.features.images.clustering import ClusterLoad
     from app.services.query_loader import wait_for_retiring_threads
 
     started, release = threading.Event(), threading.Event()
@@ -420,9 +421,9 @@ def test_shutdown_leaves_a_running_cluster_load_to_be_waited_for(qtbot, make_tab
     def slow_clusters(case_data, evidence_id, threshold=10):
         started.set()
         release.wait(10)
-        return []
+        return ClusterLoad([], 0)
 
-    monkeypatch.setattr(workers_module, "cluster_images", slow_clusters)
+    monkeypatch.setattr(workers_module, "load_clusters", slow_clusters)
     tab = make_tab()
     tab._load_clusters_async()
     worker = tab._cluster_worker
@@ -511,6 +512,7 @@ def test_a_replaced_cluster_load_is_kept_while_its_thread_runs(qtbot, make_tab, 
     import threading
 
     import app.features.images.workers as workers_module
+    from app.features.images.clustering import ClusterLoad
     from app.services.query_loader import wait_for_retiring_threads
 
     started, release = threading.Event(), threading.Event()
@@ -519,9 +521,9 @@ def test_a_replaced_cluster_load_is_kept_while_its_thread_runs(qtbot, make_tab, 
         if not started.is_set():
             started.set()
             release.wait(TIMEOUT_MS / 1000)
-        return []
+        return ClusterLoad([], 0)
 
-    monkeypatch.setattr(workers_module, "cluster_images", slow_clusters)
+    monkeypatch.setattr(workers_module, "load_clusters", slow_clusters)
     tab = make_tab()
     handled = []
     monkeypatch.setattr(tab, "_on_clusters_loaded", lambda *args: handled.append("loaded"))
