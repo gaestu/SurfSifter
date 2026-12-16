@@ -583,7 +583,12 @@ class TestASearchThatFails:
         assert "/*" in search.errors
 
     def test_mounted_fs_takes_an_entry_whose_kind_cannot_be_read_as_no_folder(self, tree, monkeypatch):
-        """As ``iter_paths``: the other entries of the folder are found, and so is the entry itself."""
+        """As ``iter_paths``: the other entries of the folder are found, and so is the entry itself.
+
+        The paths are checked by their value, not compared with
+        ``iter_paths``: from Python 3.13 ``Path.rglob`` (which ``iter_paths``
+        uses) takes ``os.scandir`` when ``glob`` is imported, so the patch
+        below does not reach it there (#236)."""
         chrome = tree / "Users" / "alice" / Path(CHROME)
         monkeypatch.setattr(
             evidence_fs_module.os, "scandir",
@@ -597,12 +602,19 @@ class TestASearchThatFails:
             "Users/Bob/AppData/Roaming/Opera Software/Opera Stable/History",
         ]
 
-        search = assert_same_as_one_by_one(lambda: MountedFS(tree), patterns, in_order=False)
+        search = MountedFS(tree).search_paths(patterns)
 
         assert search.errors == {}
-        assert search.paths[patterns[0]] == [f"Users/alice/{CHROME}/Default/History"]
-        assert f"Users/alice/{CHROME}/broken" in search.paths[patterns[2]]
-        assert search.paths[patterns[3]] == []
+        assert {pattern: sorted(found) for pattern, found in search.paths.items()} == {
+            patterns[0]: [f"Users/alice/{CHROME}/Default/History"],
+            patterns[1]: [f"Users/alice/{CHROME}/Profile 1/History"],
+            patterns[2]: sorted(
+                f"Users/alice/{CHROME}/{name}"
+                for name in ("Default", "Profile 1", "Profile 2", "Local State", "broken")
+            ),
+            patterns[3]: [],
+            patterns[4]: [patterns[4]],
+        }
 
     def test_mounted_fs_keeps_the_error_of_a_folder_whose_entries_cannot_be_read(self, tree, monkeypatch):
         """Only the patterns that go through the folder fail (``iter_paths``

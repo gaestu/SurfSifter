@@ -48,10 +48,13 @@ def _shown(qtbot, entry):
     return widget
 
 
-def _bar_middle(widget) -> QColor:
+def _bar_colour(widget) -> QColor:
+    """The colour of the bar at a quarter of its width: inside the one block,
+    away from its label, which is drawn in the middle and whose glyph depends
+    on the fonts of the host (#236)."""
     bar = widget.disk_layout.partition_bar
     image = bar.grab().toImage()
-    return QColor(image.pixel(image.width() // 2, image.height() // 2))
+    return QColor(image.pixel(image.width() // 4, image.height() // 2))
 
 
 @pytest.mark.parametrize(
@@ -69,7 +72,7 @@ def test_entry_of_a_volume_image_has_a_block_its_size_and_its_filesystem(
 ):
     widget = _shown(qtbot, _entry(readable=readable, encryption_type=encryption_type))
 
-    assert _bar_middle(widget).rgb() == colour.rgb()
+    assert _bar_colour(widget).rgb() == colour.rgb()
     assert "Total Size: 8.00 MB" in label_shows(widget.disk_layout.details_label)
     table = widget.partition_table
     assert table.item(0, 2).text() == "8.00 MB"
@@ -81,7 +84,7 @@ def test_entry_stored_before_the_change_has_no_block(qtbot):
     """Size 0 and Filesystem Yes until Rescan Partitions (an image added before #209)."""
     widget = _shown(qtbot, _entry(length=0, readable=True, encryption_type="bitlocker"))
 
-    assert _bar_middle(widget).rgb() not in (RED.rgb(), GRAY.rgb())
+    assert _bar_colour(widget).rgb() not in (RED.rgb(), GRAY.rgb())
     assert "Total Size: 0 B" in label_shows(widget.disk_layout.details_label)
     assert widget.partition_table.item(0, 2).text() == "0 B"
     assert widget.partition_table.item(0, 4).text() == "Yes"
