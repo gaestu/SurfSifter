@@ -18,6 +18,7 @@ Exports:
 - Browser Downloads: insert_browser_download*, get_browser_downloads, delete_browser_downloads_by_run
 - Images: insert_image*, get_image*, delete_images_by_run
 - Image names: image_name_sql*, get_image_display_name, fetch_image_sources
+- Image times: image_time_sql*, get_image_time
 - URLs: insert_url*, get_urls, delete_urls_by_run
 - URL search index: ensure_url_search_index, build_url_search_index_step, plan_url_search_candidates
 - Timeline: insert_timeline_*, get_timeline_*, delete_timeline_by_run
@@ -215,6 +216,20 @@ from .image_names import (
     image_name_sql_for,
     get_image_display_name,
     fetch_image_sources,
+)
+
+# Time of an image (issue #193)
+from .image_times import (
+    TIME_FROM_CACHE_ENTRY,
+    TIME_FROM_FILE_MODIFIED,
+    TIME_KIND_LABELS,
+    ImageTimeSql,
+    NO_IMAGE_TIME,
+    image_time_sql,
+    image_time_sql_for,
+    image_time_label,
+    get_image_time,
+    file_time_text,
 )
 
 # URLs
@@ -900,6 +915,17 @@ __all__ = [
     "image_name_sql_for",
     "get_image_display_name",
     "fetch_image_sources",
+    # Image times
+    "TIME_FROM_CACHE_ENTRY",
+    "TIME_FROM_FILE_MODIFIED",
+    "TIME_KIND_LABELS",
+    "ImageTimeSql",
+    "NO_IMAGE_TIME",
+    "image_time_sql",
+    "image_time_sql_for",
+    "image_time_label",
+    "get_image_time",
+    "file_time_text",
     # URLs
     "insert_url_row",
     "insert_urls",

@@ -4,15 +4,16 @@ A picture is stored once per evidence; the name of its copy
 (``images.filename``) comes from the extractor that ingested it first. The
 tagged images and the hash matches of the workbook take the name shown (as
 in the Images tab and the image report modules, #158) as their name column
-and order by it, pictures with the same name by SHA-256. So the order of the
-ingestions does not change the names, nor the order of pictures with the
-same time stamp.
+and order by it, pictures with the same name by SHA-256. The time of a
+picture, the first key of the order, is worked out from all its finds (issue
+#193). So the order of the ingestions changes neither the names nor the
+order.
 """
 from __future__ import annotations
 
 import itertools
 import sqlite3
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import pytest
 
@@ -76,8 +77,8 @@ FINDS = {
     ],
 }
 
-# Names shown and SHA-256, in the order of the workbook (all with the same
-# time stamp, so by name, then SHA-256)
+# Names shown and SHA-256, in the order of the workbook (all without a time,
+# so by name, then SHA-256)
 EXPECTED = [
     ("00999999.jpg", SHA_CARVER),
     ("banner.png", SHA_CACHE),
@@ -90,13 +91,20 @@ ORDERS = list(itertools.permutations((FILE_SYSTEM, CACHE, CARVER)))
 ORDER_IDS = ["-".join(order).replace(" ", "_") for order in ORDERS]
 
 
-def database(order, *, time_stamp_from_cache_only: bool = False) -> sqlite3.Connection:
+def database(
+    order,
+    *,
+    time_stamp_from_cache_only: bool = False,
+    cache_response_time: Optional[str] = None,
+) -> sqlite3.Connection:
     """An evidence database whose extractors ran in ``order``; every picture tagged and matched.
 
-    Every find carries a time stamp, and the picture keeps the one of its
-    first find, unless ``time_stamp_from_cache_only``: then only the cache
-    finds carry one, as the ingestions do (Filesystem Images and the carvers
-    give none).
+    Every find writes a time stamp into ``images.ts_utc``, and the picture
+    keeps the one of its first find, unless ``time_stamp_from_cache_only``:
+    then only the cache finds write one, as the ingestions do (Filesystem
+    Images and the carvers give none). The stored value is not read (#193):
+    the time of a picture is that of its cache entry, the
+    ``cache_response_time`` of the cache finds (none without it).
     """
     conn = _baseline_connection()
     for number, extractor in enumerate(order):
@@ -104,10 +112,13 @@ def database(order, *, time_stamp_from_cache_only: bool = False) -> sqlite3.Conn
         ts = None if time_stamp_from_cache_only and extractor != CACHE else TS
         # The pictures of one extractor in changing order, so the ids change too
         for sha, image_data, discovery_data in (finds if number % 2 else reversed(finds)):
+            discovery = dict(discovery_data)
+            if extractor == CACHE and cache_response_time is not None:
+                discovery["cache_response_time"] = cache_response_time
             insert_image_with_discovery(
                 conn, EV, {**image_data, "sha256": sha, "md5": sha[:32], "ts_utc": ts,
                            "size_bytes": 10},
-                dict(discovery_data),
+                discovery,
             )
     tag_id = conn.execute(
         "INSERT INTO tags (evidence_id, name, name_normalized, created_by) VALUES (?, 'T', 't', 'test')",
@@ -168,35 +179,34 @@ def test_hash_matches_have_the_name_shown_in_a_fixed_order(order):
     conn.close()
 
 
-def test_the_position_of_a_picture_with_a_time_stamp_still_depends_on_the_first_ingestion():
-    """Pins the behaviour as it is, not a wanted one.
+@pytest.mark.parametrize("order", ORDERS, ids=ORDER_IDS)
+def test_the_position_of_a_picture_with_a_time_does_not_depend_on_the_first_ingestion(order):
+    """The time, the first key of the order (newest first, without one last),
+    is worked out from all finds of the picture (#193).
 
-    The names are the same in every order of the ingestions. The time stamp,
-    the first key of the order (newest first, without one last), is the one
-    of the first ingestion, and of the extractors only the Chromium and
-    Firefox caches give one: a picture the cache stored first comes before the
-    pictures without a time stamp, so its position depends on the first
-    ingestion.
+    The two pictures the cache found have the time of their cache entry and
+    come first, in whichever order the extractors ran; the time and its kind
+    are in the third and fourth column.
     """
-    orders = {}
-    for order in ORDERS:
-        conn = database(order, time_stamp_from_cache_only=True)
-        tagged, matched = tagged_images(conn), matched_images(conn)
-        assert matched == tagged
-        assert sorted(tagged) == sorted(EXPECTED)
-        orders[order] = tagged
-        conn.close()
+    conn = database(order, time_stamp_from_cache_only=True, cache_response_time=TS)
 
-    # Cache first: the two pictures it stored have a time stamp and come first
-    assert orders[(CACHE, FILE_SYSTEM, CARVER)] == [
+    tagged, matched = tagged_images(conn), matched_images(conn)
+
+    assert tagged == [
         ("banner.png", SHA_CACHE),
         ("holiday_2019.jpg", SHA_HOLIDAY_A),
         ("00999999.jpg", SHA_CARVER),
         ("holiday_2019.jpg", SHA_HOLIDAY_B),
     ]
-    # Carver first: no picture has a time stamp, so all are ordered by name
-    assert orders[(CARVER, CACHE, FILE_SYSTEM)] == EXPECTED
-    assert len({tuple(names) for names in orders.values()}) > 1
+    assert matched == tagged
+    (tag,) = get_tagged_artifact_export(conn, EV, top_n=10)
+    assert [row[2:] for row in tag["sections"][0]["rows"]] == [
+        [TS, "Cache entry"],
+        [TS, "Cache entry"],
+        ["", ""],
+        ["", ""],
+    ]
+    conn.close()
 
 
 def test_a_picture_matched_in_two_lists_has_one_row_in_each_under_the_name_shown():
@@ -237,15 +247,24 @@ def test_top_n_takes_the_first_pictures_of_the_order():
         conn.close()
 
 
-def test_a_newer_picture_still_comes_first():
-    """The time stamp stays the first key of the order; the name shown breaks its ties."""
-    conn = database((CARVER, CACHE, FILE_SYSTEM))
+def test_a_newer_picture_comes_first():
+    """The time stays the first key of the order; the name shown breaks its ties.
+
+    The picture without a cache find takes the modified time of its file
+    (#193), newer than the time of the cache entries.
+    """
+    conn = database((CARVER, CACHE, FILE_SYSTEM), cache_response_time=TS)
     conn.execute(
-        "UPDATE images SET ts_utc = '2025-01-01T00:00:00+00:00' WHERE sha256 = ?", (SHA_HOLIDAY_B,)
+        "UPDATE image_discoveries SET fs_mtime_epoch = 1735689600 "
+        "WHERE discovered_by = 'filesystem_images' "
+        "AND image_id = (SELECT id FROM images WHERE sha256 = ?)",
+        (SHA_HOLIDAY_B,),
     )
 
     assert tagged_images(conn)[0] == ("holiday_2019.jpg", SHA_HOLIDAY_B)
     assert matched_images(conn)[0] == ("holiday_2019.jpg", SHA_HOLIDAY_B)
+    (tag,) = get_tagged_artifact_export(conn, EV, top_n=10)
+    assert tag["sections"][0]["rows"][0][2:] == ["2025-01-01T00:00:00+00:00", "File modified"]
     conn.close()
 
 

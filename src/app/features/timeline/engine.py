@@ -11,6 +11,11 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from core.database.helpers.image_names import image_name_sql_for
+from core.database.helpers.image_times import (
+    TIME_FROM_CACHE_ENTRY,
+    TIME_FROM_FILE_MODIFIED,
+    image_time_sql_for,
+)
 from core.logging import get_logger
 from .config import TimelineConfig
 
@@ -223,28 +228,49 @@ def map_urls_to_events(
     return events
 
 
+# What the note of an image event says about the kind of its time (#193)
+_IMAGE_TIME_NOTES = {
+    TIME_FROM_CACHE_ENTRY: "cache entry time",
+    TIME_FROM_FILE_MODIFIED: "file modified time",
+}
+
+
 def map_images_to_events(
     conn: sqlite3.Connection,
     evidence_id: int,
     config: TimelineConfig
 ) -> List[TimelineEvent]:
-    """Map images records to timeline events"""
+    """Map images records to timeline events.
+
+    One event per picture that has a time. The time is worked out from all
+    finds of the picture (issue #193, ``core.database.helpers.image_times``):
+    the time of its cache entry, otherwise the modified time of its file;
+    a picture without either has no event. The query gives it as
+    ``ts_utc``. The note template gets ``time_kind`` (``cache entry time``
+    or ``file modified time``); the provenance names the find that gave the
+    time.
+    """
     source_config = config.sources.get("images", {})
     confidence = source_config.get("confidence", "medium")
     mappings_list = source_config.get("mappings", [
-        {"timestamp_field": "ts_utc", "kind": "image_extracted", "note_template": "Image: {filename}"}
+        {"timestamp_field": "ts_utc", "kind": "image_extracted", "note_template": "Image: {filename} ({time_kind})"}
     ])
 
     # images table uses first_discovered_by, alias as discovered_by for backward compat.
     # {filename} is the name shown (#178), worked out from the finds as in the
     # Images tab, not the name of the copy
+    times = image_time_sql_for(conn, "i")
     query = f"""
-        SELECT i.id, {image_name_sql_for(conn, "i").name} AS filename,
-               i.first_discovered_by as discovered_by, i.ts_utc, i.rel_path
-        FROM images i
-        WHERE i.evidence_id = ?
-        AND i.ts_utc IS NOT NULL
-        ORDER BY i.ts_utc
+        SELECT * FROM (
+            SELECT i.id, {image_name_sql_for(conn, "i").name} AS filename,
+                   i.first_discovered_by AS discovered_by, i.rel_path,
+                   {times.time} AS ts_utc, {times.kind} AS ts_kind,
+                   {times.source} AS ts_source, {times.sort_key} AS ts_sort
+            FROM images i
+            WHERE i.evidence_id = ?
+        )
+        WHERE ts_utc IS NOT NULL
+        ORDER BY ts_sort, id
     """
 
     events = []
@@ -252,10 +278,13 @@ def map_images_to_events(
 
     for row in cursor:
         try:
+            # A database without finds has the stored time, of no known kind
+            time_kind = _IMAGE_TIME_NOTES.get(row["ts_kind"], "stored time")
             row_data = {
                 "filename": row["filename"],
                 "discovered_by": row["discovered_by"] or "unknown",
-                "rel_path": row["rel_path"] or ""
+                "rel_path": row["rel_path"] or "",
+                "time_kind": time_kind,
             }
 
             for mapping in mappings_list:
@@ -268,7 +297,7 @@ def map_images_to_events(
                     continue
 
                 note = _format_note(
-                    mapping.get("note_template", "Image: {filename}"),
+                    mapping.get("note_template", "Image: {filename} ({time_kind})"),
                     row_data
                 )
 
@@ -280,94 +309,10 @@ def map_images_to_events(
                     ref_id=row["id"],
                     confidence=confidence,
                     note=note,
-                    provenance=f"discovered_by:{row['discovered_by']}"
+                    provenance=f"discovered_by:{row['ts_source'] or row['discovered_by']}"
                 ))
         except Exception as exc:
             LOGGER.warning("Failed to map images row %s: %s", row["id"], exc)
-
-    return events
-
-
-def map_image_discoveries_to_events(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    config: TimelineConfig
-) -> List[TimelineEvent]:
-    """
-    Map image_discoveries records to timeline events for per-source provenance.
-
-    New mapper for image discoveries - provides richer timeline with
-    per-discovery timestamps (discovered_at, cache_response_time, fs_mtime).
-    This supplements map_images_to_events which uses the first discovery timestamp.
-
-    NOTE: Only runs if image_discoveries source is explicitly configured.
-    Timestamps are ISO8601 strings (not Unix floats) - use _parse_timestamp().
-    """
-    source_config = config.sources.get("image_discoveries", {})
-    if not source_config:
-        return []  # Only enabled if explicitly configured
-
-    confidence = source_config.get("confidence", "medium")
-    mappings_list = source_config.get("mappings", [
-        {"timestamp_field": "discovered_at", "kind": "image_discovered", "note_template": "Image discovered by {discovered_by}: {filename}"},
-        {"timestamp_field": "cache_response_time", "kind": "image_cached", "note_template": "Image cached: {filename} ({cache_url})"},
-        {"timestamp_field": "fs_mtime", "kind": "file_modified", "note_template": "File modified: {filename} ({fs_path})"},
-    ])
-
-    # Query uses actual schema columns from 0001_evidence_schema.sql.
-    # {filename} is the name shown of the picture (#178), not the name of the copy
-    query = f"""
-        SELECT d.id, d.image_id, d.discovered_by, d.discovered_at, d.run_id,
-               d.fs_path, d.fs_mtime, d.carved_offset_bytes,
-               d.cache_url, d.cache_response_time, d.cache_key,
-               {image_name_sql_for(conn, "i").name} AS filename, i.rel_path, i.md5
-        FROM image_discoveries d
-        JOIN images i ON d.evidence_id = i.evidence_id AND d.image_id = i.id
-        WHERE d.evidence_id = ?
-        ORDER BY COALESCE(d.discovered_at, d.cache_response_time, d.fs_mtime)
-    """
-
-    events = []
-    cursor = conn.execute(query, (evidence_id,))
-
-    for row in cursor:
-        try:
-            row_data = {
-                "filename": row["filename"] or "unknown",
-                "discovered_by": row["discovered_by"] or "unknown",
-                "fs_path": row["fs_path"] or "",
-                "cache_url": row["cache_url"] or "",
-                "cache_key": row["cache_key"] or "",
-            }
-
-            for mapping in mappings_list:
-                ts_field = mapping.get("timestamp_field", "discovered_at")
-                ts_value = row[ts_field] if ts_field in row.keys() else None
-                if not ts_value:
-                    continue
-
-                # All timestamps in image_discoveries are ISO8601 strings
-                ts = _parse_timestamp(ts_value)
-                if ts is None:
-                    continue
-
-                note = _format_note(
-                    mapping.get("note_template", "Image: {filename}"),
-                    row_data
-                )
-
-                events.append(TimelineEvent(
-                    evidence_id=evidence_id,
-                    ts_utc=ts,
-                    kind=mapping.get("kind", "image_discovered"),
-                    ref_table="image_discoveries",
-                    ref_id=row["id"],
-                    confidence=confidence,
-                    note=note,
-                    provenance=f"discovered_by:{row['discovered_by']}"
-                ))
-        except Exception as exc:
-            LOGGER.warning("Failed to map image_discoveries row %s: %s", row["id"], exc)
 
     return events
 
@@ -1494,7 +1439,6 @@ TIMELINE_MAPPERS: Dict[str, Callable[[sqlite3.Connection, int, TimelineConfig], 
     "browser_history": map_browser_history_to_events,
     "urls": map_urls_to_events,
     "images": map_images_to_events,
-    "image_discoveries": map_image_discoveries_to_events,
     "os_indicators": map_os_indicators_to_events,
     "cookies": map_cookies_to_events,
     "bookmarks": map_bookmarks_to_events,

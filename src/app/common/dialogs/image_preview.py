@@ -27,11 +27,13 @@ from app.common.local_files import open_file_or_explain
 
 from app.common.screen_fit import limit_to_screen
 from core.database.helpers.image_names import (
+    CACHE_URL_SOURCES,
     NAME_FROM_CACHE_URL,
     NAME_FROM_CARVER,
     NAME_FROM_FILE_SYSTEM,
     NAME_OF_COPY,
 )
+from core.database.helpers.image_times import file_time_text, image_time_label
 
 
 # Where the name shown comes from, after the name (issue #158)
@@ -232,6 +234,7 @@ class ImagePreviewDialog(QDialog):
         all_cache_urls = []
         all_cache_keys = []
         all_fs_timestamps = []  # (path, mtime, crtime, atime, inode, partition)
+        cache_times: Dict[str, List[str]] = {}  # cache URL -> times of its entries
         # One entry per path and partition: the same path on two partitions
         # is two files (#122)
         seen_fs_locations = set()
@@ -253,19 +256,29 @@ class ImagePreviewDialog(QDialog):
                 if fs_path and (fs_path, partition) not in seen_fs_locations:
                     seen_fs_locations.add((fs_path, partition))
                     all_fs_paths.append(fs_path)
+                    # The extractors store the times as Unix time
+                    # (``*_epoch``); the text columns are not written. The
+                    # modified time is written as the time of the picture
+                    # is (#193)
                     all_fs_timestamps.append({
                         'path': fs_path,
-                        'mtime': disc.get('fs_mtime'),
-                        'crtime': disc.get('fs_crtime'),
-                        'atime': disc.get('fs_atime'),
+                        'mtime': disc.get('fs_mtime') or file_time_text(disc.get('fs_mtime_epoch')),
+                        'crtime': disc.get('fs_crtime') or file_time_text(disc.get('fs_crtime_epoch')),
+                        'atime': disc.get('fs_atime') or file_time_text(disc.get('fs_atime_epoch')),
                         'inode': disc.get('fs_inode'),
                         'partition': partition,
                     })
 
-                # Collect cache URLs
+                # Collect cache URLs with the times of their cache entries
+                # (the time of the picture is the earliest of them, #193)
                 cache_url = disc.get('cache_url')
                 if cache_url and cache_url not in all_cache_urls:
                     all_cache_urls.append(cache_url)
+                cache_time = disc.get('cache_response_time')
+                if cache_url and src in CACHE_URL_SOURCES and cache_time:
+                    times = cache_times.setdefault(cache_url, [])
+                    if cache_time not in times:
+                        times.append(cache_time)
 
                 # Collect cache keys
                 cache_key = disc.get('cache_key')
@@ -351,6 +364,10 @@ class ImagePreviewDialog(QDialog):
             for url in all_cache_urls:
                 url_display = url[:100] + '...' if len(url) > 100 else url
                 lines.append(markup("&nbsp;&nbsp;🌐 <code>{}</code>", url_display))
+                for cache_time in sorted(cache_times.get(url, [])):
+                    lines.append(markup(
+                        "&nbsp;&nbsp;&nbsp;&nbsp;<small>Cache entry time: {}</small>", cache_time
+                    ))
             lines.append("")
 
         # === CACHE KEYS (if different from URLs) ===
@@ -405,8 +422,15 @@ class ImagePreviewDialog(QDialog):
                 size_str = f"{size_bytes / (1024 * 1024):.1f} MB"
             lines.append(markup("<b>Size:</b> {}", size_str))
 
-        # Timestamp and tags
-        lines.append(markup("<b>Timestamp:</b> {}", self.image_data.get('ts_utc', 'N/A')))
+        # Timestamp (worked out from the finds, with its kind; issue #193) and tags
+        ts_utc = self.image_data.get('ts_utc')
+        ts_label = image_time_label(self.image_data.get('ts_kind'))
+        if not ts_utc:
+            lines.append(markup("<b>Timestamp:</b> {}", "None"))
+        elif ts_label:
+            lines.append(markup("<b>Timestamp:</b> {} ({})", ts_utc, ts_label))
+        else:
+            lines.append(markup("<b>Timestamp:</b> {}", ts_utc))
         tags = self.image_data.get('tags', '')
         lines.append(markup("<b>Tags:</b> {}", tags if tags else 'None'))
         lines.append("")

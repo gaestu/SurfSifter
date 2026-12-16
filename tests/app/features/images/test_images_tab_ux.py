@@ -490,3 +490,39 @@ class TestPreviewFilesystemPartition:
         assert html.count("<code>Users/alice/Pictures/one.jpg</code>") == 1
         assert "Partition:" not in html
         assert "Inode: 11" in html
+
+
+class TestPreviewTimesOfFinds:
+    """Each find shows the time it gives, so the time of the picture can be
+    traced to its find (#193): the extractors store the file times as Unix
+    time (``*_epoch``), and a cache entry its time in ``cache_response_time``."""
+
+    _html = staticmethod(TestPreviewFilesystemPartition._html)
+
+    def test_file_times_are_read_from_the_stored_unix_times(self):
+        html = self._html([{
+            "discovered_by": "filesystem_images", "fs_path": "Users/alice/Pictures/one.jpg",
+            "fs_mtime_epoch": 1700000000, "fs_crtime_epoch": 1600000000.5,
+            "fs_atime_epoch": None, "partition_index": 1,
+        }])
+
+        assert "Modified: 2023-11-14T22:13:20+00:00" in html
+        assert "Created: 2020-09-13T12:26:40.500+00:00" in html
+        assert "Accessed:" not in html
+
+    def test_each_cache_url_shows_the_times_of_its_entries(self):
+        url = "https://cdn.example.com/img/one.jpg"
+        html = self._html([
+            {"discovered_by": "cache_simple", "cache_url": url,
+             "cache_response_time": "2024-02-02T00:00:00+00:00"},
+            {"discovered_by": "cache_firefox", "cache_url": url,
+             "cache_response_time": "2024-01-01T00:00:00+00:00"},
+            {"discovered_by": "chromium_favicons", "cache_url": "https://example.com/",
+             "cache_response_time": "2020-01-01T00:00:00+00:00"},
+        ])
+
+        first = html.index("Cache entry time: 2024-01-01T00:00:00+00:00")
+        second = html.index("Cache entry time: 2024-02-02T00:00:00+00:00")
+        assert html.index(url) < first < second
+        # A find that is no browser cache gives no time of a cache entry
+        assert "2020-01-01" not in html

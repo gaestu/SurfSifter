@@ -34,7 +34,7 @@ class TimelineConfig:
 # Default Timeline Configuration
 # =============================================================================
 # This is the single source of truth for timeline mappings.
-# Covers 13 artifact sources with 19 event kinds.
+# Covers every source of TIMELINE_MAPPERS (engine.py).
 # =============================================================================
 
 DEFAULT_TIMELINE_CONFIG = TimelineConfig(
@@ -60,7 +60,7 @@ DEFAULT_TIMELINE_CONFIG = TimelineConfig(
             "mappings": [{
                 "timestamp_field": "ts_utc",
                 "kind": "image_extracted",
-                "note_template": "Image: {filename}"
+                "note_template": "Image: {filename} ({time_kind})"
             }]
         },
         "os_indicators": {

@@ -240,12 +240,28 @@ def test_map_images_to_events(temp_case_db, timeline_config):
     now = datetime.now(tz=timezone.utc)
     with conn:
         # images table now uses first_discovered_by instead of discovered_by
+        cursor = conn.execute(
+            """
+            INSERT INTO images(evidence_id, rel_path, filename, first_discovered_by, ts_utc, md5, sha256)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (evidence_id, "carved/img001.jpg", "img001.jpg", "foremost", None, "abc123", "def456")
+        )
+        # The time of a picture comes from its finds (#193): a cache find
+        conn.execute(
+            """
+            INSERT INTO image_discoveries(evidence_id, image_id, discovered_by, run_id, cache_response_time)
+            VALUES (?, ?, 'cache_simple', 'r1', ?)
+            """,
+            (evidence_id, cursor.lastrowid, now.isoformat())
+        )
+        # A carved picture whose stored time stamp is not read: no event
         conn.execute(
             """
             INSERT INTO images(evidence_id, rel_path, filename, first_discovered_by, ts_utc, md5, sha256)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (evidence_id, "carved/img001.jpg", "img001.jpg", "foremost", now.isoformat(), "abc123", "def456")
+            (evidence_id, "carved/img002.jpg", "img002.jpg", "foremost", now.isoformat(), "abc124", "def457")
         )
 
     events = timelines_module.map_images_to_events(conn, evidence_id, timeline_config)
@@ -255,6 +271,8 @@ def test_map_images_to_events(temp_case_db, timeline_config):
     assert events[0].ref_table == "images"
     assert events[0].confidence == "medium"
     assert "img001.jpg" in events[0].note
+    assert events[0].ts_utc == now
+    assert events[0].provenance == "discovered_by:cache_simple"
 
 
 def test_map_os_indicators_to_events(temp_case_db, timeline_config):
@@ -308,12 +326,20 @@ def test_build_timeline_integration(temp_case_db, timeline_config):
         )
 
         # Images - use first_discovered_by
-        conn.execute(
+        cursor = conn.execute(
             """
             INSERT INTO images(evidence_id, rel_path, filename, first_discovered_by, ts_utc, md5, sha256)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (evidence_id, "img1.jpg", "img1.jpg", "cache_parser", (base_time + timedelta(minutes=20)).isoformat(), "md5", "sha256")
+            (evidence_id, "img1.jpg", "img1.jpg", "cache_parser", None, "md5", "sha256")
+        )
+        # The time of the picture comes from its finds (#193)
+        conn.execute(
+            """
+            INSERT INTO image_discoveries(evidence_id, image_id, discovered_by, run_id, cache_response_time)
+            VALUES (?, ?, 'cache_simple', 'r1', ?)
+            """,
+            (evidence_id, cursor.lastrowid, (base_time + timedelta(minutes=20)).isoformat())
         )
 
         # OS indicators

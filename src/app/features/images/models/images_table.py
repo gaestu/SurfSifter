@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 from app.services.thumbnailer import ensure_thumbnail
 
-from .image_rows import display_name, first_path_text
+from .image_rows import display_name, first_path_text, time_text
 
 
 class ImagesTableModel(QAbstractTableModel):
@@ -185,7 +185,7 @@ class ImagesTableModel(QAbstractTableModel):
             elif col == self.COL_PATH:
                 return first_path_text(row) or "—"
             elif col == self.COL_TIMESTAMP:
-                return row.get("ts_utc", "") or "—"
+                return time_text(row) or "—"
             elif col == self.COL_MD5:
                 md5 = row.get("md5", "")
                 return md5[:16] + "..." if md5 and len(md5) > 16 else md5 or "—"

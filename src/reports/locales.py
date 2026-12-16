@@ -320,7 +320,9 @@ TRANSLATIONS: Dict[str, TranslationDict] = {
         "no_preview": "No Preview",
         "md5": "MD5",
         "source_date": "Source Date",
-        "creation_date": "Creation Date",
+        # The kind of the time of a picture (#193)
+        "image_time_cache_entry": "Cache entry time",
+        "image_time_file_modified": "File modified time",
         "found_by": "Found by",
         "source_offset": "offset {offset} (0x{hex})",
         "copy_path": "Copy",
@@ -1028,7 +1030,9 @@ TRANSLATIONS: Dict[str, TranslationDict] = {
         "no_preview": "Keine Vorschau",
         "md5": "MD5",
         "source_date": "Quelldatum",
-        "creation_date": "Erstellungsdatum",
+        # Die Art der Zeit eines Bildes (#193)
+        "image_time_cache_entry": "Zeit des Cache-Eintrags",
+        "image_time_file_modified": "Änderungszeit der Datei",
         "found_by": "Gefunden von",
         "source_offset": "Offset {offset} (0x{hex})",
         "copy_path": "Kopie",

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core.database.helpers.image_names import ImageNameSql, image_name_sql
+from core.database.helpers.image_times import ImageTimeSql, image_time_sql
 from core.database.helpers.images import count_images_without_phash
 from core.database.helpers.sql_utils import LIKE_ESCAPE_CHAR, escape_like
 from core.image_paths import resolve_case_image_path, safe_relative_artifact_path
@@ -50,6 +51,14 @@ _IMAGE_HAS_TAG_SUBQUERY = """
 # has image_discoveries with partition_index.
 _NAMES: ImageNameSql = image_name_sql("i")
 
+# Time of image ``i`` and its kind, worked out from all its finds (issue
+# #193); ``images.ts_utc`` is no longer read. A row carries the time as
+# ``ts_utc`` and its kind as ``ts_kind``.
+_TIMES: ImageTimeSql = image_time_sql("i")
+
+# Sort key of the time: an image without a time sorts as the oldest
+_TIME_SORT_KEY = f"COALESCE({_TIMES.sort_key}, -1)"
+
 # Orders of iter_images (the sorts of the Table): the sort key of image ``i``
 # and whether it is text, sorted with the letter case of A-Z ignored first.
 # The image id breaks ties.
@@ -63,7 +72,7 @@ _ORDER_KEYS: Dict[str, Tuple[str, bool]] = {
         False,
     ),
     "path": (f"COALESCE({_NAMES.first_path}, '')", True),
-    "timestamp": ("COALESCE(i.ts_utc, '')", False),
+    "timestamp": (_TIME_SORT_KEY, False),
     "md5": ("COALESCE(i.md5, '')", False),
 }
 
@@ -74,7 +83,7 @@ def _sort_key_and_order(order_by: Optional[str], descending: bool) -> Tuple[str,
     Without ``order_by``: newest timestamp first.
     """
     if order_by is None:
-        return "COALESCE(i.ts_utc, '')", "k.sort_key DESC, k.id"
+        return _TIME_SORT_KEY, "k.sort_key DESC, k.id"
     if order_by not in _ORDER_KEYS:
         raise ValueError(f"Unknown image order: {order_by!r}")
     key, is_text = _ORDER_KEYS[order_by]
@@ -139,17 +148,17 @@ class ImageQueryMixin(BaseDataAccess):
 
         # Updated to use unified tagging system
         # Alias first_discovered_by AS discovered_by for UI/report compat
-        sql = """
+        sql = f"""
             SELECT i.id, i.rel_path, i.filename, i.md5, i.sha256, i.phash,
                    i.first_discovered_by AS discovered_by,
-                   i.ts_utc, i.notes
+                   {_TIMES.time} AS ts_utc, {_TIMES.kind} AS ts_kind, i.notes
             FROM images i
             JOIN tag_associations ta ON i.id = ta.artifact_id
             JOIN tags t ON ta.tag_id = t.id
             WHERE i.evidence_id = ?
               AND ta.artifact_type = 'image'
               AND t.name_normalized = ?
-            ORDER BY COALESCE(i.ts_utc, '') DESC
+            ORDER BY {_TIME_SORT_KEY} DESC, i.id
         """
         with self._use_evidence_conn(evidence_id):
             with self._connect() as conn:
@@ -179,7 +188,8 @@ class ImageQueryMixin(BaseDataAccess):
         placeholders = ",".join("?" for _ in ids)
         sql = f"""
             SELECT i.id, i.evidence_id, i.rel_path, i.filename, i.md5, i.sha256, i.phash,
-                   i.first_discovered_by AS discovered_by, i.ts_utc, i.notes,
+                   i.first_discovered_by AS discovered_by,
+                   {_TIMES.time} AS ts_utc, {_TIMES.kind} AS ts_kind, i.notes,
                    i.exif_json,
                    COALESCE(vis.has_browser_source, 0) AS has_browser_source,
                    vis.browser_sources,
@@ -230,7 +240,10 @@ class ImageQueryMixin(BaseDataAccess):
         ``display_name`` (the name shown, worked out from the finds by
         ``core.database.helpers.image_names``), ``fs_path`` (the first path
         on the file system, by partition and path) and ``fs_path_count``
-        (the number of paths on the file system, issue #158).
+        (the number of paths on the file system, issue #158), ``ts_utc``
+        (the time of the picture, worked out from the finds by
+        ``core.database.helpers.image_times``) and ``ts_kind`` (its kind,
+        issue #193).
 
         Updated to use unified tagging system.
         Added size filtering (min_size_bytes, max_size_bytes).
@@ -358,7 +371,9 @@ class ImageQueryMixin(BaseDataAccess):
         # are read for the rows of the page only (#158).
         sql = f"""
             SELECT i.id, i.rel_path, i.filename, i.md5, i.sha256, i.phash,
-                   i.first_discovered_by AS discovered_by, i.ts_utc, i.notes, i.exif_json, i.size_bytes,
+                   i.first_discovered_by AS discovered_by,
+                   {_TIMES.time} AS ts_utc, {_TIMES.kind} AS ts_kind,
+                   i.notes, i.exif_json, i.size_bytes,
                    {_NAMES.name} AS display_name,
                    {_NAMES.first_path} AS fs_path,
                    {_NAMES.path_count} AS fs_path_count,
@@ -584,9 +599,10 @@ class ImageQueryMixin(BaseDataAccess):
         if not self._evidence_db_exists(evidence_id):
             return None
 
-        sql = """
+        sql = f"""
             SELECT i.id, i.evidence_id, i.rel_path, i.filename, i.md5, i.sha256,
-                   i.phash, v.first_discovered_by as discovered_by, i.ts_utc, i.notes,
+                   i.phash, v.first_discovered_by as discovered_by,
+                   {_TIMES.time} AS ts_utc, {_TIMES.kind} AS ts_kind, i.notes,
                    GROUP_CONCAT(t.name, ', ') as tags
             FROM images i
             LEFT JOIN v_image_sources v ON v.image_id = i.id
@@ -684,7 +700,9 @@ class ImageQueryMixin(BaseDataAccess):
 
         Returns:
             List of image records (all ``images`` columns plus
-            ``display_name``, the name shown, and ``hamming_distance``),
+            ``display_name``, the name shown, ``ts_kind`` and
+            ``hamming_distance``; ``ts_utc`` is the time worked out from the
+            finds, issue #193),
             sorted by distance, then by image id
         """
         # Guard: return empty list if evidence DB doesn't exist yet
@@ -779,8 +797,9 @@ class ImageQueryMixin(BaseDataAccess):
         """The records of the images within ``threshold`` of ``target``.
 
         Returns:
-            The records (all ``images`` columns plus ``display_name`` and
-            ``hamming_distance``), sorted by distance, then by image id; the
+            The records (all ``images`` columns plus ``display_name``,
+            ``ts_kind`` and ``hamming_distance``; ``ts_utc`` is the time
+            worked out from the finds), sorted by distance, then by image id; the
             number of hashes compared; the number of hashes not compared
             because they are not 16 hex digits
         """
@@ -801,13 +820,17 @@ class ImageQueryMixin(BaseDataAccess):
         for start in range(0, len(ids), _SIMILAR_ROWS_CHUNK):
             chunk = ids[start:start + _SIMILAR_ROWS_CHUNK]
             placeholders = ",".join("?" for _ in chunk)
+            # The time worked out from the finds replaces the stored
+            # ts_utc (a dict of a row keeps the first of two equal names)
             rows = conn.execute(
-                f"SELECT i.*, {_NAMES.name} AS display_name FROM images i "
+                f"SELECT i.*, {_NAMES.name} AS display_name, "
+                f"{_TIMES.time} AS image_time, {_TIMES.kind} AS ts_kind FROM images i "
                 f"WHERE i.evidence_id = ? AND i.id IN ({placeholders})",
                 (evidence_id, *chunk),
             )
             for row in rows:
                 record = dict(row)
+                record["ts_utc"] = record.pop("image_time")
                 record["hamming_distance"] = matches[record["id"]]
                 results.append(record)
 

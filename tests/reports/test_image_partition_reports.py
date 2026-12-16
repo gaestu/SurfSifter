@@ -19,7 +19,8 @@ from reports.locales import get_translations
 from reports.modules.images.module import ImagesModule
 from reports.partitions import fetch_image_partitions, has_partition_column, image_partition_labels
 
-# (discovered_by, partition_index, fs_crtime)
+# (discovered_by, partition_index, fs_crtime); fs_crtime is a text column no
+# extractor writes, and no report reads it (#193)
 Discovery = Tuple[str, Optional[int], Optional[str]]
 
 PARTITION_DIV = 'class="image-partition"'
@@ -202,59 +203,29 @@ class TestImageListAppendix:
 
         assert partition_lines(html, APPENDIX_PARTITION_DIV) == ["Partition: 1, 2", "Partition: 1"]
 
-    def test_creation_date_names_its_partition_with_a_partition_line(self, evidence_db, case_context):
-        ev = case_context.evidence_id
-        add_image(evidence_db, ev, "a.jpg", [
-            ("filesystem_images", 2, "2022-02-02T02:02:02"), ("filesystem_images", 1, "2011-01-01T01:01:01"),
-        ])
-
-        html = render_appendix(evidence_db, ev)
-
-        assert "Creation Date (Partition 1):" in html
-        assert "2011" in html and "2022" not in html
-
-    def test_creation_date_from_a_row_without_partition_says_so(self, evidence_db, case_context):
-        """Only the pre-#122 row has a date; the card still has a partition line."""
-        ev = case_context.evidence_id
-        add_image(evidence_db, ev, "a.jpg", [
-            ("filesystem_images", None, "2011-01-01T01:01:01"), ("filesystem_images", 1, None),
-        ])
-        add_image(evidence_db, ev, "b.jpg", [("filesystem_images", 2, None)])
-
-        html = render_appendix(evidence_db, ev)
-
-        assert "Creation Date (Partition not recorded):" in html
-
-    def test_creation_date_label_unchanged_with_one_partition(self, evidence_db, case_context):
-        ev = case_context.evidence_id
-        add_image(evidence_db, ev, "a.jpg", [("filesystem_images", 1, "2011-01-01T01:01:01")])
-
-        html = render_appendix(evidence_db, ev)
-
-        assert "Creation Date:" in html
-        assert "Creation Date (" not in html
-
-    def test_creation_date_comes_from_the_lowest_partition(self, evidence_db, case_context):
-        """The row of partition 2 is written first; the date of partition 1 is shown."""
+    def test_the_time_is_the_earliest_modified_time_of_the_file_with_its_kind(self, evidence_db, case_context):
+        """The Creation Date override is gone (#193): it read ``fs_crtime``, a
+        text column no extractor writes. The card shows the time of the
+        picture: without a cache find the earliest modified time of its file
+        over every partition, labelled with its kind and no partition."""
         ev = case_context.evidence_id
         image_id = add_image(evidence_db, ev, "a.jpg", [
-            ("filesystem_images", 2, "2022-02-02T02:02:02"),
-            ("filesystem_images", None, "2023-03-03T03:03:03"),
-            ("filesystem_images", 1, "2011-01-01T01:01:01"),
+            ("filesystem_images", 2, "2022-02-02T02:02:02"), ("filesystem_images", 1, "2023-03-03T03:03:03"),
         ])
+        add_image(evidence_db, ev, "b.jpg", [("filesystem_images", 1, None)])
+        # 2011-01-01 on partition 2, 2020-01-01 on partition 1
+        for partition, epoch in ((2, 1293840000), (1, 1577836800)):
+            evidence_db.execute(
+                "UPDATE image_discoveries SET fs_mtime_epoch = ? WHERE image_id = ? AND partition_index = ?",
+                (epoch, image_id, partition),
+            )
+        evidence_db.commit()
 
-        dates = AppendixImageListModule()._get_filesystem_dates(evidence_db, [image_id])
+        html = render_appendix(evidence_db, ev)
 
-        assert dates == {image_id: ("2011-01-01T01:01:01", 1)}
-
-    def test_creation_date_without_a_recorded_partition_takes_the_first_row(self, evidence_db, case_context):
-        """Rows written before #122 have no partition: the first row, as before."""
-        ev = case_context.evidence_id
-        image_id = add_image(evidence_db, ev, "a.jpg", [
-            ("filesystem_images", None, "2022-02-02T02:02:02"),
-            ("filesystem_images", None, "2011-01-01T01:01:01"),
-        ])
-
-        dates = AppendixImageListModule()._get_filesystem_dates(evidence_db, [image_id])
-
-        assert dates == {image_id: ("2022-02-02T02:02:02", None)}
+        assert "File modified time:" in html
+        assert "2011" in html
+        assert "2020" not in html and "2022" not in html and "2023" not in html
+        assert "Creation Date" not in html
+        # b.jpg has no time: one time line only
+        assert html.count('class="appendix-image-timestamp"') == 1

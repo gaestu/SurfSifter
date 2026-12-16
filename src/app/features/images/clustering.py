@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, NamedTuple, Tuple, TYPE_CHECKING
 
 from core.database.helpers.image_names import image_name_sql
+from core.database.helpers.image_times import image_time_sql
 from core.logging import get_logger
 from core.phash import hamming_distance, phash_to_int
 
@@ -82,11 +83,14 @@ def load_clusters(
     v_image_sources view gives ``has_browser_source`` and ``browser_sources``.
     Extracted to separate module from case_data.py.
     """
-    # 1. Fetch all images with phash; display_name is the name shown (#158)
+    # 1. Fetch all images with phash; display_name is the name shown (#158),
+    # ts_utc the time worked out from the finds and ts_kind its kind (#193)
+    times = image_time_sql("i")
     sql = f"""
         SELECT i.id, i.rel_path, i.filename, i.md5, i.sha256, i.phash,
                {image_name_sql("i").name} AS display_name,
-               i.first_discovered_by AS discovered_by, i.ts_utc, i.notes,
+               i.first_discovered_by AS discovered_by,
+               {times.time} AS ts_utc, {times.kind} AS ts_kind, i.notes,
                COALESCE(v.has_browser_source, 0) AS has_browser_source,
                v.browser_sources
         FROM images i

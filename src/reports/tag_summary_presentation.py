@@ -53,7 +53,7 @@ ARTIFACT_PRESENTATION: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "cookie": ("Cookies", ("Host", "Name", "Browser/profile")),
     "autofill": ("Form data", ("Field name", "Value", "Browser/profile")),
     # The name shown beside the path of the copy in the case folder (#178)
-    "image": ("Images", ("Filename", "Path of the copy", "Timestamp")),
+    "image": ("Images", ("Filename", "Path of the copy", "Timestamp", "Time from")),
     "file_list": ("Files", ("File name", "Path", "Modified")),
     "session_tab": ("Session tabs", ("Title", "URL", "Browser/profile")),
     "site_permission": (

@@ -736,7 +736,8 @@ class CacheIngestionHandler:
             "cache_url": parse_result.url,
             "cache_key": parse_result.cache_key,
             "cache_filename": cache_filename,
-            "cache_response_time": meta.get("last_fetched"),
+            # The time of the cache entry, the time of the picture (#193)
+            "cache_response_time": image_ts,
             "source_metadata_json": json.dumps(source_metadata),
         }
 

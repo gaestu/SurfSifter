@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from typing import Any, Dict
 
 from app.common.local_files import PICTURE_EXTENSIONS
+from core.database.helpers.image_times import image_time_label
 
 
 def display_name(row: Dict[str, Any]) -> str:
@@ -26,6 +27,21 @@ def first_path_text(row: Dict[str, Any]) -> str:
     if more > 0:
         return f"{path} (+{more} more)"
     return path
+
+
+def time_text(row: Dict[str, Any]) -> str:
+    """The time of the picture with its kind (issue #193).
+
+    ``2024-01-02T03:04:05+00:00 (Cache entry time)``; the time alone when
+    its kind is not known (a database without finds); empty without a time.
+    """
+    time = row.get("ts_utc") or ""
+    if not time:
+        return ""
+    label = image_time_label(row.get("ts_kind"))
+    if label:
+        return f"{time} ({label})"
+    return time
 
 
 def export_name(row: Dict[str, Any]) -> str:

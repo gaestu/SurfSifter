@@ -13,9 +13,22 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from core.database.helpers import tags as tag_helpers
+from core.database.helpers.image_times import ImageTimeSql, image_time_sql
 
 from ._base import BaseDataAccess
 from ._stats_cache import TAG_STATISTICS_CATEGORIES
+
+# Time of image ``a`` and its kind, worked out from all its finds (issue
+# #193). The rows carry them as ``ts_utc`` and ``ts_kind``; the stored
+# ``images.ts_utc`` is not read, so the columns of ``images`` are listed
+# without it (a row gives the first of two equal names).
+_TIMES: ImageTimeSql = image_time_sql("a")
+_IMAGE_COLUMNS_AND_TIME = (
+    "a.id, a.evidence_id, a.rel_path, a.filename, a.md5, a.sha256, a.phash, "
+    "a.phash_prefix, a.exif_json, a.tags, a.notes, a.size_bytes, "
+    "a.first_discovered_by, a.first_discovered_at, "
+    f"{_TIMES.time} AS ts_utc, {_TIMES.kind} AS ts_kind"
+)
 
 
 class TagQueryMixin(BaseDataAccess):
@@ -471,7 +484,7 @@ class TagQueryMixin(BaseDataAccess):
         )
 
         sql = f"""
-            SELECT a.*,
+            SELECT {_IMAGE_COLUMNS_AND_TIME},
                    a.first_discovered_by AS discovered_by,
                    COALESCE(vis.has_browser_source, 0) AS has_browser_source,
                    vis.browser_sources
@@ -484,7 +497,7 @@ class TagQueryMixin(BaseDataAccess):
               AND ta.tag_id IN ({placeholders})
             GROUP BY a.id
             {having_clause}
-            ORDER BY COALESCE(a.ts_utc, '') DESC, a.filename ASC
+            ORDER BY COALESCE({_TIMES.sort_key}, -1) DESC, a.filename ASC
         """
 
         if limit is not None:
@@ -506,8 +519,9 @@ class TagQueryMixin(BaseDataAccess):
         Joins v_image_sources to include has_browser_source for report highlighting.
         """
         params: List[Any] = ["image", evidence_id]
-        sql = """
-            SELECT DISTINCT a.*, COALESCE(vis.has_browser_source, 0) AS has_browser_source,
+        sql = f"""
+            SELECT DISTINCT {_IMAGE_COLUMNS_AND_TIME},
+                   COALESCE(vis.has_browser_source, 0) AS has_browser_source,
                    vis.browser_sources
             FROM images a
             LEFT JOIN v_image_sources vis ON vis.evidence_id = a.evidence_id AND vis.image_id = a.id

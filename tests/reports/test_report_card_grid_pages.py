@@ -238,8 +238,7 @@ def _rows(key: str, count: int, options: Optional[Dict[str, Any]] = None) -> Lis
                 partition_label=f"Partition {number % 3 + 1}" if number % 2 else "",
             )
             _with_card_values(key, row, sources, options)
-            if key == "image_list":
-                row["timestamp_label"] = "Source Date"
+            row["timestamp_label"] = "Cache entry time"
         row["thumbnail_b64" if key in ("downloaded_images", "images") else "thumbnail_src"] = thumbnail
         rows.append(row)
     return rows
@@ -546,7 +545,8 @@ def _worst_rows(key: str, exif_lines: int, lengths: Tuple[int, ...] = WORST_LENG
                 partition_label="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, Not recorded",
                 exif_display=[f"{label}: " + "W" * 80 for label in ("Taken", "Camera", "Model", "GPS Lat", "GPS Lon")][:exif_lines],
                 rel_path=path, urls=urls, cache_keys=cache_keys,
-                timestamp_label="Creation Date (Partition 12)",
+                # The widest label of the kind of a time (#193)
+                timestamp_label="Änderungszeit der Datei",
             )
             _with_card_values(key, row, sources, OPTIONS[key][0])
         worst.append(row)

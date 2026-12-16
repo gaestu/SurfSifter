@@ -5,6 +5,7 @@ Covers:
 - Cancellation checks inside _process_cache_index loops
 - Journal entry accumulation (+=) across multiple journal files
 - uint64 origin_attrs_hash overflow protection for SQLite
+- the time of a carved picture in its find (cache_response_time, #193)
 """
 from __future__ import annotations
 
@@ -391,3 +392,95 @@ class TestUint64Overflow:
         assert row_c["origin_attrs_hash"] == 42
 
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# The time of a carved picture (issue #193)
+# ---------------------------------------------------------------------------
+
+def _png_bytes() -> bytes:
+    from io import BytesIO
+
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (8, 8), (200, 30, 30)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class TestCarvedImageTime:
+    """The find of a carved picture keeps the time of its cache entry.
+
+    ``images.ts_utc`` is ``last_fetched``, else ``last_modified``; the time
+    of a picture is read from ``image_discoveries.cache_response_time``
+    (#193), so the find gets the same value: an entry with only
+    ``last_modified`` keeps its time.
+
+    A real cache2 entry is written, read by ``parse_cache2_entry`` and
+    carved; the find is written by ``_carve_and_insert_image``.
+    """
+
+    LAST_FETCHED = 1700000000  # 2023-11-14T22:13:20Z
+    LAST_MODIFIED = 1600000000  # 2020-09-13T12:26:40Z
+
+    def _ingest(self, tmp_path, evidence_db, evidence_id, *, last_fetched, last_modified):
+        from core.database.helpers.image_times import get_image_time
+        from extractors.browser.firefox.cache.parser import parse_cache2_entry
+        from tests.fixtures.cache2.generate_fixtures import create_cache2_entry
+
+        cache_filename = "A" * 40
+        entry = tmp_path / cache_filename
+        entry.write_bytes(create_cache2_entry(
+            body=_png_bytes(),
+            cache_key=":https://example.com/img/logo.png",
+            last_fetched=last_fetched,
+            last_modified=last_modified,
+            elements={"response-head": "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"},
+        ))
+        parse_result = parse_cache2_entry(entry)
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        handler = CacheIngestionHandler("cache_firefox", "1.0")
+
+        assert handler._carve_and_insert_image(
+            entry, parse_result, run_dir, "run-1", cache_filename, evidence_db, evidence_id,
+        )
+        evidence_db.commit()
+
+        image_id, ts_utc = evidence_db.execute(
+            "SELECT id, ts_utc FROM images WHERE evidence_id = ?", (evidence_id,)
+        ).fetchone()
+        (find_time,) = evidence_db.execute(
+            "SELECT cache_response_time FROM image_discoveries "
+            "WHERE image_id = ? AND discovered_by = 'cache_firefox'",
+            (image_id,),
+        ).fetchone()
+        return ts_utc, find_time, get_image_time(evidence_db, evidence_id, image_id)
+
+    def test_an_entry_with_only_last_modified_keeps_its_time(self, tmp_path, evidence_db, case_context):
+        ts_utc, find_time, image_time = self._ingest(
+            tmp_path, evidence_db, case_context.evidence_id,
+            last_fetched=0, last_modified=self.LAST_MODIFIED,
+        )
+
+        assert find_time == "2020-09-13T12:26:40+00:00"
+        assert ts_utc == find_time
+        assert image_time == (find_time, "cache_entry")
+
+    def test_last_fetched_comes_first(self, tmp_path, evidence_db, case_context):
+        ts_utc, find_time, image_time = self._ingest(
+            tmp_path, evidence_db, case_context.evidence_id,
+            last_fetched=self.LAST_FETCHED, last_modified=self.LAST_MODIFIED,
+        )
+
+        assert find_time == "2023-11-14T22:13:20+00:00"
+        assert ts_utc == find_time
+        assert image_time == (find_time, "cache_entry")
+
+    def test_an_entry_without_a_time_gives_the_picture_none(self, tmp_path, evidence_db, case_context):
+        ts_utc, find_time, image_time = self._ingest(
+            tmp_path, evidence_db, case_context.evidence_id, last_fetched=0, last_modified=0,
+        )
+
+        assert (ts_utc, find_time) == (None, None)
+        assert image_time == (None, None)

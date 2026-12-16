@@ -34,6 +34,12 @@ from ..base import (
     ModuleMetadata,
 )
 from core.database.helpers.image_names import image_name_sql_for
+from core.database.helpers.image_times import (
+    ImageTimeSql,
+    NO_IMAGE_TIME,
+    image_time_label,
+    image_time_sql_for,
+)
 from core.image_codecs import PIL_AVAILABLE, thumbnail_to_jpeg_bytes
 from core.image_paths import evidence_workspace_root, resolve_case_image_path
 from reports.paths import get_module_template_dir
@@ -309,14 +315,18 @@ class ImagesModule(BaseReportModule):
         case_folder = config.get("_case_folder")
         evidence_label = config.get("_evidence_label")
 
-        # Build query; the name shown is worked out from the finds (#158)
+        # Build query; the name shown (#158) and the time (#193) are worked
+        # out from the finds
         name_sql = image_name_sql_for(db_conn, "i").name
+        time_sql = image_time_sql_for(db_conn, "i")
         query, params = self._build_query(
-            evidence_id, tag_filter, match_filter, sort_by, limit, name_sql=name_sql
+            evidence_id, tag_filter, match_filter, sort_by, limit,
+            name_sql=name_sql, time_sql=time_sql,
         )
 
         # Get total count (without limit) for display; no filter uses the name
-        # shown, so the count does not compute it (the name of the copy stands in)
+        # shown or the time, so the count does not compute them (the name of
+        # the copy and no time stand in)
         count_query, count_params = self._build_query(
             evidence_id, tag_filter, match_filter, sort_by, "all"
         )
@@ -435,6 +445,7 @@ class ImagesModule(BaseReportModule):
         sort_by: str,
         limit: str = "all",
         name_sql: str = "i.filename",
+        time_sql: ImageTimeSql = NO_IMAGE_TIME,
     ) -> tuple[str, list]:
         """Build SQL query based on filters.
 
@@ -445,13 +456,16 @@ class ImagesModule(BaseReportModule):
             sort_by: Sort option
             limit: Maximum number of images to return
             name_sql: SQL of the name shown (``image_name_sql_for``)
+            time_sql: SQL of the time of the picture and its kind
+                (``image_time_sql_for``); ``NO_IMAGE_TIME``: no time
 
         Returns:
             Tuple of (query_string, parameters)
         """
         params: list = [evidence_id]
+        time_expr, kind_expr, sort_expr = time_sql.time, time_sql.kind, time_sql.sort_key
 
-        # Base select
+        # Base select; ts_utc is the time worked out from the finds (#193)
         select = f"""
             SELECT DISTINCT
                 i.id,
@@ -460,7 +474,9 @@ class ImagesModule(BaseReportModule):
                 {name_sql} AS display_name,
                 i.md5,
                 i.sha256,
-                i.ts_utc,
+                {time_expr} AS ts_utc,
+                {kind_expr} AS ts_kind,
+                {sort_expr} AS ts_sort,
                 i.exif_json,
                 i.size_bytes,
                 i.first_discovered_by
@@ -505,8 +521,8 @@ class ImagesModule(BaseReportModule):
         # Sort order: by the name shown; the SHA-256 breaks ties, as the image id
         # depends on the order of the ingestions
         order_map = {
-            "date_desc": "i.ts_utc DESC NULLS LAST, display_name ASC, i.sha256 ASC, i.id ASC",
-            "date_asc": "i.ts_utc ASC NULLS FIRST, display_name ASC, i.sha256 ASC, i.id ASC",
+            "date_desc": "ts_sort DESC NULLS LAST, display_name ASC, i.sha256 ASC, i.id ASC",
+            "date_asc": "ts_sort ASC NULLS FIRST, display_name ASC, i.sha256 ASC, i.id ASC",
             "filename_asc": "display_name ASC, i.sha256 ASC, i.id ASC",
             "filename_desc": "display_name DESC, i.sha256 ASC, i.id ASC",
         }
@@ -592,12 +608,21 @@ class ImagesModule(BaseReportModule):
             "timestamp": format_datetime(
                 row.get("ts_utc", ""), date_format, include_time=True, include_seconds=True
             ),
+            # The kind of the time (#193); empty when it is not known
+            "timestamp_label": self._time_label(row.get("ts_kind"), t),
             "size_bytes": row.get("size_bytes"),
             "exif_display": exif_display,
             "thumbnail_b64": thumbnail_b64,
             "urls": urls or [],
             "cache_keys": cache_keys or [],
         }
+
+    @staticmethod
+    def _time_label(kind: Optional[str], t: Dict[str, str]) -> str:
+        """The translated label of the kind of the time of a picture (#193)."""
+        if not kind:
+            return ""
+        return t.get(f"image_time_{kind}") or image_time_label(kind)
 
     # ── Chunked batch query helpers ───────────────────────────────────
 

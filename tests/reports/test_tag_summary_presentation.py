@@ -66,8 +66,11 @@ def test_presentation_headers_match_helper_column_count():
 
 def test_image_rows_name_the_path_of_the_copy():
     """Beside the name shown, the path column of the image rows is the path of
-    the copy in the case folder (#178); the Files group keeps "Path"."""
-    assert ARTIFACT_PRESENTATION["image"][1] == ("Filename", "Path of the copy", "Timestamp")
+    the copy in the case folder (#178); the Files group keeps "Path". The
+    time of a picture is followed by its kind (#193)."""
+    assert ARTIFACT_PRESENTATION["image"][1] == (
+        "Filename", "Path of the copy", "Timestamp", "Time from"
+    )
     assert REFERENCE_PRESENTATION["image"] == ("Filename", "Path of the copy", "MD5")
     assert ARTIFACT_PRESENTATION["file_list"][1] == ("File name", "Path", "Modified")
     assert REFERENCE_PRESENTATION["file"] == ("File name", "Path", "Modified")

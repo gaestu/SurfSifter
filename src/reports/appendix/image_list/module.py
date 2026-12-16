@@ -10,6 +10,8 @@ Each card lists every source of its image with its fact: the path on the
 evidence, the URL of a cache entry, the offset of a carver (issue #158,
 ``reports.image_sources``). The images are sorted by the name shown
 (``core.database.helpers.image_names``), never by the name of the copy.
+A card shows the time of its image with its kind, worked out from the finds
+(issue #193, ``core.database.helpers.image_times``).
 
 Performance notes:
 - Thumbnails are generated in parallel via ThreadPoolExecutor
@@ -27,7 +29,7 @@ import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 from jinja2 import FileSystemLoader
 from reports.jinja_environment import escaped_text, report_environment
@@ -35,14 +37,7 @@ from reports.jinja_environment import escaped_text, report_environment
 from ..base import BaseAppendixModule, FilterField, FilterType, ModuleMetadata
 from ...dates import format_datetime
 from ...image_sources import IMAGE_LIST_CARD, card_values, image_source_lines
-from ...partitions import (
-    fetch_image_partitions,
-    has_partition_column,
-    image_partition_labels,
-    partition_column_sql,
-    partition_heading,
-    partition_sort_key,
-)
+from ...partitions import fetch_image_partitions, image_partition_labels
 from ...paths import get_module_template_dir
 from core.image_codecs import (
     PIL_AVAILABLE,
@@ -50,6 +45,12 @@ from core.image_codecs import (
     thumbnail_to_jpeg_bytes,
 )
 from core.database.helpers.image_names import image_name_sql_for
+from core.database.helpers.image_times import (
+    ImageTimeSql,
+    NO_IMAGE_TIME,
+    image_time_label,
+    image_time_sql_for,
+)
 from core.image_paths import evidence_workspace_root, resolve_case_image_path
 from core.safe_io import (
     ensure_dir_no_follow,
@@ -226,6 +227,7 @@ class AppendixImageListModule(BaseAppendixModule):
         query, params = self._build_query(
             evidence_id, tag_filter, match_filter, filter_mode, sort_by,
             name_sql=image_name_sql_for(db_conn, "i").name,
+            time_sql=image_time_sql_for(db_conn, "i"),
         )
 
         # ── Step 1: Load image rows from database ──────────────────────
@@ -276,11 +278,9 @@ class AppendixImageListModule(BaseAppendixModule):
         if progress_cb:
             progress_cb(70, "Fetching metadata")
 
-        # ── Step 4: Enrich with sources, dates, URLs (chunked queries) ─
+        # ── Step 4: Enrich with sources, partitions, URLs (chunked queries) ─
         image_ids = [img["id"] for img in processed]
         if image_ids:
-            image_sources = self._get_image_sources(db_conn, image_ids)
-            fs_dates = self._get_filesystem_dates(db_conn, image_ids)
             # Shown only when the images come from more than one partition (#122)
             partition_labels = image_partition_labels(
                 fetch_image_partitions(db_conn, image_ids), translations
@@ -288,34 +288,8 @@ class AppendixImageListModule(BaseAppendixModule):
             # Every source with its fact, in a fixed order (#158)
             source_lines = image_source_lines(db_conn, evidence_id, image_ids, translations)
             for img in processed:
-                raw_sources = image_sources.get(img["id"], [])
                 img["found_by"] = source_lines.get(img["id"], [])
                 img["partition_label"] = partition_labels.get(img["id"], "")
-
-                # Use filesystem creation date when available for fs images
-                if img["id"] in fs_dates:
-                    best_date, date_partition = fs_dates[img["id"]]
-                    img["timestamp"] = format_datetime(
-                        best_date, date_format,
-                        include_time=True, include_seconds=True,
-                    )
-                    img["timestamp_label"] = translations.get(
-                        "creation_date", "Creation Date"
-                    )
-                    # With a partition line, say which partition the date is from
-                    # ("Partition not recorded" for a row ingested before #122)
-                    if img["partition_label"]:
-                        img["timestamp_label"] += (
-                            f" ({partition_heading(date_partition, translations)})"
-                        )
-                elif "filesystem_images" in raw_sources and not img.get("timestamp"):
-                    img["timestamp_label"] = translations.get(
-                        "creation_date", "Creation Date"
-                    )
-                else:
-                    img["timestamp_label"] = translations.get(
-                        "source_date", "Source Date"
-                    )
 
         # Fetch URLs for images if requested
         if include_url and processed:
@@ -436,86 +410,6 @@ class AppendixImageListModule(BaseAppendixModule):
             pass
         return result
 
-    def _get_filesystem_dates(
-        self, db_conn: sqlite3.Connection, image_ids: List[int]
-    ) -> Dict[int, Tuple[str, Any]]:
-        """Fetch filesystem creation dates for images from image_discoveries.
-
-        Returns image id -> (best available filesystem timestamp, its
-        partition): fs_crtime preferred, then fs_mtime as fallback, for images
-        discovered by filesystem_images. An image found on several partitions
-        takes the date of its discovery on the lowest partition with a date,
-        "not recorded" last (#122).
-        Queries are chunked to stay within SQLite variable limits.
-        """
-        if not image_ids:
-            return {}
-
-        result: Dict[int, Tuple[str, Any]] = {}
-        try:
-            partition_sql = partition_column_sql(
-                has_partition_column(db_conn, "image_discoveries")
-            )
-            chosen: Dict[int, tuple] = {}
-            for chunk in self._chunked(image_ids):
-                placeholders = ",".join("?" * len(chunk))
-                cursor = db_conn.execute(
-                    f"""
-                    SELECT image_id,
-                           COALESCE(fs_crtime, fs_mtime) AS best_date,
-                           {partition_sql},
-                           id
-                    FROM image_discoveries
-                    WHERE image_id IN ({placeholders})
-                      AND discovered_by = 'filesystem_images'
-                      AND (fs_crtime IS NOT NULL OR fs_mtime IS NOT NULL)
-                    """,
-                    chunk,
-                )
-                for image_id, best_date, partition, row_id in cursor.fetchall():
-                    if not best_date:
-                        continue
-                    key = (partition_sort_key(partition), row_id)
-                    if image_id not in chosen or key < chosen[image_id]:
-                        chosen[image_id] = key
-                        result[image_id] = (best_date, partition)
-        except Exception:
-            pass
-        return result
-
-    def _get_image_sources(
-        self, db_conn: sqlite3.Connection, image_ids: List[int]
-    ) -> Dict[int, List[str]]:
-        """Fetch distinct extractor sources for images using v_image_sources.
-
-        Queries are chunked to stay within SQLite variable limits.
-        """
-        if not image_ids:
-            return {}
-
-        result: Dict[int, List[str]] = {}
-        try:
-            for chunk in self._chunked(image_ids):
-                placeholders = ",".join("?" * len(chunk))
-                cursor = db_conn.execute(
-                    f"""
-                    SELECT image_id, sources
-                    FROM v_image_sources
-                    WHERE image_id IN ({placeholders})
-                    """,
-                    chunk,
-                )
-                for image_id, sources in cursor.fetchall():
-                    if sources:
-                        result[image_id] = [
-                            s.strip() for s in sources.split(",") if s.strip()
-                        ]
-                    else:
-                        result[image_id] = []
-        except Exception:
-            pass
-        return result
-
     def _build_query(
         self,
         evidence_id: int,
@@ -524,9 +418,13 @@ class AppendixImageListModule(BaseAppendixModule):
         filter_mode: str,
         sort_by: str,
         name_sql: str = "i.filename",
+        time_sql: ImageTimeSql = NO_IMAGE_TIME,
     ) -> tuple[str, list[Any]]:
-        """Query of the images; ``name_sql`` is the SQL of the name shown (#158)."""
+        """Query of the images; ``name_sql`` is the SQL of the name shown (#158),
+        ``time_sql`` the SQL of the time of the picture and its kind (#193,
+        ``image_time_sql_for``; ``NO_IMAGE_TIME``: no time)."""
         params: list[Any] = [evidence_id]
+        time_expr, kind_expr, sort_expr = time_sql.time, time_sql.kind, time_sql.sort_key
         conditions: list[str] = ["i.evidence_id = ?"]
 
         tag_condition = None
@@ -581,8 +479,8 @@ class AppendixImageListModule(BaseAppendixModule):
         # Sort order: by the name shown; the SHA-256 breaks ties, as the image id
         # depends on the order of the ingestions
         order_map = {
-            "date_desc": "i.ts_utc DESC NULLS LAST, display_name ASC, i.sha256 ASC, i.id ASC",
-            "date_asc": "i.ts_utc ASC NULLS FIRST, display_name ASC, i.sha256 ASC, i.id ASC",
+            "date_desc": "ts_sort DESC NULLS LAST, display_name ASC, i.sha256 ASC, i.id ASC",
+            "date_asc": "ts_sort ASC NULLS FIRST, display_name ASC, i.sha256 ASC, i.id ASC",
             "filename_asc": "display_name ASC, i.sha256 ASC, i.id ASC",
             "filename_desc": "display_name DESC, i.sha256 ASC, i.id ASC",
         }
@@ -596,7 +494,9 @@ class AppendixImageListModule(BaseAppendixModule):
                 {name_sql} AS display_name,
                 i.md5,
                 i.sha256,
-                i.ts_utc,
+                {time_expr} AS ts_utc,
+                {kind_expr} AS ts_kind,
+                {sort_expr} AS ts_sort,
                 i.exif_json,
                 i.size_bytes,
                 i.first_discovered_by
@@ -652,13 +552,25 @@ class AppendixImageListModule(BaseAppendixModule):
             "timestamp": format_datetime(
                 row.get("ts_utc", ""), date_format, include_time=True, include_seconds=True
             ),
-            "timestamp_label": t.get("source_date", "Source Date"),  # default; overridden in render()
+            "timestamp_label": self._time_label(row, t),
             "size_bytes": row.get("size_bytes"),
             "exif_display": exif_display,
             "thumbnail_src": thumbnail_ref,
             # The name shown (#158), for the alt text
             "filename": row.get("display_name") or row.get("filename", ""),
         }
+
+    @staticmethod
+    def _time_label(row: Dict[str, Any], t: Dict[str, str]) -> str:
+        """The translated label of the kind of the time of a picture (#193).
+
+        A database without ``image_discoveries`` gives the stored time, of
+        no known kind: it keeps the label "Source Date".
+        """
+        kind = row.get("ts_kind")
+        if kind:
+            return t.get(f"image_time_{kind}") or image_time_label(kind)
+        return t.get("source_date", "Source Date")
 
     # ── Thumbnail generation (parallel + cached) ──────────────────────
 

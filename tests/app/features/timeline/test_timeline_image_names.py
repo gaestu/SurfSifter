@@ -4,8 +4,8 @@ A picture is stored once per evidence; the name of its copy
 (``images.filename``) comes from the extractor that ingested it first. The
 notes of the image events are built from the name shown (as in the Images
 tab, #158), so a note names a picture the same way in whichever order the
-extractors ran (whether the picture has an image event still depends on the
-first ingestion).
+extractors ran. Whether a picture has an image event, and its time, are
+worked out from all its finds as well (issue #193).
 """
 from __future__ import annotations
 
@@ -17,11 +17,7 @@ from typing import Dict, List
 import pytest
 
 from app.features.timeline.config import DEFAULT_TIMELINE_CONFIG, TimelineConfig
-from app.features.timeline.engine import (
-    build_timeline,
-    map_image_discoveries_to_events,
-    map_images_to_events,
-)
+from app.features.timeline.engine import build_timeline, map_images_to_events
 from core.database.helpers.images import insert_image_with_discovery
 from core.database.schema.validator import _baseline_connection
 
@@ -76,10 +72,11 @@ ORDER_IDS = ["-".join(order).replace(" ", "_") for order in ORDERS]
 def database(order, *, time_stamp_from_cache_only: bool = False) -> sqlite3.Connection:
     """An evidence database whose extractors ran in ``order``.
 
-    Every find carries a time stamp, and the picture keeps the one of its
-    first find, unless ``time_stamp_from_cache_only``: then only the cache
-    finds carry one, as the ingestions do (Filesystem Images and the carvers
-    give none).
+    Every find writes a time stamp into ``images.ts_utc``, and the picture
+    keeps the one of its first find, unless ``time_stamp_from_cache_only``:
+    then only the cache finds write one, as the ingestions do (Filesystem
+    Images and the carvers give none). The time of a picture is worked out
+    from its finds, so the stored value is not read (#193).
     """
     conn = _baseline_connection()
     for number, extractor in enumerate(order):
@@ -96,12 +93,8 @@ def database(order, *, time_stamp_from_cache_only: bool = False) -> sqlite3.Conn
 
 
 def sha_of(conn, table: str, ref_id: int) -> str:
-    if table == "images":
-        return conn.execute("SELECT sha256 FROM images WHERE id = ?", (ref_id,)).fetchone()[0]
-    return conn.execute(
-        "SELECT i.sha256 FROM image_discoveries d JOIN images i ON i.id = d.image_id WHERE d.id = ?",
-        (ref_id,),
-    ).fetchone()[0]
+    assert table == "images"
+    return conn.execute("SELECT sha256 FROM images WHERE id = ?", (ref_id,)).fetchone()[0]
 
 
 def notes_by_picture(conn, events) -> Dict[str, List[str]]:
@@ -115,51 +108,22 @@ def config_with(sources) -> TimelineConfig:
     return dataclasses.replace(DEFAULT_TIMELINE_CONFIG, sources=sources)
 
 
-def discoveries_config() -> TimelineConfig:
-    # The mapper of image_discoveries runs only when it is configured; its
-    # default templates are used
-    return config_with({"image_discoveries": {"confidence": "medium"}})
-
-
 @pytest.mark.parametrize("order", ORDERS, ids=ORDER_IDS)
 def test_image_notes_use_the_name_shown(order):
     conn = database(order)
 
     events = map_images_to_events(conn, EV, DEFAULT_TIMELINE_CONFIG)
 
+    # The carved picture has no find that gives a time: no event (#193)
     assert notes_by_picture(conn, events) == {
-        SHA_THREE: ["Image: holiday_2019.jpg"],
-        SHA_CACHE: ["Image: banner.png"],
-        SHA_CARVER: ["Image: 00999999.jpg"],
-    }
-    conn.close()
-
-
-@pytest.mark.parametrize("order", ORDERS, ids=ORDER_IDS)
-def test_discovery_notes_use_the_name_shown(order):
-    conn = database(order)
-
-    events = map_image_discoveries_to_events(conn, EV, discoveries_config())
-
-    assert notes_by_picture(conn, events) == {
-        SHA_THREE: sorted([
-            "Image discovered by filesystem_images: holiday_2019.jpg",
-            "Image discovered by cache_simple: holiday_2019.jpg",
-            "Image discovered by foremost_carver: holiday_2019.jpg",
-            f"Image cached: holiday_2019.jpg ({CACHE_URL})",
-        ]),
-        SHA_CACHE: sorted([
-            "Image discovered by cache_simple: banner.png",
-            "Image discovered by foremost_carver: banner.png",
-            "Image cached: banner.png (https://example.org/static/banner.png)",
-        ]),
-        SHA_CARVER: ["Image discovered by foremost_carver: 00999999.jpg"],
+        SHA_THREE: ["Image: holiday_2019.jpg (cache entry time)"],
+        SHA_CACHE: ["Image: banner.png (cache entry time)"],
     }
     conn.close()
 
 
 def test_every_order_gives_the_same_notes_in_a_built_timeline():
-    config = config_with({**DEFAULT_TIMELINE_CONFIG.sources, **discoveries_config().sources})
+    config = DEFAULT_TIMELINE_CONFIG
     results = set()
     for order in ORDERS:
         conn = database(order)
@@ -170,31 +134,31 @@ def test_every_order_gives_the_same_notes_in_a_built_timeline():
         conn.close()
 
     assert len(results) == 1
-    # Three image events and eight discovery events (a mapper that fails is
-    # skipped by build_timeline, so the count shows that both ran)
+    # Two image events: the carved picture has no time (a mapper that fails
+    # is skipped by build_timeline, so the count shows that it ran)
     (events,) = results
-    assert len(events) == 11
-    assert ("image_extracted", SHA_THREE, "Image: holiday_2019.jpg") in events
+    assert len(events) == 2
+    assert ("image_extracted", SHA_THREE, "Image: holiday_2019.jpg (cache entry time)") in events
 
 
 @pytest.mark.parametrize("order", ORDERS, ids=ORDER_IDS)
-def test_whether_a_picture_has_an_image_event_still_depends_on_the_first_ingestion(order):
-    """Pins the behaviour as it is, not a wanted one.
+def test_whether_a_picture_has_an_image_event_does_not_depend_on_the_first_ingestion(order):
+    """The time of a picture is worked out from all its finds (#193).
 
-    ``images.ts_utc`` is the time stamp of the first ingestion, and of the
-    extractors only the Chromium and Firefox caches give one. An image event
-    is made only for a picture with a time stamp: with the cache first the
-    picture has an event, and its note has the name on the file system; with
-    the file system or the carver first it has none.
+    ``images.ts_utc`` is the time stamp of the first ingestion, and only the
+    caches write one. The image event is made from the time of the cache
+    entry, so the picture has the same event in every order of the
+    ingestions; the provenance names the cache find.
     """
     conn = database(order, time_stamp_from_cache_only=True)
 
-    notes = notes_by_picture(conn, map_images_to_events(conn, EV, DEFAULT_TIMELINE_CONFIG))
+    events = map_images_to_events(conn, EV, DEFAULT_TIMELINE_CONFIG)
 
-    if order[0] == CACHE:
-        assert notes[SHA_THREE] == ["Image: holiday_2019.jpg"]
-    else:
-        assert SHA_THREE not in notes
+    three = [event for event in events if sha_of(conn, event.ref_table, event.ref_id) == SHA_THREE]
+    assert [(event.ts_utc.isoformat(), event.note, event.provenance) for event in three] == [
+        (TS, "Image: holiday_2019.jpg (cache entry time)", "discovered_by:cache_simple")
+    ]
+    assert SHA_CARVER not in notes_by_picture(conn, events)
     conn.close()
 
 
@@ -204,7 +168,6 @@ def test_building_changes_no_row_of_the_pictures():
     finds_before = [tuple(row) for row in conn.execute("SELECT * FROM image_discoveries ORDER BY id")]
 
     map_images_to_events(conn, EV, DEFAULT_TIMELINE_CONFIG)
-    map_image_discoveries_to_events(conn, EV, discoveries_config())
 
     assert [tuple(row) for row in conn.execute("SELECT * FROM images ORDER BY id")] == before
     assert [tuple(row) for row in conn.execute("SELECT * FROM image_discoveries ORDER BY id")] == finds_before
@@ -245,5 +208,6 @@ def test_a_database_without_finds_uses_the_name_of_the_copy():
 
     events = map_images_to_events(conn, EV, DEFAULT_TIMELINE_CONFIG)
 
-    assert [event.note for event in events] == ["Image: copy.jpg"]
+    # The stored time, of no known kind
+    assert [event.note for event in events] == ["Image: copy.jpg (stored time)"]
     conn.close()

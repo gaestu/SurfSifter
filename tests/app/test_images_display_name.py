@@ -17,7 +17,7 @@ from PySide6.QtCore import Qt
 
 from app.data import CaseDataAccess, discard_case_stats_cache
 from app.features.images.models import ImageClustersModel, ImagesListModel, ImagesTableModel
-from app.features.images.models.image_rows import display_name, export_name, first_path_text
+from app.features.images.models.image_rows import display_name, export_name, first_path_text, time_text
 from core.database.helpers.images import insert_image_with_discovery
 
 FS_PATH = "Users/alice/Pictures/holiday_2019.jpg"
@@ -102,9 +102,12 @@ def test_several_paths_first_by_partition_and_path_and_their_number(case_context
 def _named(conn, evidence_id: int, names: List[str]) -> Dict[str, int]:
     ids = {}
     for number, name in enumerate(names):
+        # The time of a picture is the modified time of its file (#193):
+        # 2025-01-01, -02 or -03
         ids[name] = _ingest(conn, evidence_id, f"{number + 50:064x}", [(
             {"rel_path": f"carved/{number:08d}.jpg", "filename": f"{number:08d}.jpg"},
-            {"discovered_by": "filesystem_images", "run_id": "r", "fs_path": f"p{number}/{name}"},
+            {"discovered_by": "filesystem_images", "run_id": "r", "fs_path": f"p{number}/{name}",
+             "fs_mtime_epoch": 1735689600 + (number % 3) * 86400},
         )], ts=f"2025-01-{number % 3 + 1:02d}T00:00:00Z")
     conn.commit()
     return ids
@@ -158,6 +161,9 @@ def test_default_order_is_newest_first(case_context, evidence_db, data):
 
     keys = [(row["ts_utc"], -row["id"]) for row in rows]
     assert keys == sorted(keys, reverse=True)
+    assert {row["ts_utc"] for row in rows} == {
+        "2025-01-01T00:00:00+00:00", "2025-01-02T00:00:00+00:00", "2025-01-03T00:00:00+00:00",
+    }
 
 
 def test_find_similar_gives_the_name_shown(case_context, evidence_db, data):
@@ -292,3 +298,52 @@ def test_row_texts_without_name_or_path():
     assert display_name({}) == ""
     assert first_path_text({"fs_path": None, "fs_path_count": 0}) == ""
     assert first_path_text({"fs_path": "a/b.jpg", "fs_path_count": 1}) == "a/b.jpg"
+
+
+# ---------------------------------------------------------------------------
+# The time of a picture with its kind (#193)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "row, expected",
+    [
+        ({"ts_utc": "2024-03-01T10:00:00+00:00", "ts_kind": "cache_entry"},
+         "2024-03-01T10:00:00+00:00 (Cache entry time)"),
+        ({"ts_utc": "2020-01-01T00:00:00.500+00:00", "ts_kind": "file_modified"},
+         "2020-01-01T00:00:00.500+00:00 (File modified time)"),
+        # A database without finds: the stored time, of no known kind
+        ({"ts_utc": "2024-03-01T10:00:00+00:00", "ts_kind": None}, "2024-03-01T10:00:00+00:00"),
+        ({"ts_utc": "2024-03-01T10:00:00+00:00"}, "2024-03-01T10:00:00+00:00"),
+        ({"ts_utc": "2024-03-01T10:00:00+00:00", "ts_kind": "other"}, "2024-03-01T10:00:00+00:00"),
+        ({"ts_utc": None, "ts_kind": None}, ""),
+        ({"ts_utc": "", "ts_kind": "cache_entry"}, ""),
+        ({}, ""),
+    ],
+    ids=["cache_entry", "file_modified", "no_kind", "kind_missing", "unknown_kind", "none", "empty", "empty_row"],
+)
+def test_time_text(row, expected):
+    assert time_text(row) == expected
+
+
+def test_table_shows_the_time_with_its_kind(case_context, evidence_db, data):
+    """Newest first: the time of the cache entry, the modified time of the
+    file, then the carved picture without a time ("—")."""
+    ev = case_context.evidence_id
+    cache = (CACHE[0], {**CACHE[1], "cache_response_time": "2024-03-01T10:00:00+00:00"})
+    file_system = (FILE_SYSTEM[0], {**FILE_SYSTEM[1], "fs_mtime_epoch": 1577836800.25})
+    _ingest(evidence_db, ev, "a" * 64, (CARVER, cache), ts=None)
+    _ingest(evidence_db, ev, "b" * 64, (file_system,), ts=None)
+    # The stored time stamp of a carved picture is not read
+    _ingest(evidence_db, ev, "c" * 64, (CARVER,), ts="2030-01-01T00:00:00Z")
+    evidence_db.commit()
+    table = ImagesTableModel(data)
+    table.set_evidence(ev)
+
+    assert [
+        table.data(table.index(row, ImagesTableModel.COL_TIMESTAMP), Qt.DisplayRole)
+        for row in range(table.rowCount())
+    ] == [
+        "2024-03-01T10:00:00+00:00 (Cache entry time)",
+        "2020-01-01T00:00:00.250+00:00 (File modified time)",
+        "\u2014",
+    ]

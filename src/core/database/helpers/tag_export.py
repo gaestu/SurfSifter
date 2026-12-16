@@ -18,6 +18,7 @@ import sqlite3
 from typing import Any, Dict, List, Sequence, Tuple
 
 from .image_names import image_name_sql_for
+from .image_times import TIME_FROM_CACHE_ENTRY, TIME_FROM_FILE_MODIFIED, image_time_sql_for
 
 __all__ = [
     "ARTIFACT_EXPORT_SPECS",
@@ -47,8 +48,14 @@ __all__ = [
 # the query is run by the name a picture is shown under
 # (``image_name_sql_for``), as in the Images tab: worked out from the finds
 # of the picture; it is the name of the copy (``images.filename``) only when
-# no find gives a name or the database has no ``image_discoveries``. Other
-# keys are not replaced.
+# no find gives a name or the database has no ``image_discoveries``.
+# ``_IMAGE_TIME``, ``_IMAGE_TIME_FROM`` and ``_IMAGE_TIME_SORT`` in
+# "columns", "ts_expr" or "tie_expr", and ``{image_time_sort}`` in that SQL,
+# are replaced in the same way by the time of the picture, the kind of the
+# time ("Cache entry", "File modified", empty without a time) and the time as
+# a number for the order (``image_time_sql_for``, issue #193): worked out
+# from the finds, the stored ``images.ts_utc`` only when the database has no
+# ``image_discoveries``. Other keys are not replaced.
 #
 # Some artifact types appear in the codebase under multiple legacy names
 # (e.g. "download" / "downloads" / "browser_download").  All known
@@ -66,13 +73,39 @@ _BROWSER_PROFILE_EXPR = (
 # (#178), in the places named above
 _IMAGE_NAME = "{image_name}"
 
+# Replaced by the time of the picture, its kind and its sort key (#193), in
+# the places named above
+_IMAGE_TIME = "{image_time}"
+_IMAGE_TIME_FROM = "{image_time_from}"
+_IMAGE_TIME_SORT = "{image_time_sort}"
 
-def _with_image_name(conn: sqlite3.Connection, expr: str, alias: str) -> str:
+# What the Images sheet says about the kind of time
+_TIME_FROM_TEXTS = {
+    TIME_FROM_CACHE_ENTRY: "Cache entry",
+    TIME_FROM_FILE_MODIFIED: "File modified",
+}
+
+
+def _with_image_values(conn: sqlite3.Connection, expr: str, alias: str) -> str:
     """``expr`` with ``_IMAGE_NAME`` replaced by the SQL of the name shown
-    (``image_name_sql_for``) for the ``images`` row under ``alias``."""
-    if _IMAGE_NAME not in expr:
-        return expr
-    return expr.replace(_IMAGE_NAME, image_name_sql_for(conn, alias).name)
+    (``image_name_sql_for``) and ``_IMAGE_TIME``, ``_IMAGE_TIME_FROM`` and
+    ``_IMAGE_TIME_SORT`` by the SQL of the time of the picture, its kind and
+    its sort key (``image_time_sql_for``) for the ``images`` row under
+    ``alias``."""
+    if _IMAGE_NAME in expr:
+        expr = expr.replace(_IMAGE_NAME, image_name_sql_for(conn, alias).name)
+    if any(key in expr for key in (_IMAGE_TIME, _IMAGE_TIME_FROM, _IMAGE_TIME_SORT)):
+        times = image_time_sql_for(conn, alias)
+        cases = " ".join(
+            f"WHEN '{kind}' THEN '{text}'" for kind, text in _TIME_FROM_TEXTS.items()
+        )
+        expr = (
+            expr.replace(_IMAGE_TIME_FROM, f"(CASE {times.kind} {cases} ELSE '' END)")
+            .replace(_IMAGE_TIME_SORT, times.sort_key)
+            # "{image_time}" with its brace is in neither placeholder above
+            .replace(_IMAGE_TIME, times.time)
+        )
+    return expr
 
 
 def _json_value_expr(path: str) -> str:
@@ -211,16 +244,18 @@ ARTIFACT_EXPORT_SPECS: Dict[str, Dict[str, Any]] = {
         "columns": [
             _IMAGE_NAME,
             "COALESCE(rel_path, '')",
-            "COALESCE(ts_utc, '')",
+            f"COALESCE({_IMAGE_TIME}, '')",
+            _IMAGE_TIME_FROM,
         ],
         "metadata_columns": [
             ("image_id", "a.id"),
             ("rel_path", "COALESCE(a.rel_path, '')"),
             ("discovered_by", "COALESCE(a.first_discovered_by, '')"),
         ],
-        "ts_expr": "ts_utc",
-        # The name shown, then the SHA-256, as the image report modules
-        # order; the id depends on the order of the ingestions
+        # The time worked out from the finds (#193), newest first; the name
+        # shown, then the SHA-256, as the image report modules order; the id
+        # depends on the order of the ingestions
+        "ts_expr": _IMAGE_TIME_SORT,
         "tie_expr": _IMAGE_NAME,
         "tie_break_expr": "sha256",
     },
@@ -422,7 +457,7 @@ REFERENCE_LIST_SPECS: List[Dict[str, Any]] = [
                        COALESCE(i.md5, '') AS col3,
                       COALESCE(i.rel_path, '') AS rel_path,
                       COALESCE(i.first_discovered_by, '') AS discovered_by,
-                       i.ts_utc AS ts,
+                       {image_time_sort} AS ts,
                        i.sha256 AS sha
                 FROM distinct_matches dm
                 JOIN images i ON i.id = dm.artifact_id
@@ -540,7 +575,7 @@ def _fetch_artifact_rows(
         return [], 0, []
 
     select_exprs = ", ".join(
-        _with_image_name(conn, expr, "a") for expr in spec["columns"]
+        _with_image_values(conn, expr, "a") for expr in spec["columns"]
     )
     metadata_columns = spec.get("metadata_columns", [])
     metadata_names = [name for name, _expr in metadata_columns]
@@ -550,8 +585,8 @@ def _fetch_artifact_rows(
     ]
     if metadata_selects:
         select_exprs = ", ".join([select_exprs, *metadata_selects])
-    ts_expr = spec["ts_expr"]
-    tie_expr = _with_image_name(conn, spec["tie_expr"], "a")
+    ts_expr = _with_image_values(conn, spec["ts_expr"], "a")
+    tie_expr = _with_image_values(conn, spec["tie_expr"], "a")
     tie_break_expr = spec.get("tie_break_expr", "NULL")
     extra_where = spec.get("where")
     extra_where_sql = f" AND {extra_where}" if extra_where else ""
@@ -796,7 +831,7 @@ def get_reference_list_match_export(
         kind = spec["kind"]
         try:
             cursor = conn.execute(
-                _with_image_name(conn, spec["sql"], "i"),
+                _with_image_values(conn, spec["sql"], "i"),
                 {
                     "eid": evidence_id,
                     "top_n": int(top_n),

@@ -17,7 +17,7 @@ Shows a grid of images as appendix content with tag and hash match filters.
 - Include File Path: Show the path of the copy in the case folder under each thumbnail, as `Copy: foremost/jpg/00123456.jpg`.
 - Include URL: Show source URLs under each thumbnail.
 - Include Cache Key: Show browser cache keys under each thumbnail.
-- Sort By: Order by date or by the name shown in the Images tab (see the Name shown section of the [[features/images/Overview|Images tab]]). Images with the same date are ordered by the name shown, and images with the same name by SHA-256.
+- Sort By: Order by date or by the name shown in the Images tab (see the Name shown section of the [[features/images/Overview|Images tab]]). The date is the time of the picture (see the Time section of the Images tab); images without a time come last when the newest are first, and first otherwise. Images with the same date are ordered by the name shown, and images with the same name by SHA-256.
 
 ## Output
 - Image grid with thumbnails and metadata.
@@ -26,7 +26,7 @@ Shows a grid of images as appendix content with tag and hash match filters.
 - After the grid, every picture with something left off its card is listed with its name shown and its MD5 (where known), followed by all of what was left off: all its sources, the whole path (`Copy:`), all its URLs, all its cache keys. When only sources are listed, the list is headed `Sources of images with long source lists`, as before; otherwise `Sources, paths, URLs and cache keys not shown in full on the cards`, and each part has a label.
 - The budget keeps a card lower than a page for the texts and fonts it was measured with. A text of glyphs wider than counted (some Tamil, Malayalam or cuneiform letters, for example) can still make a card too tall, and WeasyPrint would leave it out. So the PDF is checked before it is written: a card that is missing or printed only in part is named, with its MD5, under `Pictures not printed in full` at the end of the PDF, and the processing log has a warning. This applies to every PDF made with WeasyPrint; when no supported Chrome is found the appendix is printed with WeasyPrint.
 - Partition line (`Partition: 1, 2`) per image found by Filesystem Images, only when the images shown come from more than one partition. With one partition the output is unchanged. `Not recorded` stands for an image whose discoveries were all ingested before the partition was recorded.
-- Creation Date: for an image that Filesystem Images found on several partitions, the date of its discovery on the lowest partition that has a date; with a partition line the label names it, e.g. `Creation Date (Partition 1)` (#122).
+- Time: the time of the picture with its kind as label, `Cache entry time` or `File modified time` (#193); a picture without a time shows none. The former `Creation Date` label is gone: it read file system dates that no extractor stored.
 
 ## Notes
 - Thumbnails require Pillow; optional `pillow-heif` support is used when installed.

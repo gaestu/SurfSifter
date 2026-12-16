@@ -37,7 +37,7 @@
                 </div>
                 {% endif %}
                 {% if image.timestamp %}
-                <div class="image-timestamp">{{ image.timestamp }}</div>
+                <div class="image-timestamp">{% if image.timestamp_label %}{{ image.timestamp_label }}: {% endif %}{{ image.timestamp }}</div>
                 {% endif %}
                 {% if image.partition_label %}
                 <div class="image-partition">{{ t.partition | default('Partition') }}: {{ image.partition_label }}</div>

@@ -17,6 +17,7 @@ import pytest
 from app.data import CaseDataAccess, discard_case_stats_cache
 from app.features.images.models import ImagesListModel, ImagesTableModel
 from core.database import DatabaseManager, init_db
+from core.database.helpers.image_names import CACHE_URL_SOURCES, FILE_SYSTEM_SOURCE
 from core.enums import BROWSER_IMAGE_SOURCES
 
 EV = 1
@@ -224,12 +225,20 @@ def images_case(tmp_path: Path):
                  discoveries[0][0] if discoveries else "filesystem_images", ts, size),
             ).lastrowid
             ids[key] = image_id
-            oracle.rows.append({"id": image_id, "filename": filename, "size_bytes": size, "ts_utc": ts})
+            # The time of a picture comes from a cache find or a Filesystem
+            # Images find (#193); every find carries the time of the picture
+            sources = {source for source, _url, _key in discoveries}
+            gives_time = bool(sources & (set(CACHE_URL_SOURCES) | {FILE_SYSTEM_SOURCE}))
+            oracle.rows.append({
+                "id": image_id, "filename": filename, "size_bytes": size,
+                "ts_utc": ts if gives_time else None,
+            })
             for source, url, cache_key in discoveries:
                 conn.execute(
-                    "INSERT INTO image_discoveries (evidence_id, image_id, discovered_by, run_id, cache_url, cache_key) "
-                    "VALUES (?, ?, ?, 'run-1', ?, ?)",
-                    (EV, image_id, source, url, cache_key),
+                    "INSERT INTO image_discoveries (evidence_id, image_id, discovered_by, run_id, cache_url, "
+                    "cache_key, cache_response_time, fs_mtime_epoch) "
+                    "VALUES (?, ?, ?, 'run-1', ?, ?, ?, CAST(strftime('%s', ?) AS REAL))",
+                    (EV, image_id, source, url, cache_key, ts, ts),
                 )
                 oracle.discoveries.setdefault(image_id, []).append((source, url, cache_key))
             for list_name in hash_lists:
