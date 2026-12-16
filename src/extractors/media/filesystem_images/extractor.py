@@ -18,6 +18,9 @@ Optimized to compute hashes during copy (single pass instead of two).
 An image is opened by the metadata address of its file list row where the
 evidence file system proves that the entry is the listed file, and by its
 path otherwise; the manifest says how each image was read (#224).
+An image that Windows stores compressed through WOF is decompressed, and its
+entry says so (stored_as); the discovery and the partition rule are the same
+for every kind of evidence; a failed copy leaves no partly written file (#228).
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ import time
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterator, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, TYPE_CHECKING
 
 from PySide6.QtWidgets import QWidget
 
@@ -46,7 +49,7 @@ from ..._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
-from .utils import compute_preserved_rel_path
+from .utils import compute_preserved_rel_path, remove_partial_copy
 from core.logging import get_logger
 from core.output_paths import contained_path, OutputNames, OutputPathError
 from core.database import DatabaseManager, find_case_database, slugify_label
@@ -112,6 +115,7 @@ class FilesystemImagesExtractor(BaseExtractor):
     - Optional signature verification during extraction
     - Flags extension/signature mismatches as forensically interesting
     - Zero-content detection for OneDrive/sparse placeholders
+    - Pictures that Windows stores compressed (WOF) copied decompressed
     - Preserves original filesystem paths
     - Records MACB timestamps (mtime, atime, ctime, crtime)
     - Supports order-independent enrichment via image_discoveries table
@@ -564,7 +568,6 @@ class FilesystemImagesExtractor(BaseExtractor):
         min_size_bytes: int,
         max_size_bytes: Optional[int],
         extensions: List[str],
-        allowed_partitions: Optional[Set[int]],
         callbacks: ExtractorCallbacks,
     ) -> tuple[List["ExtractionTask"], Dict[int, List["ExtractionTask"]], int, int, bool]:
         from .parallel_extractor import ExtractionTask
@@ -637,8 +640,6 @@ class FilesystemImagesExtractor(BaseExtractor):
                 entry_partition = int(entry_partition) if entry_partition is not None else -1
             except (TypeError, ValueError):
                 entry_partition = -1
-            if allowed_partitions is not None and entry_partition not in allowed_partitions:
-                continue
 
             filename = row[1] or PurePosixPath(fs_path).name
             mtime_epoch = self._parse_iso_epoch(row[5])
@@ -737,7 +738,9 @@ class FilesystemImagesExtractor(BaseExtractor):
         Multiple workers each open their own pyewf handle for true parallelism.
         """
         from .parallel_extractor import ParallelExtractor, ExtractionTask, MAX_WORKERS_CAP
-        from core.evidence_fs import PyEwfTskFS, READ_BY_METADATA_ADDRESS, READ_BY_PATH
+        from core.evidence_fs import (
+            PyEwfTskFS, READ_BY_METADATA_ADDRESS, READ_BY_PATH, listed_stored_as,
+        )
         from core.config import ParallelConfig
         from extractors.image_signatures import SUPPORTED_IMAGE_EXTENSIONS
 
@@ -865,10 +868,6 @@ class FilesystemImagesExtractor(BaseExtractor):
                 self._open_evidence_conn(output_dir, config, callbacks)
             )
 
-            allowed_partitions = None
-            if not isinstance(evidence_fs, PyEwfTskFS):
-                allowed_partitions = {0, -1}
-
             # The file list is the only source, and it is not generated here
             # (#123): without one the run ends with "File list required" as
             # in every other extractor that uses it (#91). Generate it with
@@ -893,7 +892,6 @@ class FilesystemImagesExtractor(BaseExtractor):
                     min_size,
                     max_size,
                     file_list_extensions,
-                    allowed_partitions,
                     callbacks,
                 )
             )
@@ -1000,7 +998,7 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         def failed_entry(
             task: ExtractionTask, error: Any, read_partition: Optional[int] = None,
-            read_by: Optional[str] = None,
+            read_by: Optional[str] = None, stored_as: Optional[str] = None,
         ) -> Dict[str, Any]:
             entry = {
                 "logical_path": task.fs_path,
@@ -1011,6 +1009,9 @@ class FilesystemImagesExtractor(BaseExtractor):
             if read_by is not None:
                 # The image was opened; how it was read when the copy failed (#224)
                 entry["read_by"] = read_by
+            if stored_as is not None:
+                # Windows stores it compressed (WOF), and it was read so (#228)
+                entry["stored_as"] = stored_as
             return entry
 
         # Calculate effective max_workers
@@ -1151,6 +1152,8 @@ class FilesystemImagesExtractor(BaseExtractor):
                             "inode": result.task.inode,
                             "read_by": result.read_by,
                         }
+                        if result.stored_as is not None:
+                            entry["stored_as"] = result.stored_as
                         if use_signatures:
                             entry["detected_type"] = result.detected_type
                             entry["signature_valid"] = result.signature_valid
@@ -1166,7 +1169,10 @@ class FilesystemImagesExtractor(BaseExtractor):
                             level="warning",
                         )
                         failed.append(
-                            failed_entry(result.task, result.error, read_partition, result.read_by)
+                            failed_entry(
+                                result.task, result.error, read_partition,
+                                result.read_by, result.stored_as,
+                            )
                         )
 
                 log_read_by(files_manifest, label_suffix)
@@ -1222,6 +1228,11 @@ class FilesystemImagesExtractor(BaseExtractor):
                     break
 
                 read_by: Optional[str] = None  # set when the image is opened
+                chunks = None
+                # The output file once the copy has begun: removed again if
+                # the copy fails (#228)
+                written_path: Optional[Path] = None
+                rel_path = None
 
                 try:
                     if preserve_structure:
@@ -1261,6 +1272,7 @@ class FilesystemImagesExtractor(BaseExtractor):
                         size=task.size_bytes,
                     )
 
+                    written_path = dest_path
                     with open(dest_path, "wb") as out_file:
                         for chunk in chunks:
                             if use_signatures and first_chunk:
@@ -1383,6 +1395,9 @@ class FilesystemImagesExtractor(BaseExtractor):
                         "inode": task.inode,
                         "read_by": read_by,
                     }
+                    stored_as = listed_stored_as(chunks)
+                    if stored_as is not None:
+                        entry["stored_as"] = stored_as
                     if use_signatures:
                         entry["detected_type"] = detected_type
                         entry["signature_valid"] = signature_valid
@@ -1391,10 +1406,16 @@ class FilesystemImagesExtractor(BaseExtractor):
                     total_bytes += actual_bytes_written  # Use actual bytes, not NTFS-reported size
 
                 except Exception as e:
+                    # A read error in the evidence, a write error, or an
+                    # error after the copy: the partly written file goes
+                    # (#228), the image is counted and listed as failed
+                    reason = remove_partial_copy(e, written_path, rel_path)
                     error_count += 1
-                    LOGGER.warning("Error extracting %s: %s", task.fs_path, e)
-                    callbacks.on_log(f"Error: {task.fs_path} - {e}", level="warning")
-                    failed.append(failed_entry(task, e, read_partition, read_by))
+                    LOGGER.warning("Error extracting %s: %s", task.fs_path, reason)
+                    callbacks.on_log(f"Error: {task.fs_path} - {reason}", level="warning")
+                    failed.append(
+                        failed_entry(task, reason, read_partition, read_by, listed_stored_as(chunks))
+                    )
 
             log_read_by(files_manifest, label_suffix)
 
@@ -1423,79 +1444,73 @@ class FilesystemImagesExtractor(BaseExtractor):
         # Notes and skipped_files of partitions that cannot be read (#111)
         partition_record: Dict[str, Any] = {"status": "ok"}
 
-        if isinstance(evidence_fs, PyEwfTskFS) and tasks_by_partition:
-            partition_keys = sorted(tasks_by_partition.keys())
-            use_partition_prefix = len(partition_keys) > 1
+        # Every evidence goes through the partitions of its file list, also
+        # a folder (#228): which partition can be read from it is decided by
+        # open_listed_partition, as in every other extractor (#79), not by
+        # the kind of evidence.
+        partition_keys = sorted(tasks_by_partition.keys())
+        use_partition_prefix = len(partition_keys) > 1
 
-            for partition_index in partition_keys:
-                batch_tasks = tasks_by_partition[partition_index]
-                if not batch_tasks:
-                    continue
+        for partition_index in partition_keys:
+            batch_tasks = tasks_by_partition[partition_index]
+            if not batch_tasks:
+                continue
 
-                label = "partition auto" if partition_index == -1 else f"partition {partition_index}"
-                path_prefix = None
-                if use_partition_prefix:
-                    path_prefix = "partition_auto" if partition_index == -1 else f"partition_{partition_index}"
+            label = "partition auto" if partition_index == -1 else f"partition {partition_index}"
+            path_prefix = None
+            if use_partition_prefix:
+                path_prefix = "partition_auto" if partition_index == -1 else f"partition_{partition_index}"
 
-                # The images are read from the partition the file list gives
-                # for them; the open partition is read through evidence_fs.
-                # A partition that cannot be opened, or that opens as another
-                # one, is skipped (#111). Handles opened for other partitions
-                # are closed on exit.
-                try:
-                    with open_listed_partition(evidence_fs, partition_index) as batch_fs:
-                        # Rows without a partition number (-1) are read from
-                        # the partition that opening -1 selected; record it
-                        read_partition = None
-                        if partition_index == -1:
-                            opened = get_open_partition_index(batch_fs)
-                            if opened >= 0:
-                                read_partition = opened
-                        (
-                            batch_manifest,
-                            batch_bytes,
-                            batch_errors,
-                            batch_cancelled,
-                            batch_workers,
-                            batch_used_parallel,
-                            batch_mismatches,
-                            batch_sparse,
-                            batch_failed,
-                        ) = extract_task_batch(
-                            batch_fs, batch_tasks, label, path_prefix, read_partition,
-                        )
-                except PartitionUnavailable as exc:
-                    record_skipped_partition(
-                        partition_record, callbacks, partition_index,
-                        [task.fs_path for task in batch_tasks],
-                        exc.reason, "image",
+            # The images are read from the partition the file list gives
+            # for them; the open partition is read through evidence_fs.
+            # A partition that cannot be opened, or that opens as another
+            # one, is skipped (#111), and so is a partition whose worker
+            # threads cannot open it (#228). Handles opened for other
+            # partitions are closed on exit.
+            try:
+                with open_listed_partition(evidence_fs, partition_index) as batch_fs:
+                    # Rows without a partition number (-1) for which a
+                    # partition was opened are read from the partition that
+                    # opening -1 selected; record it. Rows of the open file
+                    # system (a folder) keep -1.
+                    read_partition = None
+                    if partition_index == -1 and batch_fs is not evidence_fs:
+                        opened = get_open_partition_index(batch_fs)
+                        if opened >= 0:
+                            read_partition = opened
+                    (
+                        batch_manifest,
+                        batch_bytes,
+                        batch_errors,
+                        batch_cancelled,
+                        batch_workers,
+                        batch_used_parallel,
+                        batch_mismatches,
+                        batch_sparse,
+                        batch_failed,
+                    ) = extract_task_batch(
+                        batch_fs, batch_tasks, label, path_prefix, read_partition,
                     )
-                    continue
+            except PartitionUnavailable as exc:
+                record_skipped_partition(
+                    partition_record, callbacks, partition_index,
+                    [task.fs_path for task in batch_tasks],
+                    exc.reason, "image",
+                )
+                continue
 
-                files_manifest.extend(batch_manifest)
-                failed_files.extend(batch_failed)
-                total_bytes += batch_bytes
-                error_count += batch_errors
-                signature_mismatches += batch_mismatches
-                sparse_count += batch_sparse
-                used_parallel = used_parallel or batch_used_parallel
-                effective_workers = max(effective_workers, batch_workers)
+            files_manifest.extend(batch_manifest)
+            failed_files.extend(batch_failed)
+            total_bytes += batch_bytes
+            error_count += batch_errors
+            signature_mismatches += batch_mismatches
+            sparse_count += batch_sparse
+            used_parallel = used_parallel or batch_used_parallel
+            effective_workers = max(effective_workers, batch_workers)
 
-                if batch_cancelled:
-                    extraction_cancelled = True
-                    break
-        else:
-            (
-                files_manifest,
-                total_bytes,
-                error_count,
-                extraction_cancelled,
-                effective_workers,
-                used_parallel,
-                signature_mismatches,
-                sparse_count,
-                failed_files,
-            ) = extract_task_batch(evidence_fs, tasks, None, None)
+            if batch_cancelled:
+                extraction_cancelled = True
+                break
 
         # An image that could not be copied leaves the run partial (#90,
         # #111): one note with the count, the images under failed_files.
@@ -1512,6 +1527,10 @@ class FilesystemImagesExtractor(BaseExtractor):
             run_status = "cancelled"
         else:
             run_status = partition_record["status"]
+
+        # Images that Windows stores compressed (WOF) and that were
+        # decompressed; each has "stored_as" in its entry (#228)
+        wof_count = sum(1 for entry in files_manifest if entry.get("stored_as"))
 
         # Write manifest - ALWAYS write even on cancellation for auditability
         # The manifest accurately records what was actually extracted
@@ -1548,6 +1567,13 @@ class FilesystemImagesExtractor(BaseExtractor):
             "sparse_files": {
                 "count": sparse_count,
                 "description": "OneDrive/cloud-only files with NTFS-reported size but 0 actual content",
+            },
+            "stored_compressed": {
+                "count": wof_count,
+                "description": (
+                    "Images that Windows stores compressed through WOF, copied "
+                    "decompressed; their entries name the compression in stored_as"
+                ),
             },
             "config": {
                 "include_patterns": include_patterns,
@@ -1589,12 +1615,16 @@ class FilesystemImagesExtractor(BaseExtractor):
             return False
 
         sparse_msg = f", {sparse_count:,} sparse/OneDrive skipped" if sparse_count > 0 else ""
+        wof_msg = f", {wof_count:,} decompressed from WOF" if wof_count > 0 else ""
         callbacks.on_log(
-            f"Extraction complete: {len(files_manifest):,} images ({total_bytes / 1024 / 1024:.2f} MB){sparse_msg}"
+            f"Extraction complete: {len(files_manifest):,} images ({total_bytes / 1024 / 1024:.2f} MB)"
+            f"{wof_msg}{sparse_msg}"
         )
         LOGGER.info(
-            "Extraction complete: %d images, %d bytes, %d errors, %d sparse, parallel=%s, workers=%d",
-            len(files_manifest), total_bytes, error_count, sparse_count, used_parallel, effective_workers
+            "Extraction complete: %d images, %d bytes, %d errors, %d sparse, %d decompressed from WOF, "
+            "parallel=%s, workers=%d",
+            len(files_manifest), total_bytes, error_count, sparse_count, wof_count,
+            used_parallel, effective_workers
         )
 
         if stats:

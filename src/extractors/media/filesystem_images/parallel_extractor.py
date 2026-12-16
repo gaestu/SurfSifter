@@ -16,6 +16,10 @@ Performance characteristics:
 - A file is opened by the metadata address of its file list row where the
   evidence file system can prove that the entry is the listed file, and by
   its path otherwise (#224)
+- Each worker opens its partition with the check of the batch
+  (``open_partition_handle``); if no worker can open it, the partition is
+  reported as not readable (``PartitionUnavailable``), not left out (#228)
+- A copy that fails removes its partly written output file (#228)
 """
 
 from __future__ import annotations
@@ -29,8 +33,14 @@ from queue import Queue
 from threading import Event, Lock
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from core.evidence_fs import listed_stored_as
 from core.logging import get_logger
 from core.output_paths import OutputNames
+from extractors._shared.file_list_discovery import (
+    PartitionUnavailable,
+    close_partition_handle,
+    open_partition_handle,
+)
 
 LOGGER = get_logger("extractors.filesystem_images.parallel")
 
@@ -72,6 +82,9 @@ class ExtractionResult:
     # How the file was read: core.evidence_fs.READ_BY_METADATA_ADDRESS or
     # READ_BY_PATH (#224); None if it was not opened
     read_by: Optional[str] = None
+    # How the file is stored, if it was decompressed: the WOF compression
+    # (core.wof, #228); None for a file read as it is stored
+    stored_as: Optional[str] = None
     # Sparse file detection
     actual_bytes: Optional[int] = None  # Actual extracted size (may differ from task.size_bytes for sparse/OneDrive files)
     is_sparse: bool = False  # True if file had NTFS size but extracted as empty/smaller
@@ -166,6 +179,9 @@ class ParallelExtractor:
         # Cancellation event - shared across all workers
         self._cancel_event = Event()
 
+        # Why workers could not open the partition (one entry per worker)
+        self._open_failures: List[Exception] = []
+
         LOGGER.info(
             "ParallelExtractor initialized: workers=%d (cap=%d), partition=%d, verify_signatures=%s",
             self.max_workers, MAX_WORKERS_CAP, self.partition_index, self.verify_signatures
@@ -191,9 +207,17 @@ class ParallelExtractor:
         return self._sparse_count
 
     def _create_evidence_fs(self):
-        """Create a new PyEwfTskFS instance for a worker thread."""
-        from core.evidence_fs import PyEwfTskFS
-        return PyEwfTskFS(self.ewf_paths, partition_index=self.partition_index)
+        """
+        Open the partition for a worker thread, with a handle of its own.
+
+        The same check as for the batch (#228): a partition that cannot be
+        opened, or that opens as another one (``PyEwfTskFS`` falls back to a
+        file system at offset 0), raises ``PartitionUnavailable``.
+        """
+        return open_partition_handle(self.ewf_paths, self.partition_index)
+
+    def _close_evidence_fs(self, evidence_fs) -> None:
+        close_partition_handle(evidence_fs, self.partition_index)
 
     def _extract_single(
         self,
@@ -213,10 +237,15 @@ class ParallelExtractor:
         responsive cancellation even for large files.
         """
         from pathlib import PurePosixPath
-        from .utils import compute_flat_rel_path, compute_preserved_rel_path
+        from .utils import compute_flat_rel_path, compute_preserved_rel_path, remove_partial_copy
         from extractors.image_signatures import detect_image_type
 
         read_by: Optional[str] = None  # set when the file is opened
+        chunks = None
+        # The output file once the copy has begun: removed again if the copy
+        # fails (#228)
+        written_path: Optional[Path] = None
+        rel_path: Optional[str] = None
 
         try:
             # Determine output path using shared helper for deterministic naming
@@ -257,6 +286,7 @@ class ParallelExtractor:
                 size=task.size_bytes,
             )
 
+            written_path = dest_path
             with open(dest_path, "wb") as out_file:
                 for chunk in chunks:
                     # Capture header for signature verification
@@ -288,6 +318,7 @@ class ParallelExtractor:
                                 success=False,
                                 error="Cancelled during extraction",
                                 read_by=read_by,
+                                stored_as=listed_stored_as(chunks),
                             )
                     out_file.write(chunk)
                     md5.update(chunk)
@@ -397,20 +428,26 @@ class ParallelExtractor:
                 detected_type=detected_type,
                 signature_valid=signature_valid,
                 read_by=read_by,
+                stored_as=listed_stored_as(chunks),
                 actual_bytes=actual_bytes_written,
                 is_sparse=is_sparse,
                 error="Sparse/OneDrive file - no actual content" if is_sparse else None,
             )
 
         except Exception as e:
-            LOGGER.warning("Error extracting %s: %s", task.fs_path, e)
+            # A read error in the evidence, a write error, or an error after
+            # the copy: the partly written file goes (#228), the file is
+            # counted and returned as failed
+            reason = remove_partial_copy(e, written_path, rel_path)
+            LOGGER.warning("Error extracting %s: %s", task.fs_path, reason)
             with self._lock:
                 self._error_count += 1
             return ExtractionResult(
                 task=task,
                 success=False,
-                error=str(e),
+                error=reason,
                 read_by=read_by,
+                stored_as=listed_stored_as(chunks),
             )
 
     def _worker_loop(
@@ -427,11 +464,15 @@ class ParallelExtractor:
         """
         results = []
 
-        # Create worker-local evidence filesystem
+        # Create worker-local evidence filesystem. A worker that cannot
+        # open the partition takes no task; the others take them all. If no
+        # worker opens it, _extract_parallel reports it (#228).
         try:
             evidence_fs = self._create_evidence_fs()
         except Exception as e:
-            LOGGER.error("Worker failed to open evidence: %s", e)
+            LOGGER.error("Worker failed to open partition %s: %s", self.partition_index, e)
+            with self._lock:
+                self._open_failures.append(e)
             return results
 
         try:
@@ -462,14 +503,7 @@ class ParallelExtractor:
                     progress_callback(count, errors, total_bytes)
 
         finally:
-            # Close the evidence filesystem
-            try:
-                if hasattr(evidence_fs, 'close'):
-                    evidence_fs.close()
-                elif hasattr(evidence_fs, '_handle'):
-                    evidence_fs._handle.close()
-            except Exception as e:
-                LOGGER.debug("Error closing worker evidence_fs: %s", e)
+            self._close_evidence_fs(evidence_fs)
 
         return results
 
@@ -511,6 +545,7 @@ class ParallelExtractor:
         self._total_bytes = 0
         self._signature_mismatches = 0
         self._sparse_count = 0
+        self._open_failures = []
         self._cancel_event.clear()
 
         # Determine effective worker count
@@ -560,7 +595,12 @@ class ParallelExtractor:
         progress_callback: Optional[Callable[[int, int, int], None]],
         cancel_check: Optional[Callable[[], bool]],
     ) -> List[ExtractionResult]:
-        """Sequential extraction for small batches or when parallel is disabled."""
+        """Sequential extraction for small batches or when parallel is disabled.
+
+        Raises:
+            PartitionUnavailable: the partition cannot be opened, or it opens
+                as another one; nothing was copied.
+        """
         results = []
         evidence_fs = self._create_evidence_fs()
 
@@ -588,11 +628,7 @@ class ParallelExtractor:
                             self._total_bytes
                         )
         finally:
-            try:
-                if hasattr(evidence_fs, '_handle'):
-                    evidence_fs._handle.close()
-            except Exception:
-                pass
+            self._close_evidence_fs(evidence_fs)
 
         return results
 
@@ -603,7 +639,13 @@ class ParallelExtractor:
         progress_callback: Optional[Callable[[int, int, int], None]],
         cancel_check: Optional[Callable[[], bool]],
     ) -> List[ExtractionResult]:
-        """Parallel extraction using thread pool."""
+        """Parallel extraction using thread pool.
+
+        Raises:
+            PartitionUnavailable: no worker could open the partition; nothing
+                was copied (#228). A worker that could not open it while
+                others could takes no task, and the others copy every file.
+        """
         # Create task queue
         task_queue: Queue = Queue()
         for task in tasks:
@@ -637,6 +679,21 @@ class ParallelExtractor:
                         all_results.extend(worker_results)
                     except Exception as e:
                         LOGGER.error("Worker failed: %s", e)
+
+        failures = list(self._open_failures)
+        if failures and len(failures) >= effective_workers:
+            first = failures[0]
+            if isinstance(first, PartitionUnavailable):
+                raise first
+            raise PartitionUnavailable(
+                self.partition_index,
+                f"the partition could not be opened ({type(first).__name__}: {first})",
+            ) from first
+        if failures:
+            LOGGER.warning(
+                "%d of %d workers could not open partition %s (%s); the others copied the files",
+                len(failures), effective_workers, self.partition_index, failures[0],
+            )
 
         return all_results
 

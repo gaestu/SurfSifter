@@ -6,6 +6,11 @@ filled with ``ntfscp`` and acquired with ``ewfacquirestream``, and read with
 pyewf and pytsk3: the entries, their ``$FILE_NAME`` attributes and the bytes
 are those of the libraries.
 
+Files that Windows stores compressed through WOF (issue #228) are put in by
+``ntfscp`` as Windows stores them: The Sleuth Kit reads their default stream as
+zeros, the listed read gives the content decompressed from the stream
+``WofCompressedData``.
+
 Marker ``e01``: no CI job runs it. The default command of AGENTS.md runs
 it; it is skipped where one of the three programs is missing.
 """
@@ -16,7 +21,8 @@ from pathlib import Path
 
 import pytest
 
-from core.evidence_fs import READ_BY_METADATA_ADDRESS, READ_BY_PATH, PyEwfTskFS
+from core.evidence_fs import READ_BY_METADATA_ADDRESS, READ_BY_PATH, PyEwfTskFS, listed_stored_as
+from core.wof import WofError
 from extractors.media.filesystem_images.parallel_extractor import ExtractionTask, ParallelExtractor
 from tests.fixtures.ntfs_image import (
     PROGRAMS_MISSING,
@@ -24,6 +30,7 @@ from tests.fixtures.ntfs_image import (
     make_ntfs_e01,
     root_addresses as addresses,
 )
+from tests.fixtures.wof_data import compressible, reparse_point, wof_stream
 
 pytestmark = [
     pytest.mark.e01,
@@ -47,11 +54,29 @@ CASE_FILES = {
 }
 
 
+# name -> (algorithm, content): files that WOF stores compressed
+WOF_FILES = {
+    "logo xpress4k.png": (0, compressible(3 * 4096 + 500)),
+    "logo xpress16k.png": (3, compressible(2 * 16384 + 7)),
+}
+# A file of WIMBoot: its content is in a WIM file, not in this file system
+WIM_FILE = "wimboot.png"
+
+
 @pytest.fixture(scope="module")
 def e01(tmp_path_factory) -> Path:
     pytest.importorskip("pyewf")
     pytest.importorskip("pytsk3")
-    return make_ntfs_e01(tmp_path_factory.mktemp("ntfs_image"), {**FILES, **CASE_FILES})
+    pytest.importorskip("pyfwnt")
+    wof_files = {
+        name: (len(content), wof_stream(content, algorithm), reparse_point(algorithm))
+        for name, (algorithm, content) in WOF_FILES.items()
+    }
+    content = compressible(5000)
+    wof_files[WIM_FILE] = (len(content), wof_stream(content), reparse_point(provider=1))
+    return make_ntfs_e01(
+        tmp_path_factory.mktemp("ntfs_image"), {**FILES, **CASE_FILES}, wof_files=wof_files,
+    )
 
 
 @pytest.fixture
@@ -160,3 +185,30 @@ class TestFilesystemImagesCopy:
         for result in by_address.results:
             copied = tmp_path / "by_address" / "extracted" / result.rel_path
             assert copied.read_bytes() == FILES[result.task.fs_path]
+
+
+@pytest.mark.parametrize("name", list(WOF_FILES))
+@pytest.mark.parametrize("by_address", [True, False], ids=["by-address", "by-path"])
+def test_wof_file_is_read_decompressed(fs, name, by_address):
+    algorithm, expected = WOF_FILES[name]
+    address = addresses(fs)[name] if by_address else None
+
+    read_by, chunks = fs.open_listed_for_stream(f"/{name}", metadata_address=address, size=len(expected))
+
+    assert read_by == (READ_BY_METADATA_ADDRESS if by_address else READ_BY_PATH)
+    assert b"".join(chunks) == expected
+    assert listed_stored_as(chunks) == ("wof_xpress4k" if algorithm == 0 else "wof_xpress16k")
+
+
+def test_the_sleuth_kit_reads_a_wof_file_as_zeros(fs):
+    """What the check of #228 found: the default stream, which open_for_stream reads."""
+    _, expected = WOF_FILES["logo xpress4k.png"]
+
+    assert b"".join(fs.open_for_stream("/logo xpress4k.png")) == bytes(len(expected))
+
+
+def test_file_of_wimboot_is_an_error(fs):
+    _, chunks = fs.open_listed_for_stream(f"/{WIM_FILE}", metadata_address=addresses(fs)[WIM_FILE], size=5000)
+
+    with pytest.raises(WofError, match="stored in a WIM file"):
+        b"".join(chunks)

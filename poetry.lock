@@ -1263,6 +1263,71 @@ files = [
 ]
 
 [[package]]
+name = "libfwnt-python"
+version = "20260602"
+description = "Python bindings for libfwnt"
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "libfwnt_python-20260602-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:535cd5e459313d93ce68adc64fdeddfafd08deff7769018c2dd9e66aaa04fb90"},
+    {file = "libfwnt_python-20260602-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:bbc7afd14597607fee0b4fa2a158ee46db8487973b899342e42b7ac04cd1ba6a"},
+    {file = "libfwnt_python-20260602-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:07bbed8f7f4b6a37f7d71996f9df7c16b3ad48fef57c0442d102e881d9db05a3"},
+    {file = "libfwnt_python-20260602-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4d2e71d6201eafcee73ff2453b6e0b4b245d6821de6870a549075de68d1d5a33"},
+    {file = "libfwnt_python-20260602-cp310-cp310-musllinux_1_2_aarch64.whl", hash = "sha256:8de58e31a2a43a7dc468f65776429e0056e38d6dc8f946ba35f5bedd9fc17032"},
+    {file = "libfwnt_python-20260602-cp310-cp310-musllinux_1_2_x86_64.whl", hash = "sha256:69097b45739d3ac626dd80e50e5988dda029b668ac48ea0c37fcf09c409b3dc1"},
+    {file = "libfwnt_python-20260602-cp310-cp310-win32.whl", hash = "sha256:b1dfcc357b1af9044bc70241655d19ec89c876db2745273b3c2a734694e0daed"},
+    {file = "libfwnt_python-20260602-cp310-cp310-win_amd64.whl", hash = "sha256:b5dd564c8f9bfb05c42241cee2900278adc00da1b5023607eafb53ba93ac3fc6"},
+    {file = "libfwnt_python-20260602-cp310-cp310-win_arm64.whl", hash = "sha256:b9c125c582e2bf233c357fed55b9d20b965f1f87abf392c6efbd368221339fdf"},
+    {file = "libfwnt_python-20260602-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:1f0ba5ab49d38b3c73bfd6ffe67925444a55a7d62085ec078450b8006d59e097"},
+    {file = "libfwnt_python-20260602-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:b5a9fb93d22817384206879f86cdfab62048d1b92d1c6325446021f5095e1173"},
+    {file = "libfwnt_python-20260602-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:985c15c6e156f2b2372078ddc61ac67642d57a996320cc623685ad3a75950695"},
+    {file = "libfwnt_python-20260602-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a66ed78b9c5b2b5213c3073d9bad053029f7c4bf31eb4c6dc2d347de6ecafd06"},
+    {file = "libfwnt_python-20260602-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:83356c635448a8598a11851ef3183de0f2ed677d64da518b7573c95b6156bd28"},
+    {file = "libfwnt_python-20260602-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:1b9052f9f79cea74cb1e9972e34c24728343a66abc3b7b7a1c5a7e3820bbff0f"},
+    {file = "libfwnt_python-20260602-cp311-cp311-win32.whl", hash = "sha256:c7eed2e17eaaf6eb64633cf6f101dad371c92eefff471a233406d76189ab4eed"},
+    {file = "libfwnt_python-20260602-cp311-cp311-win_amd64.whl", hash = "sha256:02219682815c66e8aedccd5eec1f640843216d3809661f7e8ea6c28286e3d053"},
+    {file = "libfwnt_python-20260602-cp311-cp311-win_arm64.whl", hash = "sha256:02503a6489d5da08f4d384a217d8815996dca82b08bd137aaa757e380ab1f4fc"},
+    {file = "libfwnt_python-20260602-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:a421985adbdf6da64f13acad2fc04bc0b46745ae4c4f63e2eb737d97a086f037"},
+    {file = "libfwnt_python-20260602-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:9a43dc009d65b500e0c0a30bbe825a800b0315c2c0821291e3bf56470f9e46ad"},
+    {file = "libfwnt_python-20260602-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:64eaae79f54ca1d52070036cece42e2698d7fd5df16c42c7a8715653ef4205e9"},
+    {file = "libfwnt_python-20260602-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:bf32f5ea211fa39abcfff6c51238220816aba84f9b25576aa66a2325051c5388"},
+    {file = "libfwnt_python-20260602-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:378c59a775337b5242385dc3bd6b74180bc87f9b0f2d00fa94b0b27cce00f58a"},
+    {file = "libfwnt_python-20260602-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:a11f7731220b48b55dc2b1bc932e958e896fd7c043598f7821eb0536021bd37d"},
+    {file = "libfwnt_python-20260602-cp312-cp312-win32.whl", hash = "sha256:d857e21c6eafceb8daabb61ef6d4d2ff522845f41e4d44d35002c8dbb4333fac"},
+    {file = "libfwnt_python-20260602-cp312-cp312-win_amd64.whl", hash = "sha256:b1492b667829f9d1869831dad1077e35c839cbf15b71803018e050d04b09ecf9"},
+    {file = "libfwnt_python-20260602-cp312-cp312-win_arm64.whl", hash = "sha256:8d433cb9d3e1dcfea3df21714febe5beab17c7c8d54ce494ae5264ef8c9223c5"},
+    {file = "libfwnt_python-20260602-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:a8207c0315151132e03605bd8d272f0e34558459dbd12b88702a46c6d1e7d4ec"},
+    {file = "libfwnt_python-20260602-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:d44e37e3602d5cc1fcded4176212d122aa3f82a2d0697f9efa0336d8c86e29c6"},
+    {file = "libfwnt_python-20260602-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b71d05b94660a61ecafe7d0172e746eecc3da1bafced5ba8c5717440fc7756ec"},
+    {file = "libfwnt_python-20260602-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:dea9fb444f00cbd881784c1199b341ec40887351d6fca1166a1a6974d5358c31"},
+    {file = "libfwnt_python-20260602-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:2f2ec9f7f000ccd78048914a040337f7eb3755b1c461b542045adff91740b91c"},
+    {file = "libfwnt_python-20260602-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:a3a69a399bc5b9864475a3f2ed3191733050d2fc138d54d704e32fdb1eba083a"},
+    {file = "libfwnt_python-20260602-cp313-cp313-win32.whl", hash = "sha256:e020c964b472bd3e9978d21a2c15450ecf804d77f47dfbcc034eca1395e16102"},
+    {file = "libfwnt_python-20260602-cp313-cp313-win_amd64.whl", hash = "sha256:5e46d9bb8807060ab2a064e01036d3e3732d6e81180b68ae28e492b1d46efb87"},
+    {file = "libfwnt_python-20260602-cp313-cp313-win_arm64.whl", hash = "sha256:0010129c44e647c08ef9da23921a11c355a1df357b2c01f98db823c01235cd9b"},
+    {file = "libfwnt_python-20260602-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:ac19f21180960f5086a36a0752998b309422e85b942d0a38cf5fa1e5289aefbb"},
+    {file = "libfwnt_python-20260602-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:ba6df615d76bea5b5f65cc2db8187a8a912a60740e1320c49835f92c27c0ca03"},
+    {file = "libfwnt_python-20260602-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:116f595a02867064b74cfa5929d6a82a46ca3236e391fbde98cdbb33fd1818ab"},
+    {file = "libfwnt_python-20260602-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c755ef61ff6afa716db671f8ad5dc31e6eaa6200ca68d1e25f978187722e7538"},
+    {file = "libfwnt_python-20260602-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:6d89fdaa6590662743a36ee2f96cfe6426a4277536ff75f702c72db4c213855b"},
+    {file = "libfwnt_python-20260602-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:b8566fe0d8d39c9085f2ced59fb2d71ea3db43f72a961d8d3df8b69513309e0e"},
+    {file = "libfwnt_python-20260602-cp314-cp314-win32.whl", hash = "sha256:5fd2c449b9aed4ecde969811bd1d57083d67fcd2dea4fc0b230754544815e65f"},
+    {file = "libfwnt_python-20260602-cp314-cp314-win_amd64.whl", hash = "sha256:59c3cab5ae90e6eaa4907514569eee18e0e5442ff67ba3e636388475d47c5c20"},
+    {file = "libfwnt_python-20260602-cp314-cp314-win_arm64.whl", hash = "sha256:1dc02299d399f8f38c4b263350d696993a2ce48e789dd5c55a80043d70d7b2d5"},
+    {file = "libfwnt_python-20260602-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:7925aa299e926b954536b424de4b8559c490fb151b91564e9f4deeac21817070"},
+    {file = "libfwnt_python-20260602-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:0a79e081f3d3f6d4ebee20dbb9a7e83217c4e94e8ddac8dc2c6f151d5f85252d"},
+    {file = "libfwnt_python-20260602-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1b49b7fba1d910cf59b69f1c6e5179679a9e688db080a038a12a16faa0ceb789"},
+    {file = "libfwnt_python-20260602-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d9b6af94c88018749453562d1c1baeea37c6829b1e2aeaa9dc4b233f77146354"},
+    {file = "libfwnt_python-20260602-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:786d4f68e7c63f851ced3871ef8d40c5a4b8f915efa6bf2a8e3ea332b53b7399"},
+    {file = "libfwnt_python-20260602-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:940a8f42122861ae4fac49ae229a7314abd2896a0de57fd8852f76a0dce4edca"},
+    {file = "libfwnt_python-20260602-cp314-cp314t-win32.whl", hash = "sha256:d8330b8aa439ce803f65459a6bc31e54778981dadefe28829441e33ac29faffd"},
+    {file = "libfwnt_python-20260602-cp314-cp314t-win_amd64.whl", hash = "sha256:5e006bca483fc8616a5ace12d94a76264824b68ae6618963ebc45616d3a926fe"},
+    {file = "libfwnt_python-20260602-cp314-cp314t-win_arm64.whl", hash = "sha256:ebe0ff9691792683b4e0a1d890fc0290eb9eae741e26e0928008c5a75897e8d0"},
+    {file = "libfwnt_python-20260602.tar.gz", hash = "sha256:f92595e60daaaded4de7d780d258351176d95270e44b405616f9a0e6caf265a4"},
+]
+
+[[package]]
 name = "librt"
 version = "0.7.8"
 description = "Mypyc runtime library"
@@ -3940,4 +4005,4 @@ cffi = ["cffi (>=1.11)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<3.14"
-content-hash = "bf9d6468136b5acddc3d391ac496b6b5eb7ff3fd95cfce82f53e8fd2cbafc1de"
+content-hash = "9c762f914d307258ea67194546a3f6ec23f4a196fb1d53c83805b632c1c8b472"

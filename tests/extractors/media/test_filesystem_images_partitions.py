@@ -30,6 +30,23 @@ is used, and a row without a partition number is read by its path: its
 address belongs to a partition that is not known. The guards of the read
 itself are in ``tests/core/test_evidence_fs_listed_read.py``, the run on a
 real image in ``test_filesystem_images_ntfs_image.py``.
+
+Small faults (issue #228):
+
+1. The discovery does not ask for the kind of evidence. It used to drop the
+   rows of other partitions when the evidence was not a ``PyEwfTskFS``, and a
+   folder was copied in one batch without the partition rule. Every evidence
+   now goes through ``open_listed_partition``: the same file list gives the
+   same discovery on a folder and on an image, and a row of another partition
+   of a folder is recorded as skipped.
+2. The worker threads open their partition with the check of the batch
+   (``open_partition_handle``). A partition that opens as another one, or
+   cannot be opened, in every worker is recorded as skipped; before, the
+   workers returned nothing and the run ended ``ok`` without its images.
+3. A copy that fails removes its partly written output file.
+4. The handles of the copy are closed with ``close()``.
+5. An image that Windows stores compressed (WOF) is decompressed: its entry
+   says so (``stored_as``); one that cannot be decompressed is a failed copy.
 """
 from __future__ import annotations
 
@@ -42,7 +59,11 @@ from unittest.mock import Mock
 import pytest
 
 import core.evidence_fs
-from core.evidence_fs import READ_BY_METADATA_ADDRESS, READ_BY_PATH, MountedFS
+import extractors.image_signatures
+from core.evidence_fs import READ_BY_METADATA_ADDRESS, READ_BY_PATH, ListedChunks, MountedFS
+from core.wof import WofError
+from extractors._shared.file_list_discovery import NO_EWF_PATHS_REASON
+from extractors.media.filesystem_images.utils import remove_partial_copy
 from core.statistics_collector import StatisticsCollector
 from extractors._shared.output_reuse import has_reusable_output
 from extractors.media.filesystem_images import parallel_extractor
@@ -820,3 +841,378 @@ class TestReadByMetadataAddress:
 def manifest_rel_path(manifest, partition_index: int) -> str:
     [entry] = [e for e in manifest["files"] if e["partition_index"] == partition_index]
     return entry["rel_path"]
+
+
+def extracted_files(output_dir: Path) -> list[str]:
+    """The files in the output folder of the copies, relative to it."""
+    folder = output_dir / "extracted"
+    if not folder.exists():
+        return []
+    return sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file())
+
+
+def csv_rows(output_dir: Path) -> list[tuple]:
+    with open(output_dir / "files_to_extract.csv", newline="", encoding="utf-8") as f:
+        return sorted(tuple(row.values()) for row in csv.DictReader(f))
+
+
+class TestKindOfEvidence:
+    """#228, point 1."""
+
+    ROWS = [("img/a.jpg", -1), ("img/b.jpg", 2)]
+
+    @pytest.fixture
+    def rows(self, evidence_db, case_context):
+        for path, partition in self.ROWS:
+            add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", partition, inode="7")
+        return evidence_db
+
+    def test_folder_and_image_give_the_same_discovery(
+        self, rows, ewf_image, extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        root = tmp_path / "files"
+        for path, _ in self.ROWS:
+            write_file(root, path, JPEG + path.encode())
+        patch_open(monkeypatch, lambda ewf_paths, index: PartitionFS(root, 1 if index == -1 else index, ewf_paths))
+
+        _, folder, _, _, folder_output = run(MountedFS(root), extractor_registry, case_context, tmp_path / "folder")
+        _, image, _, _, image_output = run(
+            PartitionFS(root, 1, EWF_PATHS), extractor_registry, case_context, tmp_path / "image",
+        )
+
+        # Discovery: the same images with the same partitions
+        assert csv_rows(folder_output) == csv_rows(image_output)
+        assert [row[0] for row in csv_rows(folder_output)] == ["img/a.jpg", "img/b.jpg"]
+        # Copy: the image reads both partitions ...
+        assert image["status"] == "ok"
+        assert sorted((e["fs_path"], e["partition_index"]) for e in image["files"]) == [
+            ("img/a.jpg", 1), ("img/b.jpg", 2),
+        ]
+        # ... the folder has no partition 2: recorded as skipped, as in every
+        # other extractor (#79); before, the row was left out without a word
+        assert folder["status"] == "partial"
+        assert folder["notes"] == [f"Skipped 1 image(s) on partition 2: {NO_EWF_PATHS_REASON}"]
+        assert folder["skipped_files"] == [
+            {"logical_path": "img/b.jpg", "partition_index": 2, "reason": NO_EWF_PATHS_REASON},
+        ]
+        [entry] = folder["files"]
+        # A row of the folder without a partition number keeps -1
+        assert (entry["fs_path"], entry["partition_index"]) == ("img/a.jpg", -1)
+        assert "listed_partition_index" not in entry
+        assert extracted_files(folder_output) == [entry["rel_path"]]
+
+
+def many_images(root: Path, conn, evidence_id: int, count: int, partition: int = 2) -> list[str]:
+    paths = [f"Users/bob/Pictures/p{number:02d}.jpg" for number in range(count)]
+    for number, path in enumerate(paths):
+        write_file(root, path, JPEG + bytes([number]))
+        add_to_file_list(conn, evidence_id, f"/{path}", partition, inode=str(100 + number))
+    return paths
+
+
+@pytest.fixture
+def threads(monkeypatch, ewf_image):
+    """The parallel copy with up to four worker threads, whatever the processor
+    (after ``ewf_image``, which turns the parallel copy off)."""
+    monkeypatch.setenv("VMGO_PARALLEL_IMAGES", "1")
+    monkeypatch.setenv("VMGO_MAX_WORKERS", "4")
+    monkeypatch.setattr(parallel_extractor, "AUTO_WORKERS", 4)
+    monkeypatch.setattr(parallel_extractor, "MAX_WORKERS_CAP", 4)
+
+
+# 3 images: ParallelExtractor copies them with one handle; 22: worker threads
+COPY_MODES = pytest.mark.parametrize("count", [3, 22], ids=["one-handle", "worker-threads"])
+
+
+class TestWorkersOpenTheirPartition:
+    """#228, points 2 and 4."""
+
+    @COPY_MODES
+    def test_partition_that_opens_as_another_in_the_workers_is_skipped(
+        self, count, threads, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """The batch is the open partition 2; every worker gets the file system at offset 0."""
+        root, other = tmp_path / "partition2", tmp_path / "offset0"
+        paths = many_images(root, evidence_db, case_context.evidence_id, count)
+        many_images(other, evidence_db, case_context.evidence_id, 0)
+        for path in paths:
+            write_file(other, path, b"another file")
+        opened = patch_open(monkeypatch, lambda ewf_paths, index: PartitionFS(other, 0, ewf_paths))
+        open_fs = PartitionFS(root, 2, EWF_PATHS)
+
+        ok, manifest, _, _, output_dir = run(open_fs, extractor_registry, case_context, tmp_path)
+
+        assert ok is True
+        reason = "opening the partition gave partition 0 instead"
+        assert manifest["status"] == "partial"
+        assert manifest["notes"] == [f"Skipped {count} image(s) on partition 2: {reason}"]
+        assert sorted(e["logical_path"] for e in manifest["skipped_files"]) == paths
+        assert manifest["files"] == [] and manifest["error_count"] == 0
+        assert opened, "the workers opened the partition"
+        assert all(fs.read_paths == [] and fs.closed for fs in opened)
+        assert open_fs.read_paths == []
+        assert extracted_files(output_dir) == []
+        assert finish_status(collector) == "partial"
+
+    @COPY_MODES
+    def test_partition_that_cannot_be_opened_in_the_workers_is_skipped(
+        self, count, threads, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        root = tmp_path / "partition2"
+        paths = many_images(root, evidence_db, case_context.evidence_id, count)
+        patch_open(monkeypatch, _raise_runtime_error)
+
+        ok, manifest, _, _, _ = run(
+            PartitionFS(root, 2, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        reason = ("the partition could not be opened (RuntimeError: "
+                  "Cannot open filesystem of partition 2)")
+        assert manifest["notes"] == [f"Skipped {count} image(s) on partition 2: {reason}"]
+        assert sorted(e["logical_path"] for e in manifest["skipped_files"]) == paths
+        assert manifest["status"] == "partial"
+
+    def test_worker_that_cannot_open_leaves_its_images_to_the_others(
+        self, threads, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        root = tmp_path / "partition2"
+        paths = many_images(root, evidence_db, case_context.evidence_id, 22)
+        calls = []
+
+        def first_open_fails(ewf_paths, index):
+            calls.append(index)
+            if len(calls) == 1:
+                raise RuntimeError("busy")
+            return PartitionFS(root, index, ewf_paths)
+
+        opened = patch_open(monkeypatch, first_open_fails)
+
+        ok, manifest, _, _, output_dir = run(
+            PartitionFS(root, 2, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert manifest["extraction_mode"]["used_parallel"] is True
+        assert len(calls) == manifest["extraction_mode"]["effective_workers"] >= 2
+        assert manifest["status"] == "ok"
+        assert sorted(e["fs_path"] for e in manifest["files"]) == paths
+        assert len(extracted_files(output_dir)) == 22
+        assert all(fs.closed for fs in opened)
+
+    @COPY_MODES
+    def test_handles_of_the_copy_are_closed(
+        self, count, threads, ewf_image, collector, evidence_db,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        root = tmp_path / "partition2"
+        paths = many_images(root, evidence_db, case_context.evidence_id, count)
+        opened = patch_open(monkeypatch, lambda ewf_paths, index: PartitionFS(root, index, ewf_paths))
+
+        ok, manifest, _, _, _ = run(
+            PartitionFS(root, 2, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert sorted(e["fs_path"] for e in manifest["files"]) == paths
+        assert opened and all(fs.closed for fs in opened)
+
+
+class BrokenReadFS(AddressFS):
+    """Reading an image whose name has "broken" fails after its first chunk."""
+
+    def open_listed_for_stream(self, path, *, metadata_address=None, size=None, chunk_size=65536):
+        way, chunks = super().open_listed_for_stream(
+            path, metadata_address=metadata_address, size=size, chunk_size=chunk_size,
+        )
+        if "broken" not in path:
+            return way, chunks
+
+        def failing():
+            yield JPEG * 100
+            raise IOError("read error in the image")
+
+        return way, failing()
+
+
+class TestPartlyWrittenCopy:
+    """#228, point 3: every error path of the copy removes the file it began."""
+
+    @pytest.fixture
+    def two_images(self, evidence_db, case_context, tmp_path):
+        root = tmp_path / "partition1"
+        for name in ("good.jpg", "broken.jpg"):
+            write_file(root, f"img/{name}", JPEG * 200)
+            add_to_file_list(evidence_db, case_context.evidence_id, f"/img/{name}", 1, inode="5")
+        return root
+
+    @pytest.fixture
+    def copy_mode(self, request, monkeypatch, two_images, ewf_image):
+        """Sequential copy of the extractor, or of ParallelExtractor with its own handle
+        (after ``ewf_image``, which turns the parallel copy off)."""
+        monkeypatch.setenv("VMGO_PARALLEL_IMAGES", request.param)
+        monkeypatch.setattr(
+            parallel_extractor.ParallelExtractor, "_create_evidence_fs",
+            lambda self: BrokenReadFS(two_images, self.partition_index, self.ewf_paths),
+        )
+        return request.param
+
+    @pytest.mark.parametrize("copy_mode", ["0", "1"], ids=["sequential", "parallel"], indirect=True)
+    def test_read_error_leaves_no_partly_written_file(
+        self, copy_mode, two_images, ewf_image, collector,
+        extractor_registry, case_context, tmp_path,
+    ):
+        ok, manifest, _, _, output_dir = run(
+            BrokenReadFS(two_images, 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        [entry] = manifest["files"]
+        assert entry["fs_path"] == "img/good.jpg"
+        assert extracted_files(output_dir) == [entry["rel_path"]]
+        [failed] = manifest["failed_files"]
+        assert failed["logical_path"] == "img/broken.jpg"
+        assert failed["reason"] == "read error in the image"
+        assert manifest["error_count"] == 1
+        assert manifest["status"] == "partial"
+
+    @pytest.mark.parametrize("copy_mode", ["0", "1"], ids=["sequential", "parallel"], indirect=True)
+    def test_error_after_the_copy_leaves_no_file(
+        self, copy_mode, two_images, ewf_image, collector,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """The copy is complete when the signature check fails: it is not in the manifest, so it goes."""
+        def fail(header):
+            raise ValueError("signature check failed")
+
+        monkeypatch.setattr(extractors.image_signatures, "detect_image_type", fail)
+
+        ok, manifest, _, _, output_dir = run(
+            BrokenReadFS(two_images, 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert extracted_files(output_dir) == []
+        assert manifest["files"] == []
+        assert sorted(
+            (e["logical_path"], e["reason"]) for e in manifest["failed_files"]
+        ) == [("img/broken.jpg", "read error in the image"), ("img/good.jpg", "signature check failed")]
+        assert manifest["error_count"] == 2
+
+    def test_reason_names_a_copy_that_cannot_be_removed(self, tmp_path, monkeypatch):
+        copy = tmp_path / "a.jpg"
+        copy.write_bytes(b"part")
+
+        def refuse(self, missing_ok=False):
+            raise PermissionError("read-only")
+
+        monkeypatch.setattr(Path, "unlink", refuse)
+
+        reason = remove_partial_copy(IOError("read error"), copy, "img/a.jpg")
+
+        assert reason == "read error (the partly written copy img/a.jpg could not be removed: read-only)"
+
+    def test_reason_of_a_copy_that_was_removed_or_never_begun(self, tmp_path):
+        copy = tmp_path / "a.jpg"
+        copy.write_bytes(b"part")
+
+        assert remove_partial_copy(IOError("read error"), copy, "a.jpg") == "read error"
+        assert not copy.exists()
+        assert remove_partial_copy(IOError("read error"), copy, "a.jpg") == "read error"  # already gone
+        assert remove_partial_copy(IOError("open failed"), None, None) == "open failed"
+
+
+WOF_CONTENT = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 10
+
+
+class WofFS(PartitionFS):
+    """``logo.png`` is stored compressed (WOF): decompressed, or not readable if ``wof_error`` is set."""
+
+    wof_error: str | None = None
+
+    def open_listed_for_stream(self, path, *, metadata_address=None, size=None, chunk_size=65536):
+        if not path.endswith("logo.png"):
+            return super().open_listed_for_stream(
+                path, metadata_address=metadata_address, size=size, chunk_size=chunk_size,
+            )
+        error = self.wof_error
+
+        def read(listed):
+            listed.stored_as = "wof_xpress4k"
+            if error:
+                raise WofError(error)
+            yield WOF_CONTENT
+
+        return READ_BY_PATH, ListedChunks(read)
+
+
+class TestWofCompressedImage:
+    """#228, point 5. The read itself: tests/core/test_evidence_fs_listed_read*.py."""
+
+    @pytest.fixture
+    def wof_root(self, evidence_db, case_context, tmp_path):
+        root = tmp_path / "partition1"
+        # The default stream of a WOF file: zeros of the size of the file
+        write_file(root, "Program Files/WindowsApps/app/logo.png", bytes(len(WOF_CONTENT)))
+        write_file(root, "img/plain.jpg", JPEG * 100)
+        for path in ("Program Files/WindowsApps/app/logo.png", "img/plain.jpg"):
+            add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", 1, inode="5")
+        return root
+
+    @pytest.fixture
+    def copy_mode(self, request, monkeypatch, wof_root, ewf_image):
+        monkeypatch.setenv("VMGO_PARALLEL_IMAGES", request.param)
+        monkeypatch.setattr(
+            parallel_extractor.ParallelExtractor, "_create_evidence_fs",
+            lambda self: WofFS(wof_root, self.partition_index, self.ewf_paths),
+        )
+        return request.param
+
+    @pytest.mark.parametrize("copy_mode", ["0", "1"], ids=["sequential", "parallel"], indirect=True)
+    def test_decompressed_image_says_how_it_was_stored(
+        self, copy_mode, wof_root, ewf_image, collector,
+        extractor_registry, case_context, tmp_path,
+    ):
+        ok, manifest, callbacks, _, output_dir = run(
+            WofFS(wof_root, 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert manifest["status"] == "ok"
+        entries = {e["filename"]: e for e in manifest["files"]}
+        assert entries["logo.png"]["stored_as"] == "wof_xpress4k"
+        assert entries["logo.png"]["sha256"] == hashlib.sha256(WOF_CONTENT).hexdigest()
+        assert "stored_as" not in entries["plain.jpg"]
+        assert manifest["stored_compressed"]["count"] == 1
+        assert manifest["sparse_files"]["count"] == 0
+        copy = output_dir / "extracted" / entries["logo.png"]["rel_path"]
+        assert copy.read_bytes() == WOF_CONTENT
+        assert any("1 decompressed from WOF" in message for message in log_messages(callbacks))
+
+    @pytest.mark.parametrize("copy_mode", ["0", "1"], ids=["sequential", "parallel"], indirect=True)
+    def test_wof_image_that_cannot_be_read_is_a_failed_copy(
+        self, copy_mode, wof_root, ewf_image, collector,
+        extractor_registry, case_context, tmp_path, monkeypatch,
+    ):
+        """Before, it was skipped as sparse and only counted."""
+        monkeypatch.setattr(WofFS, "wof_error", "the file is stored in a WIM file (WIMBoot)")
+
+        ok, manifest, _, _, output_dir = run(
+            WofFS(wof_root, 1, EWF_PATHS), extractor_registry, case_context, tmp_path,
+        )
+
+        assert ok is True
+        assert manifest["status"] == "partial"
+        [failed] = manifest["failed_files"]
+        assert failed["logical_path"] == "Program Files/WindowsApps/app/logo.png"
+        assert failed["reason"] == "the file is stored in a WIM file (WIMBoot)"
+        assert failed["stored_as"] == "wof_xpress4k"
+        assert manifest["sparse_files"]["count"] == 0
+        assert manifest["stored_compressed"]["count"] == 0
+        [entry] = manifest["files"]
+        assert entry["fs_path"] == "img/plain.jpg"
+        assert extracted_files(output_dir) == [entry["rel_path"]]
+        assert finish_status(collector) == "partial"

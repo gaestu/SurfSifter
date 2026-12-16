@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from .logging import get_logger
+from .wof import WOF_STREAM_NAME, WofError, wof_algorithm, wof_chunks
 
 LOGGER = get_logger("core.evidence_fs")
 
@@ -19,6 +20,56 @@ LOGGER = get_logger("core.evidence_fs")
 # The values are written to manifests.
 READ_BY_METADATA_ADDRESS = "metadata_address"
 READ_BY_PATH = "path"
+
+
+class ListedChunks:
+    """
+    The chunks of a file of the file list, as ``open_listed_for_stream``
+    returns them, and how the file was stored.
+
+    ``stored_as`` is None for a file read as it is stored, and the name of
+    the compression its content was decompressed from (``wof_xpress4k``, see
+    ``core.wof``) once the first chunk has been read. Nothing is read before
+    the first chunk is asked for.
+    """
+
+    __slots__ = ("stored_as", "_chunks")
+
+    def __init__(self, read: Callable[["ListedChunks"], Iterator[bytes]]) -> None:
+        self.stored_as: Optional[str] = None
+        # A generator function: its body runs at the first chunk
+        self._chunks = read(self)
+
+    def __iter__(self) -> "ListedChunks":
+        return self
+
+    def __next__(self) -> bytes:
+        return next(self._chunks)
+
+
+def listed_stored_as(chunks: Any) -> Optional[str]:
+    """``stored_as`` of the chunks of ``open_listed_for_stream``; None for
+    chunks of an implementation that reads every file as it is stored."""
+    if isinstance(chunks, ListedChunks):
+        return chunks.stored_as
+    return None
+
+
+# NTFS attribute types (the numbers of the format, which The Sleuth Kit gives
+# as they are): the data streams and the reparse point
+_NTFS_ATTRIBUTE_DATA = 0x80
+_NTFS_ATTRIBUTE_REPARSE_POINT = 0xC0
+# A reparse point holds at most 16 KiB of data after its 8-byte header
+_REPARSE_POINT_MAX_SIZE = 8 + 16 * 1024
+
+
+def _attribute_name(info: Any) -> Optional[str]:
+    """The name of an attribute of The Sleuth Kit (a named data stream), or None."""
+    name = getattr(info, "name", None)
+    if isinstance(name, bytes):
+        return name.decode("utf-8", "replace")
+    return name if isinstance(name, str) else None
+
 
 _GLOB_WILDCARDS = re.compile(r"([*?\[])")
 # One level of a pattern in which every wildcard character is escaped
@@ -858,7 +909,9 @@ class EvidenceFS(ABC):
             ``(read_by, chunks)``: ``READ_BY_METADATA_ADDRESS`` or
             ``READ_BY_PATH``, and the chunks of the file content. An error of
             the read by path is raised while the chunks are read, as by
-            ``open_for_stream``.
+            ``open_for_stream``. An implementation that decompresses a file
+            that is stored compressed returns ``ListedChunks``, which says so
+            (``listed_stored_as``).
         """
         return READ_BY_PATH, self.open_for_stream(path, chunk_size)
 
@@ -1792,6 +1845,11 @@ class PyEwfTskFS(EvidenceFS):
         Unlike open_for_read() which loads entire file into memory,
         this reads and yields in chunks for streaming hash computation.
         """
+        file_obj, size = self._open_path_entry(path)
+        yield from self._stream_entry(file_obj, size, chunk_size)
+
+    def _open_path_entry(self, path: str) -> Tuple[Any, int]:
+        """The entry of a path and the size of its default data."""
         normalized = self._normalize(path)
         try:
             file_obj = self._fs.open(path=normalized)
@@ -1801,8 +1859,7 @@ class PyEwfTskFS(EvidenceFS):
         meta = file_obj.info.meta
         if meta is None or meta.size is None:
             raise FileNotFoundError(f"Unable to determine size for {path}")
-
-        yield from self._stream_entry(file_obj, meta.size, chunk_size)
+        return file_obj, meta.size
 
     @staticmethod
     def _stream_entry(file_obj: Any, size: int, chunk_size: int) -> Iterator[bytes]:
@@ -1859,13 +1916,94 @@ class PyEwfTskFS(EvidenceFS):
         path too; the first such error of this file system is logged as a
         warning, the others at debug level.
 
+        A file that Windows stores compressed through WOF (#228) has an
+        empty default data stream, which reads as zeros; its content is in
+        the stream ``WofCompressedData``. On NTFS, both ways read such a file
+        from that stream and decompress it (``core.wof``), and the chunks say
+        so (``ListedChunks.stored_as``). A WOF file whose content cannot be
+        read raises ``core.wof.WofError`` while the chunks are read: before
+        the first chunk for a fault of the reparse point or a missing stream,
+        after the chunks before it for a fault of a chunk.
+
         Returns:
-            ``(read_by, chunks)``, see ``EvidenceFS.open_listed_for_stream``.
+            ``(read_by, chunks)``, see ``EvidenceFS.open_listed_for_stream``;
+            the chunks are ``ListedChunks``.
         """
         file_obj = self._open_listed_entry(path, metadata_address, size)
         if file_obj is None:
-            return READ_BY_PATH, self.open_for_stream(path, chunk_size)
-        return READ_BY_METADATA_ADDRESS, self._stream_entry(file_obj, size, chunk_size)
+            return READ_BY_PATH, ListedChunks(
+                lambda listed: self._listed_path_chunks(listed, path, chunk_size)
+            )
+        return READ_BY_METADATA_ADDRESS, ListedChunks(
+            lambda listed: self._listed_entry_chunks(listed, file_obj, size, chunk_size)
+        )
+
+    def _listed_path_chunks(
+        self, listed: ListedChunks, path: str, chunk_size: int,
+    ) -> Iterator[bytes]:
+        """The chunks of a file of the file list read by its path."""
+        file_obj, size = self._open_path_entry(path)
+        yield from self._listed_entry_chunks(listed, file_obj, size, chunk_size)
+
+    def _listed_entry_chunks(
+        self, listed: ListedChunks, file_obj: Any, size: int, chunk_size: int,
+    ) -> Iterator[bytes]:
+        """The content of an opened entry: decompressed for a WOF file, its
+        default data otherwise."""
+        wof = self._wof_stream(file_obj)
+        if wof is None:
+            yield from self._stream_entry(file_obj, size, chunk_size)
+            return
+        algorithm, stream = wof
+        listed.stored_as = algorithm.stored_as
+
+        def read(offset: int, length: int) -> bytes:
+            return file_obj.read_random(offset, length, stream.type, stream.id)
+
+        yield from wof_chunks(read, int(stream.size), size, algorithm)
+
+    def _is_ntfs(self) -> bool:
+        """True if this file system is NTFS; False where that cannot be told."""
+        try:
+            ntfs = getattr(self._pytsk3, "TSK_FS_TYPE_NTFS", None)
+            ftype = getattr(getattr(self._fs, "info", None), "ftype", None)
+            return ntfs is not None and ftype is not None and int(ftype) == int(ntfs)
+        except Exception:
+            return False
+
+    def _wof_stream(self, file_obj: Any) -> Optional[Tuple[Any, Any]]:
+        """
+        ``(algorithm, info of the WofCompressedData attribute)`` for an entry
+        that WOF stores compressed; None for every other entry and on a file
+        system that is not NTFS.
+
+        Raises:
+            core.wof.WofError: the entry has a WOF reparse point, and its
+                content cannot be read (see ``core.wof.wof_algorithm``), or
+                it has no ``WofCompressedData`` stream.
+        """
+        if not self._is_ntfs():
+            return None
+        reparse = None
+        stream = None
+        for attribute in file_obj:
+            info = attribute.info
+            attribute_type = int(info.type)
+            if attribute_type == _NTFS_ATTRIBUTE_REPARSE_POINT and reparse is None:
+                reparse = info
+            elif attribute_type == _NTFS_ATTRIBUTE_DATA and _attribute_name(info) == WOF_STREAM_NAME:
+                stream = info
+        if reparse is None:
+            return None
+        raw = file_obj.read_random(
+            0, min(int(reparse.size), _REPARSE_POINT_MAX_SIZE), reparse.type, reparse.id,
+        )
+        algorithm = wof_algorithm(raw)
+        if algorithm is None:
+            return None
+        if stream is None:
+            raise WofError(f"the file has a WOF reparse point but no {WOF_STREAM_NAME} stream")
+        return algorithm, stream
 
     def _open_listed_entry(
         self, path: str, metadata_address: Optional[int], size: Optional[int],

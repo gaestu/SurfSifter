@@ -223,6 +223,7 @@ All artifact-parsing libraries are installed automatically:
 - binarycookies (Safari support)
 - ccl-chromium-reader (browser storage databases)
 - libesedb-python (IE/Edge ESE parsing)
+- libfwnt-python (files that Windows stores compressed, WOF: Filesystem Images)
 - pillow-heif (HEIC/HEIF decoding for image thumbnail previews)
 
 If HEIC/HEIF previews are missing, confirm `pillow-heif` can load in your runtime

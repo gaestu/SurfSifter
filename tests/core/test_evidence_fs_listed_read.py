@@ -11,6 +11,12 @@ path, as before.
 
 Here The Sleuth Kit is a stand-in (no image); the same on an image made by
 ``mkntfs`` is in ``tests/core/test_evidence_fs_listed_read_ntfs_image.py``.
+
+A file that Windows stores compressed through WOF (issue #228) reads as zeros
+from its default data stream. Both ways read it from its stream
+``WofCompressedData`` and decompress it, and the chunks say so
+(``stored_as``). ``open_for_stream`` of the other extractors is unchanged.
+The decompression itself is tested in ``tests/core/test_wof.py``.
 """
 from __future__ import annotations
 
@@ -22,8 +28,18 @@ import pytest
 from core.evidence_fs import (
     READ_BY_METADATA_ADDRESS,
     READ_BY_PATH,
+    ListedChunks,
     MountedFS,
     PyEwfTskFS,
+    listed_stored_as,
+)
+from core.wof import WofError
+from tests.fixtures.wof_data import (
+    NTFS_DATA,
+    NTFS_REPARSE_POINT,
+    compressible,
+    reparse_point,
+    wof_stream,
 )
 
 NTFS, EXT = 1, 8
@@ -327,3 +343,129 @@ class TestFolderEvidence:
         assert read_by == READ_BY_PATH
         with pytest.raises(FileNotFoundError):
             list(chunks)
+
+
+class WofEntry(Entry):
+    """An entry that WOF stores compressed: an empty default stream, a reparse
+    point and the stream ``WofCompressedData``, as Windows writes them."""
+
+    def __init__(
+        self,
+        content: bytes,
+        names: list[str],
+        *,
+        reparse: Optional[bytes] = None,
+        stream: Optional[bytes] = None,
+        stream_name: bytes = b"WofCompressedData",
+    ) -> None:
+        # The default data stream is sparse: zeros of the size of the file
+        super().__init__(bytes(len(content)), names)
+        self.reparse = reparse_point() if reparse is None else reparse
+        self.stream = wof_stream(content) if stream is None else stream
+        self.stream_name = stream_name
+        self.attribute_reads: list[tuple] = []
+
+    def __iter__(self):
+        yield from super().__iter__()
+        if self.stream_name is not None:
+            yield SimpleNamespace(info=SimpleNamespace(
+                type=NTFS_DATA, id=4, size=len(self.stream), name=self.stream_name,
+            ))
+        yield SimpleNamespace(info=SimpleNamespace(type=NTFS_REPARSE_POINT, id=5, size=len(self.reparse), name=None))
+
+    def read_random(self, offset: int, size: int, attribute_type=None, attribute_id=None) -> bytes:
+        if attribute_type in (NTFS_DATA, NTFS_REPARSE_POINT):
+            self.attribute_reads.append((attribute_type, attribute_id))
+            source = self.stream if attribute_type == NTFS_DATA else self.reparse
+            assert attribute_id == (4 if attribute_type == NTFS_DATA else 5)
+            return source[offset:offset + size]
+        return super().read_random(offset, size, attribute_type, attribute_id)
+
+
+WOF_CONTENT = compressible(3 * 4096 + 500)
+WOF_PATH = "/Program Files/WindowsApps/app/Assets/logo.png"
+
+
+def wof_image(entry: WofEntry, ftype: int = NTFS) -> tuple[PyEwfTskFS, Tsk]:
+    fs, tsk = image(a70=entry)
+    tsk.by_path[WOF_PATH] = entry
+    tsk.info = SimpleNamespace(ftype=ftype)
+    return fs, tsk
+
+
+class TestWofCompressedFile:
+    @pytest.mark.parametrize(
+        "address, read_by",
+        [(70, READ_BY_METADATA_ADDRESS), (None, READ_BY_PATH)],
+        ids=["by-address", "by-path"],
+    )
+    def test_content_is_decompressed_from_the_stream(self, address, read_by):
+        fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"]))
+
+        way, chunks = fs.open_listed_for_stream(WOF_PATH, metadata_address=address, size=len(WOF_CONTENT))
+
+        assert isinstance(chunks, ListedChunks)
+        assert listed_stored_as(chunks) is None  # nothing is read before the first chunk
+        assert (way, b"".join(chunks)) == (read_by, WOF_CONTENT)
+        assert listed_stored_as(chunks) == "wof_xpress4k"
+
+    def test_file_that_is_not_compressed_is_read_as_before(self):
+        fs, _ = image()
+
+        _, chunks = fs.open_listed_for_stream(PHOTO, metadata_address=64, size=len(PHOTO_DATA))
+
+        assert b"".join(chunks) == PHOTO_DATA
+        assert listed_stored_as(chunks) is None
+
+    def test_other_reparse_point_is_read_as_before(self):
+        """A cloud file of OneDrive: its default stream is read, as before."""
+        entry = WofEntry(WOF_CONTENT, ["logo.png"], reparse=reparse_point(tag=0x9000001A))
+        fs, _ = wof_image(entry)
+
+        _, chunks = fs.open_listed_for_stream(WOF_PATH, metadata_address=70, size=len(WOF_CONTENT))
+
+        assert b"".join(chunks) == bytes(len(WOF_CONTENT))
+        assert listed_stored_as(chunks) is None
+        assert entry.attribute_reads == [(NTFS_REPARSE_POINT, 5)]
+
+    def test_file_system_that_is_not_ntfs_has_no_wof(self):
+        entry = WofEntry(WOF_CONTENT, ["logo.png"])
+        fs, _ = wof_image(entry, ftype=EXT)
+
+        _, chunks = fs.open_listed_for_stream(WOF_PATH, size=len(WOF_CONTENT))
+
+        assert b"".join(chunks) == bytes(len(WOF_CONTENT))
+        assert entry.attribute_reads == []
+
+    @pytest.mark.parametrize(
+        "arguments, reason",
+        [
+            ({"stream_name": None}, "WOF reparse point but no WofCompressedData stream"),
+            ({"stream_name": b"wofcompresseddata"}, "no WofCompressedData stream"),
+            ({"reparse": reparse_point(provider=1)}, "stored in a WIM file"),
+            ({"reparse": reparse_point(algorithm=9)}, "algorithm 9 is not known"),
+            ({"stream": b"\x00" * 10}, "chunk table of 4 chunks"),
+        ],
+        ids=["no-stream", "other-stream-name", "wim", "algorithm", "damaged-stream"],
+    )
+    @pytest.mark.parametrize("address", [70, None], ids=["by-address", "by-path"])
+    def test_wof_file_that_cannot_be_read_raises_before_any_chunk(self, arguments, reason, address):
+        fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"], **arguments))
+
+        _, chunks = fs.open_listed_for_stream(WOF_PATH, metadata_address=address, size=len(WOF_CONTENT))
+
+        with pytest.raises(WofError, match=reason):
+            next(iter(chunks))
+
+    def test_open_for_stream_of_the_other_extractors_is_unchanged(self):
+        fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"]))
+
+        assert b"".join(fs.open_for_stream(WOF_PATH)) == bytes(len(WOF_CONTENT))
+
+    def test_chunks_of_another_implementation_have_no_stored_as(self, tmp_path):
+        (tmp_path / "a.jpg").write_bytes(PHOTO_DATA)
+
+        _, chunks = MountedFS(tmp_path).open_listed_for_stream("a.jpg")
+
+        assert listed_stored_as(chunks) is None
+        assert listed_stored_as(iter([b"x"])) is None

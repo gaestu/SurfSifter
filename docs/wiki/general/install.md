@@ -98,6 +98,7 @@ All artifact-parsing libraries are installed automatically with `poetry install`
 - binarycookies (Safari support)
 - ccl-chromium-reader (browser storage databases)
 - libesedb-python (IE/Edge ESE parsing)
+- libfwnt-python (files that Windows stores compressed, WOF: Filesystem Images)
 
 ## External Tools (Optional)
 Some features rely on external tools available on your system `PATH`.

@@ -58,6 +58,10 @@ cryptography = "^46.0.5"
 # MIT License - https://github.com/sethmlarson/truststore
 truststore = "^0.10.5"
 
+# Files that Windows stores compressed (WOF: XPRESS Huffman, LZX), read by Filesystem Images
+# LGPL-3.0-or-later License - https://github.com/libyal/libfwnt
+libfwnt-python = ">=20260602"
+
 [tool.poetry.group.dev.dependencies]
 pytest = "^7.4.4"
 pytest-qt = "^4.4.0"

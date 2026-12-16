@@ -8,6 +8,7 @@ Decoupled from main extractor to avoid GUI dependencies in worker code.
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Optional
 
 from core.output_paths import safe_name, safe_relative_path
@@ -69,3 +70,25 @@ def compute_preserved_rel_path(fs_path: str, prefix: Optional[str] = None) -> st
     """
     prefix_str = f"{prefix}/" if prefix else ""
     return f"{prefix_str}{safe_relative_path(fs_path, 200)}"
+
+
+def remove_partial_copy(error: BaseException, written_path: Optional[Path], rel_path: Optional[str]) -> str:
+    """
+    Remove the partly written output file of an image whose copy failed, and
+    return the reason for its ``failed_files`` entry (#228).
+
+    ``written_path`` is the output file the copy began, or None if the copy
+    failed before it was opened. A file that is left would be in the case
+    folder without an entry in the manifest; if it cannot be removed, the
+    reason names it.
+    """
+    reason = str(error)
+    if written_path is None:
+        return reason
+    try:
+        written_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return f"{reason} (the partly written copy {rel_path} could not be removed: {exc})"
+    return reason

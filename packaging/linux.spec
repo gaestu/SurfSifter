@@ -105,7 +105,7 @@ hiddenimports = (
 # cannot trace them automatically.
 for _opt_mod in [
     "brotli", "zstandard", "olefile", "LnkParse3", "binarycookies",
-    "ccl_chromium_reader", "regipy", "tldextract", "pillow_heif",
+    "ccl_chromium_reader", "regipy", "tldextract", "pillow_heif", "pyfwnt",
 ]:
     try:
         __import__(_opt_mod)

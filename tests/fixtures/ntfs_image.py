@@ -7,6 +7,11 @@ the three programs is missing (``PROGRAMS_MISSING``).
 
 ``ntfscp`` compares names with regard to case, so two names that differ only
 in case can be put into one folder, as in a case-sensitive folder of Windows.
+
+``ntfscp`` also writes a named data stream (``-N``) and an attribute of
+another type (``-a``): ``wof_files`` are put in as Windows stores a file
+compressed through WOF (issue #228), with a default stream of zeros, the
+stream ``WofCompressedData`` and a ``$REPARSE_POINT`` attribute.
 """
 from __future__ import annotations
 
@@ -26,8 +31,17 @@ PROGRAMS_MISSING = not (MKNTFS and NTFSCP and EWFACQUIRESTREAM)
 PROGRAMS_MISSING_REASON = "mkntfs, ntfscp (ntfs-3g) or ewfacquirestream (libewf-tools) is missing"
 
 
-def make_ntfs_e01(folder: Path, files: dict[str, bytes], megabytes: int = 8) -> Path:
-    """An E01 image of an NTFS file system with ``files`` (name -> content) in its root folder."""
+def make_ntfs_e01(
+    folder: Path,
+    files: dict[str, bytes],
+    megabytes: int = 8,
+    wof_files: Optional[dict[str, tuple[int, bytes, bytes]]] = None,
+) -> Path:
+    """An E01 image of an NTFS file system with ``files`` (name -> content) in its root folder.
+
+    ``wof_files``: name -> (size of the file, ``WofCompressedData`` stream,
+    reparse point), see ``tests/fixtures/wof_data.py``.
+    """
     raw = folder / "ntfs.raw"
     with open(raw, "wb") as handle:
         handle.truncate(megabytes * 1024 * 1024)
@@ -36,6 +50,16 @@ def make_ntfs_e01(folder: Path, files: dict[str, bytes], megabytes: int = 8) -> 
     for name, content in files.items():
         source.write_bytes(content)
         subprocess.run([NTFSCP, "-q", str(raw), str(source), name], check=True, capture_output=True)
+    for name, (size, stream, reparse) in (wof_files or {}).items():
+        for content, arguments in (
+            (bytes(size), []),
+            (stream, ["-N", "WofCompressedData"]),
+            (reparse, ["-a", "0xC0"]),
+        ):
+            source.write_bytes(content)
+            subprocess.run(
+                [NTFSCP, "-q", *arguments, str(raw), str(source), name], check=True, capture_output=True,
+            )
     return acquire_e01(folder, raw)
 
 
