@@ -97,9 +97,194 @@ def test_companions_lie_beside_the_copy_with_size_and_hashes(evidence, output_di
             "size_bytes": len(content),
             "md5": hashlib.md5(content).hexdigest(),
             "sha256": hashlib.sha256(content).hexdigest(),
+            "read_by": "path",
         }
         assert (output_dir / entry["extracted_path"]).read_bytes() == content
     assert manifest == new_manifest()
+
+
+class RecordingFS(MountedFS):
+    """A partition of an image (it has EWF paths) that records the listed reads."""
+
+    ewf_paths = ["/evidence/image.E01"]
+    partition_index = 2
+
+    def __init__(self, root) -> None:
+        super().__init__(root)
+        self.listed_reads: list[tuple] = []
+
+    def open_listed_for_stream(self, path, *, metadata_address=None, size=None, chunk_size=65536):
+        self.listed_reads.append((path, metadata_address, size))
+        return super().open_listed_for_stream(
+            path, metadata_address=metadata_address, size=size, chunk_size=chunk_size,
+        )
+
+
+def copy_companions(fs, output_dir, conn=None, evidence_id=None, partition_index=2):
+    names = OutputNames(output_dir, own_names=["manifest.json"])
+    return copy_sqlite_companions(
+        fs, "/" + DATABASE, copy_database(names), output_dir,
+        output_names=names, partition_index=partition_index,
+        manifest_data=new_manifest(), callbacks=mock_callbacks(),
+        evidence_conn=conn, evidence_id=evidence_id,
+    )
+
+
+class TestCompanionIsReadByItsOwnRow:
+    """A database read by its metadata address must not get the log of another
+    database whose path differs only in case, which a read by path can give
+    (issue #227): each companion is read with the file list row of its own path."""
+
+    WAL = "/" + DATABASE + "-wal"
+
+    def test_row_of_the_companion_reaches_the_read(self, evidence, output_dir, case_context, evidence_conn):
+        write_file(evidence, DATABASE + "-wal", b"log")
+        add_to_file_list(evidence_conn, case_context.evidence_id, self.WAL, 2, "4711-128-2", "fls", 3)
+        fs = RecordingFS(evidence)
+
+        [entry] = copy_companions(fs, output_dir, evidence_conn, case_context.evidence_id)
+
+        assert (self.WAL, 4711, 3) in fs.listed_reads
+        # The other two have no row: by path, and they are not there
+        assert sorted(fs.listed_reads) == sorted([
+            (self.WAL, 4711, 3),
+            ("/" + DATABASE + "-journal", None, None),
+            ("/" + DATABASE + "-shm", None, None),
+        ])
+        assert (entry["suffix"], entry["copy_status"], entry["read_by"]) == ("-wal", "ok", "path")
+
+    def test_row_of_a_path_that_differs_in_case_is_not_taken(self, evidence, output_dir, case_context, evidence_conn):
+        write_file(evidence, DATABASE + "-wal", b"log")
+        add_to_file_list(
+            evidence_conn, case_context.evidence_id, "/Users/alice/Profile/history-WAL", 2, "4711-128-2", "fls", 3,
+        )
+        fs = RecordingFS(evidence)
+
+        copy_companions(fs, output_dir, evidence_conn, case_context.evidence_id)
+
+        assert (self.WAL, None, None) in fs.listed_reads
+
+    @pytest.mark.parametrize(
+        "partition, source", [(3, "fls"), (2, "ftk"), (-1, "fls")],
+        ids=["another-partition", "not-written-by-fls", "no-partition-number"],
+    )
+    def test_row_without_a_usable_address_leads_to_the_read_by_path(
+        self, evidence, output_dir, case_context, evidence_conn, partition, source,
+    ):
+        write_file(evidence, DATABASE + "-wal", b"log")
+        add_to_file_list(evidence_conn, case_context.evidence_id, self.WAL, partition, "4711-128-2", source, 3)
+        fs = RecordingFS(evidence)
+
+        [entry] = copy_companions(fs, output_dir, evidence_conn, case_context.evidence_id)
+
+        assert (self.WAL, None, None) in fs.listed_reads
+        assert entry["copy_status"] == "ok"
+
+    def twin_rows(self, conn, evidence_id: int, *paths: str) -> None:
+        for number, path in enumerate(paths):
+            add_to_file_list(conn, evidence_id, path, 2, f"{100 + number}-128-2", "fls", 3)
+
+    def test_companion_of_a_database_whose_name_differs_only_in_case_is_not_taken(
+        self, evidence, output_dir, case_context, evidence_conn,
+    ):
+        """The folder has ``History``, ``HISTORY`` and ``HISTORY-wal``. The
+        Sleuth Kit resolves ``History-wal`` to ``HISTORY-wal`` (the folder
+        stand-in here has the file under the path that is read): that log
+        belongs to ``HISTORY``, which the file list has."""
+        write_file(evidence, DATABASE + "-wal", b"log of the other database")
+        folder = "/" + DATABASE.rsplit("/", 1)[0]
+        self.twin_rows(
+            evidence_conn, case_context.evidence_id,
+            "/" + DATABASE, f"{folder}/HISTORY", f"{folder}/HISTORY-wal",
+        )
+        fs = RecordingFS(evidence)
+        names = OutputNames(output_dir, own_names=["manifest.json"])
+        manifest, callbacks = new_manifest(), mock_callbacks()
+
+        entries = copy_sqlite_companions(
+            fs, "/" + DATABASE, copy_database(names), output_dir,
+            output_names=names, partition_index=2, manifest_data=manifest, callbacks=callbacks,
+            evidence_conn=evidence_conn, evidence_id=case_context.evidence_id,
+        )
+
+        assert entries == []
+        assert [path.name for path in output_dir.rglob("*-wal")] == []
+        # Not a failed copy: the database has no such companion
+        assert manifest == new_manifest()
+        [message] = [text for text in logged_texts(callbacks) if "not copied" in text]
+        assert f"{folder}/HISTORY" in message and self.WAL in message
+
+    def test_companion_written_in_another_case_is_taken_where_no_other_database_is_listed(
+        self, evidence, output_dir, case_context, evidence_conn,
+    ):
+        """A folder that is not case sensitive: the log was written under
+        another case of the name, and it is the log of this database."""
+        write_file(evidence, DATABASE + "-wal", b"log")
+        folder = "/" + DATABASE.rsplit("/", 1)[0]
+        self.twin_rows(evidence_conn, case_context.evidence_id, "/" + DATABASE, f"{folder}/history-WAL")
+        fs = RecordingFS(evidence)
+
+        [entry] = copy_companions(fs, output_dir, evidence_conn, case_context.evidence_id)
+
+        assert (entry["suffix"], entry["copy_status"], entry["read_by"]) == ("-wal", "ok", "path")
+
+    def test_database_path_written_in_another_case_than_its_row_keeps_its_companion(
+        self, evidence, output_dir, case_context, evidence_conn,
+    ):
+        """The file list has ``history`` and ``history-wal``; the caller
+        names the database ``History``. The row that differs only in case is
+        the database itself, not another one."""
+        write_file(evidence, DATABASE + "-wal", b"log")
+        folder = "/" + DATABASE.rsplit("/", 1)[0]
+        self.twin_rows(evidence_conn, case_context.evidence_id, f"{folder}/history", f"{folder}/history-wal")
+        fs = RecordingFS(evidence)
+
+        [entry] = copy_companions(fs, output_dir, evidence_conn, case_context.evidence_id)
+
+        assert (entry["suffix"], entry["copy_status"], entry["read_by"]) == ("-wal", "ok", "path")
+
+    def test_companion_with_a_row_of_its_own_is_taken_next_to_a_twin(
+        self, evidence, output_dir, case_context, evidence_conn,
+    ):
+        write_file(evidence, DATABASE + "-wal", b"log")
+        folder = "/" + DATABASE.rsplit("/", 1)[0]
+        self.twin_rows(
+            evidence_conn, case_context.evidence_id,
+            "/" + DATABASE, self.WAL, f"{folder}/HISTORY", f"{folder}/HISTORY-wal",
+        )
+        fs = RecordingFS(evidence)
+
+        [entry] = copy_companions(fs, output_dir, evidence_conn, case_context.evidence_id)
+
+        assert (self.WAL, 101, 3) in fs.listed_reads
+        assert (entry["suffix"], entry["copy_status"]) == ("-wal", "ok")
+
+    def test_without_evidence_database_it_is_read_by_path(self, evidence, output_dir):
+        write_file(evidence, DATABASE + "-wal", b"log")
+        fs = RecordingFS(evidence)
+
+        [entry] = copy_companions(fs, output_dir)
+
+        assert (self.WAL, None, None) in fs.listed_reads
+        assert (entry["copy_status"], entry["read_by"]) == ("ok", "path")
+
+    def test_file_list_that_cannot_be_read_leads_to_the_read_by_path(
+        self, evidence, output_dir, case_context, evidence_conn,
+    ):
+        write_file(evidence, DATABASE + "-wal", b"log")
+        add_to_file_list(evidence_conn, case_context.evidence_id, self.WAL, 2, "4711-128-2", "fls", 3)
+        fs = RecordingFS(evidence)
+
+        entries = copy_companions(
+            fs, output_dir, FileListFailure(evidence_conn, fail=lambda sql: True), case_context.evidence_id,
+        )
+
+        assert (self.WAL, None, None) in fs.listed_reads
+        # The two that are not there are failed copies, because the file list
+        # cannot say that they are not listed (#151)
+        assert [(entry["suffix"], entry["copy_status"]) for entry in entries] == [
+            ("-wal", "ok"), ("-journal", "error"), ("-shm", "error"),
+        ]
 
 
 def test_copy_in_a_subfolder_keeps_the_folder(evidence, output_dir):

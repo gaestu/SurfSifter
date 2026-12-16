@@ -52,6 +52,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
@@ -598,6 +599,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
                         "inode": match.inode,
                         "size_bytes": match.size_bytes,
                         "display_name": CHROMIUM_BROWSERS.get(browser, {}).get("display_name", "Embedded Chromium"),
+                        **listed_row(match),
                     }
                 )
 
@@ -654,7 +656,8 @@ class ChromiumAutofillExtractor(BaseExtractor):
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
-            file_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             dest_path.write_bytes(file_content)
 
             md5 = hashlib.md5(file_content).hexdigest()
@@ -683,6 +686,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 "artifact_type": "autofill",
                 "partition_index": partition_index,
                 "companion_files": companion_files,
+                **read.record(),
             }
 
         except Exception as e:

@@ -45,6 +45,7 @@ from extractors._shared.known_extensions import load_known_extensions, match_kno
 from extractors._shared.risk_classifier import calculate_risk_level
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from extractors._shared.listed_file_read import read_listed_file
 from .._discovery import discover_safari_files
 from .._parsers import (
     SafariExtension,
@@ -240,6 +241,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                                 manifest_data, callbacks, collector, evidence_id,
                                 multi=multi, artifact_type=artifact_type,
                                 output_names=output_names,
+                                row=file_data,
                             )
                             if file_info:
                                 if file_data.get("inode"):
@@ -266,10 +268,13 @@ class SafariExtensionsExtractor(BaseExtractor):
                                 manifest_data["notes"].append("Extraction cancelled by user")
                                 break
 
-                            # Copy Info.plist, and manifest.json if present
-                            for path, artifact_type in (
-                                (bundle["info_plist_path"], "appex_info_plist"),
-                                (bundle.get("manifest_json_path"), "appex_manifest_json"),
+                            # Copy Info.plist, and manifest.json if present,
+                            # each with its file list row (#227)
+                            for path, row, artifact_type in (
+                                (bundle["info_plist_path"], bundle.get("info_plist_row"),
+                                 "appex_info_plist"),
+                                (bundle.get("manifest_json_path"), bundle.get("manifest_json_row"),
+                                 "appex_manifest_json"),
                             ):
                                 if not path:
                                     continue
@@ -278,6 +283,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                                     manifest_data, callbacks, collector, evidence_id,
                                     multi=multi, artifact_type=artifact_type,
                                     output_names=output_names,
+                                    row=row,
                                 )
                                 if file_info:
                                     file_info["bundle_path"] = bundle["bundle_path"]
@@ -836,9 +842,12 @@ class SafariExtensionsExtractor(BaseExtractor):
         multi: bool,
         artifact_type: str,
         output_names: Optional[OutputNames] = None,
+        row: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Copy one file that the file list gives on ``partition_idx``.
+        Copy one file that the file list gives on ``partition_idx``, with
+        its file list row (``row``: a dict with the keys of ``listed_row``;
+        #227).
 
         Returns the file info, or None after recording a failed copy: a
         listed file that cannot be read leaves the run ``partial`` (#90).
@@ -849,6 +858,7 @@ class SafariExtensionsExtractor(BaseExtractor):
                 partition_index=partition_idx if multi else None,
                 artifact_type=artifact_type,
                 output_names=output_names,
+                row=row,
             )
         except Exception as exc:
             record_failed_copy(manifest_data, callbacks, source_path, partition_idx, exc)
@@ -867,8 +877,10 @@ class SafariExtensionsExtractor(BaseExtractor):
         partition_index: Optional[int] = None,
         artifact_type: str = "extensions_unknown",
         output_names: Optional[OutputNames] = None,
+        row: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        content = evidence_fs.read_file(source_path)
+        read = read_listed_file(evidence_fs, source_path, row)
+        content = read.content
 
         user = extract_user_from_path(source_path) or "unknown"
         profile = self._extract_profile(source_path, user=user)
@@ -912,6 +924,7 @@ class SafariExtensionsExtractor(BaseExtractor):
             "size_bytes": len(content),
             "partition_index": getattr(evidence_fs, "partition_index", None),
             "fs_type": getattr(evidence_fs, "fs_type", None),
+            **read.record(),
         }
 
     # ------------------------------------------------------------------ #

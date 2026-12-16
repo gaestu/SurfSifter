@@ -44,6 +44,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     one_row_per_path,
@@ -61,6 +62,7 @@ from .._patterns import (
     detect_browser_from_path,
 )
 from core.logging import get_logger
+from core.wof import WofError
 from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_urls,
@@ -525,8 +527,8 @@ class IEClassicHistoryExtractor(BaseExtractor):
             path_patterns=["%History.IE5%", "%Content.IE5%"],
             exclude_deleted=not include_deleted,
         )
-        # One row per path: read by its path, a deleted row of a path that
-        # has a live row would give the live file again (#159)
+        # One row per path: a deleted row is read by its path, and for a path
+        # that has a live row that would give the live file again (#159)
         result = one_row_per_path(result)
         if discovery_notes is not None:
             discovery_notes.extend(result.notes)
@@ -557,6 +559,7 @@ class IEClassicHistoryExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
             if files_list:
@@ -587,8 +590,9 @@ class IEClassicHistoryExtractor(BaseExtractor):
         filename = f"p{partition_index}_{safe_user}_{path_hash}_{original_name}"
 
         try:
-            file_content = evidence_fs.read_file(source_path)
-        except OSError as e:
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
+        except (OSError, WofError) as e:
             LOGGER.warning(
                 "Cannot read %s (file metadata exists but data is unreadable, "
                 "common for deleted/stub NTFS entries): %s",
@@ -623,6 +627,7 @@ class IEClassicHistoryExtractor(BaseExtractor):
             "logical_path": source_path,
             "user": user,
             "browser": file_info.get("browser", "ie"),
+            **read.record(),
         }
 
     def _parse_history_file(

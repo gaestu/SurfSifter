@@ -40,6 +40,7 @@ from ...._shared.sqlite_companions import (
     companion_stored_paths,
     copy_sqlite_companions,
 )
+from ...._shared.listed_file_read import read_listed_file
 from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path, get_browser_display_name
 from .._parsers import parse_history_visits, get_history_stats, cocoa_to_iso
@@ -227,6 +228,7 @@ class SafariHistoryExtractor(BaseExtractor):
                                     evidence_conn=evidence_conn,
                                     evidence_id=evidence_id,
                                     file_list_partition=partition_idx,
+                                    row=file_data,
                                 )
                                 if file_info:
                                     file_info["partition_index"] = partition_idx
@@ -536,9 +538,11 @@ class SafariHistoryExtractor(BaseExtractor):
         evidence_conn=None,
         evidence_id: Optional[int] = None,
         file_list_partition: Optional[int] = None,
+        row: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Extract a single file from evidence.
+        Extract a single file from evidence, with its file list row
+        (``row``, the dict of ``discover_safari_files``; #227).
 
         Returns the file info. Raises if the file cannot be read or written;
         the caller records the failed copy. The ``-wal``, ``-journal`` and
@@ -546,7 +550,8 @@ class SafariHistoryExtractor(BaseExtractor):
         file list has (on ``file_list_partition``) and that cannot be copied
         is recorded in ``manifest_data``.
         """
-        content = evidence_fs.read_file(path_str)
+        read = read_listed_file(evidence_fs, path_str, row)
+        content = read.content
 
         # Generate safe filename
         original_name = Path(path_str).name
@@ -591,6 +596,7 @@ class SafariHistoryExtractor(BaseExtractor):
             "md5": md5,
             "sha256": sha256,
             "size_bytes": len(content),
+            **read.record(),
         }
         if artifact_type == "history_db":
             # The journal files of the database, beside its copy (#151)

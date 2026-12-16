@@ -1268,6 +1268,8 @@ class FileListTab(QWidget):
             FileExportRequest(
                 file_path=fi["file_path"],
                 partition_index=fi.get("partition_index"),
+                metadata_address=fi.get("metadata_address"),
+                size_bytes=fi.get("listed_size"),
             )
             for fi in file_info
         ]
@@ -1350,7 +1352,7 @@ class FileListTab(QWidget):
                 evidence_conn,
                 log_id,
                 exit_code=0 if result.failed == 0 else 1,
-                stdout=f"exported={result.exported}, failed={result.failed}",
+                stdout=result.log_text(),
                 stderr=("\n".join(result.errors) if result.errors else None),
             )
         except Exception:

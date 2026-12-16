@@ -43,6 +43,7 @@ from .._patterns import (
     searched_patterns_line,
 )
 from ...._shared.listed_file_copy import remove_partial_output
+from ...._shared.listed_file_read import read_listed_file
 from .._parsers import extract_profile_from_path
 from ._schemas import (
     PATH_SEPARATOR,
@@ -486,7 +487,10 @@ def _parse_single_preferences_file(
         return result
 
     try:
-        content = evidence_fs.read_file(path_str)
+        # Found by a search of the partition, not by a file list row: read
+        # by its path (#227)
+        read = read_listed_file(evidence_fs, path_str)
+        content = read.content
     except Exception as e:
         LOGGER.debug("Failed to read %s: %s", path_str, e)
         return failed(f"the file could not be read: {e}")
@@ -525,6 +529,7 @@ def _parse_single_preferences_file(
         "sha256": hashlib.sha256(content).hexdigest(),
         "extension_count": 0,
         "parse_error": None,
+        **read.record(),
     }
     result["file_info"] = file_info
 

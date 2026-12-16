@@ -59,6 +59,7 @@ from ...._shared.file_list_discovery import (
     record_discovery_notes,
     record_skipped_partition,
 )
+from ...._shared.listed_file_read import read_listed_file
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._embedded_discovery import (
     discover_embedded_roots,
@@ -317,9 +318,9 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             try:
                 with open_listed_partition(evidence_fs, partition_index) as fs:
                     try:
-                        file_content = fs.read_file(match.file_path)
-                        if file_content is None:
-                            raise OSError("read_file returned None")
+                        # By the metadata address of its row (#227)
+                        read = read_listed_file(fs, match.file_path, match)
+                        file_content = read.content
 
                         md5 = hashlib.md5(file_content).hexdigest()
                         sha256 = hashlib.sha256(file_content).hexdigest()
@@ -353,6 +354,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                 "md5": md5,
                 "sha256": sha256,
                 "copy_status": "ok",
+                **read.record(),
             })
             copied += 1
             callbacks.on_log(

@@ -9,6 +9,7 @@ from PIL import Image
 from extractors.browser.safari.cache import SafariCacheExtractor
 from extractors.extractor_registry import ExtractorRegistry
 from tests.fixtures.file_list_discovery import add_to_file_list
+from tests.fixtures.listed_read_stand_in import ReadsListedByPath
 
 
 class _Callbacks:
@@ -28,7 +29,7 @@ class _Callbacks:
         return False
 
 
-class _FakeEvidenceFS:
+class _FakeEvidenceFS(ReadsListedByPath):
     def __init__(self, file_map: dict[str, bytes]):
         self.file_map = file_map
         self.fs_type = "HFS+"

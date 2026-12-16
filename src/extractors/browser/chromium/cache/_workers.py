@@ -14,10 +14,12 @@ import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from core.logging import get_logger
 from extractors._shared.extracted_paths import stored_path
+from extractors._shared.listed_file_copy import remove_partial_output
+from extractors._shared.listed_file_read import open_listed_file
 from extractors._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 
 LOGGER = get_logger("extractors.cache_simple.workers")
@@ -48,6 +50,9 @@ class ExtractionResult:
     entry_hash: Optional[str] = None  # 16-char hex hash from filename
     error: Optional[str] = None
     cache_type: Optional[str] = None  # disk_cache or cache_storage (#162)
+    # How the file was read, for its manifest entry: read_by, and stored_as
+    # for a file that was stored compressed (ListedFile.record, #227)
+    read_record: Optional[Dict[str, str]] = None
 
 
 def get_cache_file_type(filename: str) -> str:
@@ -94,7 +99,7 @@ def get_entry_hash_from_filename(filename: str) -> Optional[str]:
 
 
 def stream_copy_hash(
-    src_handle,
+    chunks: Iterable[bytes],
     dest_path: Path,
     compute_hash: bool = True
 ) -> Tuple[int, Optional[str], Optional[str]]:
@@ -104,8 +109,12 @@ def stream_copy_hash(
     Reads in chunks to avoid loading entire file into memory.
     Computes MD5 + SHA-256 inline with write operations in single pass.
 
+    The read of the file happens while the chunks are taken (#227), after
+    the destination was opened: a copy that fails leaves no partly written
+    destination file, and the error is raised.
+
     Args:
-        src_handle: File-like object from evidence_fs.open_for_read()
+        chunks: The chunks of the file (``open_listed_file(...).chunks``)
         dest_path: Destination path in workspace
         compute_hash: If False, skip hashing (for deferred hash mode)
 
@@ -115,16 +124,17 @@ def stream_copy_hash(
     md5 = hashlib.md5() if compute_hash else None
     sha256 = hashlib.sha256() if compute_hash else None
     size = 0
-    with open(dest_path, "wb") as dst:
-        while True:
-            chunk = src_handle.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            dst.write(chunk)
-            if compute_hash:
-                md5.update(chunk)
-                sha256.update(chunk)
-            size += len(chunk)
+    try:
+        with open(dest_path, "wb") as dst:
+            for chunk in chunks:
+                dst.write(chunk)
+                if compute_hash:
+                    md5.update(chunk)
+                    sha256.update(chunk)
+                size += len(chunk)
+    except BaseException:
+        remove_partial_output(dest_path)
+        raise
     return size, (md5.hexdigest() if md5 else None), (sha256.hexdigest() if sha256 else None)
 
 
@@ -268,9 +278,11 @@ def extraction_worker(
                 # Destination path
                 dest_path = profile_dir / filename
 
-                # Stream copy with inline hashes
-                with evidence_fs.open_for_read(source_path) as src:
-                    size_bytes, md5, sha256 = stream_copy_hash(src, dest_path, compute_hash)
+                # Stream copy with inline hashes. The cache files are found
+                # by a search of the partition, not by file list rows: the
+                # file is read by its path (#227)
+                listed = open_listed_file(evidence_fs, source_path, chunk_size=CHUNK_SIZE)
+                size_bytes, md5, sha256 = stream_copy_hash(listed.chunks, dest_path, compute_hash)
 
                 # Create result
                 result = ExtractionResult(
@@ -285,6 +297,7 @@ def extraction_worker(
                     file_type=file_type,
                     entry_hash=entry_hash,
                     cache_type=cache_dir_info.get("cache_type"),
+                    read_record=listed.record(),
                 )
 
             except Exception as e:

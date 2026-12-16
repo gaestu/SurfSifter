@@ -88,15 +88,16 @@ class NoSearchDirectory(MountedFS):
 
 
 class FailingReadFS(NoSearchFS):
-    """A partition on which reading some paths raises ``errors[path]``."""
+    """A partition on which reading some paths raises ``errors[path]``
+    (the listed read of #227 reads through ``open_for_stream``)."""
 
     errors: dict = {}
 
-    def read_file(self, path: str, *args, **kwargs):
+    def open_for_stream(self, path: str, *args, **kwargs):
         error = self.errors.get(path)
         if error is not None:
             raise error
-        return super().read_file(path, *args, **kwargs)
+        return super().open_for_stream(path, *args, **kwargs)
 
 
 def content(name: str, label: str = "partition 1") -> bytes:

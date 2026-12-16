@@ -52,6 +52,7 @@ from ...._shared.file_list_discovery import (
     FileListDiscoveryResult,
     abort_on_discovery_error,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import (
     FIREFOX_BROWSERS,
     extract_profile_from_path,
@@ -672,6 +673,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 "forensic_path": getattr(match, "forensic_path", None),
                 "inode": match.inode,
                 "display_name": display_name,
+                **listed_row(match),
             })
 
             callbacks.on_log(
@@ -717,8 +719,9 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         safe_profile = profile.replace(' ', '_').replace('/', '_').replace('.', '_')
 
         try:
-            # Use read_file (correct EvidenceFS API)
-            content = evidence_fs.read_file(logical_path)
+            # With the file list row of the file (#227)
+            read = read_listed_file(evidence_fs, logical_path, file_info)
+            content = read.content
 
             # Compute hashes
             md5 = hashlib.md5(content).hexdigest()
@@ -761,6 +764,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 "forensic_path": file_info.get("forensic_path"),
                 "inode": file_info.get("inode"),
                 "companion_files": companion_files,
+                **read.record(),
             }
 
         except Exception as e:

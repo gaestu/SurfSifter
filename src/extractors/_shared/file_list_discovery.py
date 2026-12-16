@@ -24,6 +24,7 @@ Usage:
         PartitionUnavailable,
         record_skipped_partition,
     )
+    from extractors._shared.listed_file_read import read_listed_file
 
     # Discover History files across all partitions
     result = discover_from_file_list(
@@ -32,13 +33,13 @@ Usage:
         path_patterns=["%Chrome%", "%Google%Chrome%"],
     )
 
-    # Read every file from the partition the file list gives for it, and
-    # skip a partition that cannot be read (#79, #90)
+    # Read every file from the partition the file list gives for it, with
+    # its row (#227), and skip a partition that cannot be read (#79, #90)
     for partition_idx, matches in sorted(result.matches_by_partition.items()):
         try:
             with open_listed_partition(evidence_fs, partition_idx) as fs:
                 for match in matches:
-                    data = fs.read_file(match.file_path)
+                    data = read_listed_file(fs, match.file_path, match).content
         except PartitionUnavailable as exc:
             record_skipped_partition(
                 manifest_data, callbacks, partition_idx,
@@ -56,14 +57,17 @@ import json
 import posixpath
 import re
 import sqlite3
+import string
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
+from core.evidence_fs import listed_metadata_address
 from core.logging import get_logger
 from .file_list_marks import is_realloc as _is_realloc
+from .listed_file_read import listed_row
 from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .path_utils import glob_pattern_to_regex, normalize_evidence_path
 
@@ -79,6 +83,9 @@ __all__ = [
     "discover_from_file_list",
     "discover_root_globs",
     "listed_file_states",
+    "listed_live_rows",
+    "listed_other_case_rows",
+    "same_listed_path",
     "one_row_per_path",
     "same_listed_partition",
     "LISTED",
@@ -198,6 +205,18 @@ class FileListMatch:
         inode: Inode number for direct extraction via icat (optional)
         size_bytes: File size in bytes (optional)
         extension: File extension (e.g., ".sqlite")
+        listed_address: The metadata address a read of the file may use
+            (``extractors._shared.listed_file_read``, #227): ``inode`` for a
+            row of a file that is not deleted, which ``fls`` wrote for a
+            partition with a number, else None. A row of a folder evidence,
+            of a CSV import of an older case (which can have the number of
+            another tool in its ``inode`` column), of a deleted file or
+            without a partition number has None and is read by its path
+            (the rule of ``core.evidence_fs.listed_metadata_address``).
+        listed_inode: The ``inode`` column as it is stored, where it is
+            text: on NTFS ``<MFT entry>-<attribute type>-<attribute id>``,
+            the attribute the row is of (for a row ``name:stream`` the
+            named stream). ``inode`` is the first part of it.
     """
     file_path: str
     file_name: str
@@ -209,10 +228,14 @@ class FileListMatch:
     # fls marked the deleted name "(deleted-realloc)": its metadata record is
     # allocated again and may describe another file now (#121)
     realloc: bool = False
+    listed_address: Optional[int] = None
+    listed_inode: Optional[str] = None
 
     def to_dict(self) -> Dict:
         """Convert to dictionary for extractor compatibility."""
         d = {
+            # What a read of the file needs (listed_file_read.listed_row)
+            **listed_row(self),
             "file_path": self.file_path,
             "file_name": self.file_name,
             "partition_index": self.partition_index,
@@ -673,8 +696,7 @@ def listed_file_states(
             # finds the few rows of these names. The result does not depend
             # on the order of the rows.
             query = (
-                "SELECT rowid, file_path, file_name, partition_index, inode, size_bytes,"
-                " extension, deleted, metadata FROM file_list"
+                f"SELECT {_MATCH_COLUMNS} FROM file_list"
                 f" WHERE +evidence_id = ? AND file_name IN ({placeholders})"
             )
             for row in evidence_conn.execute(query, [evidence_id, *chunk]):
@@ -694,6 +716,142 @@ def listed_file_states(
     return states
 
 
+def listed_live_rows(
+    evidence_conn: sqlite3.Connection,
+    evidence_id: int,
+    partition_index: Optional[int],
+    paths: Sequence[str],
+    *,
+    directory_evidence: bool = False,
+) -> Dict[str, FileListMatch]:
+    """
+    The file list row of evidence paths that an extractor worked out itself,
+    for a read by the metadata address of the row (#227).
+
+    For a file that is read without a row at hand, such as the ``-wal`` of a
+    database (``sqlite_companions``). A path gets its row only if the file
+    list has exactly one row of it that is not deleted, on
+    ``partition_index`` (as ``listed_file_states`` takes a partition), with
+    folder and name written as in the path: two names that differ only in
+    case are two files, and each is read by its own row. A path that differs
+    from every row in case, or that has two such rows, gets none and is read
+    by its path.
+
+    Args:
+        evidence_conn: Evidence database connection
+        evidence_id: Evidence ID of the file list rows
+        partition_index: Partition of the files
+        paths: Evidence paths, as the extractor reads them
+        directory_evidence: The evidence has no EWF paths
+
+    Returns:
+        Path (as given) -> its row. A path without exactly one row is not in
+        the result.
+
+    Raises:
+        FileListQueryError: If a query fails. No partial result is returned.
+    """
+    wanted: Dict[str, List[str]] = {}
+    for path in paths:
+        wanted.setdefault(_normalized_path(path), []).append(path)
+    lookup_names = sorted({
+        name for name in (_file_name(path) for path in paths)
+        if name and _is_sqlite_text(name)
+    })
+
+    found: Dict[str, List[FileListMatch]] = {}
+    try:
+        for start in range(0, len(lookup_names), MAX_PATTERNS_PER_QUERY):
+            chunk = lookup_names[start:start + MAX_PATTERNS_PER_QUERY]
+            placeholders = ", ".join("?" for _ in chunk)
+            # "+evidence_id": see listed_file_states
+            query = (
+                f"SELECT {_MATCH_COLUMNS} FROM file_list"
+                f" WHERE +evidence_id = ? AND file_name IN ({placeholders})"
+            )
+            for row in evidence_conn.execute(query, [evidence_id, *chunk]):
+                match = _row_to_match(row)
+                if match.deleted or not same_listed_partition(
+                    match.partition_index, partition_index, directory_evidence
+                ):
+                    continue
+                for path in wanted.get(_normalized_path(match.file_path), []):
+                    found.setdefault(path, []).append(match)
+    except sqlite3.Error as e:
+        LOGGER.error("file_list query failed: %s", e)
+        raise FileListQueryError(str(e)) from e
+    return {path: rows[0] for path, rows in found.items() if len(rows) == 1}
+
+
+# The letters that The Sleuth Kit takes as equal when it resolves a path
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def same_listed_path(first: str, second: str) -> bool:
+    """True if two evidence paths are the same path, written the same way
+    (``/`` or ``\\`` between parts and a leading ``/`` make no difference)."""
+    return _normalized_path(first) == _normalized_path(second)
+
+
+def listed_other_case_rows(
+    evidence_conn: sqlite3.Connection,
+    evidence_id: int,
+    partition_index: Optional[int],
+    path: str,
+    *,
+    directory_evidence: bool = False,
+) -> List[FileListMatch]:
+    """
+    The rows of the file list, not deleted, whose path differs from ``path``
+    only in the case of its letters (#227).
+
+    For a file that was read by a path the file list does not have as
+    written (``listed_live_rows`` gave no row): The Sleuth Kit resolves a
+    path without regard to the case of the ASCII letters, so the file that
+    was read is one of these rows. The caller decides whether it is the file
+    it meant (``sqlite_companions``).
+
+    No index compares names without case: the query reads every row of the
+    evidence. It is meant for the rare read above, not for every file.
+
+    Args:
+        evidence_conn: Evidence database connection
+        evidence_id: Evidence ID of the file list rows
+        partition_index: Partition of the file
+        path: Evidence path, as the extractor read it
+        directory_evidence: The evidence has no EWF paths
+
+    Raises:
+        FileListQueryError: If the query fails.
+    """
+    wanted = _normalized_path(path)
+    name = _file_name(path)
+    if not name or not _is_sqlite_text(name):
+        return []
+    key = wanted.translate(_ASCII_LOWER)
+    rows: List[FileListMatch] = []
+    try:
+        # "+evidence_id": see listed_file_states. NOCASE folds the ASCII
+        # letters only, as The Sleuth Kit does.
+        query = (
+            f"SELECT {_MATCH_COLUMNS} FROM file_list"
+            " WHERE +evidence_id = ? AND file_name = ? COLLATE NOCASE"
+        )
+        for row in evidence_conn.execute(query, [evidence_id, name]):
+            match = _row_to_match(row)
+            if match.deleted or not same_listed_partition(
+                match.partition_index, partition_index, directory_evidence
+            ):
+                continue
+            listed = _normalized_path(match.file_path)
+            if listed != wanted and listed.translate(_ASCII_LOWER) == key:
+                rows.append(match)
+    except sqlite3.Error as e:
+        LOGGER.error("file_list query failed: %s", e)
+        raise FileListQueryError(str(e)) from e
+    return rows
+
+
 def _may_hold_data(match: FileListMatch) -> bool:
     """A deleted row whose metadata record can hold data of its own: it has a
     metadata address other than 0 and is not listed with size 0 (the rule of
@@ -706,13 +864,14 @@ def one_row_per_path(
     wanted: Optional[Callable[[FileListMatch], bool]] = None,
 ) -> FileListDiscoveryResult:
     """
-    Keep one row per path and partition, for an extractor that reads a file
-    by its path and includes deleted rows (#159).
+    Keep one row per path and partition, for an extractor that includes
+    deleted rows (#159).
 
     The file list holds a live file and a deleted entry with the same path as
     two rows, and deleted entries of one path with different metadata
-    addresses as several rows. Read by path, all of them give one file: the
-    live one when the path has one. Per path and partition (folder and name
+    addresses as several rows. A deleted row is read by its path (it has no
+    ``listed_address``, #227), and read by path all of them give one file:
+    the live one when the path has one. Per path and partition (folder and name
     compared without case, as ``listed_file_states`` compares them) this
     keeps the live rows (a file system that tells case apart can have two),
     or one deleted row when the path has no live row: the first by
@@ -928,7 +1087,7 @@ def _build_discovery_query(
     params: List = [evidence_id]
 
     query_parts = [
-        "SELECT rowid, file_path, file_name, partition_index, inode, size_bytes, extension, deleted, metadata",
+        f"SELECT {_MATCH_COLUMNS}",
         "FROM file_list",
         "WHERE evidence_id = ?",
     ]
@@ -964,8 +1123,14 @@ def _build_discovery_query(
     return '\n'.join(query_parts), params
 
 
+# The columns of a file list query whose rows ``_row_to_match`` reads
+_MATCH_COLUMNS = (
+    "rowid, file_path, file_name, partition_index, inode, size_bytes, extension,"
+    " deleted, metadata, import_source"
+)
+
 def _row_to_match(row) -> FileListMatch:
-    """Convert a row of the discovery query (after its rowid) to a FileListMatch."""
+    """Convert a row of a file list query (``_MATCH_COLUMNS``) to a FileListMatch."""
     file_path = row[1] or ""
     file_name = row[2] or ""
     partition_index = row[3]
@@ -974,6 +1139,11 @@ def _row_to_match(row) -> FileListMatch:
     extension = row[6]
     deleted_flag = bool(row[7]) if row[7] else False
     realloc_flag = _is_realloc(row[8])
+
+    # The address a read may use (#224, #227), from the columns as they are
+    # stored: a row without a partition number (NULL) counts as partition 0
+    # below, and must not get an address by that
+    listed_address = listed_metadata_address(inode, row[9], partition_index, deleted=deleted_flag)
 
     # Handle None partition_index (legacy data)
     if partition_index is None:
@@ -1015,6 +1185,8 @@ def _row_to_match(row) -> FileListMatch:
         extension=extension,
         deleted=deleted_flag,
         realloc=realloc_flag,
+        listed_address=listed_address,
+        listed_inode=inode if isinstance(inode, str) else None,
     )
 
 
@@ -1570,7 +1742,7 @@ def open_listed_partition(evidence_fs, partition_index: Optional[int]) -> Iterat
         try:
             with open_listed_partition(evidence_fs, partition_index) as fs:
                 for match in matches:
-                    data = fs.read_file(match.file_path)
+                    data = read_listed_file(fs, match.file_path, match).content
         except PartitionUnavailable as exc:
             record_skipped_partition(
                 manifest_data, callbacks, partition_index,
@@ -1690,7 +1862,7 @@ def open_partition_for_extraction(
         for partition_idx in result.partitions_with_matches:
             with open_partition_for_extraction(ewf_paths, partition_idx) as fs:
                 for match in result.matches_by_partition[partition_idx]:
-                    data = fs.open_for_read(match.file_path).read()
+                    data = read_listed_file(fs, match.file_path, match).content
 
         # Evidence without EWF paths (directory evidence), partition_index=None:
         with open_partition_for_extraction(evidence_fs, None) as fs:

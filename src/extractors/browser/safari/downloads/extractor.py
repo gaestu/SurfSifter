@@ -33,6 +33,7 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
 )
+from ...._shared.listed_file_read import read_listed_file
 from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path
 from .._parsers import parse_downloads, get_download_stats
@@ -198,6 +199,7 @@ class SafariDownloadsExtractor(BaseExtractor):
                                     output_names=output_names,
                                     # Relative to the output folder, not the run folder (#174)
                                     stored_base=output_dir,
+                                    row=file_data,
                                 )
                                 if file_info:
                                     file_info["partition_index"] = partition_idx
@@ -479,9 +481,12 @@ class SafariDownloadsExtractor(BaseExtractor):
         partition_index: Optional[int] = None,
         output_names: Optional[OutputNames] = None,
         stored_base: Optional[Path] = None,
+        row: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Extract a single file from evidence."""
-        content = evidence_fs.read_file(path_str)
+        """Extract a single file from evidence, with its file list row
+        (``row``, the dict of ``discover_safari_files``; #227)."""
+        read = read_listed_file(evidence_fs, path_str, row)
+        content = read.content
 
         original_name = Path(path_str).name
         user = extract_user_from_path(path_str) or "unknown"
@@ -511,4 +516,5 @@ class SafariDownloadsExtractor(BaseExtractor):
             "md5": md5,
             "sha256": sha256,
             "size_bytes": len(content),
+            **read.record(),
         }

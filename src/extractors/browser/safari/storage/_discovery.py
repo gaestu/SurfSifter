@@ -20,6 +20,7 @@ from core.output_paths import OutputNames, safe_name
 
 from ...._shared.extracted_paths import stored_path
 from ...._shared.file_list_discovery import require_file_list
+from ...._shared.listed_file_read import read_listed_file
 from ...._shared.sqlite_companions import copy_sqlite_companions
 from .._discovery import discover_safari_files
 from core.logging import get_logger
@@ -183,7 +184,8 @@ def extract_storage_file(
 
     Args:
         evidence_fs: Evidence filesystem to read from.
-        loc: File location dict (from discovery).
+        loc: File location dict (from discovery), also the file list row
+            of the file for its read (the keys of ``listed_row``, #227).
         output_dir: Target directory for extracted files.
         callbacks: Optional ExtractorCallbacks.
         output_names: The names given in this run. A second file that would
@@ -196,13 +198,14 @@ def extract_storage_file(
 
     Returns:
         Enriched location dict with ``extracted_path``, ``md5``, ``sha256``,
-        ``copy_status`` fields.
+        ``copy_status`` fields, and ``read_by`` (``stored_as``) of the read.
     """
     result = dict(loc)
     path_str = loc["logical_path"]
 
     try:
-        content = evidence_fs.read_file(path_str)
+        read = read_listed_file(evidence_fs, path_str, loc)
+        content = read.content
 
         # Build safe filename with path hash for uniqueness
         original_name = Path(path_str).name
@@ -226,6 +229,7 @@ def extract_storage_file(
         result["sha256"] = sha256
         result["size_bytes"] = len(content)
         result["copy_status"] = "ok"
+        result.update(read.record())
 
         if callbacks:
             callbacks.on_log(f"Extracted: {path_str}", "debug")

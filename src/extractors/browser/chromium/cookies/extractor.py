@@ -41,6 +41,7 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
+from ...._shared.listed_file_read import read_listed_file
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -244,7 +245,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
         for partition_index, files in files_by_partition.items():
             try:
                 with open_listed_partition(evidence_fs, partition_index) as fs_to_use:
-                    for source_path, browser in files:
+                    for source_path, browser, row in files:
                         if callbacks.is_cancelled():
                             manifest_data["status"] = "cancelled"
                             manifest_data["notes"].append("Extraction cancelled by user")
@@ -258,6 +259,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
                                 fs_to_use, source_path, output_dir, browser, run_id,
                                 partition_index=partition_index,
                                 output_names=output_names,
+                                row=row,
                                 manifest_data=manifest_data,
                                 callbacks=callbacks,
                                 evidence_conn=evidence_conn,
@@ -273,7 +275,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
             except PartitionUnavailable as exc:
                 record_skipped_partition(
                     manifest_data, callbacks, partition_index,
-                    [source_path for source_path, _browser in files],
+                    [source_path for source_path, _browser, _row in files],
                     exc.reason, "cookie database",
                 )
                 file_index += len(files)
@@ -479,7 +481,9 @@ class ChromiumCookiesExtractor(BaseExtractor):
         The file list is the only source: no filesystem is searched.
 
         Returns:
-            Dict mapping partition_index -> list of (source_path, browser) tuples.
+            Dict mapping partition_index -> list of (source_path, browser,
+            match) tuples; the file list match goes with the path to the read
+            (#227).
 
         Raises:
             FileListMissingError: If the evidence has no file list
@@ -532,7 +536,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue
-                files_by_partition[partition].append((match.file_path, browser or "chromium"))
+                files_by_partition[partition].append((match.file_path, browser or "chromium", match))
 
         return files_by_partition
 
@@ -550,6 +554,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
         callbacks: Optional[ExtractorCallbacks] = None,
         evidence_conn=None,
         evidence_id: Optional[int] = None,
+        row: Any = None,
     ) -> Dict[str, Any]:
         """
         Extract a single cookie file from evidence.
@@ -557,7 +562,9 @@ class ChromiumCookiesExtractor(BaseExtractor):
         ``output_names`` holds the names given in this run: two files of the
         evidence never get the same copy. The ``-wal``, ``-journal`` and
         ``-shm`` files go beside the copy (#151); one that the file list has
-        and that cannot be copied is recorded in ``manifest_data``.
+        and that cannot be copied is recorded in ``manifest_data``. ``row``
+        is the file list match of the file (see ``listed_file_read``); without
+        it the file is read by its path.
 
         Returns:
             File info dict for manifest
@@ -575,8 +582,9 @@ class ChromiumCookiesExtractor(BaseExtractor):
         )
         local_filename = local_path.name
 
-        # Copy file from evidence using read_file
-        file_content = evidence_fs.read_file(source_path)
+        # Copy file from evidence, by the metadata address of its row (#227)
+        read = read_listed_file(evidence_fs, source_path, row)
+        file_content = read.content
         local_path.write_bytes(file_content)
 
         # The journal files of the database, beside its copy (#151)
@@ -604,6 +612,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
             "size_bytes": local_path.stat().st_size,
             "extracted_at": datetime.now(timezone.utc).isoformat(),
             "companion_files": companion_files,
+            **read.record(),
         }
 
         if partition_index is not None:

@@ -52,6 +52,7 @@ from ...._shared.file_list_discovery import (
 )
 from ...._shared.timestamps import webkit_to_datetime
 from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
@@ -574,6 +575,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
         return files_by_partition
@@ -624,8 +626,9 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
         }
 
         try:
-            # Read file from evidence
-            content = evidence_fs.read_file(logical_path)
+            # Read file from evidence, by the metadata address of its row (#227)
+            read = read_listed_file(evidence_fs, logical_path, file_info)
+            content = read.content
 
             # Write to output
             output_path.write_bytes(content)
@@ -634,6 +637,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
             result["md5"] = hashlib.md5(content).hexdigest()
             result["sha256"] = hashlib.sha256(content).hexdigest()
             result["file_size_bytes"] = len(content)
+            result.update(read.record())
 
         except Exception as e:
             result["copy_status"] = "error"

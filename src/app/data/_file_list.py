@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.database.helpers.sql_utils import LIKE_ESCAPE_CHAR, escape_like
+from core.evidence_fs import listed_metadata_address
 
 from ._base import BaseDataAccess
 from core.logging import get_logger
@@ -32,7 +33,7 @@ FILE_LIST_ANY_MATCH = "any"
 
 _FILE_LIST_ROW_COLUMNS = (
     "fl.id, fl.file_path, fl.file_name, fl.extension, fl.size_bytes, "
-    "fl.modified_ts, fl.deleted, fl.partition_index"
+    "fl.modified_ts, fl.deleted, fl.partition_index, fl.inode, fl.import_source"
 )
 
 # Association to an existing tag of this evidence: a non-empty Tags column.
@@ -183,6 +184,10 @@ def _row_to_dict(row: Any) -> Dict[str, Any]:
         "modified_ts": row[5] or "",
         "deleted": bool(row[6]),
         "partition_index": row[7],
+        # For the export of the file: the read by metadata address (#227);
+        # none for a deleted row, whose entry can belong to another file
+        "listed_size": row[4],
+        "metadata_address": listed_metadata_address(row[8], row[9], row[7], deleted=row[6]),
     }
 
 
@@ -211,7 +216,10 @@ class FileListQueryMixin(BaseDataAccess):
 
         Returns:
             Row dicts with keys id, file_path, file_name, extension,
-            size_bytes, modified_ts, deleted, partition_index
+            size_bytes, modified_ts, deleted, partition_index, and for the
+            export of the file ``listed_size`` (the size as stored, None if
+            the row has none) and ``metadata_address`` (the address a read
+            may use, ``core.evidence_fs.listed_metadata_address``)
         """
         if not self._evidence_db_exists(evidence_id):
             return []

@@ -11,6 +11,7 @@ import json
 import pytest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from tests.fixtures.listed_read_stand_in import listed_read_through_read_file
 
 
 class TestJumpListSourceTypeMatching:
@@ -117,6 +118,7 @@ class TestJumpListPathResolution:
         # Mock evidence_fs
         mock_fs = MagicMock()
         mock_fs.read_file = MagicMock(return_value=file_content)
+        listed_read_through_read_file(mock_fs)
         
         result = extractor._extract_file(mock_fs, file_info, output_dir, callbacks)
         

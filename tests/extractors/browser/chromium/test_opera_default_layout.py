@@ -284,7 +284,7 @@ def _discover(evidence_db, evidence_id, browsers):
     for name, extractor in (("cookies", ChromiumCookiesExtractor()), ("bookmarks", ChromiumBookmarksExtractor())):
         result = extractor._discover_files_multi_partition(evidence_db, evidence_id, browsers, callbacks)
         for items in result.values():
-            for path, browser in items:
+            for path, browser, _match in items:
                 found.append((path, name, browser, extract_profile_from_path(path)))
     result, _notes = ChromiumSessionsExtractor()._discover_files_multi_partition(
         evidence_db, evidence_id, browsers, callbacks

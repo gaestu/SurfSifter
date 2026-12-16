@@ -22,6 +22,7 @@ from core.logging import get_logger
 from ...callbacks import ExtractorCallbacks
 from ..._shared.file_list_discovery import discover_root_globs, require_file_list
 from ..._shared.listed_file_copy import copy_listed_files
+from ..._shared.listed_file_read import listed_row, read_record_of
 from ..._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 
 LOGGER = get_logger("extractors.system.registry.worker")
@@ -151,6 +152,8 @@ def run_registry_extraction(
             "filename": match.file_name,
             "logical_hive": logical_hive,
             "local_filename": f"hives/{local_name}",
+            # The hive is read by the metadata address of its row (#227)
+            **listed_row(match),
         })
         callbacks.on_log(
             f"Found {logical_hive} hive on partition {match.partition_index}: "
@@ -214,7 +217,9 @@ def _count(manifest: Dict[str, Any], copy_status: str) -> int:
 def _manifest_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     """
     Manifest entry of a hive. A hive that could not be copied has no
-    ``local_path``, so the ingestion does not look for its file.
+    ``local_path``, so the ingestion does not look for its file. A copied
+    hive has how it was read (``read_by``, and ``stored_as`` for a hive that
+    was stored compressed, #227).
     """
     result = {
         "original_path": entry["logical_path"],
@@ -231,6 +236,7 @@ def _manifest_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
             "md5": entry.get("md5"),
             "sha256": entry.get("sha256"),
         })
+        result.update(read_record_of(entry))
     else:
         result["error_message"] = entry.get("error_message")
     return result

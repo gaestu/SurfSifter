@@ -22,6 +22,7 @@ from typing import Dict, Any, List, Optional, Set, TYPE_CHECKING
 
 from core.output_paths import OutputNames, safe_name
 from ...._shared.extracted_paths import stored_path
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.sqlite_companions import copy_sqlite_companions
 
 from .._patterns import (
@@ -162,6 +163,7 @@ def discover_storage_multi_partition(
                     "partition_index": partition_idx,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 }
 
                 if partition_idx not in files_by_partition:
@@ -368,7 +370,8 @@ def extract_storage_file(
 
         callbacks.on_log(f"Copying {source_path} to {dest_name}", "info")
 
-        file_content = evidence_fs.read_file(source_path)
+        read = read_listed_file(evidence_fs, source_path, loc)
+        file_content = read.content
         dest_path.write_bytes(file_content)
 
         md5 = hashlib.md5(file_content).hexdigest()
@@ -397,6 +400,7 @@ def extract_storage_file(
             "sha256": sha256,
             "partition_index": partition_index,
             "companion_files": companion_files,
+            **read.record(),
         }
 
     except Exception as e:

@@ -82,6 +82,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
     abort_on_discovery_error,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 
 # Import local modules
 from ._schemas import (
@@ -623,6 +624,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
                     "fs_type": None,
+                    **listed_row(match),
                 })
 
                 callbacks.on_log(
@@ -650,6 +652,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
                     "fs_type": None,
+                    **listed_row(match),
                     "staged": "/staged/" in match.file_path,
                 })
 
@@ -805,7 +808,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
             # Read and write file
-            file_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             dest_path.write_bytes(file_content)
 
             # Calculate hashes
@@ -827,6 +831,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 "artifact_type": file_info.get("artifact_type", "extensions"),
                 "partition_index": partition_index,
                 "fs_type": file_info.get("fs_type"),
+                **read.record(),
             }
 
         except Exception as e:

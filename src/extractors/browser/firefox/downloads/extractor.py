@@ -46,6 +46,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
     abort_on_discovery_error,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
     get_browser_display_name,
@@ -647,6 +648,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 }
                 files_list.append(file_info)
 
@@ -700,7 +702,8 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
         # Read and write file
-        file_content = evidence_fs.read_file(source_path)
+        read = read_listed_file(evidence_fs, source_path, file_info)
+        file_content = read.content
         dest_path.write_bytes(file_content)
 
         # Calculate hashes
@@ -731,6 +734,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
             "fs_type": file_info.get("fs_type"),
             "forensic_path": file_info.get("forensic_path"),
             "companion_files": companion_files,
+            **read.record(),
         }
 
     def _parse_and_insert(

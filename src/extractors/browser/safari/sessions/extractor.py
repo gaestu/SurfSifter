@@ -36,6 +36,7 @@ from ...._shared.file_list_discovery import (
     PartitionUnavailable,
     record_failed_copy,
 )
+from ...._shared.listed_file_read import read_listed_file
 from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path
 from .._parsers import (
@@ -212,6 +213,7 @@ class SafariSessionsExtractor(BaseExtractor):
                                     output_names=output_names,
                                     # Relative to the output folder, not the run folder (#174)
                                     stored_base=output_dir,
+                                    row=file_data,
                                 )
                                 if file_info:
                                     file_info["partition_index"] = partition_idx
@@ -587,9 +589,12 @@ class SafariSessionsExtractor(BaseExtractor):
         partition_index: Optional[int] = None,
         output_names: Optional[OutputNames] = None,
         stored_base: Optional[Path] = None,
+        row: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Extract a single Safari session file from evidence."""
-        content = evidence_fs.read_file(path_str)
+        """Extract a single Safari session file from evidence, with its file
+        list row (``row``, the dict of ``discover_safari_files``; #227)."""
+        read = read_listed_file(evidence_fs, path_str, row)
+        content = read.content
 
         original_name = Path(path_str).name
         original_lower = original_name.lower()
@@ -629,6 +634,7 @@ class SafariSessionsExtractor(BaseExtractor):
             "size_bytes": len(content),
             "partition_index": getattr(evidence_fs, "partition_index", None),
             "fs_type": getattr(evidence_fs, "fs_type", None),
+            **read.record(),
         }
 
     def _build_tab_id_map(

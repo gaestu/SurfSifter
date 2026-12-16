@@ -38,11 +38,12 @@ from extractors.browser.safari.sessions import SafariSessionsExtractor
 from extractors.browser.safari.storage._discovery import extract_storage_file
 from extractors.browser.safari.top_sites import SafariTopSitesExtractor
 from tests.fixtures.file_list_discovery import add_to_file_list, mock_callbacks, write_file
+from tests.fixtures.listed_read_stand_in import ReadsListedByPath
 from tests.fixtures.short_hash_collisions import colliding_paths, short_hash
 
 
-class FakeFS:
-    """Evidence that serves the given paths."""
+class FakeFS(ReadsListedByPath):
+    """Evidence that serves the given paths (also to the listed read, #227)."""
 
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)

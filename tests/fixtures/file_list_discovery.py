@@ -206,6 +206,8 @@ class PartitionFS(MountedFS):
         self.ewf_paths = ewf_paths
         self.scanned_patterns: list[str] = []
         self.read_paths: list[str] = []
+        # (path, metadata address, size) of every listed read (#227)
+        self.listed_reads: list[tuple] = []
         self.walked_paths: list[str] = []
         self.closed = False
 
@@ -254,6 +256,15 @@ class PartitionFS(MountedFS):
         self.read_paths.append(path)
         return super().open_for_stream(path, chunk_size)
 
+    def open_listed_for_stream(self, path: str, *, metadata_address=None, size=None, chunk_size: int = 65536):
+        """A folder reads by path (through ``open_for_stream``, so the path is
+        in ``read_paths`` too); what the extractor handed in of the file list
+        row is kept in ``listed_reads``."""
+        self.listed_reads.append((path, metadata_address, size))
+        return super().open_listed_for_stream(
+            path, metadata_address=metadata_address, size=size, chunk_size=chunk_size,
+        )
+
     def walk_directory(self, dir_path: str):
         self.walked_paths.append(dir_path)
         return super().walk_directory(dir_path)
@@ -299,12 +310,14 @@ def add_to_file_list(
     partition_index: int,
     inode: Optional[str] = None,
     import_source: Optional[str] = None,
+    size_bytes: Optional[int] = None,
 ) -> None:
     """Add one row to the file list of a real evidence database.
 
     ``import_source`` is what wrote the row: fls generation writes ``fls``, and
     the CSV import that was removed with #103 wrote ``ftk``, ``encase`` or
-    ``generic``.
+    ``generic``. Only a row of ``fls`` with a partition number, an ``inode``
+    above 0 and a ``size_bytes`` can be read by its metadata address (#227).
     """
     file_name = path.rsplit("/", 1)[-1]
     extension = "." + file_name.rsplit(".", 1)[-1] if "." in file_name else None
@@ -312,12 +325,12 @@ def add_to_file_list(
         """
         INSERT INTO file_list
         (evidence_id, file_path, file_name, extension, import_source, import_timestamp,
-         partition_index, inode)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         partition_index, inode, size_bytes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             evidence_id, path, file_name, extension, import_source,
-            "2026-01-01T00:00:00+00:00", partition_index, inode,
+            "2026-01-01T00:00:00+00:00", partition_index, inode, size_bytes,
         ),
     )
     conn.commit()

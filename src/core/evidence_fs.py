@@ -47,6 +47,59 @@ class ListedChunks:
         return next(self._chunks)
 
 
+# ``import_source`` of a file list row that the File List extractor wrote from
+# the output of ``fls``
+LISTED_BY_FLS = "fls"
+
+
+def listed_metadata_address(
+    inode: Any, import_source: Any, partition_index: Any, *, deleted: Any,
+) -> Optional[int]:
+    """
+    The metadata address of a file list row that a read may use
+    (``EvidenceFS.open_listed_for_stream``), or None for the read by path.
+
+    The address is used only if all of these hold (#224, #227):
+
+    - The row is not of a deleted file. The entry of a deleted name that is
+      allocated again (``deleted-realloc``) belongs to another file now, and
+      that file often has the same name and can have the same size: it would
+      pass the checks of the read and count as proven.
+
+    - ``fls`` wrote the row (``import_source``). A row of a CSV import of an
+      older case can have the number of another tool in its ``inode``
+      column, and a row of a folder evidence has no address.
+    - The row has a partition number (0 for an image without a partition
+      table, 1 and above for a partition). An address belongs to the
+      partition it was listed for; a row without a number (-1, NULL) is read
+      from a partition that is chosen when it is opened.
+    - The address is above 0 (0 is ``$MFT`` on NTFS, #119).
+
+    Args:
+        inode: The ``inode`` column: a number, or on NTFS
+            ``"<MFT entry>-<attribute type>-<attribute id>"``
+        import_source: The ``import_source`` column
+        partition_index: The ``partition_index`` column
+        deleted: The ``deleted`` column. It has no default: every caller
+            says whether its row is of a deleted file.
+    """
+    if deleted or import_source != LISTED_BY_FLS:
+        return None
+    if isinstance(partition_index, bool) or not isinstance(partition_index, int) or partition_index < 0:
+        return None
+    if isinstance(inode, bool):
+        return None
+    if isinstance(inode, str):
+        # The first part is the number of the MFT entry
+        number = inode.split("-", 1)[0]
+        if not (number.isascii() and number.isdigit()):
+            return None
+        inode = int(number)
+    if not isinstance(inode, int) or inode <= 0:
+        return None
+    return inode
+
+
 def listed_stored_as(chunks: Any) -> Optional[str]:
     """``stored_as`` of the chunks of ``open_listed_for_stream``; None for
     chunks of an implementation that reads every file as it is stored."""
@@ -69,6 +122,16 @@ def _attribute_name(info: Any) -> Optional[str]:
     if isinstance(name, bytes):
         return name.decode("utf-8", "replace")
     return name if isinstance(name, str) else None
+
+
+@dataclass(frozen=True)
+class _NamedStream:
+    """A named ``$DATA`` attribute of an NTFS entry (an alternate data
+    stream): what The Sleuth Kit needs to read it, and its size."""
+
+    type: int
+    id: int
+    size: int
 
 
 _GLOB_WILDCARDS = re.compile(r"([*?\[])")
@@ -915,6 +978,32 @@ class EvidenceFS(ABC):
         """
         return READ_BY_PATH, self.open_for_stream(path, chunk_size)
 
+    def stat_listed(
+        self,
+        path: str,
+        *,
+        metadata_address: Optional[int] = None,
+        size: Optional[int] = None,
+    ) -> EvidenceFileStat:
+        """
+        The metadata of a file of the file list: of the entry that
+        ``open_listed_for_stream`` reads for the same row, so that the times
+        recorded for a file are those of the file whose content is copied
+        (#227).
+
+        This implementation takes the entry of the path (``stat``).
+
+        Args:
+            path: File path in evidence
+            metadata_address: Metadata address of the file list row, as for
+                ``open_listed_for_stream``
+            size: Size of the file list row in bytes
+
+        Raises:
+            FileNotFoundError: If the file does not exist
+        """
+        return self.stat(path)
+
     @property
     def has_fast_stat_walk(self) -> bool:
         """Return True if iter_all_files_with_stat is optimized in this implementation."""
@@ -1738,12 +1827,23 @@ class PyEwfTskFS(EvidenceFS):
             yield path
 
     def open_for_read(self, path: str) -> BinaryIO:
+        """
+        The content of a file, read into memory.
+
+        A path whose last part is ``name:stream`` on NTFS gives the content
+        of that named stream, see ``_path_stream``.
+        """
         normalized = self._normalize(path)
         file_object = self._fs.open(path=normalized)
         meta = getattr(file_object, "info", None)
         size = getattr(meta.meta, "size", None) if meta and meta.meta else None
         if size is None:
             raise FileNotFoundError(f"Unable to determine size for {path}")
+        stream = self._path_stream(file_object, path)
+        if stream is not None:
+            if stream.size == 0:
+                return io.BytesIO(b"")
+            return io.BytesIO(file_object.read_random(0, stream.size, stream.type, stream.id))
         if size == 0:
             return io.BytesIO(b"")
         data = file_object.read_random(0, size)
@@ -1774,6 +1874,10 @@ class PyEwfTskFS(EvidenceFS):
             - ctime_epoch: meta.ctime (metadata change time, NOT creation on Unix)
             - crtime_epoch: meta.crtime (creation time - NTFS $SI, ext4 crtime)
             - inode: meta.addr (MFT entry number / inode)
+
+        For a path whose last part is ``name:stream`` on NTFS, the size is
+        that of the named stream (``_path_stream``); the times and the
+        address are those of the entry, which a stream has no own.
         """
         normalized = self._normalize(path)
         try:
@@ -1781,19 +1885,48 @@ class PyEwfTskFS(EvidenceFS):
             meta = file_obj.info.meta
             if meta is None:
                 raise FileNotFoundError(f"No metadata for {path}")
-
-            return EvidenceFileStat(
-                size_bytes=meta.size if meta.size else 0,
-                mtime_epoch=float(meta.mtime) if meta.mtime else None,
-                atime_epoch=float(meta.atime) if meta.atime else None,
-                ctime_epoch=float(meta.ctime) if meta.ctime else None,
-                crtime_epoch=float(meta.crtime) if meta.crtime else None,
-                inode=meta.addr if meta.addr else None,
-                is_file=(meta.type == self._pytsk3.TSK_FS_META_TYPE_REG),
-                is_dir=(meta.type == self._pytsk3.TSK_FS_META_TYPE_DIR),
-            )
+            return self._entry_stat(meta, self._path_stream(file_obj, path))
         except IOError as e:
             raise FileNotFoundError(f"Cannot stat {path}: {e}") from e
+
+    def _entry_stat(self, meta: Any, stream: Optional[_NamedStream]) -> EvidenceFileStat:
+        """The metadata of an opened entry; the size is that of ``stream``
+        where the path or the row is of a named stream."""
+        size = stream.size if stream is not None else meta.size
+        return EvidenceFileStat(
+            size_bytes=size if size else 0,
+            mtime_epoch=float(meta.mtime) if meta.mtime else None,
+            atime_epoch=float(meta.atime) if meta.atime else None,
+            ctime_epoch=float(meta.ctime) if meta.ctime else None,
+            crtime_epoch=float(meta.crtime) if meta.crtime else None,
+            inode=meta.addr if meta.addr else None,
+            is_file=(meta.type == self._pytsk3.TSK_FS_META_TYPE_REG),
+            is_dir=(meta.type == self._pytsk3.TSK_FS_META_TYPE_DIR),
+        )
+
+    def stat_listed(
+        self,
+        path: str,
+        *,
+        metadata_address: Optional[int] = None,
+        size: Optional[int] = None,
+    ) -> EvidenceFileStat:
+        """
+        The metadata of a file of the file list: of the entry at the
+        metadata address of its row where that entry is proven to be the
+        listed file (the checks of ``open_listed_for_stream``), else of the
+        entry of the path (``stat``).
+
+        Two names of one folder that differ only in case are one entry for a
+        path (The Sleuth Kit resolves it without regard to case): ``stat``
+        gives the times of one of the two files for both, also for the one
+        whose content was read by its address.
+        """
+        opened = self._open_listed_entry(path, metadata_address, size)
+        if opened is None:
+            return self.stat(path)
+        file_obj, stream = opened
+        return self._entry_stat(file_obj.info.meta, stream)
 
     def iter_all_files(self) -> Iterator[str]:
         """
@@ -1844,12 +1977,18 @@ class PyEwfTskFS(EvidenceFS):
 
         Unlike open_for_read() which loads entire file into memory,
         this reads and yields in chunks for streaming hash computation.
-        """
-        file_obj, size = self._open_path_entry(path)
-        yield from self._stream_entry(file_obj, size, chunk_size)
 
-    def _open_path_entry(self, path: str) -> Tuple[Any, int]:
-        """The entry of a path and the size of its default data."""
+        A path whose last part is ``name:stream`` on NTFS gives the content
+        of that named stream, see ``_path_stream``.
+        """
+        file_obj, stream, size = self._open_path_entry(path)
+        yield from self._stream_entry(file_obj, size, chunk_size, stream)
+
+    def _open_path_entry(self, path: str) -> Tuple[Any, Optional[_NamedStream], int]:
+        """
+        The entry of a path, the named stream the path asks for (None for
+        the default data, see ``_path_stream``) and the size of what is read.
+        """
         normalized = self._normalize(path)
         try:
             file_obj = self._fs.open(path=normalized)
@@ -1859,19 +1998,100 @@ class PyEwfTskFS(EvidenceFS):
         meta = file_obj.info.meta
         if meta is None or meta.size is None:
             raise FileNotFoundError(f"Unable to determine size for {path}")
-        return file_obj, meta.size
+        stream = self._path_stream(file_obj, path)
+        if stream is not None:
+            return file_obj, stream, stream.size
+        return file_obj, None, meta.size
 
     @staticmethod
-    def _stream_entry(file_obj: Any, size: int, chunk_size: int) -> Iterator[bytes]:
-        """Yield the content of an opened file (its default data) in chunks."""
+    def _stream_entry(
+        file_obj: Any, size: int, chunk_size: int, stream: Optional[_NamedStream] = None,
+    ) -> Iterator[bytes]:
+        """Yield the content of an opened file in chunks: its default data,
+        or the named stream ``stream``."""
         offset = 0
         while offset < size:
             read_size = min(chunk_size, size - offset)
-            chunk = file_obj.read_random(offset, read_size)
+            if stream is None:
+                chunk = file_obj.read_random(offset, read_size)
+            else:
+                chunk = file_obj.read_random(offset, read_size, stream.type, stream.id)
             if not chunk:
                 break
             yield chunk
             offset += len(chunk)
+
+    def _path_stream(self, file_obj: Any, path: str) -> Optional[_NamedStream]:
+        """
+        The named stream that a path asks for, or None where it asks for the
+        default data of the entry (#227).
+
+        The file list has a row of its own for an alternate data stream of an
+        NTFS file, with the path ``name:stream`` (``pic.jpg:Zone.Identifier``).
+        For such a path The Sleuth Kit opens the entry of ``name``; it cuts
+        the last part of the path at its first colon. Read without the
+        attribute, that entry gives the default data: the content of the
+        file itself, under the path of the stream. So every read by path
+        asks here which attribute the path means.
+
+        - Not NTFS, or no colon in the last part: the default data.
+        - The last part is one of the ``$FILE_NAME`` names of the entry (a
+          name that has a colon itself, as a POSIX name can): the default
+          data.
+        - Otherwise the ``$DATA`` attribute named by what follows the first
+          colon, see ``_find_data_stream``.
+
+        Raises:
+            FileNotFoundError: the path names a stream that the entry does
+                not have. The default data is never given in its place.
+        """
+        name = self._normalize(path).rsplit("/", 1)[-1]
+        if ":" not in name or not self._is_ntfs():
+            return None
+        if name in self._ntfs_entry_names(file_obj):
+            return None
+        stream_name = name.split(":", 1)[1]
+        stream = self._find_data_stream(file_obj, stream_name)
+        if stream is None:
+            raise FileNotFoundError(
+                f"Cannot open {path}: the file has no data stream named {stream_name!r}"
+            )
+        return stream
+
+    @staticmethod
+    def _find_data_stream(
+        file_obj: Any, stream_name: str, exact_only: bool = False,
+    ) -> Optional[_NamedStream]:
+        """
+        The ``$DATA`` attribute of an entry with the name ``stream_name``,
+        or None.
+
+        The name as it is written wins. NTFS compares the names of
+        attributes without regard to case, as The Sleuth Kit does when it
+        resolves a path, so without ``exact_only`` a name that differs only
+        in case is taken too, if exactly one attribute has it.
+        """
+        if not stream_name:
+            return None
+        exact: List[_NamedStream] = []
+        other_case: List[_NamedStream] = []
+        for attribute in file_obj:
+            info = attribute.info
+            if int(info.type) != _NTFS_ATTRIBUTE_DATA:
+                continue
+            name = _attribute_name(info)
+            if not name:
+                continue
+            stream = _NamedStream(int(info.type), int(info.id), int(info.size))
+            if name == stream_name:
+                exact.append(stream)
+            elif name.lower() == stream_name.lower():
+                other_case.append(stream)
+        if len(exact) == 1:
+            return exact[0]
+        if not exact and not exact_only and len(other_case) == 1:
+            return other_case[0]
+        return None
 
     def open_listed_for_stream(
         self,
@@ -1898,13 +2118,18 @@ class PyEwfTskFS(EvidenceFS):
         - the file system is NTFS (another file system keeps no name in the
           entry, so the last check is not possible there);
         - the entry is a regular file and allocated;
-        - its size is ``size``, the size of the file list row;
         - one of the names in its ``$FILE_NAME`` attributes is the file name
-          of ``path``. A row of an alternate data stream (``name:stream``)
-          does not pass.
+          of ``path``, and the size of the entry is ``size``, the size of
+          the file list row;
+        - or, for a row of an alternate data stream (``name:stream``, #227):
+          ``name`` is one of those names, and the entry has exactly one
+          ``$DATA`` attribute named ``stream``, written the same way, whose
+          size is ``size``. That stream is read, by the address or by the
+          path (``_path_stream``); the content of the file itself is never
+          given for it.
 
-        Where the path names exactly one file, both ways read the default
-        data of the same entry, so the content is the same. They differ
+        Where the path names exactly one file, both ways read the same data
+        of the same entry, so the content is the same. They differ
         where two names of one folder differ only in case (a folder that is
         case sensitive, as WSL makes them) or a name is in a folder twice:
         The Sleuth Kit resolves a path without regard to case and takes the
@@ -1929,27 +2154,37 @@ class PyEwfTskFS(EvidenceFS):
             ``(read_by, chunks)``, see ``EvidenceFS.open_listed_for_stream``;
             the chunks are ``ListedChunks``.
         """
-        file_obj = self._open_listed_entry(path, metadata_address, size)
-        if file_obj is None:
+        opened = self._open_listed_entry(path, metadata_address, size)
+        if opened is None:
             return READ_BY_PATH, ListedChunks(
                 lambda listed: self._listed_path_chunks(listed, path, chunk_size)
             )
+        file_obj, stream = opened
         return READ_BY_METADATA_ADDRESS, ListedChunks(
-            lambda listed: self._listed_entry_chunks(listed, file_obj, size, chunk_size)
+            lambda listed: self._listed_entry_chunks(listed, file_obj, size, chunk_size, stream)
         )
 
     def _listed_path_chunks(
         self, listed: ListedChunks, path: str, chunk_size: int,
     ) -> Iterator[bytes]:
         """The chunks of a file of the file list read by its path."""
-        file_obj, size = self._open_path_entry(path)
-        yield from self._listed_entry_chunks(listed, file_obj, size, chunk_size)
+        file_obj, stream, size = self._open_path_entry(path)
+        yield from self._listed_entry_chunks(listed, file_obj, size, chunk_size, stream)
 
     def _listed_entry_chunks(
-        self, listed: ListedChunks, file_obj: Any, size: int, chunk_size: int,
+        self,
+        listed: ListedChunks,
+        file_obj: Any,
+        size: int,
+        chunk_size: int,
+        stream: Optional[_NamedStream] = None,
     ) -> Iterator[bytes]:
-        """The content of an opened entry: decompressed for a WOF file, its
-        default data otherwise."""
+        """The content of an opened entry: the named stream ``stream`` as it
+        is stored; without one, decompressed for a WOF file and the default
+        data otherwise."""
+        if stream is not None:
+            yield from self._stream_entry(file_obj, size, chunk_size, stream)
+            return
         wof = self._wof_stream(file_obj)
         if wof is None:
             yield from self._stream_entry(file_obj, size, chunk_size)
@@ -2007,8 +2242,11 @@ class PyEwfTskFS(EvidenceFS):
 
     def _open_listed_entry(
         self, path: str, metadata_address: Optional[int], size: Optional[int],
-    ) -> Optional[Any]:
-        """The entry at a metadata address if it is the listed file, else None."""
+    ) -> Optional[Tuple[Any, Optional[_NamedStream]]]:
+        """
+        The entry at a metadata address if it is the listed file, with the
+        named stream the row is of (None for the file itself); else None.
+        """
         for value in (metadata_address, size):
             if not isinstance(value, int) or isinstance(value, bool):
                 return None
@@ -2029,10 +2267,19 @@ class PyEwfTskFS(EvidenceFS):
                 return None
             if not int(meta.flags) & int(pytsk3.TSK_FS_META_FLAG_ALLOC):
                 return None
-            if meta.size != size:
-                return None
-            if name not in self._ntfs_entry_names(file_obj):
-                return None
+            stream: Optional[_NamedStream] = None
+            names = self._ntfs_entry_names(file_obj)
+            if name in names:
+                if meta.size != size:
+                    return None
+            else:
+                # A row of an alternate data stream: "name:stream"
+                base, colon, stream_name = name.partition(":")
+                if not colon or base not in names:
+                    return None
+                stream = self._find_data_stream(file_obj, stream_name, exact_only=True)
+                if stream is None or stream.size != size:
+                    return None
         except Exception as exc:
             # Not an error of the read: the file is read by its path. The
             # first one is a warning, so that a fault which sends every file
@@ -2044,7 +2291,7 @@ class PyEwfTskFS(EvidenceFS):
                 metadata_address, exc,
             )
             return None
-        return file_obj
+        return file_obj, stream
 
     def _ntfs_entry_names(self, file_obj: Any) -> Set[str]:
         """

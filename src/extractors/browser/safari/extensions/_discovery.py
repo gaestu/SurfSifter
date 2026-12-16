@@ -13,6 +13,7 @@ from extractors._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
 )
+from extractors._shared.listed_file_read import listed_row
 from .._patterns import extract_user_from_path
 from core.logging import get_logger
 
@@ -39,7 +40,10 @@ def discover_app_extensions(
         Dict mapping partition_index -> list of bundle dicts with keys:
         - bundle_path: path to .appex bundle
         - info_plist_path: path to Contents/Info.plist
+        - info_plist_row: ``listed_row`` of its file list row, for its
+          read (``read_listed_file``, #227)
         - manifest_json_path: optional path to manifest.json
+        - manifest_json_row: ``listed_row`` of its row, or None
         - partition_index: partition index
         - user: extracted username
         Empty when the file list has no matches.
@@ -92,15 +96,19 @@ def discover_app_extensions(
                 bundles[bundle_path] = {
                     "bundle_path": bundle_path,
                     "info_plist_path": None,
+                    "info_plist_row": None,
                     "manifest_json_path": None,
+                    "manifest_json_row": None,
                     "partition_index": partition_idx,
                     "user": user or "Default",
                 }
 
             if match.file_name == "Info.plist":
                 bundles[bundle_path]["info_plist_path"] = path
+                bundles[bundle_path]["info_plist_row"] = listed_row(match)
             elif match.file_name == "manifest.json":
                 bundles[bundle_path]["manifest_json_path"] = path
+                bundles[bundle_path]["manifest_json_row"] = listed_row(match)
 
         if bundles:
             if partition_idx not in bundles_by_partition:

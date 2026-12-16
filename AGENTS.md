@@ -47,6 +47,7 @@ Used in legal proceedings — integrity violations can invalidate evidence.
 - Hand a file, a folder or an address to the operating system yourself (`QDesktopServices.openUrl`, `QUrl.fromLocalFile`, `QUrl.fromUserInput`, `os.startfile`): use `app.common.local_files` for a file or folder (a file is opened only if its type is one that is shown or played) and `app.common.web_links` for an address (only `http` and `https`)
 - Add timestamps or randomness to `core/`
 - Open a file with Pillow yourself (`Image.open`, `ImageFile.Parser`, a plugin module): use `core.image_codecs.open_picture` (see "Pictures")
+- Read a file of the evidence in an extractor with `fs.read_file`, `fs.open_for_read` or `fs.open_for_stream`: use `extractors._shared.listed_file_read` (see "Reading a File of the Evidence")
 
 ---
 
@@ -101,6 +102,20 @@ One record of a log is one line. A log line can hold a file name, a path, a valu
 
 ### Pictures
 Pillow chooses its decoder by the content of a file, not by its name, and some of its plugins start a program (EPS starts Ghostscript). Every picture is opened with `core.image_codecs.open_picture`, which opens only the formats of `PICTURE_FORMATS` (JPEG, PNG, GIF, BMP, WebP, TIFF, ICO, and HEIF/AVIF where the plugin is registered). A file of another format raises `UnidentifiedImageError`, as an unreadable picture does. `tests/core/test_pictures_opened_with_fixed_formats.py` scans the source and fails on another way to open a file with Pillow.
+
+### Reading a File of the Evidence
+A read by path can give the content of another file: The Sleuth Kit resolves a path without regard to case and takes one entry, so two names of a folder that differ only in case (a case-sensitive folder, as WSL makes them) both give one file. A file list row has the metadata address of its file. `EvidenceFS.open_listed_for_stream` opens the entry at that address where it is proven to be the listed file (on NTFS: an allocated regular file of the listed size that has the name of the path) and reads by path where it is not. It reads the row of an alternate data stream (`name:stream`) as that stream, and a file that Windows stores compressed (WOF) decompressed.
+
+- Under `src/extractors`, read every file of the evidence with `extractors._shared.listed_file_read`: `read_listed_file(fs, path, row)` for the whole content, `open_listed_file(fs, path, row)` for chunks. Do not call `fs.read_file`, `fs.open_for_read` or `fs.open_for_stream`.
+- The row goes with the path: the `FileListMatch`, or the extractor's dict of the file with `**listed_row(match)` put in where the dict is made. Never pass `inode` as the address: only `FileListMatch.listed_address` says whether it may be used (a row of a file that is not deleted, which `fls` wrote, with a partition number; the rule is `core.evidence_fs.listed_metadata_address`).
+- A path the extractor worked out itself (a script that an extension manifest names) or found by a search of a partition (Chromium Cache, Extensions, Storage) has no row and is read without one, by its path. The `-wal`, `-journal` and `-shm` of a database are copied with `copy_sqlite_companions`, which reads each with the row of its own path and does not take the companion of another database whose name differs only in case.
+- Read the file from the file system of the partition of its row (`open_listed_partition`): the address belongs to that partition.
+- The manifest entry of the file takes `record()` of the read: `read_by` (`metadata_address` or `path`) and, for a file that was stored compressed, `stored_as`.
+- Times and size that are recorded for a file come from the same entry as its content: `stat_listed_file(fs, path, row)`, not `fs.stat(path)`.
+- Firefox Cache with `icat` is the one read that does not go through the helper: `icat` reads by the inode of the row (#120). For the row of an alternate data stream it is given the address with the attribute (`DiscoveredFile.icat_address`), so that it reads the stream.
+- No extractor asks what kind of evidence or file system it reads: a folder evidence reads by path whatever the row says.
+
+`tests/extractors/test_evidence_files_read_through_listed_read.py` scans `src/extractors` and fails on a read that does not go through the helper, also on `open_listed_for_stream` and `stat_listed` outside the helper and Filesystem Images. `tests/extractors/test_listed_row_reaches_the_read.py` runs every extractor and fails where the row of a file does not arrive at its read.
 
 ### Network
 All downloads route through `app.services.net_download.py`. URLs sanitized before fetch. `DownloadTask` writes outcomes to per-evidence `download_audit`.

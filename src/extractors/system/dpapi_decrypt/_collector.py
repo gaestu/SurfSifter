@@ -27,6 +27,7 @@ from core.logging import get_logger
 from ...callbacks import ExtractorCallbacks
 from ..._shared.file_list_discovery import discover_root_globs, require_file_list
 from ..._shared.listed_file_copy import copy_listed_files, safe_name
+from ..._shared.listed_file_read import listed_row, read_record_of
 
 LOGGER = get_logger("extractors.system.dpapi_decrypt._collector")
 
@@ -199,6 +200,8 @@ def collect_dpapi_evidence(
             "logical_path": match.file_path,
             "partition_index": partition,
             "inode": match.inode,
+            # The file is read by the metadata address of its row (#227)
+            **listed_row(match),
         }
 
         if pattern in hive_by_pattern:
@@ -328,7 +331,9 @@ def collect_dpapi_evidence(
 
 
 def _file_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
-    """``files`` entry of the manifest (read by the extracted_files audit)."""
+    """``files`` entry of the manifest (read by the extracted_files audit).
+    A copied file has how it was read (``read_by``, and ``stored_as`` for a
+    file that was stored compressed, #227)."""
     result = {
         "logical_path": entry["logical_path"],
         "partition_index": entry.get("partition_index"),
@@ -343,6 +348,7 @@ def _file_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
             "md5": entry.get("md5"),
             "sha256": entry.get("sha256"),
         })
+        result.update(read_record_of(entry))
     else:
         result["error_message"] = entry.get("error_message")
         result["error"] = entry.get("error_message")

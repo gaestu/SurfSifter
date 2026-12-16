@@ -77,6 +77,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._parsers import detect_browser_from_path, extract_profile_from_path
@@ -760,6 +761,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 }
 
                 if partition_index not in files_by_partition:
@@ -794,8 +796,10 @@ class ChromiumSyncDataExtractor(BaseExtractor):
             browser = file_info["browser"]
             profile = file_info["profile"]
 
-            # Read file content first to get hash for unique filename
-            file_content = evidence_fs.read_file(source_path)
+            # Read file content first to get hash for unique filename, by
+            # the metadata address of its row (#227)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             md5 = hashlib.md5(file_content).hexdigest()
             sha256 = hashlib.sha256(file_content).hexdigest()
             size = len(file_content)
@@ -838,6 +842,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 "partition_index": partition_index,
                 "accounts_preview": accounts_preview,
                 "devices_preview": devices_preview,
+                **read.record(),
             }
 
         except Exception as e:

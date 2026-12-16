@@ -11,6 +11,7 @@ from core.database.helpers.browser_config import get_browser_configs
 from extractors.browser.chromium._patterns import get_artifact_patterns
 from extractors.browser.chromium.config import ChromiumConfigExtractor
 from extractors.browser.chromium.config.extractor import MAX_CONFIG_FILE_BYTES
+from tests.fixtures.listed_read_stand_in import listed_read_through_read_file
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -91,6 +92,7 @@ class TestPatternsAndDiscovery:
         evidence_fs = Mock()
         evidence_fs.fs_type = "NTFS"
         evidence_fs.read_file.return_value = b'{"homepage":"https://example.com"}'
+        listed_read_through_read_file(evidence_fs)
         file_info = {
             "logical_path": "Users/alice/AppData/Local/Google/Chrome/User Data/Profile 1/Preferences",
             "browser": "chrome",

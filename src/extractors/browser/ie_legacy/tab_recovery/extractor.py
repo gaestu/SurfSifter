@@ -50,6 +50,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     one_row_per_path,
@@ -533,8 +534,8 @@ class IETabRecoveryExtractor(BaseExtractor):
             path_patterns=["%Recovery%Active%", "%Recovery%Last Active%", "%Recovery%Immersive%"],
             exclude_deleted=not include_deleted,
         )
-        # One row per path: read by its path, a deleted row of a path that
-        # has a live row would give the live file again (#159). Only the rows
+        # One row per path: a deleted row is read by its path, and for a path
+        # that has a live row that would give the live file again (#159). Only the rows
         # this extractor reads count (.dat files in Recovery paths).
         result = one_row_per_path(result, wanted=self._is_recovery_file)
         if discovery_notes is not None:
@@ -565,6 +566,7 @@ class IETabRecoveryExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
             if files_list:
@@ -615,7 +617,8 @@ class IETabRecoveryExtractor(BaseExtractor):
         filename = f"p{partition_index}_{safe_user}_{recovery_type}_{path_hash}_{original_name}"
 
         # Read and write file
-        file_content = evidence_fs.read_file(source_path)
+        read = read_listed_file(evidence_fs, source_path, file_info)
+        file_content = read.content
         # The hash is short: two paths with the same hash get numbered copies
         if output_names is None:
             output_names = OutputNames(output_dir, own_names=["manifest.json"])
@@ -636,6 +639,7 @@ class IETabRecoveryExtractor(BaseExtractor):
             "user": user,
             "browser": file_info.get("browser", "ie"),
             "recovery_type": recovery_type,
+            **read.record(),
         }
 
     def _parse_recovery_file(

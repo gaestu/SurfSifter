@@ -47,6 +47,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -65,6 +66,7 @@ from .._ese_reader import (
 )
 from .._timestamps import filetime_to_iso
 from core.logging import get_logger
+from core.wof import WofError
 from core.output_paths import OutputNames, safe_name
 from core.database import (
     insert_browser_history_rows,
@@ -675,6 +677,7 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
             if files_list:
@@ -741,8 +744,9 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
 
         # Try to read the file - may fail for sparse/deleted files (common in Windows.old)
         try:
-            file_content = evidence_fs.read_file(source_path)
-        except OSError as e:
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
+        except (OSError, WofError) as e:
             # Common for Windows.old files - sparse/no data blocks allocated
             error_reason = str(e)
             if "Invalid file offset" in error_reason:
@@ -757,7 +761,7 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                 "warning"
             )
 
-            return {
+            failed = {
                 "copy_status": "failed",
                 "error": error_reason,
                 "extracted_path": None,
@@ -765,8 +769,13 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                 "user": user,
                 "container_type": container_type,
                 "partition_index": partition_index,
-                "notes": "File exists in filesystem but has no readable data blocks (common in Windows.old)",
             }
+            if not isinstance(e, WofError):
+                # A WOF file that cannot be read has data; its error says why
+                failed["notes"] = (
+                    "File exists in filesystem but has no readable data blocks (common in Windows.old)"
+                )
+            return failed
 
         # The hash is short: two paths with the same hash get numbered copies
         if output_names is None:
@@ -788,6 +797,7 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
             "user": user,
             "container_type": container_type,
             "partition_index": partition_index,
+            **read.record(),
         }
 
     def _parse_history_container(

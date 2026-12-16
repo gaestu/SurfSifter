@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tuple, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from core.database import Database
@@ -57,6 +58,10 @@ class ExtractionResult:
     realloc: bool = False
     content_check: Optional[str] = None
     body_verified: Optional[bool] = None
+    # How the sequential and concurrent strategies read the file
+    # (``listed_file_read``, #227): ``read_by``, and ``stored_as`` for a file
+    # that was stored compressed. None when the file was not read that way.
+    read_record: Optional[Dict[str, str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to manifest entry dict (matches original extractor format)."""
@@ -101,6 +106,8 @@ class ExtractionResult:
             result["content_check"] = self.content_check
         if self.body_verified is not None:
             result["body_verified"] = self.body_verified
+        if self.read_record is not None:
+            result.update(self.read_record)
         return result
 
 
@@ -121,6 +128,11 @@ class IcatResult:
     timed_out: bool = False
 
 
+# The inode column of a file list row on NTFS, as fls writes it:
+# <MFT entry>-<attribute type>-<attribute id>
+_ATTRIBUTE_ADDRESS = re.compile(r"[0-9]+-[0-9]+-[0-9]+")
+
+
 @dataclass
 class DiscoveredFile:
     """A discovered cache file to be extracted."""
@@ -134,6 +146,13 @@ class DiscoveredFile:
     deleted: bool = False
     realloc: bool = False
     size_bytes: Optional[int] = None
+    # FileListMatch.listed_address of the row: with size_bytes, the row for
+    # the read of the sequential and concurrent strategies
+    # (``listed_file_read.open_listed_file`` takes the DiscoveredFile, #227)
+    listed_address: Optional[int] = None
+    # FileListMatch.listed_inode of the row: the inode column as stored,
+    # on NTFS "<MFT entry>-<attribute type>-<attribute id>" (see icat_address)
+    listed_inode: Optional[str] = None
 
     def __post_init__(self):
         # An inode below 1 is no inode: TSK gives 0 when an entry has no
@@ -141,6 +160,33 @@ class DiscoveredFile:
         # icat would copy that file under the cache file's path (#119).
         if self.inode is not None and self.inode < 1:
             self.inode = None
+
+    @property
+    def icat_address(self) -> Optional[Union[int, str]]:
+        """
+        What icat is given to read the file: its inode, or None without one.
+
+        For a row of an alternate data stream of an NTFS file
+        (``name:stream``) it is the address with the attribute, as the file
+        list has it (``<MFT entry>-<attribute type>-<attribute id>``): icat
+        then reads that stream. With the number of the entry alone, icat
+        reads the default data, the content of the file itself, which would
+        be stored under the path of the stream (#227). A row is taken as one
+        of a stream by the colon in its name; for a file whose own name has
+        a colon, the address names its default data, so the content is the
+        same as with the inode.
+        """
+        if self.inode is None:
+            return None
+        text = self.listed_inode
+        if (
+            ":" in self.path.rsplit("/", 1)[-1]
+            and isinstance(text, str)
+            and _ATTRIBUTE_ADDRESS.fullmatch(text)
+            and int(text.split("-", 1)[0]) == self.inode
+        ):
+            return text
+        return self.inode
 
     def __hash__(self):
         return hash((self.path, self.partition_index, self.inode))

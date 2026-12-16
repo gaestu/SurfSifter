@@ -471,3 +471,69 @@ def test_matches_column_and_filter_values(fl_case):
     values = data.list_file_list_filter_values(case.evidence_id)
     assert values["matches"] == ["list0", "list1"]
     assert values["extensions"] == ["dll"]
+
+
+def test_rows_carry_what_the_export_reads_a_file_by(fl_case):
+    """``metadata_address`` is the address a read may use, by the rule of
+    ``core.evidence_fs.listed_metadata_address`` (issue #227): only for a row
+    that fls wrote for a partition with a number."""
+    case, data, _ = fl_case
+    conn = _raw(data, case.evidence_id)
+    rows = [
+        # path, inode, import_source, partition_index, size_bytes
+        ("/export/by-address.jpg", "4711-128-2", "fls", 2, 5004),
+        ("/export/stream.jpg:Zone.Identifier", "4711-128-4", "fls", 2, 26),
+        ("/export/csv-import.jpg", "4711", "ftk", 2, 10),
+        ("/export/no-partition.jpg", "4711-128-2", "fls", -1, 10),
+        ("/export/mft.bin", "0-128-1", "fls", 2, 10),
+        ("/export/folder.jpg", None, "folder", -1, 10),
+        ("/export/no-size.jpg", "4712-128-2", "fls", 2, None),
+    ]
+    with conn:
+        for path, inode, source, partition, size in rows:
+            conn.execute(
+                "INSERT INTO file_list(evidence_id, file_path, file_name, size_bytes, inode, import_source,"
+                " partition_index, import_timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, 'now')",
+                (case.evidence_id, path, path.rsplit("/", 1)[-1], size, inode, source, partition),
+            )
+    conn.close()
+
+    listed = {
+        row["file_path"]: (row["metadata_address"], row["listed_size"], row["size_bytes"])
+        for row in data.list_file_list_rows(case.evidence_id, FileListFilterSpec(search="/export/"))
+    }
+
+    assert listed == {
+        "/export/by-address.jpg": (4711, 5004, 5004),
+        "/export/stream.jpg:Zone.Identifier": (4711, 26, 26),
+        "/export/csv-import.jpg": (None, 10, 10),
+        "/export/no-partition.jpg": (None, 10, 10),
+        "/export/mft.bin": (None, 10, 10),
+        "/export/folder.jpg": (None, 10, 10),
+        # The size as stored, so that a row without one is not read as an empty file
+        "/export/no-size.jpg": (4712, None, 0),
+    }
+
+
+def test_deleted_row_has_no_address_for_the_export(fl_case):
+    """The entry of a deleted name can belong to another file by now, with
+    the same name and size (``deleted-realloc``): exported by that address,
+    the other file would be written as the deleted one, and counted as read
+    by a proven address (issue #227)."""
+    case, data, _ = fl_case
+    conn = _raw(data, case.evidence_id)
+    with conn:
+        for path, deleted in (("/export/live.dat", 0), ("/export/gone.dat", 1)):
+            conn.execute(
+                "INSERT INTO file_list(evidence_id, file_path, file_name, size_bytes, inode, import_source,"
+                " partition_index, deleted, import_timestamp) VALUES (?, ?, ?, 10, '4711-128-2', 'fls', 2, ?, 'now')",
+                (case.evidence_id, path, path.rsplit("/", 1)[-1], deleted),
+            )
+    conn.close()
+
+    listed = {
+        row["file_path"]: (row["deleted"], row["metadata_address"])
+        for row in data.list_file_list_rows(case.evidence_id, FileListFilterSpec(search="/export/"))
+    }
+
+    assert listed == {"/export/live.dat": (False, 4711), "/export/gone.dat": (True, None)}

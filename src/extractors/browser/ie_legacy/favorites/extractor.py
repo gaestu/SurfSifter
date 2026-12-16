@@ -43,6 +43,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file, stat_listed_file
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -574,6 +575,7 @@ class IEFavoritesExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
             if files_list:
@@ -629,15 +631,16 @@ class IEFavoritesExtractor(BaseExtractor):
         crtime_epoch = None
         mtime_epoch = None
         try:
-            if hasattr(evidence_fs, 'stat'):
-                stat_info = evidence_fs.stat(source_path)
-                crtime_epoch = stat_info.crtime_epoch
-                mtime_epoch = stat_info.mtime_epoch
+            # Of the entry that is read below, with the same row (#227)
+            stat_info = stat_listed_file(evidence_fs, source_path, file_info)
+            crtime_epoch = stat_info.crtime_epoch
+            mtime_epoch = stat_info.mtime_epoch
         except Exception as e:
             LOGGER.debug("Failed to stat %s: %s", source_path, e)
 
         # Read and write file
-        file_content = evidence_fs.read_file(source_path)
+        read = read_listed_file(evidence_fs, source_path, file_info)
+        file_content = read.content
         # The hash is short: two paths with the same hash get numbered copies
         if output_names is None:
             output_names = OutputNames(output_dir, own_names=["manifest.json"])
@@ -661,6 +664,7 @@ class IEFavoritesExtractor(BaseExtractor):
             "folder_path": folder,
             "crtime_epoch": crtime_epoch,
             "mtime_epoch": mtime_epoch,
+            **read.record(),
         }
 
     def _parse_url_file(

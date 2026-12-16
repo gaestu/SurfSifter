@@ -14,6 +14,7 @@ import pytest
 import json
 from pathlib import Path
 from unittest.mock import Mock, MagicMock, patch
+from tests.fixtures.listed_read_stand_in import listed_read_through_read_file
 from typing import Dict, Any
 
 from extractors.browser.chromium.permissions import ChromiumPermissionsExtractor
@@ -283,6 +284,7 @@ class TestFilenameGeneration:
         """Filename should include partition index."""
         mock_fs = Mock()
         mock_fs.read_file = Mock(return_value=b'{}')
+        listed_read_through_read_file(mock_fs)
 
         file_info = {
             "logical_path": "/Users/test/Chrome/Default/Preferences",
@@ -307,6 +309,7 @@ class TestFilenameGeneration:
         """Filename should include path hash for uniqueness."""
         mock_fs = Mock()
         mock_fs.read_file = Mock(return_value=b'{}')
+        listed_read_through_read_file(mock_fs)
 
         file_info = {
             "logical_path": "/Users/test/Chrome/Default/Preferences",

@@ -57,6 +57,7 @@ from ...._shared.file_list_discovery import (
     require_file_list,
     abort_on_discovery_error,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import (
     FIREFOX_BROWSERS,
     extract_profile_from_path,
@@ -619,6 +620,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
                 callbacks.on_log(
@@ -672,7 +674,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
-            file_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             dest_path.write_bytes(file_content)
 
             md5 = hashlib.md5(file_content).hexdigest()
@@ -705,6 +708,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 "artifact_type": "autofill",
                 "partition_index": partition_index,
                 "companion_files": companion_files,
+                **read.record(),
             }
 
         except Exception as e:

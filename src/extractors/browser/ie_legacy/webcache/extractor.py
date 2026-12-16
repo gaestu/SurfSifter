@@ -50,6 +50,7 @@ from ...._shared.file_list_discovery import (
     same_listed_partition,
 )
 from ...._shared.listed_file_copy import remove_partial_output
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._patterns import (
     detect_browser_from_path,
@@ -57,6 +58,7 @@ from .._patterns import (
 )
 from .._ese_reader import check_ese_available
 from core.logging import get_logger
+from core.wof import WofError
 from core.output_paths import OutputNames, safe_name
 from ...._shared.run_id import run_id_for
 
@@ -589,6 +591,7 @@ class IEWebCacheExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
                 callbacks.on_log(
@@ -624,7 +627,8 @@ class IEWebCacheExtractor(BaseExtractor):
 
         Each database dict gets ``log_files``: one dict per file
         (``logical_path`` as the file list gives it, ``artifact_type``,
-        ``inode``, ``size_bytes``), in the order they are copied. A path
+        ``inode``, ``size_bytes`` and the keys of ``listed_row`` of its own
+        row, for its read), in the order they are copied. A path
         that the file list has more than once is taken once.
 
         Returns:
@@ -654,6 +658,8 @@ class IEWebCacheExtractor(BaseExtractor):
                     "artifact_type": artifact_type,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    # The row of the log for its read (#227)
+                    **listed_row(match),
                 },
             ))
 
@@ -708,8 +714,9 @@ class IEWebCacheExtractor(BaseExtractor):
         """
         source_path = file_info["logical_path"]
 
-        # Read and write file
-        file_content = evidence_fs.read_file(source_path)
+        # Read and write file, with the file list row of the database (#227)
+        read = read_listed_file(evidence_fs, source_path, file_info)
+        file_content = read.content
         if output_names is None:
             output_names = OutputNames(output_dir, own_names=["manifest.json"])
         dest_path = output_names.unique(
@@ -733,6 +740,7 @@ class IEWebCacheExtractor(BaseExtractor):
             "logical_path": source_path,
             "artifact_type": "webcache",
             "file_type": "database",
+            **read.record(),
         }
 
     def _extract_log_files(
@@ -755,7 +763,10 @@ class IEWebCacheExtractor(BaseExtractor):
         journal files for crash recovery.
 
         Files copied: those of ``file_info["log_files"]`` (see
-        ``_discover_log_files``), each read by the path the file list gives:
+        ``_discover_log_files``), each read with its own file list row
+        (``listed_file_read``, #227): by its metadata address where the entry
+        there is proven to be the listed file, else by the path the file list
+        gives:
             - V01.log: Current transaction log
             - V01.chk: Checkpoint file
             - V01tmp.log: Temporary transaction log
@@ -835,11 +846,12 @@ class IEWebCacheExtractor(BaseExtractor):
         }
         dest_path: Optional[Path] = None
         try:
-            log_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, log)
+            log_content = read.content
             dest_path = output_names.unique(safe_name(f"{prefix}{name}", 200), source_path)
             dest_path.write_bytes(log_content)
         except Exception as exc:  # noqa: BLE001 - every failure is a failed copy
-            if not isinstance(exc, OSError):
+            if not isinstance(exc, (OSError, WofError)):
                 LOGGER.error(
                     "Unexpected error while copying the WebCache log file %s",
                     log_safe(source_path, EVIDENCE_TEXT_LIMIT),
@@ -858,6 +870,7 @@ class IEWebCacheExtractor(BaseExtractor):
             md5=hashlib.md5(log_content).hexdigest(),
             sha256=hashlib.sha256(log_content).hexdigest(),
             extracted_path=stored_path(dest_path, output_dir),
+            **read.record(),
         )
         callbacks.on_log(f"Copied log file: {source_path}", "info")
         return entry

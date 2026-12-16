@@ -11,7 +11,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from threading import Event
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from core.logging import get_logger
 from extractors._shared.file_list_discovery import get_ewf_paths_from_evidence_fs
@@ -216,7 +216,9 @@ class IcatExtractionStrategy(ExtractionStrategy):
                 future = executor.submit(
                     self._run_icat_single,
                     e01_path=str(e01_path),
-                    inode=file.inode,
+                    # For the row of a named stream the address with its
+                    # attribute, so that icat reads the stream (#227)
+                    inode=file.icat_address,
                     output_path=output_path,
                     offset=offset,
                 )
@@ -342,7 +344,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
     def _run_icat_single(
         self,
         e01_path: str,
-        inode: int,
+        inode: Union[int, str],
         output_path: Path,
         offset: int = 0,
     ) -> IcatResult:
@@ -351,7 +353,8 @@ class IcatExtractionStrategy(ExtractionStrategy):
 
         Args:
             e01_path: Path to E01 image
-            inode: File inode number
+            inode: File inode number, or for the row of a named stream the
+                address with the attribute (``DiscoveredFile.icat_address``)
             output_path: Destination path
             offset: Partition offset in sectors
 
@@ -381,7 +384,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
 
             stderr, truncated = _decode_stderr(result.stderr)
             if result.returncode != 0:
-                LOGGER.debug("icat failed for inode %d: %s", inode, stderr)
+                LOGGER.debug("icat failed for inode %s: %s", inode, stderr)
                 # Remove partial file
                 remove_partial_output(output_path)
                 return IcatResult(
@@ -405,7 +408,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
             )
 
         except subprocess.TimeoutExpired as e:
-            LOGGER.warning("icat timeout for inode %d", inode)
+            LOGGER.warning("icat timeout for inode %s", inode)
             remove_partial_output(output_path)
             stderr, truncated = _decode_stderr(e.stderr)
             return IcatResult(
@@ -417,7 +420,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
                 timed_out=True,
             )
         except Exception as e:
-            LOGGER.error("icat error for inode %d: %s", inode, e)
+            LOGGER.error("icat error for inode %s: %s", inode, e)
             remove_partial_output(output_path)
             return IcatResult(success=False, error=str(e), command=cmd)
 

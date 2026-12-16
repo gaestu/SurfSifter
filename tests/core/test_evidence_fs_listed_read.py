@@ -17,6 +17,12 @@ from its default data stream. Both ways read it from its stream
 ``WofCompressedData`` and decompress it, and the chunks say so
 (``stored_as``). ``open_for_stream`` of the other extractors is unchanged.
 The decompression itself is tested in ``tests/core/test_wof.py``.
+
+A row of an alternate data stream (``name:stream``, issue #227) is read as
+that stream, by its metadata address and by its path, also by ``open_for_read``,
+``open_for_stream`` and ``stat``. The Sleuth Kit opens the entry of ``name``
+for such a path; read without the attribute it gave the content of the file
+itself.
 """
 from __future__ import annotations
 
@@ -75,8 +81,12 @@ class Entry:
         size: Optional[int] = None,
         raw_names: Optional[list[bytes]] = None,
         has_meta: bool = True,
+        streams: Optional[list[tuple[str, bytes]]] = None,
     ) -> None:
         self.data = data
+        # Named ``$DATA`` attributes (alternate data streams), ids from 20 on
+        self.streams = streams or []
+        self.stream_reads: list[int] = []
         self._name_attributes = raw_names if raw_names is not None else [file_name_attribute(n) for n in names]
         meta = SimpleNamespace(type=meta_type, flags=flags, size=len(data) if size is None else size)
         self.info = SimpleNamespace(meta=meta if has_meta else None)
@@ -86,10 +96,17 @@ class Entry:
         for number, raw in enumerate(self._name_attributes):
             yield SimpleNamespace(info=SimpleNamespace(type=FILE_NAME, id=10 + number, size=len(raw)))
         yield SimpleNamespace(info=SimpleNamespace(type=DATA, id=2, size=len(self.data)))
+        for number, (name, content) in enumerate(self.streams):
+            yield SimpleNamespace(info=SimpleNamespace(
+                type=DATA, id=20 + number, size=len(content), name=name.encode("utf-8"),
+            ))
 
     def read_random(self, offset: int, size: int, attribute_type=None, attribute_id=None) -> bytes:
         if attribute_type is None:
             return self.data[offset:offset + size]
+        if attribute_type == DATA and attribute_id >= 20:
+            self.stream_reads.append(attribute_id)
+            return self.streams[attribute_id - 20][1][offset:offset + size]
         assert attribute_type == FILE_NAME
         return self._name_attributes[attribute_id - 10][offset:offset + size]
 
@@ -306,17 +323,6 @@ class TestReadByPath:
 
         self.assert_read_by_path(fs, tsk, metadata_address=65, size=len(PHOTO_DATA))
 
-    def test_row_of_an_alternate_data_stream(self):
-        """``name:stream`` has the address of the file; it is read as before."""
-        stream_path = f"{PHOTO}:Zone.Identifier"
-        fs, tsk = image()
-        tsk.by_path[stream_path] = tsk.by_path[PHOTO]
-
-        read_by, content = read(fs, stream_path, metadata_address=64, size=len(PHOTO_DATA))
-
-        assert (read_by, content) == (READ_BY_PATH, PHOTO_DATA)
-        assert tsk.opened_paths == [stream_path]
-
     def test_error_of_the_read_by_path_is_raised_while_reading(self):
         fs, _ = image()
 
@@ -325,6 +331,180 @@ class TestReadByPath:
         assert read_by == READ_BY_PATH
         with pytest.raises(FileNotFoundError):
             list(chunks)
+
+
+ZONE = b"[ZoneTransfer]\r\nZoneId=3\r\n" + b"z" * 7000   # another size than PHOTO_DATA
+HIDDEN = b"\xff\xd8\xff\xe0" + b"h" * 3000
+STREAM_PATH = f"{PHOTO}:Zone.Identifier"
+
+
+def stream_image(streams=None, names=None, ftype: int = NTFS) -> tuple[PyEwfTskFS, Tsk, Entry]:
+    """PHOTO at address 64 with named streams. The Sleuth Kit opens the entry
+    of the file for every path ``PHOTO:<stream>``, as it does on an image."""
+    entry = Entry(
+        PHOTO_DATA, names or ["photo.jpg", "PHOTO~1.JPG"],
+        streams=[("Zone.Identifier", ZONE), ("x.jpg", HIDDEN)] if streams is None else streams,
+    )
+    tsk = Tsk({PHOTO: entry}, {64: entry}, ftype=ftype)
+    for name, _ in entry.streams:
+        tsk.by_path[f"{PHOTO}:{name}"] = entry
+    fs = object.__new__(PyEwfTskFS)
+    fs._fs = tsk
+    fs._pytsk3 = PYTSK3
+    return fs, tsk, entry
+
+
+class TestRowOfAnAlternateDataStream:
+    """``name:stream`` gives the bytes of the stream, never those of the file (#227)."""
+
+    def test_by_its_address_the_stream_is_read_and_no_path_is_resolved(self):
+        fs, tsk, entry = stream_image()
+
+        read_by, content = read(fs, STREAM_PATH, metadata_address=64, size=len(ZONE))
+
+        assert (read_by, content) == (READ_BY_METADATA_ADDRESS, ZONE)
+        assert tsk.opened_paths == []
+        assert set(entry.stream_reads) == {20}
+
+    def test_second_stream_of_the_entry(self):
+        fs, _, _ = stream_image()
+
+        assert read(fs, f"{PHOTO}:x.jpg", metadata_address=64, size=len(HIDDEN)) == (
+            READ_BY_METADATA_ADDRESS, HIDDEN,
+        )
+
+    def test_by_its_path_the_stream_is_read(self):
+        fs, tsk, _ = stream_image()
+
+        read_by, content = read(fs, STREAM_PATH)
+
+        assert (read_by, content) == (READ_BY_PATH, ZONE)
+        assert tsk.opened_paths == [STREAM_PATH]
+
+    def test_stream_is_read_in_chunks(self):
+        fs, _, _ = stream_image()
+
+        for arguments in ({}, {"metadata_address": 64, "size": len(ZONE)}):
+            _, chunks = fs.open_listed_for_stream(STREAM_PATH, chunk_size=1000, **arguments)
+            sizes = [len(chunk) for chunk in chunks]
+            assert sizes == [1000] * (len(ZONE) // 1000) + [len(ZONE) % 1000]
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"metadata_address": 64, "size": len(PHOTO_DATA)},   # the size of the file itself
+            {"metadata_address": 64, "size": len(ZONE) + 1},
+            {"metadata_address": 0, "size": len(ZONE)},
+            {"metadata_address": None, "size": len(ZONE)},
+        ],
+        ids=["size-of-the-file", "another-size", "address-0", "no-address"],
+    )
+    def test_address_that_is_not_proven_leads_to_the_stream_by_path(self, arguments):
+        fs, tsk, _ = stream_image()
+
+        assert read(fs, STREAM_PATH, **arguments) == (READ_BY_PATH, ZONE)
+        assert tsk.opened_paths == [STREAM_PATH]
+
+    def test_entry_of_another_file_at_the_address_leads_to_the_stream_by_path(self):
+        fs, tsk, _ = stream_image()
+        tsk.by_address[65] = Entry(OTHER_DATA, ["other.png"], streams=[("Zone.Identifier", ZONE)])
+
+        assert read(fs, STREAM_PATH, metadata_address=65, size=len(ZONE)) == (READ_BY_PATH, ZONE)
+
+    def test_by_address_the_name_of_the_stream_must_be_written_the_same_way(self):
+        fs, tsk, _ = stream_image()
+        other_case = f"{PHOTO}:zone.identifier"
+        tsk.by_path[other_case] = tsk.by_path[PHOTO]
+
+        # By path the name is compared without case, as The Sleuth Kit and NTFS do
+        assert read(fs, other_case, metadata_address=64, size=len(ZONE)) == (READ_BY_PATH, ZONE)
+
+    def test_stream_the_entry_does_not_have_is_an_error_and_not_the_file(self):
+        fs, tsk, _ = stream_image()
+        missing = f"{PHOTO}:gone"
+        tsk.by_path[missing] = tsk.by_path[PHOTO]
+
+        read_by, chunks = fs.open_listed_for_stream(missing, metadata_address=64, size=len(PHOTO_DATA))
+
+        assert read_by == READ_BY_PATH
+        with pytest.raises(FileNotFoundError, match="no data stream named 'gone'"):
+            list(chunks)
+
+    def test_two_streams_that_differ_only_in_case_are_told_apart_by_the_written_name(self):
+        fs, tsk, _ = stream_image(streams=[("Note", b"upper" * 10), ("note", b"lower" * 11)])
+
+        assert read(fs, f"{PHOTO}:note") == (READ_BY_PATH, b"lower" * 11)
+        assert read(fs, f"{PHOTO}:Note", metadata_address=64, size=50) == (
+            READ_BY_METADATA_ADDRESS, b"upper" * 10,
+        )
+        tsk.by_path[f"{PHOTO}:NOTE"] = tsk.by_path[PHOTO]
+        with pytest.raises(FileNotFoundError):
+            read(fs, f"{PHOTO}:NOTE")
+
+    def test_name_with_a_colon_of_its_own_is_the_file(self):
+        """A POSIX name can hold a colon: the last part is then a name of the entry."""
+        path = "/home/user/col:on.txt"
+        entry = Entry(b"a name with a colon", ["col:on.txt"], streams=[("on.txt", b"a stream")])
+        tsk = Tsk({path: entry}, {70: entry})
+        fs = object.__new__(PyEwfTskFS)
+        fs._fs, fs._pytsk3 = tsk, PYTSK3
+
+        assert read(fs, path, metadata_address=70, size=19) == (READ_BY_METADATA_ADDRESS, b"a name with a colon")
+        assert read(fs, path) == (READ_BY_PATH, b"a name with a colon")
+        assert b"".join(fs.open_for_stream(path)) == b"a name with a colon"
+
+    def test_empty_stream(self):
+        fs, _, _ = stream_image(streams=[("empty", b"")])
+
+        assert read(fs, f"{PHOTO}:empty", metadata_address=64, size=0) == (READ_BY_METADATA_ADDRESS, b"")
+        assert read(fs, f"{PHOTO}:empty") == (READ_BY_PATH, b"")
+        assert fs.open_for_read(f"{PHOTO}:empty").read() == b""
+
+    def test_stream_is_not_decompressed_and_has_no_stored_as(self):
+        """The stream ``WofCompressedData`` of a WOF file, listed as a row of its own."""
+        content = compressible(3 * 4096 + 500)
+        entry = WofEntry(content, ["logo.png"])
+        fs, tsk = wof_image(entry)
+        tsk.by_path[f"{WOF_PATH}:WofCompressedData"] = entry
+
+        for arguments in ({}, {"metadata_address": 70, "size": len(entry.stream)}):
+            _, chunks = fs.open_listed_for_stream(f"{WOF_PATH}:WofCompressedData", **arguments)
+            assert b"".join(chunks) == entry.stream
+            assert listed_stored_as(chunks) is None
+
+    def test_other_read_methods_give_the_stream(self):
+        fs, _, _ = stream_image()
+
+        assert fs.open_for_read(STREAM_PATH).read() == ZONE
+        assert fs.read_file(STREAM_PATH) == ZONE
+        assert b"".join(fs.open_for_stream(STREAM_PATH)) == ZONE
+        assert fs.read_file(PHOTO) == PHOTO_DATA
+
+    def test_other_read_methods_raise_for_a_stream_the_entry_does_not_have(self):
+        fs, tsk, _ = stream_image()
+        tsk.by_path[f"{PHOTO}:gone"] = tsk.by_path[PHOTO]
+
+        with pytest.raises(FileNotFoundError):
+            fs.open_for_read(f"{PHOTO}:gone")
+        with pytest.raises(FileNotFoundError):
+            list(fs.open_for_stream(f"{PHOTO}:gone"))
+        with pytest.raises(FileNotFoundError):
+            fs.stat(f"{PHOTO}:gone")
+
+    def test_stat_gives_the_size_of_the_stream(self):
+        fs, _, entry = stream_image()
+        entry.info.meta.mtime = entry.info.meta.atime = entry.info.meta.ctime = entry.info.meta.crtime = 0
+        entry.info.meta.addr = 64
+
+        assert fs.stat(STREAM_PATH).size_bytes == len(ZONE)
+        assert fs.stat(PHOTO).size_bytes == len(PHOTO_DATA)
+
+    def test_file_system_that_is_not_ntfs_has_no_streams(self):
+        """There a colon is a character of the name, and the path names the file."""
+        fs, _, _ = stream_image(ftype=EXT)
+
+        assert read(fs, STREAM_PATH, metadata_address=64, size=len(ZONE)) == (READ_BY_PATH, PHOTO_DATA)
+        assert fs.read_file(STREAM_PATH) == PHOTO_DATA
 
 
 class TestFolderEvidence:
@@ -469,3 +649,127 @@ class TestWofCompressedFile:
 
         assert listed_stored_as(chunks) is None
         assert listed_stored_as(iter([b"x"])) is None
+
+
+class TestListedMetadataAddress:
+    """Which address of a file list row a read may use (issues #224, #227)."""
+
+    @pytest.mark.parametrize(
+        "inode, expected",
+        [("4711-128-2", 4711), ("4711", 4711), (4711, 4711), ("65-128-4", 65), ("1", 1)],
+    )
+    def test_row_of_fls_with_a_partition_number(self, inode, expected):
+        from core.evidence_fs import listed_metadata_address
+
+        assert listed_metadata_address(inode, "fls", 2, deleted=False) == expected
+        assert listed_metadata_address(inode, "fls", 0, deleted=False) == expected
+
+    @pytest.mark.parametrize("source", [None, "", "ftk", "encase", "generic", "folder", "FLS", "fls "])
+    def test_row_that_fls_did_not_write(self, source):
+        from core.evidence_fs import listed_metadata_address
+
+        assert listed_metadata_address("4711-128-2", source, 2, deleted=False) is None
+
+    @pytest.mark.parametrize("partition", [None, -1, -2, "2", 2.0, True])
+    def test_row_without_a_partition_number(self, partition):
+        from core.evidence_fs import listed_metadata_address
+
+        assert listed_metadata_address("4711-128-2", "fls", partition, deleted=False) is None
+
+    @pytest.mark.parametrize(
+        "inode",
+        [None, 0, "0", "0-128-1", -5, "-5", "", "abc", "x-128-2", " 64", "6_4", "64.0", 64.0, True, "٦٤"],
+    )
+    def test_row_without_an_address_above_0(self, inode):
+        from core.evidence_fs import listed_metadata_address
+
+        assert listed_metadata_address(inode, "fls", 2, deleted=False) is None
+
+    @pytest.mark.parametrize("deleted", [True, 1])
+    def test_row_of_a_deleted_file(self, deleted):
+        """The entry of a deleted name that is allocated again belongs to
+        another file, which can pass the checks of the read (#227)."""
+        from core.evidence_fs import listed_metadata_address
+
+        assert listed_metadata_address("4711-128-2", "fls", 2, deleted=deleted) is None
+
+    @pytest.mark.parametrize("deleted", [False, 0, None])
+    def test_row_that_is_not_deleted(self, deleted):
+        from core.evidence_fs import listed_metadata_address
+
+        assert listed_metadata_address("4711-128-2", "fls", 2, deleted=deleted) == 4711
+
+
+def with_times(entry: Entry, address: int, mtime: int) -> Entry:
+    """Give the metadata of a stand-in entry what ``stat`` reads."""
+    meta = entry.info.meta
+    meta.addr, meta.mtime, meta.crtime, meta.atime, meta.ctime = address, mtime, mtime - 10, 0, 0
+    return entry
+
+
+class TestStatOfAListedFile:
+    """``stat_listed`` gives the metadata of the entry that the read of the
+    same row reads (#227): the times recorded for a file are its own."""
+
+    def twins(self) -> tuple[PyEwfTskFS, Tsk]:
+        """PHOTO at 64, and at 65 a file whose name differs only in case; by
+        its path The Sleuth Kit gives the entry at 64 for both."""
+        fs, tsk = image(a65=with_times(Entry(OTHER_DATA, ["PHOTO.JPG"]), 65, 2000))
+        with_times(tsk.by_address[64], 64, 1000)
+        tsk.by_path[PHOTO.replace("photo.jpg", "PHOTO.JPG")] = tsk.by_address[64]
+        return fs, tsk
+
+    def test_entry_at_the_address_of_the_row(self):
+        fs, tsk = self.twins()
+        twin_path = PHOTO.replace("photo.jpg", "PHOTO.JPG")
+
+        own = fs.stat_listed(twin_path, metadata_address=65, size=len(OTHER_DATA))
+
+        assert (own.inode, own.mtime_epoch, own.crtime_epoch) == (65, 2000.0, 1990.0)
+        assert own.size_bytes == len(OTHER_DATA)
+        assert own.is_file is True
+        assert tsk.opened_paths == []
+        # By its path, the twin has the times of the other file
+        assert fs.stat(twin_path).inode == 64
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [{}, {"metadata_address": 65}, {"metadata_address": 65, "size": 1}, {"metadata_address": 99, "size": 5}],
+        ids=["no_row", "no_size", "other_size", "no_such_entry"],
+    )
+    def test_row_that_is_not_proven_gives_the_entry_of_the_path(self, arguments):
+        fs, _ = self.twins()
+
+        assert fs.stat_listed(PHOTO, **arguments).inode == 64
+
+    def test_row_of_a_stream_has_the_size_of_the_stream_and_the_times_of_the_file(self):
+        fs, tsk, entry = stream_image()
+        with_times(entry, 64, 1000)
+
+        listed = fs.stat_listed(STREAM_PATH, metadata_address=64, size=len(ZONE))
+
+        assert (listed.size_bytes, listed.inode, listed.mtime_epoch) == (len(ZONE), 64, 1000.0)
+        assert tsk.opened_paths == []
+
+    def test_missing_file_is_an_error(self):
+        fs, _ = image()
+
+        with pytest.raises(FileNotFoundError):
+            fs.stat_listed("/gone.jpg", metadata_address=99, size=5)
+
+    def test_folder_evidence_takes_the_path(self, tmp_path):
+        (tmp_path / "a.jpg").write_bytes(PHOTO_DATA)
+
+        listed = MountedFS(tmp_path).stat_listed("a.jpg", metadata_address=5, size=len(PHOTO_DATA))
+
+        assert listed.size_bytes == len(PHOTO_DATA)
+
+
+def test_every_caller_of_the_address_rule_says_whether_its_row_is_deleted():
+    """``deleted`` has no default: a caller that left it out would read a
+    deleted row by the address of an entry that can belong to another file."""
+    from core.evidence_fs import listed_metadata_address
+
+    with pytest.raises(TypeError):
+        listed_metadata_address("4711-128-2", "fls", 2)
+

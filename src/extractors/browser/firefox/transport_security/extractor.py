@@ -65,6 +65,7 @@ from ...._shared.file_list_discovery import (
     abort_on_file_list_error,
     abort_on_discovery_error,
 )
+from ...._shared.listed_file_read import listed_row, open_listed_file, stat_listed_file
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
     FIREFOX_BROWSERS,
@@ -638,6 +639,9 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                     # The inode of a row without a number may belong to a
                     # file on another partition
                     "inode": match.inode if has_number else None,
+                    # The row for the read (#227); without a number the file
+                    # is read by its path, for the reason above
+                    **(listed_row(match) if has_number else {}),
                 })
 
                 callbacks.on_log(
@@ -858,15 +862,21 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
 
             callbacks.on_log(f"Copying {source_path} to {filename}", "info")
 
-            declared_size = partition_fs.stat(source_path).size_bytes
+            declared_size = stat_listed_file(partition_fs, source_path, file_info).size_bytes
             if declared_size > MAX_HSTS_FILE_BYTES:
                 raise ValueError(
                     f"file has {declared_size} bytes, above the {MAX_HSTS_FILE_BYTES} byte safety limit"
                 )
 
-            # Bounded read, in case the size above was not the real one
-            with partition_fs.open_for_read(source_path) as source:
-                file_content = source.read(MAX_HSTS_FILE_BYTES + 1)
+            # Bounded read, in case the size above was not the real one,
+            # with the file list row of the file (#227)
+            listed = open_listed_file(partition_fs, source_path, file_info)
+            content = bytearray()
+            for chunk in listed.chunks:
+                content += chunk
+                if len(content) > MAX_HSTS_FILE_BYTES:
+                    break
+            file_content = bytes(content[:MAX_HSTS_FILE_BYTES + 1])
             if len(file_content) > MAX_HSTS_FILE_BYTES:
                 raise ValueError(f"file is above the {MAX_HSTS_FILE_BYTES} byte safety limit")
 
@@ -900,6 +910,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 "inode": file_info.get("inode"),
                 "fs_type": fs_type,
                 "forensic_path": forensic_path,
+                **listed.record(),
             }
 
         except Exception as e:

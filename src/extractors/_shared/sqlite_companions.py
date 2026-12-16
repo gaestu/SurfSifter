@@ -10,8 +10,23 @@ copied under the name of the database copy plus the suffix, and nowhere else.
 
 The rule for every extractor that copies an SQLite database:
 
-- every companion is read by its path, from the filesystem (partition) the
-  database was read from: ``<evidence path of the database><suffix>``;
+- every companion is ``<evidence path of the database><suffix>``, read from
+  the filesystem (partition) the database was read from. It is read with
+  ``read_listed_file`` (#227) and the file list row of exactly that path
+  (``listed_live_rows``), so by the metadata address of its own row where the
+  entry there is proven to be the file. Without such a row (no evidence
+  database was passed, the lookup failed, a folder evidence, a companion
+  whose name is written in another case than the database) it is read by
+  its path;
+- a database must not get the log of another database whose path differs
+  only in case (``History`` and ``HISTORY`` in a case-sensitive folder),
+  which a read by path can give: The Sleuth Kit resolves ``History-wal`` to
+  ``HISTORY-wal`` when the folder has no ``History-wal``. A companion that
+  was read by a path the file list does not have as written is therefore
+  looked up without regard to case (``_of_another_database``): if the file
+  list has it as the companion of another file that it lists, it is not
+  taken, and the run log says so. It is not a failed copy: the database has
+  no such companion;
 - its copy is ``<copy of the database><suffix>``, reserved with the
   ``OutputNames`` of the run (``claim``: exactly this name, or a failed copy);
 - a companion that was read and cannot be written is a failed copy;
@@ -21,7 +36,8 @@ The rule for every extractor that copies an SQLite database:
   file, the run ends ``partial``) and gets an entry with ``copy_status:
   error``;
 - every copied companion gets an entry with its evidence path, stored path,
-  size and hashes. The extractor keeps the entries under ``companion_files``
+  size and hashes, and how it was read (``read_by``). The extractor keeps the
+  entries under ``companion_files``
   of the database entry; ``companion_stored_paths`` gives their paths to the
   missing-file check of the ingestion.
 
@@ -54,8 +70,12 @@ from .file_list_discovery import (
     FileListQueryError,
     get_ewf_paths_from_evidence_fs,
     listed_file_states,
+    listed_live_rows,
+    listed_other_case_rows,
     record_failed_copy,
+    same_listed_path,
 )
+from .listed_file_read import read_listed_file
 from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
 
 __all__ = [
@@ -100,28 +120,45 @@ def copy_sqlite_companions(
         manifest_data: Manifest of the run; gets the note and status
             ``partial`` of a failed copy. Without it a failure is only logged.
         callbacks: Extractor callbacks (run log of a failed copy)
-        evidence_conn: Evidence database, for the file list lookup of a
-            companion that could not be read. Without it such a companion
-            counts as not there.
+        evidence_conn: Evidence database, for the file list rows of the
+            companions (the read by metadata address) and for the lookup of a
+            companion that could not be read. Without it a companion is read
+            by its path, and one that cannot be read counts as not there.
         evidence_id: Evidence of the file list rows
 
     Returns:
         One entry per companion that was copied or failed, in the order of
         ``COMPANION_SUFFIXES``: ``suffix``, ``logical_path``, ``copy_status``
-        and, for ``ok``, ``extracted_path``, ``size_bytes``, ``md5`` and
-        ``sha256``; for ``error``, ``error``.
+        and, for ``ok``, ``extracted_path``, ``size_bytes``, ``md5``,
+        ``sha256`` and ``read_by``; for ``error``, ``error``.
     """
     relative = Path(dest_path).relative_to(output_names.root).as_posix()
     copied: Dict[str, Dict[str, Any]] = {}
     unread: Dict[str, Exception] = {}
+    rows = _rows(fs, source_path, partition_index, evidence_conn, evidence_id)
 
     for suffix in COMPANION_SUFFIXES:
         companion_path = source_path + suffix
         try:
-            content = fs.read_file(companion_path)
+            read = read_listed_file(fs, companion_path, rows.get(companion_path))
         except Exception as exc:  # noqa: BLE001 - decided by the file list below
             unread[suffix] = exc
             continue
+        content = read.content
+        if companion_path not in rows:
+            owner = _of_another_database(
+                fs, source_path, suffix, partition_index, evidence_conn, evidence_id,
+            )
+            if owner is not None:
+                message = (
+                    f"Companion not copied: the file list has no {companion_path}; "
+                    f"the file at that path is the {suffix} of {owner}, "
+                    "whose name differs only in case"
+                )
+                LOGGER.info("%s", log_safe(message, EVIDENCE_TEXT_LIMIT))
+                if callbacks is not None:
+                    callbacks.on_log(message, "info")
+                continue
 
         entry: Dict[str, Any] = {"suffix": suffix, "logical_path": companion_path}
         copied[suffix] = entry
@@ -146,6 +183,7 @@ def copy_sqlite_companions(
             size_bytes=len(content),
             md5=hashlib.md5(content).hexdigest(),
             sha256=hashlib.sha256(content).hexdigest(),
+            **read.record(),
         )
         if callbacks is not None:
             callbacks.on_log(f"Copied companion: {companion_path}", "info")
@@ -161,6 +199,91 @@ def copy_sqlite_companions(
             _record_failure(manifest_data, callbacks, companion_path, partition_index, error)
 
     return [copied[suffix] for suffix in COMPANION_SUFFIXES if suffix in copied]
+
+
+def _rows(
+    fs,
+    source_path: str,
+    partition_index: Optional[int],
+    evidence_conn,
+    evidence_id: Optional[int],
+) -> Dict[str, Any]:
+    """Companion path -> its file list row, for the read by metadata address;
+    empty where the file list cannot be asked (then every companion is read
+    by its path)."""
+    if evidence_conn is None or evidence_id is None:
+        return {}
+    try:
+        return listed_live_rows(
+            evidence_conn, evidence_id, partition_index,
+            [source_path + suffix for suffix in COMPANION_SUFFIXES],
+            directory_evidence=get_ewf_paths_from_evidence_fs(fs) is None,
+        )
+    except FileListQueryError as exc:
+        LOGGER.debug(
+            "File list rows of the companion files of %s could not be read, reading by path: %s",
+            log_safe(source_path, EVIDENCE_TEXT_LIMIT), exc,
+        )
+        return {}
+
+
+def _of_another_database(
+    fs,
+    source_path: str,
+    suffix: str,
+    partition_index: Optional[int],
+    evidence_conn,
+    evidence_id: Optional[int],
+) -> Optional[str]:
+    """
+    For a companion that was read by a path the file list does not have as
+    written: the path of the other file it belongs to, or None if it is the
+    companion of ``source_path``.
+
+    The file that was read is a row whose path differs from the companion
+    path only in case (``listed_other_case_rows``). It belongs to another
+    file if the file list has that file: a row, not deleted, whose path is
+    the path of the companion row without the suffix, and is not
+    ``source_path``. Where the file list has no such file (a folder that is
+    not case sensitive, in which the log was written under another case of
+    the name), the companion is that of ``source_path``. The same holds
+    where the file list has no row of ``source_path`` as it is written here:
+    then the other file can be the database itself, under the case the file
+    list has for it.
+
+    Where the file list cannot be asked, None: the companion is taken, as
+    before.
+    """
+    if evidence_conn is None or evidence_id is None:
+        return None
+    directory_evidence = get_ewf_paths_from_evidence_fs(fs) is None
+    try:
+        others = listed_other_case_rows(
+            evidence_conn, evidence_id, partition_index, source_path + suffix,
+            directory_evidence=directory_evidence,
+        )
+        owner_paths = [
+            match.file_path[:-len(suffix)] for match in others
+            if not same_listed_path(match.file_path[:-len(suffix)], source_path)
+        ]
+        if not owner_paths:
+            return None
+        owners = listed_live_rows(
+            evidence_conn, evidence_id, partition_index, [*owner_paths, source_path],
+            directory_evidence=directory_evidence,
+        )
+    except FileListQueryError as exc:
+        LOGGER.debug(
+            "File list rows near the companion files of %s could not be read: %s",
+            log_safe(source_path, EVIDENCE_TEXT_LIMIT), exc,
+        )
+        return None
+    if source_path not in owners:
+        return None
+    for path in owner_paths:
+        if path in owners:
+            return path
+    return None
 
 
 def _listed(

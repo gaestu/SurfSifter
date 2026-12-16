@@ -19,6 +19,7 @@ from .._patterns import (
     searched_patterns_line,
 )
 from .._parsers import extract_profile_from_path as _extract_profile_from_path_shared
+from ...._shared.listed_file_read import read_listed_file
 from ._schemas import (
     EXTENSION_MANIFEST_PATTERN,
     PATH_SEPARATOR,
@@ -209,7 +210,9 @@ def _parse_extension_manifest(
     Returns:
         Extension info dict or None if invalid
     """
-    content = evidence_fs.read_file(path_str)
+    # Found by a search of the partition, not by a file list row: read by
+    # its path (#227)
+    content = read_listed_file(evidence_fs, path_str).content
     manifest = json.loads(content.decode('utf-8', errors='replace'))
 
     # Extract info from path

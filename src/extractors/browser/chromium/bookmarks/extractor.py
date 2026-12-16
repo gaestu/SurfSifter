@@ -53,6 +53,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
 )
 from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.listed_file_read import read_listed_file
 from .._patterns import (
     CHROMIUM_BROWSERS,
     get_patterns,
@@ -234,7 +235,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         for partition_index, partition_files in files_by_partition.items():
             try:
                 with open_listed_partition(evidence_fs, partition_index) as partition_fs:
-                    for source_path, browser in partition_files:
+                    for source_path, browser, row in partition_files:
                         if callbacks.is_cancelled():
                             manifest_data["status"] = "cancelled"
                             manifest_data["notes"].append("Extraction cancelled by user")
@@ -252,6 +253,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                                 run_id,
                                 partition_index=partition_index,
                                 output_names=output_names,
+                                row=row,
                             )
                             manifest_data["files"].append(file_info)
                         except Exception as e:
@@ -263,7 +265,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             except PartitionUnavailable as exc:
                 record_skipped_partition(
                     manifest_data, callbacks, partition_index,
-                    [source_path for source_path, _browser in partition_files],
+                    [source_path for source_path, _browser, _row in partition_files],
                     exc.reason, "bookmark file",
                 )
                 file_index += len(partition_files)
@@ -498,7 +500,9 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                 browser = detect_browser_from_path(match.file_path, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue
-                files_by_partition[partition_index].append((match.file_path, browser or "chromium"))
+                # The match goes with the path: the file is read by the
+                # metadata address of its row (#227)
+                files_by_partition[partition_index].append((match.file_path, browser or "chromium", match))
 
         return files_by_partition
 
@@ -511,12 +515,15 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         run_id: str,
         partition_index: Optional[int] = None,
         output_names: Optional[OutputNames] = None,
+        row: Any = None,
     ) -> Dict[str, Any]:
         """
         Extract a single bookmark file from evidence.
 
         ``output_names`` holds the names given in this run: two files of the
-        evidence never get the same copy.
+        evidence never get the same copy. ``row`` is the file list match of
+        the file (see ``listed_file_read``); without it the file is read by
+        its path.
 
         Returns:
             File info dict for manifest
@@ -534,8 +541,9 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         )
         local_filename = local_path.name
 
-        # Copy file from evidence using EvidenceFS API
-        content = evidence_fs.read_file(source_path)
+        # Copy file from evidence, by the metadata address of its row (#227)
+        read = read_listed_file(evidence_fs, source_path, row)
+        content = read.content
         local_path.write_bytes(content)
 
         # Calculate hash
@@ -555,6 +563,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             "size_bytes": len(content),
             "extracted_at": datetime.now(timezone.utc).isoformat(),
             "partition_index": partition_index,
+            **read.record(),
         }
 
     def _ingest_file(

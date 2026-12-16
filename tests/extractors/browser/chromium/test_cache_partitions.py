@@ -261,12 +261,18 @@ DISK_CACHE_FILES = ("index", "f_000001")
 
 
 class FailingReadFS(PartitionFS):
-    """A partition on which f_000001 cannot be read."""
+    """A partition on which f_000001 cannot be read (the copy reads through
+    ``open_for_stream``, #227)."""
 
     def open_for_read(self, path: str):
         if path.endswith("f_000001"):
             raise OSError("read error")
         return super().open_for_read(path)
+
+    def open_for_stream(self, path: str, chunk_size: int = 65536):
+        if path.endswith("f_000001"):
+            raise OSError("read error")
+        return super().open_for_stream(path, chunk_size)
 
 
 class TestFilesNotCopied:

@@ -202,7 +202,52 @@ class TestCopy:
 
         assert file_info == before
         assert {key: entry[key] for key in before} == before
-        assert set(entry) == set(before) | {"copy_status", "size_bytes", "md5", "sha256"}
+        assert set(entry) == set(before) | {"copy_status", "size_bytes", "md5", "sha256", "read_by"}
+
+    def test_row_of_the_file_reaches_the_read(self, roots, opened, open_fs, output_dir):
+        """The keys of ``listed_row`` are handed to the listed read, on the
+        partition of the row; ``inode`` is never taken for the address (#227)."""
+        put(roots[1], HIVE, b"hive 1")
+        put(roots[2], HIVE, b"hive of 2")
+        put(roots[2], NTUSER, b"ntuser")
+
+        entries, _ = copy_listed_files(
+            open_fs,
+            [
+                listed(HIVE, 1, "p1/SYSTEM", listed_address=4711, listed_size=6),
+                listed(HIVE, 2, "p2/SYSTEM", listed_address=64, listed_size=9, inode=64),
+                listed(NTUSER, 2, "p2/NTUSER.DAT", inode=65, size_bytes=6),
+            ],
+            output_dir, new_manifest(), mock_callbacks(),
+        )
+
+        assert open_fs.listed_reads == [(HIVE, 4711, 6)]
+        assert opened[2].listed_reads == [(HIVE, 64, 9), (NTUSER, None, None)]
+        # A folder stands for the partitions here, and it reads by path
+        assert [entry["read_by"] for entry in entries] == ["path", "path", "path"]
+
+    def test_entry_says_how_the_file_was_read_and_how_it_was_stored(self, roots, output_dir):
+        from core.evidence_fs import READ_BY_METADATA_ADDRESS, ListedChunks
+
+        class ProvingFS(PartitionFS):
+            """A partition that reads by address, and whose file was stored compressed."""
+
+            def open_listed_for_stream(self, path, *, metadata_address=None, size=None, chunk_size=65536):
+                def read(chunks):
+                    chunks.stored_as = "wof_xpress4k"
+                    yield b"decompressed"
+
+                return READ_BY_METADATA_ADDRESS, ListedChunks(read)
+
+        [entry], _ = copy_listed_files(
+            ProvingFS(roots[1], 1, EWF_PATHS),
+            [listed(HIVE, 1, "hives/SYSTEM", listed_address=4711, listed_size=12)],
+            output_dir, new_manifest(), mock_callbacks(),
+        )
+
+        assert (entry["read_by"], entry["stored_as"]) == ("metadata_address", "wof_xpress4k")
+        assert entry["sha256"] == hashlib.sha256(b"decompressed").hexdigest()
+        assert (output_dir / "hives/SYSTEM").read_bytes() == b"decompressed"
 
     def test_folders_of_the_destination_are_created(self, roots, open_fs, output_dir):
         put(roots[1], HIVE, b"hive")
@@ -297,32 +342,20 @@ class TestCopy:
 # A file that cannot be copied
 # ---------------------------------------------------------------------------
 
-class _BrokenStream:
-    """A file whose second read fails."""
-
-    def __init__(self, first_chunk: bytes) -> None:
-        self._chunks = [first_chunk]
-
-    def read(self, size=-1):  # noqa: ARG002
-        if self._chunks:
-            return self._chunks.pop()
-        raise OSError("read error at sector 4711")
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc_info):
-        return False
+def _broken_chunks(first_chunk: bytes):
+    """The chunks of a file whose second read fails."""
+    yield first_chunk
+    raise OSError("read error at sector 4711")
 
 
 class BrokenReadFS(PartitionFS):
     """Partition on which ``broken.bin`` cannot be read to its end."""
 
-    def open_for_read(self, path: str):
+    def open_for_stream(self, path: str, chunk_size: int = 65536):
         if path.endswith("broken.bin"):
             self.read_paths.append(path)
-            return _BrokenStream(b"first chunk")
-        return super().open_for_read(path)
+            return _broken_chunks(b"first chunk")
+        return super().open_for_stream(path, chunk_size)
 
 
 class TestFailedCopy:

@@ -65,6 +65,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
     abort_on_discovery_error,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import (
     FIREFOX_BROWSERS,
     detect_browser_from_path,
@@ -605,6 +606,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
                     "display_name": FIREFOX_BROWSERS[browser]["display_name"],
                     "partition_index": partition_idx,
                     "inode": match.inode,
+                    **listed_row(match),
                 })
 
                 callbacks.on_log(f"Found {browser} session: {match.file_path} (partition {partition_idx})", "info")
@@ -692,7 +694,8 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
-            file_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             dest_path.write_bytes(file_content)
 
             md5 = hashlib.md5(file_content).hexdigest()
@@ -712,6 +715,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
                 "logical_path": source_path,
                 "artifact_type": "sessions",
                 "partition_index": partition_index,
+                **read.record(),
             }
 
         except Exception as e:

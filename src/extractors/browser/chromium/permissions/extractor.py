@@ -48,6 +48,7 @@ from ...._shared.file_list_discovery import (
 )
 from ...._shared.timestamps import webkit_to_datetime
 from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
@@ -565,6 +566,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
                     "display_name": CHROMIUM_BROWSERS.get(browser, {}).get("display_name", "Embedded Chromium"),
+                    **listed_row(match),
                 })
 
         return files_by_partition
@@ -603,7 +605,8 @@ class ChromiumPermissionsExtractor(BaseExtractor):
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
-            file_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             dest_path.write_bytes(file_content)
 
             md5 = hashlib.md5(file_content).hexdigest()
@@ -625,6 +628,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                 "partition_index": partition_index,
                 "fs_type": file_info.get("fs_type"),
                 "forensic_path": file_info.get("forensic_path"),
+                **read.record(),
             }
 
         except Exception as e:

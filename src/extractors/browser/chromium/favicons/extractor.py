@@ -41,6 +41,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
+from ...._shared.listed_file_read import read_listed_file
 from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
     require_file_list,
@@ -583,7 +584,8 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 browser = detect_browser_from_path(path_str, embedded_roots=embedded_paths)
                 if browser and browser not in browsers and browser != "chromium_embedded":
                     continue
-                databases.append((path_str, browser))
+                # The match goes with the path to the read (#227)
+                databases.append((path_str, browser, match))
             if not databases:
                 continue
 
@@ -591,7 +593,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             # for it; a partition that cannot be read is skipped (#79, #90, #111)
             try:
                 with open_listed_partition(evidence_fs, partition_index) as partition_fs:
-                    for path_str, browser in databases:
+                    for path_str, browser, row in databases:
                         if (partition_index, path_str) in copied_paths:
                             continue
 
@@ -607,6 +609,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                             manifest_data=manifest_data,
                             evidence_conn=evidence_conn,
                             evidence_id=evidence_id,
+                            row=row,
                         )
                         if file_info:
                             copied_paths.add((partition_index, path_str))
@@ -628,7 +631,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 if manifest_data is not None:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_index,
-                        [path_str for path_str, _ in databases],
+                        [path_str for path_str, _browser, _row in databases],
                         exc.reason,
                         "favicon database" if artifact_type == "favicons" else "top sites database",
                     )
@@ -649,16 +652,20 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         manifest_data: Optional[Dict[str, Any]] = None,
         evidence_conn=None,
         evidence_id: Optional[int] = None,
+        row: Any = None,
     ) -> Optional[Dict]:
         """Copy a single database file and its journal files.
 
         ``output_names`` holds the names given by this search: two databases
         never get the same copy. The ``-wal``, ``-journal`` and ``-shm``
         files go beside the copy (#151); one that the file list has and that
-        cannot be copied is recorded in ``manifest_data``.
+        cannot be copied is recorded in ``manifest_data``. ``row`` is the file
+        list match of the database (see ``listed_file_read``); without it the
+        file is read by its path.
         """
         try:
-            content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, row)
+            content = read.content
 
             # Extract profile from path
             profile = extract_profile_from_path(source_path) or "Default"
@@ -709,6 +716,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
                 "sha256": sha256,
                 "size_bytes": len(content),
                 "companion_files": companion_files,
+                **read.record(),
             }
 
         except Exception as e:

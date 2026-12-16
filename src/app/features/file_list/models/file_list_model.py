@@ -249,18 +249,23 @@ class FileListModel(QAbstractTableModel):
         return [self._rows[row_idx]["id"] for row_idx in self.selected_rows]
 
     def get_selected_file_info(self) -> List[Dict[str, Any]]:
-        """Return ``file_path`` and ``partition_index`` for each selected row.
+        """Return what the export needs of each selected row.
 
         Used by the file-export handler to know *which* files to read from
-        the evidence image and on *which* partition they reside.
+        the evidence image and on *which* partition they reside, and to read
+        each by the metadata address of its row where that is possible (#227).
 
         Returns:
-            List of dicts, each with keys ``file_path`` and ``partition_index``.
+            List of dicts, each with keys ``file_path``, ``partition_index``,
+            ``metadata_address`` and ``listed_size`` (see
+            ``FileListQueryMixin.list_file_list_rows``).
         """
         return [
             {
                 "file_path": self._rows[idx]["file_path"],
                 "partition_index": self._rows[idx].get("partition_index"),
+                "metadata_address": self._rows[idx].get("metadata_address"),
+                "listed_size": self._rows[idx].get("listed_size"),
             }
             for idx in sorted(self.selected_rows)
             if 0 <= idx < len(self._rows)

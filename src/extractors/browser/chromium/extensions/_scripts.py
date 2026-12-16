@@ -19,6 +19,7 @@ from typing import (
 
 from ...._shared.file_list_discovery import LISTED, LISTED_DELETED
 from ...._shared.listed_file_copy import remove_partial_output
+from ...._shared.listed_file_read import read_listed_file
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from ._output_names import claim_name, extension_folder_stem, name_key
 from ._schemas import PATH_SEPARATOR
@@ -144,7 +145,10 @@ def extract_extension_scripts(
         created: Optional[Path] = None
         try:
             try:
-                script_content = evidence_fs.read_file(script_full_path)
+                # A path the manifest names, without a file list row: read
+                # by its path (#227)
+                script_read = read_listed_file(evidence_fs, script_full_path)
+                script_content = script_read.content
             except Exception as exc:  # noqa: BLE001 - every failure is recorded (#135)
                 if _found_by_stat(evidence_fs, script_full_path):
                     failed_scripts.append(
@@ -176,6 +180,7 @@ def extract_extension_scripts(
                 "md5": hashlib.md5(script_content).hexdigest(),
                 "sha256": hashlib.sha256(script_content).hexdigest(),
                 "type": classify_script_type(script_rel_path, ext_info),
+                **script_read.record(),
             })
             created = None
             LOGGER.debug("Extracted script: %s (%d bytes)", script_rel_path, len(script_content))
@@ -564,6 +569,7 @@ def extract_extension_manifest(
 
     Returns:
         Updated ext_info dict with file_path, md5, sha256, file_size_bytes
+        and how the manifest was read (``read_by``, ``stored_as``)
     """
     source_path = ext_info["source_path"]
     browser = ext_info["browser"]
@@ -583,7 +589,10 @@ def extract_extension_manifest(
     # Copy manifest.json
     manifest_dest = ext_output_dir / "manifest.json"
 
-    content = evidence_fs.read_file(source_path)
+    # Found by a search of the partition, not by a file list row: read by
+    # its path (#227)
+    read = read_listed_file(evidence_fs, source_path)
+    content = read.content
     manifest_dest.write_bytes(content)
 
     # Calculate hashes for manifest
@@ -594,6 +603,7 @@ def extract_extension_manifest(
     ext_info["md5"] = md5
     ext_info["sha256"] = sha256
     ext_info["file_size_bytes"] = len(content)
+    ext_info.update(read.record())
     ext_info["_output_dir"] = ext_output_dir  # For script extraction
 
     return ext_info

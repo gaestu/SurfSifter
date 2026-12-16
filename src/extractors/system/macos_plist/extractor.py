@@ -38,6 +38,7 @@ from ..._shared.file_list_discovery import (
     require_file_list,
 )
 from ..._shared.listed_file_copy import copy_listed_files, safe_name
+from ..._shared.listed_file_read import listed_row, read_record_of
 from ..._shared.sqlite_companions import companion_stored_paths
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
@@ -100,7 +101,9 @@ def plist_output_path(source_path: str, partition_index: Optional[int]) -> str:
 def _manifest_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     """
     Manifest entry of a plist file. ``local_path`` is relative to the
-    ``plists`` folder; a file that could not be copied has none.
+    ``plists`` folder; a file that could not be copied has none. A copied
+    file has how it was read (``read_by``, and ``stored_as`` for a file that
+    was stored compressed, #227).
     """
     result = {
         "original_path": entry["logical_path"],
@@ -120,6 +123,7 @@ def _manifest_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
             "md5": entry.get("md5"),
             "sha256": entry.get("sha256"),
         })
+        result.update(read_record_of(entry))
         if "companion_files" in entry:
             # Stored relative to the output folder, not the plists folder
             result["companion_files"] = entry["companion_files"]
@@ -261,6 +265,8 @@ class SystemMacosPlistExtractor(BaseExtractor):
                     "local_filename": "plists/" + plist_output_path(
                         match.file_path, match.partition_index
                     ),
+                    # Read by the metadata address of its row (#227)
+                    **listed_row(match),
                 })
 
             cancelled = False

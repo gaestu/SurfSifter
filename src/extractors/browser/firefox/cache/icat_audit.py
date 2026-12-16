@@ -134,7 +134,8 @@ class IcatCallLog:
             how = "not run"
         first_line = (result.stderr or result.error or "").strip().splitlines()[:1]
         detail = first_line[0][:200] if first_line else ""
-        line = f"inode {file.inode} (partition {file.partition_index}, offset {offset}): {how}"
+        # icat_address: for the row of a named stream the address icat was given
+        line = f"inode {file.icat_address} (partition {file.partition_index}, offset {offset}): {how}"
         if detail:
             # repr: control characters of the tool's output are escaped
             line += f": {detail!r}"

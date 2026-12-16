@@ -7,7 +7,6 @@ Fallback strategy for MountedFS or when parallel extraction is disabled.
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import Any, List, Tuple
 
@@ -23,6 +22,7 @@ from .base import (
     CHUNK_SIZE,
 )
 from extractors._shared.listed_file_copy import remove_partial_output
+from extractors._shared.listed_file_read import open_listed_file
 
 LOGGER = get_logger("extractors.cache_firefox.strategies.sequential")
 
@@ -135,58 +135,20 @@ class SequentialExtractionStrategy(ExtractionStrategy):
             )
             output_path = context.output_dir / output_filename
 
-            # Read file from evidence
+            # Read file from evidence, in chunks, with the file list row of
+            # the file (the DiscoveredFile): by its metadata address where
+            # the entry there is proven to be the listed file, by its path
+            # otherwise (#227). A folder added as evidence is read by path:
+            # MountedFS keeps the path inside the folder and opens a regular
+            # file only. An error of the read is raised while the chunks are
+            # read.
             try:
-                # Streaming read via iterator (partition_index handled internally by EvidenceFS).
-                # A folder added as evidence is read this way too: MountedFS keeps
-                # the path inside the folder and opens a regular file only.
-                if hasattr(evidence_fs, 'open_for_stream'):
-                    # open_for_stream returns an iterator, not a context manager
-                    chunks = evidence_fs.open_for_stream(file.path)
-                    file_size, md5, sha256 = stream_copy_with_hash_from_iterator(
-                        chunks, output_path,
-                        compute_hash=context.compute_hash,
-                    )
-
-                # Chunk iterator (partition_index handled internally by EvidenceFS)
-                elif hasattr(evidence_fs, 'iter_file_chunks'):
-                    chunks = evidence_fs.iter_file_chunks(
-                        file.path,
-                        chunk_size=CHUNK_SIZE,
-                    )
-                    file_size, md5, sha256 = stream_copy_with_hash_from_iterator(
-                        chunks, output_path,
-                        compute_hash=context.compute_hash,
-                    )
-
-                # Full read fallback (partition_index handled internally by EvidenceFS)
-                elif hasattr(evidence_fs, 'read_file'):
-                    data = evidence_fs.read_file(file.path)
-                    if data is None:
-                        return ExtractionResult(
-                            success=False,
-                            source_path=file.path,
-                            error="File not found or empty",
-                            partition_index=file.partition_index,
-                        )
-
-                    if context.compute_hash:
-                        md5 = hashlib.md5(data).hexdigest()
-                        sha256 = hashlib.sha256(data).hexdigest()
-                    else:
-                        md5 = None
-                        sha256 = None
-                    file_size = len(data)
-
-                    output_path.write_bytes(data)
-
-                else:
-                    return ExtractionResult(
-                        success=False,
-                        source_path=file.path,
-                        error="EvidenceFS does not support file reading",
-                        partition_index=file.partition_index,
-                    )
+                listed = open_listed_file(evidence_fs, file.path, file, CHUNK_SIZE)
+                file_size, md5, sha256 = stream_copy_with_hash_from_iterator(
+                    listed.chunks, output_path,
+                    compute_hash=context.compute_hash,
+                )
+                read_record = listed.record()
 
             except FileNotFoundError:
                 # A streamed read creates the output before the first chunk
@@ -221,6 +183,7 @@ class SequentialExtractionStrategy(ExtractionStrategy):
                 logical_path=file.path,
                 profile=profile,
                 artifact_type=file.artifact_type,
+                read_record=read_record,
             )
 
         except Exception as e:

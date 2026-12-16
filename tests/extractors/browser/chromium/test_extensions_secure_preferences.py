@@ -311,6 +311,12 @@ class TestAStateFileThatCannotBeUsed:
                     raise OSError("read error at sector 42")
                 return super().read_file(path, *args, **kwargs)
 
+            # The listed read goes through open_for_stream (#227)
+            def open_for_stream(self, path, *args, **kwargs):
+                if path.endswith("Secure Preferences"):
+                    raise OSError("read error at sector 42")
+                return super().open_for_stream(path, *args, **kwargs)
+
         roots = make_partition_roots(tmp_path, count=1)
         patch_open_ewf_partition(monkeypatch, roots, fs_class=UnreadableSecurePreferences)
         _setup(

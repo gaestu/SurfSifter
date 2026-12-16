@@ -20,6 +20,7 @@ from extractors.browser.firefox._parsers import (
     FirefoxBookmarkStats,
 )
 from tests.fixtures.file_list_discovery import add_to_file_list
+from tests.fixtures.listed_read_stand_in import listed_read_through_read_file
 
 
 # =============================================================================
@@ -464,6 +465,7 @@ class TestFirefoxBookmarksExtractorBackups:
 
         mock_fs = MagicMock()
         mock_fs.read_file.return_value = backup_content
+        listed_read_through_read_file(mock_fs)
 
         file_info = {
             "logical_path": "Users/test/.mozilla/firefox/abc123.default/bookmarkbackups/bookmarks-2024-01-15_1234_abcd.jsonlz4",

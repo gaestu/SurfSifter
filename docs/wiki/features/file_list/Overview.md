@@ -23,10 +23,12 @@ File List Tab - UI for viewing and managing file list entries.
 - **Tags** dropdown: **All**, **Any Tag** (files with at least one tag), **Untagged** (files whose Tags cell is empty), then the tag names. Any Tag and Untagged together cover all files. A tag that is itself named `Untagged` or `any` is listed separately and filters as a normal tag.
 - The dropdowns keep their selection when their lists reload (after tagging or matching). While a list is loading or failed to load, the selected filter stays applied.
 - Actions: Match Against Reference Lists, Export CSV, Tag Selected.
+- Right-click on selected rows → **Export … file(s) from evidence…** copies the selected files out of the evidence into a folder you choose (only when the image or folder of the evidence can be reached). Each file is read from the partition of its row, by the metadata address of the row where that is possible (see Workflow and Behavior → Partitions): two names that differ only in upper and lower case give two files, each with its own content, and the row of an alternate data stream (`name:stream`) gives the content of the stream. A file that Windows stores compressed (WOF) is written decompressed, as Windows gives it. The `process_log` row of the export has the number of files read by metadata address and by path, and the files written decompressed.
 - Pagination controls for large datasets.
 
 ## Outputs
 - CSV export of the current filtered file list (the loaded rows).
+- Files copied out of the evidence, in the folder chosen for the export.
 - Tag and match results stored in the case database.
 
 ## Subtabs

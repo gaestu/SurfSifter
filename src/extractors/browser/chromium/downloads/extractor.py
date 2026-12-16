@@ -38,6 +38,7 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.sqlite_helpers import safe_sqlite_connect, SQLiteReadError
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
     discover_unknown_tables,
@@ -612,6 +613,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
                 callbacks.on_log(
@@ -672,8 +674,9 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         dest_path = output_names.unique(safe_name(filename, 200), source_path)
         filename = dest_path.name
 
-        # Read and write file
-        file_content = evidence_fs.read_file(source_path)
+        # Read and write file, by the metadata address of its row (#227)
+        read = read_listed_file(evidence_fs, source_path, file_info)
+        file_content = read.content
         dest_path.write_bytes(file_content)
 
         # Calculate hashes
@@ -703,6 +706,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             "size_bytes": size,
             "companion_files": companion_files,
             "extracted_at": datetime.now(timezone.utc).isoformat(),
+            **read.record(),
         }
 
     def _extract_file(
@@ -724,15 +728,18 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         local_filename = f"{browser}_{safe_name}"
         local_path = output_dir / local_filename
 
-        # Copy file from evidence using read_file
-        file_content = evidence_fs.read_file(source_path)
+        # Copy file from evidence; this API has no file list row, so the
+        # file is read by its path (#227)
+        read = read_listed_file(evidence_fs, source_path)
+        file_content = read.content
         local_path.write_bytes(file_content)
 
-        # Copy companion files (WAL, journal, shm) for SQLite recovery
+        # Copy companion files (WAL, journal, shm) for SQLite recovery: a
+        # path built here, without a row, read by its path (#227)
         for suffix in ["-wal", "-journal", "-shm"]:
             companion_path = source_path + suffix
             try:
-                companion_content = evidence_fs.read_file(companion_path)
+                companion_content = read_listed_file(evidence_fs, companion_path).content
                 companion_dest = Path(str(local_path) + suffix)
                 companion_dest.write_bytes(companion_content)
             except Exception:
@@ -754,6 +761,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             "sha256": sha256_hash,
             "size_bytes": local_path.stat().st_size,
             "extracted_at": datetime.now(timezone.utc).isoformat(),
+            **read.record(),
         }
 
     def _ingest_file(

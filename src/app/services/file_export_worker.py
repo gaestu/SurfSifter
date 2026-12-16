@@ -13,10 +13,22 @@ from typing import Any, Dict, List, Optional
 
 from app.services.evidence_access import EvidenceAccessError, open_evidence_fs
 from app.services.workers import BaseTask
-from core.evidence_fs import EvidenceFS
+from core.evidence_fs import READ_BY_METADATA_ADDRESS, EvidenceFS, listed_stored_as
 from core.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+def _address_on(fs: EvidenceFS, req: "FileExportRequest") -> Optional[int]:
+    """The metadata address of a request, if ``fs`` is the partition of its
+    row: an address belongs to the partition it was listed for. A file system
+    that opened as another partition (The Sleuth Kit falls back to a file
+    system at the start of the image) reads by path, as before."""
+    if req.metadata_address is None or req.partition_index is None:
+        return None
+    if getattr(fs, "partition_index", None) != req.partition_index:
+        return None
+    return req.metadata_address
 
 
 @dataclass
@@ -25,6 +37,14 @@ class FileExportRequest:
 
     file_path: str  # path inside the evidence image
     partition_index: Optional[int] = None  # None → use evidence default
+    # The metadata address a read may use and the size of the file list row
+    # (core.evidence_fs.listed_metadata_address); None for the read by path
+    metadata_address: Optional[int] = None
+    size_bytes: Optional[int] = None
+
+
+# Files written decompressed that the process_log row of an export names
+DECOMPRESSED_LOG_LIMIT = 200
 
 
 @dataclass
@@ -34,10 +54,32 @@ class FileExportResult:
     exported: int = 0
     failed: int = 0
     errors: List[str] = field(default_factory=list)
+    # How the exported files were read (#227), and the files that Windows
+    # stores compressed (WOF) and that were written decompressed:
+    # "<path> (<compression>)"
+    read_by_metadata_address: int = 0
+    read_by_path: int = 0
+    decompressed: List[str] = field(default_factory=list)
 
     @property
     def total(self) -> int:
         return self.exported + self.failed
+
+    def log_text(self) -> str:
+        """The record of the export for its ``process_log`` row: the counts,
+        how the files were read, and the files written decompressed (at most
+        ``DECOMPRESSED_LOG_LIMIT`` of them by name)."""
+        lines = [
+            f"exported={self.exported}, failed={self.failed}, "
+            f"read_by_metadata_address={self.read_by_metadata_address}, "
+            f"read_by_path={self.read_by_path}, decompressed={len(self.decompressed)}"
+        ]
+        if self.decompressed:
+            lines.append("Stored compressed by Windows (WOF), written decompressed:")
+            lines.extend(f"  {entry}" for entry in self.decompressed[:DECOMPRESSED_LOG_LIMIT])
+            if len(self.decompressed) > DECOMPRESSED_LOG_LIMIT:
+                lines.append(f"  ... and {len(self.decompressed) - DECOMPRESSED_LOG_LIMIT} more")
+        return "\n".join(lines)
 
     def summary_message(self) -> str:
         if self.failed == 0:
@@ -163,7 +205,14 @@ class FileExportTask(BaseTask):
         req: FileExportRequest,
         result: FileExportResult,
     ) -> None:
-        """Stream a single file from evidence to *self._dest_dir*."""
+        """Stream a single file from evidence to *self._dest_dir*.
+
+        The file is read as a file of the file list (#227): by the metadata
+        address of its row where the entry there is proven to be the listed
+        file, by its path otherwise. Read by path, two names of a folder that
+        differ only in case give the content of one file. A file that Windows
+        stores compressed (WOF) is written decompressed, as Windows gives it.
+        """
         dest_path: Optional[Path] = None
         try:
             # Derive a safe output filename
@@ -171,11 +220,23 @@ class FileExportTask(BaseTask):
             safe_name = _safe_filename(basename) if basename else "unnamed"
             dest_path = _unique_dest(self._dest_dir, safe_name)
 
+            read_by, chunks = fs.open_listed_for_stream(
+                req.file_path,
+                metadata_address=_address_on(fs, req),
+                size=req.size_bytes,
+            )
             with open(dest_path, "wb") as out:
-                for chunk in fs.open_for_stream(req.file_path):
+                for chunk in chunks:
                     out.write(chunk)
 
             result.exported += 1
+            if read_by == READ_BY_METADATA_ADDRESS:
+                result.read_by_metadata_address += 1
+            else:
+                result.read_by_path += 1
+            stored_as = listed_stored_as(chunks)
+            if stored_as:
+                result.decompressed.append(f"{req.file_path} ({stored_as})")
             logger.debug("Exported %s → %s", req.file_path, dest_path)
 
         except FileNotFoundError:

@@ -83,6 +83,7 @@ from ...._shared.extraction_warnings import (
     WARNING_TYPE_BINARY_FORMAT_ERROR,
     WARNING_TYPE_VERSION_UNSUPPORTED,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_browser_display_name
 from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
@@ -691,6 +692,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
                 callbacks.on_log(
@@ -756,8 +758,10 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
             safe_profile = profile.replace(' ', '_').replace('/', '_')
 
-            # Read file content first (needed for hash anyway)
-            file_content = evidence_fs.read_file(source_path)
+            # Read file content first (needed for hash anyway), by the
+            # metadata address of its row (#227)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
 
             # Compute hashes
             md5 = hashlib.md5(file_content).hexdigest()
@@ -803,6 +807,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 "logical_path": source_path,
                 "artifact_type": "sessions",
                 "partition_index": partition_index,
+                **read.record(),
             }
 
         except Exception as e:

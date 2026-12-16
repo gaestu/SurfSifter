@@ -739,7 +739,8 @@ class FilesystemImagesExtractor(BaseExtractor):
         """
         from .parallel_extractor import ParallelExtractor, ExtractionTask, MAX_WORKERS_CAP
         from core.evidence_fs import (
-            PyEwfTskFS, READ_BY_METADATA_ADDRESS, READ_BY_PATH, listed_stored_as,
+            PyEwfTskFS, READ_BY_METADATA_ADDRESS, READ_BY_PATH, listed_metadata_address,
+            listed_stored_as,
         )
         from core.config import ParallelConfig
         from extractors.image_signatures import SUPPORTED_IMAGE_EXTENSIONS
@@ -1022,21 +1023,20 @@ class FilesystemImagesExtractor(BaseExtractor):
         def listed_address(task: ExtractionTask) -> Optional[int]:
             """Metadata address a task is read by, or None for the read by path.
 
-            Only the address of a row that ``fls`` wrote is used. A row of
+            The rule is ``core.evidence_fs.listed_metadata_address``, as for
+            every other read of a listed file (#227): only the address of a
+            row that ``fls`` wrote, for a partition with a number. A row of
             a CSV import (older cases; the import was removed with #103) can
-            have the number of another tool in its ``inode`` column.
-
-            The address of a file list row belongs to the partition of the
-            row. A row without a partition number (-1) is read from the
-            partition that opening -1 selects, which need not be the one its
-            address was listed for: such a row is read by its path (#224).
+            have the number of another tool in its ``inode`` column, and a
+            row without a partition number (-1) is read from the partition
+            that opening -1 selects, which need not be the one its address
+            was listed for: such rows are read by their path (#224). The
+            query above leaves deleted rows out.
             """
-            if task.import_source != "fls":
-                return None
-            listed = task_partitions.get(id(task))
-            if listed is None or listed < 0:
-                return None
-            return task.inode
+            return listed_metadata_address(
+                task.inode, task.import_source, task_partitions.get(id(task)),
+                deleted=False,
+            )
 
         def read_by_counts(entries: List[Dict[str, Any]]) -> Dict[str, int]:
             """How many of the copied images were read by which way."""

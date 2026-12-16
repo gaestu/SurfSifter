@@ -654,7 +654,7 @@ class TestNothingFoundAtHeadIsLost:
             evidence_db, evidence_id, get_all_browsers(), callbacks
         )
         for partition, items in cookies.items():
-            for path, browser in items:
+            for path, browser, _match in items:
                 if path == cases[partition][3] + "/Cookies":
                     found[partition]["cookies"] = (browser, extract_profile_from_path(path))
         roots = []
@@ -726,7 +726,7 @@ class TestDuplicates:
             evidence_db, evidence_id, browsers, callbacks
         )
         for partition, items in cookies.items():
-            for path, browser in items:
+            for path, browser, _match in items:
                 reported.setdefault((partition, path), set()).add(browser)
         roots = []
         partitions = CacheSimpleExtractor()._discover_cache_partitions(

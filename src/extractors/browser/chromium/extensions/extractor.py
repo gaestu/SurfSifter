@@ -81,6 +81,7 @@ from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 
 # Import shared utilities
+from ...._shared.listed_file_read import read_record_of
 from ...._shared.risk_classifier import calculate_risk_level
 from ...._shared.known_extensions import load_known_extensions, match_known_extension
 from ...._shared.path_utils import normalize_evidence_path
@@ -447,6 +448,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                 "sha256": prefs_file.get("sha256"),
                 "type": prefs_file.get("file_kind", "preferences"),
                 "artifact_type": "chromium_preferences",
+                # How the file was read (#227)
+                **read_record_of(prefs_file),
             }
             if prefs_file.get("parse_error"):
                 file_entry["parse_error"] = prefs_file["parse_error"]
@@ -579,6 +582,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                             "sha256": ext_info.get("sha256"),
                             "type": "manifest",
                             "artifact_type": "extension_manifest",
+                            # How the file was read (#227)
+                            **read_record_of(ext_info),
                         })
 
                     # Add extracted scripts to files list
@@ -594,6 +599,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                             "sha256": script.get("sha256"),
                             "type": script.get("type", "script"),
                             "artifact_type": "extension_script",
+                            # How the file was read (#227)
+                            **read_record_of(script),
                         })
 
                     # Scripts whose output path would leave the extension

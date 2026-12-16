@@ -22,6 +22,8 @@ from .._embedded_discovery import (
 )
 from core.output_paths import OutputNames, safe_name, safe_relative_path
 from extractors._shared.file_list_discovery import glob_to_sql_like, require_file_list
+from extractors._shared.listed_file_copy import remove_partial_output
+from extractors._shared.listed_file_read import open_listed_file
 from core.logging import get_logger
 
 if TYPE_CHECKING:
@@ -292,6 +294,7 @@ def extract_storage_directory(
                 pct = int((idx / total_files) * 100)
                 callbacks.on_log(f"Copying file {idx + 1}/{total_files} ({pct}%)", "debug")
 
+            dest_file: Optional[Path] = None
             try:
                 normalized_file = file_path.strip("/")
 
@@ -304,24 +307,24 @@ def extract_storage_directory(
                 dest_file = names.unique(safe_relative_path(rel_path), file_path)
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
 
-                # Use streaming for memory efficiency
+                # Use streaming for memory efficiency. The file was found
+                # by walking the folder, not by a file list row: it is read
+                # by its path (#227)
                 file_size = 0
-                try:
-                    with open(dest_file, "wb") as out_f:
-                        for chunk in evidence_fs.open_for_stream(file_path):
-                            out_f.write(chunk)
-                            file_size += len(chunk)
-                except AttributeError:
-                    # Fallback if open_for_stream not available
-                    content = evidence_fs.read_file(file_path)
-                    dest_file.write_bytes(content)
-                    file_size = len(content)
+                listed = open_listed_file(evidence_fs, file_path)
+                with open(dest_file, "wb") as out_f:
+                    for chunk in listed.chunks:
+                        out_f.write(chunk)
+                        file_size += len(chunk)
 
                 file_count += 1
                 total_size += file_size
             except Exception as e:
                 failed_count += 1
                 LOGGER.debug("Failed to copy %s: %s", file_path, e)
+                if dest_file is not None:
+                    # No empty or partly written copy stays in the folder
+                    remove_partial_output(dest_file)
 
         callbacks.on_log(f"Copied {file_count} files ({total_size:,} bytes)", "info")
 

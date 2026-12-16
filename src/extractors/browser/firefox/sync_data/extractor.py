@@ -50,6 +50,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
@@ -753,6 +754,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 }
 
                 if partition_index not in files_by_partition:
@@ -804,7 +806,8 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
-            file_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             dest_path.write_bytes(file_content)
 
             md5 = hashlib.md5(file_content).hexdigest()
@@ -836,6 +839,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                 "partition_index": partition_index,
                 "accounts_preview": accounts_preview,
                 "devices_preview": devices_preview,
+                **read.record(),
             }
 
         except Exception as e:

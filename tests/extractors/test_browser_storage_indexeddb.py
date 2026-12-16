@@ -29,6 +29,7 @@ from extractors.browser.firefox.storage import _discovery as firefox_discovery
 from tests.extractors.reingest_fixtures import FIXTURES, RUN_ID
 from tests.extractors.reingest_fixtures._base import registry
 from tests.fixtures.firefox_extractor_runs import run_extractor
+from tests.fixtures.listed_read_stand_in import listed_read_through_read_file
 
 EXTRACTORS = ("chromium_browser_storage", "firefox_browser_storage")
 
@@ -347,6 +348,7 @@ def test_firefox_copy_of_a_file_without_origin(tmp_path):
     on ``None.replace`` before #139)."""
     evidence_fs = Mock()
     evidence_fs.read_file.return_value = b"data"
+    listed_read_through_read_file(evidence_fs)
     result = firefox_discovery.extract_storage_file(
         evidence_fs,
         {"logical_path": "/p/idb/1.sqlite", "browser": "firefox", "profile": "abc.default",

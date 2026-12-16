@@ -24,6 +24,7 @@ from extractors._shared.file_list_discovery import (
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.listed_file_read import read_listed_file
 from .._discovery import discover_safari_files
 from .._patterns import extract_user_from_path, get_patterns
 from .ingestion import FaviconsIngestionHandler
@@ -189,6 +190,7 @@ class SafariFaviconsExtractor(BaseExtractor):
                                     fs_to_use, file_data["logical_path"], run_dir, output_dir,
                                     partition_index=partition_idx,
                                     names=run_names, folders=run_folders,
+                                    row=file_data,
                                 )
                             except Exception as e:
                                 record_failed_copy(
@@ -254,9 +256,13 @@ class SafariFaviconsExtractor(BaseExtractor):
         partition_index: Optional[int] = None,
         names: Optional[OutputNames] = None,
         folders: Optional[Dict[tuple, str]] = None,
+        row: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Copy one file to ``<group>/<profile>/<path below the cache folder>``.
+
+        The file is read with its file list row (``row``, the dict of
+        ``discover_safari_files``; #227).
 
         ``names`` and ``folders`` hold the names given in this run. The
         files of one cache folder of the evidence (a database with its
@@ -273,7 +279,8 @@ class SafariFaviconsExtractor(BaseExtractor):
         if folders is None:
             folders = {}
 
-        content = evidence_fs.read_file(source_path)
+        read = read_listed_file(evidence_fs, source_path, row)
+        content = read.content
 
         user = extract_user_from_path(source_path) or "unknown"
         profile = self._extract_profile(source_path, user=user)
@@ -309,6 +316,7 @@ class SafariFaviconsExtractor(BaseExtractor):
             "size_bytes": len(content),
             "partition_index": getattr(evidence_fs, "partition_index", None),
             "fs_type": getattr(evidence_fs, "fs_type", None),
+            **read.record(),
         }
 
     @staticmethod

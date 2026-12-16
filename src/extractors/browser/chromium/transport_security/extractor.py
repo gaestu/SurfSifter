@@ -57,6 +57,7 @@ from ...._shared.file_list_discovery import (
     record_discovery_notes,
     record_skipped_partition,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from extractors._shared.file_unit import file_unit
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
@@ -591,6 +592,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                         "partition_index": partition_idx,
                         "inode": match.inode,
                         "size_bytes": match.size_bytes,
+                        **listed_row(match),
                     }
                 )
 
@@ -670,7 +672,8 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
-            file_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             dest_path.write_bytes(file_content)
 
             md5 = hashlib.md5(file_content).hexdigest()
@@ -692,6 +695,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                 "artifact_type": "transport_security",
                 "partition_index": partition_idx,
                 "fs_type": file_info.get("fs_type"),
+                **read.record(),
             }
 
         except Exception as e:

@@ -24,6 +24,7 @@ from extractors._shared.file_list_discovery import (
 )
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.listed_file_read import read_listed_file
 from .._discovery import discover_safari_files
 from .._patterns import extract_user_from_path, get_patterns
 from .ingestion import CacheIngestionHandler
@@ -178,6 +179,14 @@ class SafariCacheExtractor(BaseExtractor):
                 for part_idx, file_list in files_by_partition.items()
                 for f in file_list
             }
+            # The file list row (dict of discover_safari_files) of each listed
+            # path, for its read (#227); a companion without a row is read
+            # by its path
+            path_to_row: Dict[tuple, Dict[str, Any]] = {
+                (part_idx, f["logical_path"]): f
+                for part_idx, file_list in files_by_partition.items()
+                for f in file_list
+            }
             # A Cache.db folder found on more than one partition gets a group
             # per partition; otherwise the group id is that of the folder alone.
             root_partitions: Dict[str, set] = {}
@@ -209,7 +218,8 @@ class SafariCacheExtractor(BaseExtractor):
                         for source_path in sorted(group_paths):
                             try:
                                 file_info = self._extract_file(
-                                    fs_to_use, source_path, group_dir, run_dir, group_names
+                                    fs_to_use, source_path, group_dir, run_dir, group_names,
+                                    row=path_to_row.get((partition_idx, source_path)),
                                 )
                             except Exception as exc:
                                 # Companion files without a file list row are
@@ -332,14 +342,18 @@ class SafariCacheExtractor(BaseExtractor):
         group_dir: Path,
         run_dir: Path,
         names: Optional[OutputNames] = None,
+        row: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Copy one cache file.
+        Copy one cache file, with its file list row (``row``, the dict of
+        ``discover_safari_files``; None for a companion file without a row,
+        which is read by its path; #227).
 
         Raises if the file cannot be read or written; returns None for a file
         that is not of a cache type.
         """
-        content = evidence_fs.read_file(source_path)
+        read = read_listed_file(evidence_fs, source_path, row)
+        content = read.content
 
         source_name = Path(source_path).name
         normalized = source_path.replace("\\", "/")
@@ -372,6 +386,7 @@ class SafariCacheExtractor(BaseExtractor):
             "size_bytes": len(content),
             "partition_index": None,
             "fs_type": None,
+            **read.record(),
         }
 
     @staticmethod

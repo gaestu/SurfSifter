@@ -65,6 +65,7 @@ from ...._shared.file_list_discovery import (
     require_file_list,
     abort_on_discovery_error,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ._schemas import (
     KNOWN_FAVICONS_TABLES,
     FAVICONS_TABLE_PATTERNS,
@@ -517,6 +518,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
             if files_list:
@@ -549,7 +551,8 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         be copied is recorded in ``manifest_data``.
         """
         source_path = file_info["logical_path"]
-        content = evidence_fs.read_file(source_path)
+        read = read_listed_file(evidence_fs, source_path, file_info)
+        content = read.content
         if output_names is None:
             output_names = OutputNames(
                 output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
@@ -558,6 +561,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             file_info, content, output_dir, callbacks, output_names=output_names,
         )
         if result:
+            result.update(read.record())
             result["companion_files"] = copy_sqlite_companions(
                 evidence_fs, source_path,
                 resolve_stored_path(result["local_path"], output_dir), output_dir,

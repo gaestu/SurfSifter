@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtWidgets import QWidget
 
 from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -491,6 +492,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                         "size_bytes": match.size_bytes,
                         "forensic_path": self._build_forensic_path(partition, match.file_path),
                         "display_name": display_name,
+                        **listed_row(match),
                     })
 
         return files_by_partition
@@ -545,7 +547,8 @@ class ChromiumConfigExtractor(BaseExtractor):
             dest_path = output_names.unique(safe_name(filename, 200), source_path)
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
-            file_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             dest_path.write_bytes(file_content)
 
             return {
@@ -563,6 +566,7 @@ class ChromiumConfigExtractor(BaseExtractor):
                 "partition_index": partition_index,
                 "fs_type": fs_type,
                 "forensic_path": forensic_path,
+                **read.record(),
             }
         except Exception as exc:
             callbacks.on_log(f"Failed to extract {source_path}: {exc}", "error")

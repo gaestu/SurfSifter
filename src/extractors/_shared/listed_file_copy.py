@@ -7,6 +7,9 @@ the rules of the file list extractors:
 
 - every file is read through ``open_listed_partition``, never from another
   partition than the one the file list gives for it (#90);
+- every file is read with ``open_listed_file`` (#227): by the metadata address
+  of its file list row where the entry there is proven to be the listed file,
+  by its path otherwise; its entry says which (``read_by``);
 - a partition that cannot be read is recorded with ``record_skipped_partition``
   and a file that cannot be copied with ``record_failed_copy``; both make the
   run ``partial`` (#111);
@@ -37,6 +40,7 @@ from .file_list_discovery import (
     record_failed_copy,
     record_skipped_partition,
 )
+from .listed_file_read import open_listed_file
 from .log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .sqlite_companions import copy_sqlite_companions
 
@@ -67,8 +71,10 @@ def copy_listed_files(
         files: One dict per file with ``logical_path`` (path in the
             evidence), ``partition_index`` (from the file list) and
             ``local_filename`` (where the copy goes, relative to
-            ``output_dir``, with ``/`` between parts). All other keys are
-            kept in the entry of the file.
+            ``output_dir``, with ``/`` between parts), and the keys of
+            ``listed_file_read.listed_row(match)`` for the read by metadata
+            address (without them the file is read by its path). All other
+            keys are kept in the entry of the file.
         output_dir: Output folder of the run
         manifest_data: Manifest of the run; gets the notes, ``skipped_files``
             and status ``partial`` of files that were not copied
@@ -87,7 +93,9 @@ def copy_listed_files(
         ``(entries, cancelled)``. ``entries`` has one dict per file that was
         read or failed, in the order partition, then input order: the input
         dict plus ``copy_status`` (``ok`` or ``error``); for ``ok`` also
-        ``size_bytes``, ``md5`` and ``sha256``; for ``error`` also
+        ``size_bytes``, ``md5``, ``sha256`` and ``read_by`` (and
+        ``stored_as`` for a file that was stored compressed, #228); for
+        ``error`` also
         ``error_message`` and ``error``, and no file is left in the output
         folder. Files of a partition that cannot be read have no entry: they
         are under ``skipped_files``. ``cancelled`` is True if the run was
@@ -127,7 +135,7 @@ def copy_listed_files(
                         dest_path, reserved = _destination(
                             output_root, file_info["local_filename"], source_path, used_destinations
                         )
-                        entry.update(_copy_file(partition_fs, source_path, dest_path))
+                        entry.update(_copy_file(partition_fs, source_path, dest_path, file_info))
                         entry["copy_status"] = "ok"
                     except Exception as exc:  # noqa: BLE001 - every failure is recorded
                         if reserved is not None:
@@ -242,18 +250,20 @@ def remove_partial_output(output_path: Path) -> bool:
     return True
 
 
-def _copy_file(partition_fs, source_path: str, dest_path: Path) -> Dict[str, Any]:
-    """Copy one file and return its size and hashes. A partly written copy is removed."""
+def _copy_file(
+    partition_fs, source_path: str, dest_path: Path, row: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Copy one file and return its size and hashes and how it was read
+    (``row``: the dict of the file, see ``listed_file_read``). A partly
+    written copy is removed."""
     md5 = hashlib.md5()
     sha256 = hashlib.sha256()
     size = 0
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with partition_fs.open_for_read(source_path) as src, open(dest_path, "wb") as dst:
-            while True:
-                chunk = src.read(_CHUNK_SIZE)
-                if not chunk:
-                    break
+        listed = open_listed_file(partition_fs, source_path, row, _CHUNK_SIZE)
+        with open(dest_path, "wb") as dst:
+            for chunk in listed.chunks:
                 dst.write(chunk)
                 md5.update(chunk)
                 sha256.update(chunk)
@@ -266,4 +276,7 @@ def _copy_file(partition_fs, source_path: str, dest_path: Path) -> Dict[str, Any
         raise
 
     LOGGER.debug("Copied %s (%d bytes)", dest_path.name, size)
-    return {"size_bytes": size, "md5": md5.hexdigest(), "sha256": sha256.hexdigest()}
+    return {
+        "size_bytes": size, "md5": md5.hexdigest(), "sha256": sha256.hexdigest(),
+        **listed.record(),
+    }

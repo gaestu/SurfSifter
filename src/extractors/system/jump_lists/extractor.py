@@ -67,6 +67,7 @@ from extractors._shared.file_list_discovery import (
     record_failed_copy,
     record_skipped_partition,
 )
+from extractors._shared.listed_file_read import listed_row, read_listed_file
 from core.logging import get_logger
 from ..._shared.run_id import run_id_for
 
@@ -800,6 +801,7 @@ class SystemJumpListsExtractor(BaseExtractor):
                     "source_type": source_type,
                     "partition_index": match.partition_index,
                     "inode": match.inode,
+                    **listed_row(match),
                 })
 
                 callbacks.on_log(
@@ -906,7 +908,9 @@ class SystemJumpListsExtractor(BaseExtractor):
             callbacks.on_log(f"Copying {source_path}", "info")
             LOGGER.info("Reading %s from evidence", source_path)
 
-            file_content = evidence_fs.read_file(source_path)
+            # By the metadata address of its row (#227)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             LOGGER.info(
                 "Read %d bytes from %s, writing to workspace",
                 len(file_content), source_path,
@@ -941,6 +945,7 @@ class SystemJumpListsExtractor(BaseExtractor):
                 "source_type": file_info.get("source_type", ""),
                 "partition_index": file_info.get("partition_index"),
                 "inode": file_info.get("inode"),
+                **read.record(),
             }
 
         except Exception as e:

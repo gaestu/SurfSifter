@@ -42,14 +42,15 @@ from extractors.browser.firefox.storage._discovery import extract_storage_file
 from extractors.browser.firefox.sync_data import FirefoxSyncDataExtractor
 from extractors.browser.firefox.tor_state import FirefoxTorStateExtractor
 from tests.fixtures.file_list_discovery import add_to_file_list, mock_callbacks, write_file
+from tests.fixtures.listed_read_stand_in import ReadsListedByPath
 from tests.fixtures.short_hash_collisions import colliding_paths, short_hash
 
 PROFILE = "AppData/Roaming/Mozilla/Firefox/Profiles/abc.default"
 TOR_DATA = "Desktop/Tor Browser/Browser/TorBrowser/Data/Tor"
 
 
-class FakeFS:
-    """Evidence that serves the given paths."""
+class FakeFS(ReadsListedByPath):
+    """Evidence that serves the given paths (also to the listed read, #227)."""
 
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)

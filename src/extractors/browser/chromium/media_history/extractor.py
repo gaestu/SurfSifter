@@ -73,6 +73,7 @@ from .._embedded_discovery import (
     EmbeddedRootPathIndex,
 )
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
     discover_unknown_tables,
@@ -658,6 +659,7 @@ class MediaHistoryExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
                 callbacks.on_log(
@@ -710,7 +712,8 @@ class MediaHistoryExtractor(BaseExtractor):
 
             callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
-            file_content = evidence_fs.read_file(source_path)
+            read = read_listed_file(evidence_fs, source_path, file_info)
+            file_content = read.content
             dest_path.write_bytes(file_content)
 
             md5 = hashlib.md5(file_content).hexdigest()
@@ -748,6 +751,7 @@ class MediaHistoryExtractor(BaseExtractor):
                 "forensic_path": f"p{partition_index}:{source_path}",
                 "inode": file_info.get("inode"),
                 "companion_files": companion_files,
+                **read.record(),
             }
 
         except Exception as e:

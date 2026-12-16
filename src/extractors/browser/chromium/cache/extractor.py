@@ -56,6 +56,7 @@ from extractors._shared.gui_text import PlainMessageBox
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
+from ...._shared.listed_file_read import open_listed_file
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from ...._shared.extracted_paths import (
     missing_files,
@@ -1070,6 +1071,8 @@ class CacheSimpleExtractor(BaseExtractor):
                         "entry_hash": result.entry_hash,
                         # disk_cache or cache_storage (#162)
                         "cache_type": result.cache_type,
+                        # How the file was read (#227)
+                        **(result.read_record or {}),
                     }
                     manifest_files.append(manifest_entry)
                     stats["cache_files_copied"] += 1
@@ -1199,8 +1202,10 @@ class CacheSimpleExtractor(BaseExtractor):
 
                 dest_path = profile_dir / filename
 
-                with evidence_fs.open_for_read(source_path) as src:
-                    size_bytes, md5, sha256 = _stream_copy_hash(src, dest_path, compute_hash)
+                # The cache files are found by a search of the partition,
+                # not by file list rows: the file is read by its path (#227)
+                listed = open_listed_file(evidence_fs, source_path, chunk_size=CHUNK_SIZE)
+                size_bytes, md5, sha256 = _stream_copy_hash(listed.chunks, dest_path, compute_hash)
 
                 e01_context = self._get_e01_context(evidence_fs)
                 forensic_path = ""
@@ -1225,6 +1230,8 @@ class CacheSimpleExtractor(BaseExtractor):
                     "entry_hash": entry_hash,
                     # disk_cache or cache_storage (#162)
                     "cache_type": cache_dir_info.get("cache_type"),
+                    # How the file was read (#227)
+                    **listed.record(),
                 }
                 manifest_files.append(manifest_entry)
                 stats["cache_files_copied"] += 1

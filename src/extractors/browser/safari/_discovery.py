@@ -33,6 +33,7 @@ from ..._shared.file_list_discovery import (
     glob_to_sql_like,
     require_file_list,
 )
+from ..._shared.listed_file_read import listed_row
 from ._patterns import (
     SAFARI_ARTIFACTS,
     SAFARI_BROWSERS,
@@ -149,7 +150,8 @@ def discover_safari_files(
         Dict mapping ``partition_index`` → list of file-info dicts.
         Each dict contains: ``logical_path``, ``file_name``, ``browser``,
         ``user``, ``display_name``, ``partition_index``, ``inode``,
-        ``size_bytes``.
+        ``size_bytes``, and the keys of ``listed_row`` for the read of the
+        file (``read_listed_file``, #227).
         Returns empty dict when the file list has no matches.
 
     Raises:
@@ -204,6 +206,7 @@ def discover_safari_files(
                     "partition_index": partition_idx,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 }
             )
         if files_list:

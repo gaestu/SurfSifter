@@ -39,6 +39,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -550,6 +551,7 @@ class IETypedURLsExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
             if files_list:
@@ -581,7 +583,8 @@ class IETypedURLsExtractor(BaseExtractor):
         filename = f"p{partition_index}_{safe_user}_{path_hash}_NTUSER.DAT"
 
         # Read and write file
-        file_content = evidence_fs.read_file(source_path)
+        read = read_listed_file(evidence_fs, source_path, file_info)
+        file_content = read.content
         # The hash is short: two paths with the same hash get numbered copies
         if output_names is None:
             output_names = OutputNames(output_dir, own_names=["manifest.json"])
@@ -600,6 +603,7 @@ class IETypedURLsExtractor(BaseExtractor):
             "extracted_path": stored_path(dest_path, output_dir),
             "logical_path": source_path,
             "user": user,
+            **read.record(),
         }
 
     def _parse_typed_urls(

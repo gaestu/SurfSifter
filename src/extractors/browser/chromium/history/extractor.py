@@ -50,6 +50,7 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
 )
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.extraction_warnings import (
     ExtractionWarningCollector,
     discover_unknown_tables,
@@ -690,6 +691,7 @@ class ChromiumHistoryExtractor(BaseExtractor):
                     "partition_index": partition_index,
                     "inode": match.inode,
                     "size_bytes": match.size_bytes,
+                    **listed_row(match),
                 })
 
                 callbacks.on_log(
@@ -740,8 +742,9 @@ class ChromiumHistoryExtractor(BaseExtractor):
 
         callbacks.on_log(f"Copying {source_path} to {dest_path.name}", "info")
 
-        # Read and write file
-        file_content = evidence_fs.read_file(source_path)
+        # Read and write file, by the metadata address of its row (#227)
+        read = read_listed_file(evidence_fs, source_path, file_info)
+        file_content = read.content
         dest_path.write_bytes(file_content)
 
         # Calculate hashes
@@ -769,6 +772,7 @@ class ChromiumHistoryExtractor(BaseExtractor):
             "logical_path": source_path,
             "artifact_type": "history",
             "companion_files": companion_files,
+            **read.record(),
         }
 
     def _parse_and_insert(

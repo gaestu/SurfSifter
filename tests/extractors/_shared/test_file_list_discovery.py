@@ -84,7 +84,8 @@ def evidence_db(tmp_path):
             inode INTEGER,
             deleted INTEGER DEFAULT 0,
             metadata TEXT,
-            partition_index INTEGER
+            partition_index INTEGER,
+            import_source TEXT
         )
     """)
 
@@ -1609,7 +1610,8 @@ class TestIntegrationWithRealDatabase:
                 metadata TEXT,
                 partition_index INTEGER,
                 import_timestamp TEXT,
-                run_id TEXT
+                run_id TEXT,
+                import_source TEXT
             )
         """)
 
@@ -1797,3 +1799,294 @@ class TestListedFileStates:
         conn = FileListFailure(evidence_db, fail=lambda sql: True)
         with pytest.raises(FileListQueryError):
             listed_file_states(conn, 1, 1, ["x/a.js"])
+
+
+# ---------------------------------------------------------------------------
+# The metadata address a read may use (#227)
+# ---------------------------------------------------------------------------
+
+class TestListedAddress:
+    """``FileListMatch.listed_address``: only the address of a row that ``fls``
+    wrote for a partition with a number (the rule of #224)."""
+
+    @pytest.fixture
+    def conn(self, case_context):
+        from tests.fixtures.file_list_discovery import add_to_file_list
+
+        conn = case_context.manager.get_evidence_conn(case_context.evidence_id, case_context.evidence_label)
+        self.evidence_id = case_context.evidence_id
+        self.add = lambda path, partition, inode, source, size=10: add_to_file_list(
+            conn, case_context.evidence_id, path, partition, inode, source, size,
+        )
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def match_of(self, conn, name: str) -> FileListMatch:
+        result = discover_from_file_list(conn, self.evidence_id, filename_patterns=[name])
+        [match] = result.get_all_matches()
+        return match
+
+    @pytest.mark.parametrize(
+        "inode, expected",
+        [("4711-128-2", 4711), ("4711", 4711), (4711, 4711), ("65-128-4", 65)],
+        ids=["ntfs", "number-as-text", "number", "row-of-a-stream"],
+    )
+    def test_row_of_fls_with_a_partition_number_has_its_address(self, conn, inode, expected):
+        self.add("/Users/a/History", 2, inode, "fls")
+
+        match = self.match_of(conn, "History")
+
+        assert (match.inode, match.listed_address) == (expected, expected)
+
+    def test_image_without_a_partition_table_has_partition_0(self, conn):
+        self.add("/Users/a/History", 0, "4711-128-2", "fls")
+
+        assert self.match_of(conn, "History").listed_address == 4711
+
+    @pytest.mark.parametrize("source", [None, "ftk", "encase", "generic", "folder", "FLS"])
+    def test_row_that_fls_did_not_write_has_none(self, conn, source):
+        """A CSV import of an older case can have the number of another tool as inode."""
+        self.add("/Users/a/History", 2, "4711", source)
+
+        match = self.match_of(conn, "History")
+
+        assert (match.inode, match.listed_address) == (4711, None)
+
+    @pytest.mark.parametrize("partition", [-1, None])
+    def test_row_without_a_partition_number_has_none(self, conn, partition):
+        self.add("/Users/a/History", partition, "4711-128-2", "fls")
+
+        match = self.match_of(conn, "History")
+
+        assert (match.inode, match.listed_address) == (4711, None)
+
+    @pytest.mark.parametrize("inode", [None, "0", "0-128-1", "", "abc", "x-128-2"])
+    def test_row_without_an_address_above_0_has_none(self, conn, inode):
+        """0 is ``$MFT`` on NTFS (#119)."""
+        self.add("/Users/a/History", 2, inode, "fls")
+
+        assert self.match_of(conn, "History").listed_address is None
+
+    def test_deleted_row_has_none(self, conn):
+        """The entry of a deleted name that is allocated again belongs to
+        another file, which often has the same name and can pass the checks
+        of the read: a deleted row is never read as proven."""
+        self.add("/Users/a/History", 2, "4711-128-2", "fls")
+        conn.execute("UPDATE file_list SET deleted = 1")
+        result = discover_from_file_list(
+            conn, self.evidence_id, filename_patterns=["History"], exclude_deleted=False,
+        )
+
+        [match] = result.get_all_matches()
+
+        assert (match.deleted, match.inode, match.listed_address) == (True, 4711, None)
+
+    @pytest.mark.parametrize(
+        "inode, expected",
+        [("65-128-4", "65-128-4"), ("4711", "4711"), (4711, "4711"), (None, None)],
+        ids=["ntfs", "number-as-text", "number", "none"],
+    )
+    def test_listed_inode_is_the_column_as_it_is_stored(self, conn, inode, expected):
+        """The attribute the row is of: Firefox Cache hands it to icat for a
+        row of a named stream."""
+        self.add("/Users/a/History", 2, inode, "fls")
+
+        assert self.match_of(conn, "History").listed_inode == expected
+
+    def test_to_dict_has_the_keys_of_the_read(self, conn):
+        self.add("/Users/a/History", 2, "4711-128-2", "fls", 1234)
+
+        as_dict = self.match_of(conn, "History").to_dict()
+
+        assert (as_dict["listed_address"], as_dict["listed_size"]) == (4711, 1234)
+        assert (as_dict["inode"], as_dict["size_bytes"]) == (4711, 1234)
+
+    def test_root_globs_give_the_address_too(self, conn):
+        self.add("/Windows/System32/config/SYSTEM", 2, "4711-128-2", "fls")
+
+        from extractors._shared.file_list_discovery import discover_root_globs
+
+        [(_, match)] = discover_root_globs(conn, self.evidence_id, ["Windows/System32/config/SYSTEM"])
+
+        assert match.listed_address == 4711
+
+
+class TestListedLiveRows:
+    """The row of a path that an extractor worked out itself (#227)."""
+
+    WAL = "/Users/a/Profile/History-wal"
+
+    @pytest.fixture
+    def conn(self, case_context):
+        from tests.fixtures.file_list_discovery import add_to_file_list
+
+        conn = case_context.manager.get_evidence_conn(case_context.evidence_id, case_context.evidence_label)
+        self.evidence_id = case_context.evidence_id
+        self.add = lambda path, partition=2, inode="4711-128-2", source="fls", size=10: add_to_file_list(
+            conn, case_context.evidence_id, path, partition, inode, source, size,
+        )
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def rows(self, conn, paths, partition=2, **arguments):
+        from extractors._shared.file_list_discovery import listed_live_rows
+
+        return listed_live_rows(conn, self.evidence_id, partition, paths, **arguments)
+
+    def test_path_with_one_row_gets_it(self, conn):
+        self.add(self.WAL, size=4096)
+
+        rows = self.rows(conn, [self.WAL, "/Users/a/Profile/History-shm"])
+
+        assert list(rows) == [self.WAL]
+        assert (rows[self.WAL].listed_address, rows[self.WAL].size_bytes) == (4711, 4096)
+
+    def test_path_is_compared_as_it_is_written_in_the_row(self, conn):
+        """Without and with a leading slash, and with ``\\`` between the parts."""
+        self.add(self.WAL)
+
+        for path in ("Users/a/Profile/History-wal", "\\Users\\a\\Profile\\History-wal"):
+            assert list(self.rows(conn, [path])) == [path]
+
+    def test_two_names_that_differ_only_in_case_each_get_their_own_row(self, conn):
+        self.add("/Users/a/Profile/History-wal", inode="100-128-2")
+        self.add("/Users/a/Profile/history-wal", inode="200-128-2")
+
+        rows = self.rows(conn, ["/Users/a/Profile/History-wal", "/Users/a/Profile/history-wal"])
+
+        assert {path: row.listed_address for path, row in rows.items()} == {
+            "/Users/a/Profile/History-wal": 100, "/Users/a/Profile/history-wal": 200,
+        }
+
+    @pytest.mark.parametrize(
+        "path", ["/Users/a/Profile/HISTORY-WAL", "/users/a/Profile/History-wal"], ids=["name", "folder"],
+    )
+    def test_path_that_differs_in_case_from_every_row_gets_none(self, conn, path):
+        """Which entry a read by path gives for it is up to The Sleuth Kit."""
+        self.add(self.WAL)
+
+        assert self.rows(conn, [path]) == {}
+
+    def test_path_with_two_rows_gets_none(self, conn):
+        self.add(self.WAL, inode="100-128-2")
+        self.add(self.WAL, inode="200-128-2")
+
+        assert self.rows(conn, [self.WAL]) == {}
+
+    def test_deleted_row_is_not_taken(self, conn):
+        self.add(self.WAL, inode="100-128-2")
+        conn.execute("UPDATE file_list SET deleted = 1")
+        self.add(self.WAL, inode="200-128-2")
+
+        assert self.rows(conn, [self.WAL])[self.WAL].listed_address == 200
+
+        conn.execute("UPDATE file_list SET deleted = 1")
+        assert self.rows(conn, [self.WAL]) == {}
+
+    def test_row_of_another_partition_is_not_taken(self, conn):
+        self.add(self.WAL, partition=3)
+
+        assert self.rows(conn, [self.WAL], partition=2) == {}
+        assert list(self.rows(conn, [self.WAL], partition=3)) == [self.WAL]
+
+    def test_folder_evidence_takes_rows_without_a_partition_number(self, conn):
+        self.add(self.WAL, partition=-1, source="folder", inode=None)
+
+        rows = self.rows(conn, [self.WAL], partition=0, directory_evidence=True)
+
+        assert list(rows) == [self.WAL]
+        assert rows[self.WAL].listed_address is None
+        assert self.rows(conn, [self.WAL], partition=0) == {}
+
+    def test_no_paths(self, conn):
+        assert self.rows(conn, []) == {}
+
+    def test_query_error_is_raised(self, conn):
+        from tests.fixtures.file_list_discovery import FileListFailure
+
+        with pytest.raises(FileListQueryError):
+            self.rows(FileListFailure(conn, fail=lambda sql: True), [self.WAL])
+
+
+class TestListedOtherCaseRows:
+    """The rows whose path differs from a path only in case: what a read by a
+    path that the file list does not have as written can have opened (#227)."""
+
+    WAL = "/Users/a/Profile/History-wal"
+
+    @pytest.fixture
+    def conn(self, case_context):
+        from tests.fixtures.file_list_discovery import add_to_file_list
+
+        conn = case_context.manager.get_evidence_conn(case_context.evidence_id, case_context.evidence_label)
+        self.evidence_id = case_context.evidence_id
+        self.add = lambda path, partition=2, inode="4711-128-2", source="fls", size=10: add_to_file_list(
+            conn, case_context.evidence_id, path, partition, inode, source, size,
+        )
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def paths(self, conn, path, partition=2, **arguments):
+        from extractors._shared.file_list_discovery import listed_other_case_rows
+
+        return sorted(
+            match.file_path
+            for match in listed_other_case_rows(conn, self.evidence_id, partition, path, **arguments)
+        )
+
+    def test_rows_that_differ_in_the_case_of_the_name_or_of_a_folder(self, conn):
+        self.add("/Users/a/Profile/HISTORY-wal", inode="100-128-2")
+        self.add("/Users/a/PROFILE/History-wal", inode="200-128-2")
+        self.add("/Users/a/Other/History-wal", inode="300-128-2")
+        self.add("/Users/a/Profile/History-shm", inode="400-128-2")
+
+        assert self.paths(conn, self.WAL) == [
+            "/Users/a/PROFILE/History-wal", "/Users/a/Profile/HISTORY-wal",
+        ]
+        assert self.paths(conn, "Users\\a\\Profile\\History-wal") == self.paths(conn, self.WAL)
+
+    def test_row_written_as_the_path_is_not_one_of_them(self, conn):
+        self.add(self.WAL)
+
+        assert self.paths(conn, self.WAL) == []
+
+    def test_only_ascii_letters_are_compared_without_case(self, conn):
+        """As The Sleuth Kit resolves a path."""
+        self.add("/Users/a/Profile/ÄRGER-wal")
+
+        assert self.paths(conn, "/Users/a/Profile/ärger-wal") == []
+        assert self.paths(conn, "/Users/a/Profile/Ärger-WAL") == ["/Users/a/Profile/ÄRGER-wal"]
+
+    def test_deleted_row_and_row_of_another_partition_are_not_taken(self, conn):
+        self.add("/Users/a/Profile/HISTORY-wal", inode="100-128-2")
+        conn.execute("UPDATE file_list SET deleted = 1")
+        self.add("/Users/a/Profile/history-WAL", partition=3, inode="200-128-2")
+
+        assert self.paths(conn, self.WAL) == []
+        assert self.paths(conn, self.WAL, partition=3) == ["/Users/a/Profile/history-WAL"]
+
+    def test_folder_evidence_takes_rows_without_a_partition_number(self, conn):
+        self.add("/Users/a/Profile/HISTORY-wal", partition=-1, source="folder", inode=None)
+
+        assert self.paths(conn, self.WAL, partition=0, directory_evidence=True) == [
+            "/Users/a/Profile/HISTORY-wal",
+        ]
+        assert self.paths(conn, self.WAL, partition=0) == []
+
+    def test_query_error_is_raised(self, conn):
+        from tests.fixtures.file_list_discovery import FileListFailure
+
+        with pytest.raises(FileListQueryError):
+            self.paths(FileListFailure(conn, fail=lambda sql: True), self.WAL)
+
+    def test_same_listed_path(self):
+        from extractors._shared.file_list_discovery import same_listed_path
+
+        assert same_listed_path("/Users/a/History", "Users\\a\\History")
+        assert not same_listed_path("/Users/a/History", "/Users/a/HISTORY")

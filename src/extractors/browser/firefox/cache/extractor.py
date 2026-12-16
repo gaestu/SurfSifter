@@ -439,8 +439,10 @@ class CacheFirefoxExtractor(BaseExtractor):
             path_strategy: ExtractionStrategy, files: List[DiscoveredFile],
         ) -> tuple[int, int]:
             """
-            Copy ``files`` with a strategy that reads by path (sequential,
-            concurrent), one partition after the other (#92).
+            Copy ``files`` with a strategy that reads with the file list row
+            of each file, by its metadata address or by its path
+            (sequential, concurrent; ``listed_file_read``, #227), one
+            partition after the other (#92).
 
             Each partition is read through ``open_listed_partition``: the
             open partition's files from the open filesystem, another
@@ -725,9 +727,11 @@ class CacheFirefoxExtractor(BaseExtractor):
                 return files, True
 
             # Extra safety filters not covered by the shared module:
-            # TSK-annotated deleted files and NTFS alternate data streams.
-            # The File List strips the marker and sets the deleted flag; a
-            # path that still has it comes from an old import.
+            # TSK-annotated deleted files and ``$FILE_NAME`` rows. The File
+            # List strips the marker and sets the deleted flag; a path that
+            # still has it comes from an old import. The row of an alternate
+            # data stream (``name:stream``) is kept: it is read as that
+            # stream (``DiscoveredFile.icat_address``, ``open_listed_file``).
             if match.file_path.endswith(" (deleted)") or "($FILE_NAME)" in match.file_path:
                 continue
 
@@ -739,6 +743,8 @@ class CacheFirefoxExtractor(BaseExtractor):
                 deleted=match.deleted,
                 realloc=match.realloc,
                 size_bytes=match.size_bytes,
+                listed_address=match.listed_address,
+                listed_inode=match.listed_inode,
             ))
 
         # Log breakdown by type

@@ -39,7 +39,8 @@ def evidence_db_with_deleted(tmp_path):
             inode INTEGER,
             deleted INTEGER DEFAULT 0,
             metadata TEXT,
-            partition_index INTEGER
+            partition_index INTEGER,
+            import_source TEXT
         )
     """)
 

@@ -75,6 +75,18 @@ class TskLikeFS(PartitionFS):
                 f"(tsk_fs_file_open: path not found: /{path})"
             ) from None
 
+    def open_for_stream(self, path: str, chunk_size: int = 65536):
+        # The listed read goes through open_for_stream (#227)
+        if self._unopenable(path):
+            raise OSError(f"FS_Info_open: Unable to open file: Read error (/{path})")
+        try:
+            yield from super().open_for_stream(path, chunk_size)
+        except FileNotFoundError:
+            raise OSError(
+                "FS_Info_open: (tsk3.cpp:260) Unable to open file: Invalid API argument "
+                f"(tsk_fs_file_open: path not found: /{path})"
+            ) from None
+
     def stat(self, path: str):
         if self._unopenable(path):
             raise FileNotFoundError(f"Cannot stat {path}: Unable to open file")
@@ -177,13 +189,21 @@ def evidence(request, tmp_path, monkeypatch, evidence_db, case_context):
 
 def _failing_read(monkeypatch, suffix, error=None):
     original = MountedFS.open_for_read
+    original_stream = MountedFS.open_for_stream
 
     def open_for_read(self, path):
         if path.endswith(suffix):
             raise error or OSError(errno.EIO, "Read error")
         return original(self, path)
 
+    # The listed read goes through open_for_stream (#227)
+    def open_for_stream(self, path, chunk_size=65536):
+        if path.endswith(suffix):
+            raise error or OSError(errno.EIO, "Read error")
+        return original_stream(self, path, chunk_size)
+
     monkeypatch.setattr(MountedFS, "open_for_read", open_for_read)
+    monkeypatch.setattr(MountedFS, "open_for_stream", open_for_stream)
 
 
 class TestScriptThatCannotBeRead:

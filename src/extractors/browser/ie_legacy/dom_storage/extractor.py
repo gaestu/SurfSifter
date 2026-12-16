@@ -40,6 +40,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     one_row_per_path,
@@ -206,8 +207,8 @@ class IEDOMStorageExtractor(BaseExtractor):
                 extractor_name=self.metadata.name, evidence_id=evidence_id,
                 collector=collector,
             )
-        # One row per path: read by its path, a deleted row of a path that
-        # has a live row would give the live file again (#159)
+        # One row per path: a deleted row is read by its path, and for a path
+        # that has a live row that would give the live file again (#159)
         result = one_row_per_path(result)
         record_discovery_notes(manifest_data, callbacks, result.notes)
         # Convert FileListMatch objects to expected dict format
@@ -216,6 +217,7 @@ class IEDOMStorageExtractor(BaseExtractor):
                 "logical_path": m.file_path,
                 "filename": m.file_name,
                 "partition_index": m.partition_index,
+                **listed_row(m),
             }
             for m in result.get_all_matches()
         ]
@@ -273,7 +275,8 @@ class IEDOMStorageExtractor(BaseExtractor):
                             )
                             out_path.parent.mkdir(parents=True, exist_ok=True)
 
-                            content = fs_to_use.read_file(logical_path)
+                            read = read_listed_file(fs_to_use, logical_path, file_info)
+                            content = read.content
                             out_path.write_bytes(content)
 
                             md5 = hashlib.md5(content).hexdigest()
@@ -289,6 +292,7 @@ class IEDOMStorageExtractor(BaseExtractor):
                                 "md5": md5,
                                 "sha256": sha256,
                                 "artifact_type": "dom_storage",
+                                **read.record(),
                             })
                             partitions_with_artifacts.add(partition_index)
 

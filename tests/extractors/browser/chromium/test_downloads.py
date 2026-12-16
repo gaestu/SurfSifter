@@ -31,6 +31,7 @@ from extractors.browser.chromium._patterns import (
     CHROMIUM_ARTIFACTS,
     get_patterns,
 )
+from tests.fixtures.listed_read_stand_in import listed_read_through_read_file
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -471,6 +472,7 @@ class TestFilenameGeneration:
         ext = ChromiumDownloadsExtractor()
         mock_fs = MagicMock()
         mock_fs.read_file.return_value = b"\x00" * 100
+        listed_read_through_read_file(mock_fs)
 
         file_info = {
             "logical_path": "/Users/Anwender/AppData/Local/Microsoft/Edge/User Data/Default/History",
@@ -494,6 +496,7 @@ class TestFilenameGeneration:
         ext = ChromiumDownloadsExtractor()
         mock_fs = MagicMock()
         mock_fs.read_file.return_value = b"\x00" * 100
+        listed_read_through_read_file(mock_fs)
 
         file_info_user1 = {
             "logical_path": "/Users/Anwender/AppData/Local/Microsoft/Edge/User Data/Default/History",
@@ -524,6 +527,7 @@ class TestFilenameGeneration:
         ext = ChromiumDownloadsExtractor()
         mock_fs = MagicMock()
         mock_fs.read_file.return_value = b"\x00" * 100
+        listed_read_through_read_file(mock_fs)
 
         file_info = {
             "logical_path": "/Users/test/Chrome/Default/History",

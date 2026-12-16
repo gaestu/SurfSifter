@@ -43,6 +43,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ...._shared.log_text import log_safe
+from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -209,6 +210,7 @@ class EdgeReadingListExtractor(BaseExtractor):
                 "logical_path": m.file_path,
                 "filename": m.file_name,
                 "partition_index": m.partition_index,
+                **listed_row(m),
             }
             for m in result.get_all_matches()
         ]
@@ -266,7 +268,8 @@ class EdgeReadingListExtractor(BaseExtractor):
                             )
                             out_path.parent.mkdir(parents=True, exist_ok=True)
 
-                            content = fs_to_use.read_file(logical_path)
+                            read = read_listed_file(fs_to_use, logical_path, file_info)
+                            content = read.content
                             out_path.write_bytes(content)
 
                             md5 = hashlib.md5(content).hexdigest()
@@ -282,6 +285,7 @@ class EdgeReadingListExtractor(BaseExtractor):
                                 "md5": md5,
                                 "sha256": sha256,
                                 "artifact_type": "reading_list",
+                                **read.record(),
                             })
                             partitions_with_artifacts.add(partition_index)
 
