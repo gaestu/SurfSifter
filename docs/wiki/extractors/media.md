@@ -5,7 +5,7 @@ Source: `src/extractors/media/`
 ## Overview
 - Scope: Filesystem image extraction plus image carving (Foremost, Scalpel).
 - Extraction: FilesystemImages copies images discovered via `file_list`; carvers run external tools against mounted/EWF sources.
-- Ingestion: Computes perceptual hashes/EXIF and stores images with discovery records in the evidence DB; writes extracted_files audit records when available. The ingestion writes no thumbnails; the Images tab and the reports make their own (#172). Cases ingested by an earlier version can have a `thumbnails` folder in the output folder of the extractor, written by the ingestion of that time; the ingestion leaves it as it is.
+- Ingestion: Computes perceptual hashes/EXIF and stores images with discovery records in the evidence DB; writes extracted_files audit records when available. The ingestion writes no thumbnails; the Images tab and the reports make their own (#172). Cases ingested by an earlier version can have a `thumbnails` folder in the output folder of the extractor, written by the ingestion of that time; the ingestion leaves it as it is. A picture that cannot be decoded keeps its MD5 and SHA-256 and gets a note that says why it has no perceptual hash (#197; see "Images without a perceptual hash" on the [[features/images/Overview|Images tab]] page).
 
 ## Extractors
 ### FilesystemImagesExtractor

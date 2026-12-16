@@ -19,6 +19,61 @@ from .logging import get_logger
 LOGGER = get_logger("core.phash")
 
 
+@dataclass(frozen=True)
+class PhashResult:
+    """The perceptual hash of a picture, or why there is none (#197).
+
+    Attributes:
+        phash: 16 hex digits, or None when no hash could be made
+        reason: Why there is no hash (None when there is one): the error of
+            the decoder as ``<kind>: <text>``, the pixel limit, or the
+            missing ``imagehash`` library
+    """
+
+    phash: Optional[str]
+    reason: Optional[str] = None
+
+
+def compute_phash_result(image_path_or_stream: Path | BinaryIO) -> PhashResult:
+    """
+    Compute the perceptual hash (average hash) of a picture, with the reason
+    when there is none.
+
+    Args:
+        image_path_or_stream: Path to image file or opened binary stream
+
+    Returns:
+        ``PhashResult``: the hash as 16 hex digits, or None and the reason
+
+    Notes:
+        - Uses average hash (aHash) algorithm from imagehash library
+        - Never raises: every error of the decoder is the reason of the result
+    """
+    if not IMAGEHASH_AVAILABLE:
+        LOGGER.debug("imagehash library not available; skipping phash computation")
+        return PhashResult(None, "the imagehash library is not available")
+
+    try:
+        with open_picture(image_path_or_stream) as img:
+            if img.width * img.height > DEFAULT_MAX_IMAGE_PIXELS:
+                LOGGER.debug(
+                    "Skipping phash for oversized image: %sx%s pixels",
+                    img.width,
+                    img.height,
+                )
+                return PhashResult(
+                    None,
+                    f"the picture has {img.width:d}x{img.height:d} pixels, "
+                    f"more than the limit of {DEFAULT_MAX_IMAGE_PIXELS:,d}",
+                )
+            phash = imagehash.average_hash(img)
+            return PhashResult(str(phash))
+    except Exception as exc:
+        LOGGER.debug("Failed to compute phash: %s", exc)
+        # Some decoders (libheif) end their text with a line feed
+        return PhashResult(None, f"{type(exc).__name__}: {str(exc).strip()}")
+
+
 def compute_phash(image_path_or_stream: Path | BinaryIO) -> Optional[str]:
     """
     Compute perceptual hash (average hash) for an image.
@@ -32,26 +87,10 @@ def compute_phash(image_path_or_stream: Path | BinaryIO) -> Optional[str]:
     Notes:
         - Uses average hash (aHash) algorithm from imagehash library
         - Returns 16-character hex string (64-bit hash)
-        - Gracefully returns None if imagehash not available or image unreadable
+        - Gracefully returns None if imagehash not available or image unreadable;
+          ``compute_phash_result`` also says why
     """
-    if not IMAGEHASH_AVAILABLE:
-        LOGGER.debug("imagehash library not available; skipping phash computation")
-        return None
-
-    try:
-        with open_picture(image_path_or_stream) as img:
-            if img.width * img.height > DEFAULT_MAX_IMAGE_PIXELS:
-                LOGGER.debug(
-                    "Skipping phash for oversized image: %sx%s pixels",
-                    img.width,
-                    img.height,
-                )
-                return None
-            phash = imagehash.average_hash(img)
-            return str(phash)
-    except Exception as exc:
-        LOGGER.debug("Failed to compute phash: %s", exc)
-        return None
+    return compute_phash_result(image_path_or_stream).phash
 
 
 def compute_phash_prefix(phash: Optional[str]) -> Optional[int]:

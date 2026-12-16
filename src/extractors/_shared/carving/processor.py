@@ -12,18 +12,18 @@ Maintains forensic integrity through:
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Optional, List
 from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED, TimeoutError as FuturesTimeoutError
 
-from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
 
 from core.hashing import hash_file
 from core.image_codecs import open_picture
-from core.phash import compute_phash
+from core.phash import compute_phash_result
 from core.logging import get_logger
 from .exif import extract_exif
 
@@ -47,6 +47,9 @@ class ImageProcessResult:
     size_bytes: Optional[int] = None
     error: Optional[str] = None
     notes: Optional[str] = None  # For fallback/warning messages
+    # The sequential processing gave the picture up: its decoder did not
+    # return within the limit (#197). Not stored; the callers report it
+    given_up: bool = False
 
     def to_db_record(self, discovered_by: str) -> dict:
         """Convert to database record format."""
@@ -69,7 +72,9 @@ def safe_probe_image(image_path: Path, max_pixels: int = DEFAULT_MAX_IMAGE_PIXEL
 
     Raises:
         DecompressionBombError if pixel count exceeds cap or Pillow detects bomb
-        UnidentifiedImageError / OSError for unreadable files
+        Any error of the decoder for a file that cannot be read as a picture:
+        ``UnidentifiedImageError``, ``OSError``, but also ``SyntaxError`` from
+        ``verify()`` for a broken PNG (#197) and others
     """
     with open_picture(image_path) as img:
         width, height = img.size
@@ -81,6 +86,79 @@ def safe_probe_image(image_path: Path, max_pixels: int = DEFAULT_MAX_IMAGE_PIXEL
         # Verify basic integrity without decoding full image
         img.verify()
         return width, height
+
+
+def _rel_path(image_path: Path, out_dir: Path) -> str:
+    """The path of a picture relative to the output folder, or the full path."""
+    try:
+        return image_path.relative_to(out_dir).as_posix()
+    except ValueError:
+        return image_path.as_posix()
+
+
+def _shown_path(text: str, image_path: Path, rel_path: str) -> str:
+    """``text`` with the full path of the picture replaced by its path in the
+    output folder, and without white space around it.
+
+    The texts of Pillow and of the operating system name the file with the
+    path it was opened with, the case folder included; a note or an error
+    is stored and exported, so it names the picture as ``rel_path`` does
+    (#197, as #174 for the stored paths). The log keeps the full path.
+
+    Pillow and the operating system quote the path with ``repr()``, which
+    escapes a backslash (every path on Windows) and a character that is not
+    printable (DEL, C1 controls, U+200B, ...): the escaped form is replaced
+    by the escaped path in the output folder, then the plain form.
+    """
+    full = str(image_path)
+    text = text.replace(repr(full)[1:-1], repr(rel_path)[1:-1])
+    return text.replace(full, rel_path).strip()
+
+
+def _error_text(exc: BaseException, image_path: Path, rel_path: str) -> str:
+    """``<kind>: <text>`` of an error, for a note or an error of a result."""
+    return f"{type(exc).__name__}: {_shown_path(str(exc), image_path, rel_path)}"
+
+
+def _error_result(
+    image_path: Path, rel_path: str, error: str, size_bytes: Optional[int] = None
+) -> ImageProcessResult:
+    """A result with ``error`` set: no row is written for it by the carvers."""
+    return ImageProcessResult(
+        path=image_path,
+        rel_path=rel_path,
+        filename=image_path.name,
+        size_bytes=size_bytes,
+        error=error,
+    )
+
+
+def _hash_only_result(
+    image_path: Path,
+    rel_path: str,
+    size_bytes: int,
+    md5: str,
+    sha256: str,
+    note: str,
+    *,
+    given_up: bool = False,
+) -> ImageProcessResult:
+    """The record of a picture that has its hashes, but no perceptual hash and no EXIF."""
+    return ImageProcessResult(
+        path=image_path,
+        rel_path=rel_path,
+        filename=image_path.name,
+        md5=md5,
+        sha256=sha256,
+        size_bytes=size_bytes,
+        notes=note,
+        given_up=given_up,
+    )
+
+
+def _hashes(image_path: Path) -> tuple[str, str]:
+    """MD5 and SHA-256 of a file; they work on any file."""
+    return hash_file(image_path, alg="md5"), hash_file(image_path, alg="sha256")
 
 
 def process_image_worker(image_path: Path, out_dir: Path) -> ImageProcessResult:
@@ -97,141 +175,157 @@ def process_image_worker(image_path: Path, out_dir: Path) -> ImageProcessResult:
         ImageProcessResult with computed hashes and EXIF
 
     Notes:
-        - Computes MD5, SHA256, perceptual hash
-        - Extracts EXIF metadata
-        - Returns error message if processing fails
+        - A decompression bomb gives ``error`` and is not hashed (it is
+          skipped on purpose); so does a file that cannot be read
+        - Otherwise MD5 and SHA256 are computed and kept whatever a later
+          step raises: a picture that cannot be decoded gets a note that
+          names the reason (#197)
+        - Notes and errors name the picture by its path in the output folder
         - Results are deterministic given the same input
     """
+    rel_path = _rel_path(image_path, out_dir)
+
+    def failed(exc: BaseException) -> ImageProcessResult:
+        LOGGER.warning("Failed to read image %s: %s: %s", image_path, type(exc).__name__, exc)
+        return _error_result(image_path, rel_path, _error_text(exc, image_path, rel_path))
+
     try:
-        # Get file size before processing
         size_bytes = image_path.stat().st_size
-
-        # Lightweight header check to avoid decompression bombs or unreadable images
-        try:
-            safe_probe_image(image_path)
-        except DecompressionBombError as exc:
-            # Decompression bomb - skip entirely for safety
-            LOGGER.warning("Skipping potential decompression bomb %s: %s", image_path, exc)
-            try:
-                rel_path = image_path.relative_to(out_dir).as_posix()
-            except ValueError:
-                rel_path = image_path.as_posix()
-            return ImageProcessResult(
-                path=image_path,
-                rel_path=rel_path,
-                filename=image_path.name,
-                size_bytes=size_bytes,
-                error=f"{type(exc).__name__}: {exc}",
-            )
-        except (UnidentifiedImageError, OSError) as exc:
-            # PIL can't decode - compute hash-only fallback
-            LOGGER.info("PIL cannot decode %s, creating hash-only record: %s", image_path, exc)
-            try:
-                rel_path = image_path.relative_to(out_dir).as_posix()
-            except ValueError:
-                rel_path = image_path.as_posix()
-
-            # Compute hashes even for unrecognized formats
-            try:
-                md5 = hash_file(image_path, alg="md5")
-                sha256 = hash_file(image_path, alg="sha256")
-            except Exception as hash_exc:
-                LOGGER.warning("Failed to hash %s: %s", image_path, hash_exc)
-                md5 = None
-                sha256 = None
-
-            return ImageProcessResult(
-                path=image_path,
-                rel_path=rel_path,
-                filename=image_path.name,
-                md5=md5,
-                sha256=sha256,
-                phash=None,
-                exif_json="{}",
-                size_bytes=size_bytes,
-                notes=f"PIL decode failed: {type(exc).__name__}: {exc}",
-            )
-
-        # CPU-bound: hash computation (works on any file)
-        md5 = hash_file(image_path, alg="md5")
-        sha256 = hash_file(image_path, alg="sha256")
-
-        # CPU-bound: perceptual hash (may fail for corrupted images)
-        # Note: Carved images may be false positives - phash will be None
-        phash = compute_phash(image_path)
-
-        # CPU-bound: EXIF extraction
-        exif = extract_exif(image_path)
-        exif_json = json.dumps(exif, sort_keys=True)
-
-        # Calculate relative path
-        try:
-            rel_path = image_path.relative_to(out_dir).as_posix()
-        except ValueError:
-            # If not relative to out_dir, use absolute path
-            rel_path = image_path.as_posix()
-
-        return ImageProcessResult(
-            path=image_path,
-            rel_path=rel_path,
-            filename=image_path.name,
-            md5=md5,
-            sha256=sha256,
-            phash=phash,
-            exif_json=exif_json,
-            size_bytes=size_bytes,
-        )
-
-    except (ValueError, OSError) as exc:
-        # Handle PIL decode errors that occur after probe passed
-        # e.g., "tile cannot extend outside image" for corrupted GIFs
-        error_msg = f"{type(exc).__name__}: {exc}"
-        LOGGER.warning("PIL decode error for %s: %s - creating hash-only record", image_path, error_msg)
-
-        try:
-            rel_path = image_path.relative_to(out_dir).as_posix()
-        except ValueError:
-            rel_path = image_path.as_posix()
-
-        # Still compute hashes even for malformed images
-        try:
-            size_bytes = image_path.stat().st_size
-        except Exception:
-            size_bytes = None
-        try:
-            md5 = hash_file(image_path, alg="md5")
-            sha256 = hash_file(image_path, alg="sha256")
-        except Exception as hash_exc:
-            LOGGER.warning("Failed to hash %s: %s", image_path, hash_exc)
-            md5 = None
-            sha256 = None
-
-        return ImageProcessResult(
-            path=image_path,
-            rel_path=rel_path,
-            filename=image_path.name,
-            md5=md5,
-            sha256=sha256,
-            size_bytes=size_bytes,
-            notes=f"PIL decode error: {error_msg}",
-        )
-
     except Exception as exc:
-        # Catch all other errors to ensure worker doesn't crash the pool
-        error_msg = f"{type(exc).__name__}: {exc}"
-        LOGGER.warning("Failed to process image %s: %s", image_path, error_msg)
+        return failed(exc)
 
-        try:
-            rel_path = image_path.relative_to(out_dir).as_posix()
-        except ValueError:
-            rel_path = image_path.as_posix()
+    # Lightweight header check to avoid decompression bombs or unreadable images
+    probe_error: Optional[Exception] = None
+    try:
+        safe_probe_image(image_path)
+    except DecompressionBombError as exc:
+        # Decompression bomb - skip entirely for safety
+        LOGGER.warning("Skipping potential decompression bomb %s: %s", image_path, exc)
+        return _error_result(image_path, rel_path, _error_text(exc, image_path, rel_path), size_bytes)
+    except Exception as exc:
+        # Not only UnidentifiedImageError and OSError: a broken PNG raises
+        # SyntaxError in verify() (#197). The record keeps its hashes
+        probe_error = exc
 
-        return ImageProcessResult(
-            path=image_path,
-            rel_path=rel_path,
-            filename=image_path.name,
-            error=error_msg,
+    # From here on the record keeps its hashes
+    try:
+        md5, sha256 = _hashes(image_path)
+    except Exception as exc:
+        return failed(exc)
+
+    if probe_error is not None:
+        LOGGER.info("PIL cannot decode %s, creating hash-only record: %s", image_path, probe_error)
+        return _hash_only_result(
+            image_path, rel_path, size_bytes, md5, sha256,
+            f"PIL decode failed: {_error_text(probe_error, image_path, rel_path)}",
         )
+
+    try:
+        # Perceptual hash: None for a picture that cannot be decoded (carved
+        # false positives, truncated files); the reason becomes the note
+        phash_result = compute_phash_result(image_path)
+
+        # EXIF; never raises
+        exif_json = json.dumps(extract_exif(image_path), sort_keys=True)
+    except Exception as exc:
+        # Nothing above is expected to raise; the hashes are kept anyway
+        LOGGER.warning("PIL decode error for %s: %s - creating hash-only record", image_path, exc)
+        return _hash_only_result(
+            image_path, rel_path, size_bytes, md5, sha256,
+            f"PIL decode error: {_error_text(exc, image_path, rel_path)}",
+        )
+
+    notes = None
+    if phash_result.reason is not None:
+        notes = f"No perceptual hash: {_shown_path(phash_result.reason, image_path, rel_path)}"
+        LOGGER.info("No perceptual hash for %s: %s", image_path, phash_result.reason)
+
+    return ImageProcessResult(
+        path=image_path,
+        rel_path=rel_path,
+        filename=image_path.name,
+        md5=md5,
+        sha256=sha256,
+        phash=phash_result.phash,
+        exif_json=exif_json,
+        size_bytes=size_bytes,
+        notes=notes,
+    )
+
+
+def _given_up_result(image_path: Path, out_dir: Path, limit: float) -> ImageProcessResult:
+    """The record of a picture whose processing did not end within ``limit`` seconds."""
+    rel_path = _rel_path(image_path, out_dir)
+    note = f"Given up after {limit:g} s: the decoder did not return"
+    try:
+        size_bytes = image_path.stat().st_size
+        md5, sha256 = _hashes(image_path)
+    except Exception as exc:
+        result = _error_result(image_path, rel_path, f"{note}; {_error_text(exc, image_path, rel_path)}")
+        result.given_up = True
+        return result
+    return _hash_only_result(image_path, rel_path, size_bytes, md5, sha256, note, given_up=True)
+
+
+def process_image_with_limit(image_path: Path, out_dir: Path, limit: float) -> ImageProcessResult:
+    """
+    ``process_image_worker`` in a thread of its own, waited for ``limit`` seconds.
+
+    The sequential processing uses it, so that a picture on which a decoder
+    does not return is given up and the next one is processed (#197). The
+    given-up picture gets a record with its hashes and a note, and
+    ``given_up`` set. A thread cannot be stopped: it runs on in the
+    background until the decoder returns or the application ends (it is a
+    daemon thread), and its result is dropped.
+    """
+    outcome: list = []
+
+    def run() -> None:
+        try:
+            outcome.append(process_image_worker(image_path, out_dir))
+        except BaseException as exc:  # process_image_worker catches; stay safe
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run, name=f"image-{image_path.name}", daemon=True)
+    thread.start()
+    thread.join(limit)
+    if thread.is_alive():
+        LOGGER.warning(
+            "Gave up processing %s after %gs: the decoder did not return", image_path, limit
+        )
+        return _given_up_result(image_path, out_dir, limit)
+    result = outcome[0] if outcome else None
+    if isinstance(result, ImageProcessResult):
+        return result
+    LOGGER.error("Unexpected error processing %s: %s", image_path, result)
+    rel_path = _rel_path(image_path, out_dir)
+    return _error_result(image_path, rel_path, f"Unexpected: {_shown_path(str(result), image_path, rel_path)}")
+
+
+# Files named one by one in the warning about given-up pictures
+_GIVEN_UP_NAMED = 20
+
+
+def report_given_up(results: List[ImageProcessResult], callbacks) -> int:
+    """
+    Warn in the log of the run about the pictures that were given up (#197).
+
+    Such a picture is stored with its hashes and the note, but without a
+    perceptual hash and EXIF, and a run on a faster workstation can give
+    the full record: the run says so. Returns the number of given-up
+    pictures.
+    """
+    names = [result.path.name for result in results if result.given_up]
+    if names:
+        listed = ", ".join(names[:_GIVEN_UP_NAMED])
+        if len(names) > _GIVEN_UP_NAMED:
+            listed += f" and {len(names) - _GIVEN_UP_NAMED:d} more"
+        callbacks.on_log(
+            f"{len(names):d} picture(s) given up because the decoder did not return within the "
+            f"time limit; stored with their hashes, without perceptual hash and EXIF: {listed}",
+            level="warning",
+        )
+    return len(names)
 
 
 class ParallelImageProcessor:
@@ -253,8 +347,10 @@ class ParallelImageProcessor:
 
         Args:
             max_workers: Maximum number of worker processes (None = CPU count)
-            enable_parallel: If False, process sequentially for debugging
-            timeout_per_image: Max seconds to wait for a single image (prevents hanging)
+            enable_parallel: If False, process sequentially
+            timeout_per_image: Max seconds the sequential processing waits for
+                a single image before it gives the image up with a note
+                (#197); the parallel path uses DEFAULT_STUCK_THRESHOLD
         """
         self.max_workers = max_workers
         self.enable_parallel = enable_parallel
@@ -291,11 +387,8 @@ class ParallelImageProcessor:
                     len(sorted_paths), self.enable_parallel, self.timeout_per_image)
 
         if not self.enable_parallel:
-            # Sequential processing for debugging
-            results = [
-                process_image_worker(img_path, out_dir)
-                for img_path in sorted_paths
-            ]
+            # Sequential processing; a picture is given up after its limit
+            results = self._process_sequentially(sorted_paths, out_dir)
         else:
             # Parallel processing with stuck detection
             try:
@@ -374,10 +467,7 @@ class ParallelImageProcessor:
                     "Parallel processing unavailable (%s); falling back to sequential",
                     exc,
                 )
-                results = [
-                    process_image_worker(img_path, out_dir)
-                    for img_path in sorted_paths
-                ]
+                results = self._process_sequentially(sorted_paths, out_dir)
                 completed_count = len(results)
                 if completed_count >= 100:
                     LOGGER.info(
@@ -389,6 +479,24 @@ class ParallelImageProcessor:
         # Log statistics
         success_count = sum(1 for r in results if r.error is None)
         error_count = len(results) - success_count
-        LOGGER.info("Processed %d images: %d success, %d errors", len(results), success_count, error_count)
+        given_up_count = sum(1 for r in results if r.given_up)
+        LOGGER.info(
+            "Processed %d images: %d success, %d errors, %d given up",
+            len(results), success_count, error_count, given_up_count,
+        )
 
         return results
+
+    def _process_sequentially(self, sorted_paths: List[Path], out_dir: Path) -> List[ImageProcessResult]:
+        """
+        Process the pictures one after the other.
+
+        Each picture is waited for ``timeout_per_image`` seconds at most: a
+        picture on which a decoder does not return is given up with a note
+        and the next one is processed (#197; ``process_image_with_limit``).
+        The parallel path has its own stuck detection.
+        """
+        return [
+            process_image_with_limit(img_path, out_dir, self.timeout_per_image)
+            for img_path in sorted_paths
+        ]

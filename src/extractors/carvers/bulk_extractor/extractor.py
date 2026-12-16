@@ -15,7 +15,7 @@ from core.logging import get_logger
 from core.database import TABLE_SCHEMAS, insert_rows
 from core.database.helpers import write_transaction
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
-from extractors._shared.carving.processor import ParallelImageProcessor
+from extractors._shared.carving.processor import ParallelImageProcessor, report_given_up
 from extractors._shared.carving.enrichment import ingest_with_enrichment
 from extractors._shared.extracted_files_audit import record_carved_files
 from extractors._shared.extracted_paths import stored_path
@@ -582,6 +582,7 @@ class BulkExtractorExtractor(BaseExtractor):
         enable_parallel = config.get("enable_parallel", True)
         processor = ParallelImageProcessor(enable_parallel=enable_parallel)
         results = processor.process_images(image_files, output_dir)
+        report_given_up(results, callbacks)
 
         run_id = run_id_for(config)
         config["run_id"] = run_id

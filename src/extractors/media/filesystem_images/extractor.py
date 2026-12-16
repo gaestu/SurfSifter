@@ -57,7 +57,7 @@ from core.database import (
     delete_extracted_files_by_run,
 )
 from extractors._shared.file_unit import file_unit
-from extractors._shared.carving.processor import ParallelImageProcessor
+from extractors._shared.carving.processor import ParallelImageProcessor, report_given_up
 from extractors._shared.file_list_discovery import (
     FileListQueryError,
     PartitionUnavailable,
@@ -1717,6 +1717,7 @@ class FilesystemImagesExtractor(BaseExtractor):
             callbacks.on_log("Parallel processing failed; retrying sequentially", level="warning")
             processor = ParallelImageProcessor(enable_parallel=False)
             results = processor.process_images(image_paths, output_dir)
+        report_given_up(results, callbacks)
 
         # Build lookup by path
         result_by_path = {str(r.path): r for r in results}
@@ -1765,6 +1766,9 @@ class FilesystemImagesExtractor(BaseExtractor):
                 if result and result.error is None:
                     image_data["phash"] = result.phash
                     image_data["exif_json"] = result.exif_json if result.exif_json else None
+                    # Why a picture has no perceptual hash (#197)
+                    if result.notes:
+                        image_data["notes"] = result.notes
                 elif result and result.error:
                     # Hash-only fallback for corrupt images
                     image_data["notes"] = f"Processing error: {result.error}"

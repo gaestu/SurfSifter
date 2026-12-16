@@ -13,7 +13,7 @@ from typing import Dict, Any, List, Optional
 
 from extractors.callbacks import ExtractorCallbacks
 from core.logging import get_logger
-from .processor import ParallelImageProcessor, ImageProcessResult
+from .processor import ParallelImageProcessor, ImageProcessResult, report_given_up
 from .enrichment import ingest_with_enrichment
 from core.config import ParallelConfig
 from ..extracted_paths import resolve_stored_path
@@ -111,6 +111,7 @@ def run_image_ingestion(
         callbacks.on_log("Parallel ingestion failed; retrying sequentially", level="warning")
         processor = ParallelImageProcessor(enable_parallel=False)
         results = processor.process_images(image_files, output_dir)
+    report_given_up(results, callbacks)
 
     # Insert to database with enrichment support
     inserted = 0

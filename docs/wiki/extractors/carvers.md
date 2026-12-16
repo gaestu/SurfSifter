@@ -6,6 +6,7 @@ Source: `src/extractors/carvers/`
 - Scope: External carving utilities (bulk_extractor; browser carver via foremost/scalpel).
 - Extraction: Run carving tools on evidence sources or disk images to produce tool output files and manifests.
 - Ingestion: Parse tool outputs into evidence DB records (URLs/emails/domains/IPs/phones/crypto; carved browser history/cookies; raw URL hits).
+- Carved pictures (bulk_extractor, SwiftBeaver): a picture that cannot be decoded keeps its MD5 and SHA-256 and gets a note that says why it has no perceptual hash (`No perceptual hash: …`, `PIL decode failed: …`, `Given up after 30 s: the decoder did not return`; #197; see "Images without a perceptual hash" on the [[features/images/Overview|Images tab]] page).
 
 ## Extractors
 ### BulkExtractorExtractor

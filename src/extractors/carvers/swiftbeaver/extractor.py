@@ -17,7 +17,7 @@ from core.database import TABLE_SCHEMAS, insert_rows
 from core.database.helpers import write_transaction
 from core.database.helpers.process_log import insert_process_log
 from core.manifest import validate_image_carving_manifest, ManifestValidationError
-from extractors._shared.carving.processor import ParallelImageProcessor
+from extractors._shared.carving.processor import ParallelImageProcessor, report_given_up
 from extractors._shared.carving.enrichment import ingest_with_enrichment
 from extractors._shared.extracted_files_audit import record_carved_files
 from extractors._shared.extracted_paths import stored_path
@@ -783,6 +783,7 @@ class SwiftbeaverExtractor(BaseExtractor):
         # includes the run timestamp component: {run_timestamp}/carved/...
         processor = ParallelImageProcessor(enable_parallel=True)
         results = processor.process_images(image_paths, run_dir.parent)
+        report_given_up(results, callbacks)
 
         inserted = 0
         enriched = 0
