@@ -137,6 +137,14 @@ class CaseChangeRefused(Exception):
     """The open case was not closed; the text says why and what is still running (issue #185)."""
 
 
+# The status bar line while the open case is being closed (issue #204)
+CLOSING_CASE_STATUS = "Closing the open case: waiting for its background work to end…"
+
+# How long the close of the application waits for the tasks of the thread
+# pool, and then for the tab workers that were told to stop (issue #203)
+APPLICATION_CLOSE_WAIT_MS = 5000
+
+
 def _show_plain_warning(parent, title: str, text: str) -> None:
     """
     Show a warning whose text is plain text.
@@ -250,6 +258,10 @@ class MainWindow(QMainWindow):
         # True while _close_open_case runs (issue #185): handlers of finished
         # work run inside it and may handle input (processEvents)
         self._closing_open_case = False
+        # True when closeEvent left the audit logs and the connections of
+        # the case open for a task of the thread pool that still ran
+        # (issue #203); finish_close closes them at the end of the process
+        self._close_unfinished = False
 
         self._setup_ui()
         self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
@@ -258,8 +270,31 @@ class MainWindow(QMainWindow):
         self._active_tasks = []
 
     def closeEvent(self, event):
-        """Handle application close - cancel all running tasks and wait for thread pool."""
+        """
+        Close the application: stop the background work and close the
+        database connections that no other thread can still use.
+
+        The close is refused, and the window stays, while a write to a
+        database of the case is open (issue #203), as a change of case is
+        (issue #185): such a run is not stopped from here, and closing a
+        connection that another thread uses ends the process.
+
+        The connections of the case are closed only when the thread pool is
+        idle and no tab worker that was told to stop still runs. Otherwise
+        they are left open until the process ends (``_end_process``).
+
+        While a task of the thread pool still runs, the audit logs stay open
+        too: the task still writes to the case, and the line ``Case closed``
+        must not come before its writes. ``finish_close`` closes them when
+        the task has ended.
+        """
         if self._case_change_busy():
+            event.ignore()
+            return
+        refusal = self._open_writes_refusal()
+        if refusal is not None:
+            self.logger.info("Application not closed: %s", refusal)
+            _show_plain_warning(self, "Application Not Closed", refusal)
             event.ignore()
             return
         LOGGER.info("Application closing - shutting down workers...")
@@ -289,28 +324,36 @@ class MainWindow(QMainWindow):
                     pass
                 task.cancel()
 
-        # Wait for thread pool to finish (with timeout)
+        # Wait for the tasks of the thread pool. The connections of a task
+        # that is still running are left open, as closing a connection that
+        # another thread uses ends the process (issue #203); main() waits
+        # for the task before the process ends (_end_process)
         LOGGER.info("Waiting for background tasks to complete...")
-        if not self.thread_pool.waitForDone(5000):  # 5 second timeout
-            LOGGER.warning("Some background tasks did not complete in time - forcing exit")
+        self.thread_pool.waitForDone(APPLICATION_CLOSE_WAIT_MS)
         # Tab workers that were told to stop are no longer ended by force
-        # (issue #185): wait for them too. The connections of a worker that
-        # is still running are left open, as closing a connection that
-        # another thread uses ends the process; main() then ends the process
-        # without waiting for the worker (_end_process)
-        tab_workers_ended = wait_for_retiring_threads(5000)
+        # (issue #185): wait for them too. A cancelled extraction or
+        # ingestion that still runs is one of them (issue #203). The
+        # connections of a worker that is still running are left open too;
+        # main() then ends the process without waiting for the worker
+        tab_workers_ended = wait_for_retiring_threads(APPLICATION_CLOSE_WAIT_MS)
         if not tab_workers_ended:
             LOGGER.warning(
                 "Some tab workers did not end in time; their database connections are left open "
                 "until the process ends"
             )
+        # Asked again: a task may have ended while the tab workers were waited for
+        pool_idle = self.thread_pool.waitForDone(0)
+        if not pool_idle:
+            LOGGER.warning(
+                "Some background tasks did not end in time; their database connections are left "
+                "open, and the process ends when they have ended"
+            )
 
-        # Close audit loggers
-        if hasattr(self, 'audit_logger') and self.audit_logger:
-            self.audit_logger.close()
-
-        if self.db_manager is not None and tab_workers_ended:
-            self.db_manager.close_all()
+        # The audit logs and the connections of the case, now or, while a
+        # task of the pool still writes to the case, when it has ended
+        self._close_unfinished = not pool_idle
+        if pool_idle:
+            self._close_case_records(connections=tab_workers_ended)
         if self.conn is not None:
             try:
                 self.conn.close()
@@ -320,6 +363,34 @@ class MainWindow(QMainWindow):
 
         LOGGER.info("Application shutdown complete")
         event.accept()
+
+    def _close_case_records(self, *, connections: bool) -> None:
+        """
+        Close the audit logs (the case log gets its line ``Case closed``)
+        and, with ``connections``, the database connections of all threads.
+
+        The end of a close of the application. ``connections`` is False
+        while a thread may still use one: closing it would end the process.
+        """
+        if hasattr(self, 'audit_logger') and self.audit_logger:
+            self.audit_logger.close()
+        if self.db_manager is not None and connections:
+            self.db_manager.close_all()
+
+    def finish_close(self) -> None:
+        """
+        Do what ``closeEvent`` left undone because a task of the thread
+        pool still ran (issue #203): close the audit logs, and the database
+        connections unless a tab worker still runs.
+
+        Called by ``_end_process`` when the thread pool is idle, so the
+        line ``Case closed`` comes after the last write of that task.
+        Does nothing after a close that left nothing undone.
+        """
+        if not self._close_unfinished:
+            return
+        self._close_unfinished = False
+        self._close_case_records(connections=wait_for_retiring_threads(0))
 
     def _default_window_geometry(self) -> Tuple[int, int, int, int]:
         screen = QApplication.primaryScreen()
@@ -1196,9 +1267,22 @@ class MainWindow(QMainWindow):
         While it runs, ``_closing_open_case`` is set: the handlers that run
         inside it may handle input, and a close of the window, another change
         of case and Remove Evidence are then not done (``_case_change_busy``).
+        The window does not respond while the work is waited for: a wait
+        cursor and a line in the status bar say so meanwhile (issue #204).
+
+        When the case has been closed, the window shows no case
+        (``_show_no_case``), so a load of the other case that fails or is
+        cancelled leaves no tab of the closed one (issue #204).
         """
+        if self.case_data is None and self.db_manager is None:
+            return True  # no case open
         refusal: Optional[CaseChangeRefused] = None
         self._closing_open_case = True
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        status_bar = self.statusBar()
+        status_bar.showMessage(CLOSING_CASE_STATUS)
+        # Painted now: no event is handled before the wait starts
+        status_bar.repaint()
         try:
             self._stop_open_case_work()
             if self.db_manager is not None:
@@ -1210,9 +1294,14 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
                 self.conn = None
+            self._show_no_case()
         except CaseChangeRefused as exc:
             refusal = exc
         finally:
+            QApplication.restoreOverrideCursor()
+            # A line that _case_change_busy showed meanwhile stays
+            if status_bar.currentMessage() == CLOSING_CASE_STATUS:
+                status_bar.clearMessage()
             self._closing_open_case = False
         if refusal is not None:
             self.logger.info("Open case not closed: %s", refusal)
@@ -1220,6 +1309,80 @@ class MainWindow(QMainWindow):
             _show_plain_warning(self, "Case Not Opened", text)
             return False
         return True
+
+    def _show_no_case(self) -> None:
+        """
+        Put the window into the state after a start without a case
+        (issue #204).
+
+        Called when the open case has been closed: its evidence tabs were
+        shut down and its database connections are closed, so nothing of it
+        can be used any more. A failure of one step is logged and does not
+        stop the others, as the case is closed in any outcome.
+        """
+        steps: List[Tuple[str, Callable[[], None]]] = [
+            ("remove the evidence tabs", self._remove_evidence_tabs),
+            ("stop the Overview loader", self._shutdown_overview_loader),
+            ("forget the case", self._forget_case),
+            ("close the audit logs of the case", self.audit_logger.close),
+            ("empty the Case tab", self._empty_case_tab),
+        ]
+        for what, step in steps:
+            try:
+                step()
+            except Exception:
+                self.logger.exception("Closed case: could not %s", what)
+
+    def _remove_evidence_tabs(self) -> None:
+        """
+        Shut down and remove every evidence tab; the Case tab stays.
+
+        The Case tab is shown first, so that no evidence tab becomes the
+        current one, and loads its Overview, while the others are removed.
+        """
+        self._shutdown_all_evidence_tabs()
+        self.main_tabs.setCurrentIndex(0)
+        while self.main_tabs.count() > 1:
+            self.main_tabs.removeTab(self.main_tabs.count() - 1)
+        self._evidence_tabs.clear()
+        self._evidence_log_widgets.clear()
+
+    def _forget_case(self) -> None:
+        """Drop what the window holds of the case that was closed."""
+        from core.statistics_collector import StatisticsCollector
+
+        if self.case_data is not None:
+            discard_case_stats_cache(self.case_data.db_path)
+        self.case_data = None
+        self._current_counts = None
+        self.case_path = None
+        self.case_db_path = None
+        self.case_db_id = None
+        self._validation_report = None
+        self._validation_worker = None
+        # The collector held the database manager of the closed case
+        if StatisticsCollector.get_instance() is not None:
+            StatisticsCollector.install(db_manager=None)
+
+    def _empty_case_tab(self) -> None:
+        """Show no case: the label, the Case tab and what needs an open case."""
+        self._update_case_label(None)
+        self.validation_warning_label.setVisible(False)
+        self._set_case_controls_enabled(False)
+        self.case_info_tab.load_case_data({})
+        self.case_info_tab.load_evidences([])
+
+    def _set_case_controls_enabled(self, enabled: bool) -> None:
+        """Enable or disable the buttons and menu actions that need an open case."""
+        for control in (
+            self.add_evidence_button,
+            self.add_folder_button,
+            self.remove_evidence_button,
+            self.relink_image_button,
+            self.validate_case_action,
+            self.export_case_action,
+        ):
+            control.setEnabled(enabled)
 
     def _case_change_busy(self) -> bool:
         """
@@ -1245,11 +1408,15 @@ class MainWindow(QMainWindow):
 
         1. A write to a database of the case (an extraction, an ingestion,
            Run All, a case-wide run) refuses the change; nothing is stopped.
-        2. The tasks of the thread pool are waited for before the evidence
-           tabs are stopped, and the signals they sent before they ended are
-           handled while the case is still open; what those handlers start
-           (such as the processing of downloaded images) is waited for in
-           the same time. If it does not end in time, nothing is stopped.
+        2. The tasks of the thread pool that can be stopped without a loss
+           (a timeline build, Compute Missing Hashes) are told to stop
+           (``_cancel_stoppable_tasks``, issue #204). Then the tasks of the
+           thread pool are waited for before the evidence tabs are stopped,
+           and the signals they sent before they ended are handled while
+           the case is still open; what those handlers start (such as the
+           processing of downloaded images) is waited for in the same time.
+           If it does not end in time, nothing else is stopped, and the
+           message names what was told to stop.
            A write opened meanwhile refuses the change as in step 1.
         3. The evidence tabs are shut down as when the application closes,
            and the Overview loader, the URL search index builds, the tab
@@ -1257,27 +1424,29 @@ class MainWindow(QMainWindow):
         4. A write opened meanwhile refuses the change; the evidence tabs
            were stopped.
 
+        Called with a case open (``_close_open_case``).
+
         Raises:
             CaseChangeRefused: The text says what is still running and what
                 the user can do
         """
-        if self.case_data is None and self.db_manager is None:
-            return  # no case open
-
         refusal = self._open_writes_refusal()
         if refusal is not None:
             raise CaseChangeRefused(refusal)
 
+        stopped = self._cancel_stoppable_tasks()
         if not self._settle_thread_pool(CASE_CHANGE_WAIT_MS):
+            outcome = "The open case stays open." if stopped else "The open case was not changed and stays open."
             raise CaseChangeRefused(
                 "Background work of the open case is still running and may still use its databases:\n\n"
                 + "\n".join(self._case_work_still_running(threads=False))
-                + "\n\nThe open case was not changed and stays open. Try again when the work has ended."
+                + f"\n\n{outcome} Try again when the work has ended."
+                + self._stopped_tasks_note(stopped)
             )
         # A handler that ran in the wait may have started a run that writes
         refusal = self._open_writes_refusal()
         if refusal is not None:
-            raise CaseChangeRefused(refusal)
+            raise CaseChangeRefused(refusal + self._stopped_tasks_note(stopped))
 
         if hasattr(self, 'main_tabs'):
             self._shutdown_all_evidence_tabs()
@@ -1306,6 +1475,58 @@ class MainWindow(QMainWindow):
             self._refresh_counts()
         except Exception as exc:
             self.logger.warning("Could not refresh the Overview: %s", exc)
+
+    def _cancel_stoppable_tasks(self) -> List[str]:
+        """
+        Tell the tasks of the thread pool to stop that a change of case can
+        stop without a loss, before it waits for the pool (issue #204).
+
+        Each sub-tab of each evidence tab says through ``cancel_tasks()``
+        which of its tasks it told to stop: a timeline build leaves the
+        timeline as it was, and Compute Missing Hashes keeps the hashes it
+        wrote. A task that writes results the case needs (a download run,
+        the processing of downloaded images, an export from the File List)
+        has no such method and is waited for. The tabs stay in use.
+
+        Returns:
+            One line per task that was told to stop, for a message
+        """
+        stopped: List[str] = []
+        labels: Optional[Dict[int, str]] = None
+        for index in range(1, self.main_tabs.count()):
+            evidence_tabs = self.main_tabs.widget(index)
+            if evidence_tabs is None or not hasattr(evidence_tabs, 'count'):
+                continue
+            for sub_index in range(evidence_tabs.count()):
+                tab = evidence_tabs.widget(sub_index)
+                cancel_tasks = getattr(tab, 'cancel_tasks', None)
+                if cancel_tasks is None:
+                    continue
+                try:
+                    names = cancel_tasks() or []
+                except Exception as exc:
+                    self.logger.warning("Error during cancel_tasks of %s: %s", type(tab).__name__, exc)
+                    continue
+                if not names:
+                    continue
+                if labels is None:
+                    labels = self._evidence_labels()
+                evidence_id = evidence_tabs.property("evidence_id")
+                where = f" of {self._evidence_name(labels, evidence_id)}" if evidence_id is not None else ""
+                stopped.extend(f"• {name}{where}" for name in names)
+        if stopped:
+            self.logger.info("Change of case: told to stop: %s", "; ".join(stopped))
+        return stopped
+
+    @staticmethod
+    def _stopped_tasks_note(stopped: List[str]) -> str:
+        """What a refused change of case says about the tasks it told to stop; empty if none."""
+        if not stopped:
+            return ""
+        return (
+            "\n\nThese were told to stop before the wait; start them again when you go on "
+            "working with the case:\n" + "\n".join(stopped)
+        )
 
     def _settle_thread_pool(self, timeout_ms: int) -> bool:
         """
@@ -1577,12 +1798,7 @@ class MainWindow(QMainWindow):
         self.audit_logger.set_case(result.case_path, case_number, result.db_path)
 
         self._update_case_label(result.case_path)
-        self.add_evidence_button.setEnabled(True)
-        self.add_folder_button.setEnabled(True)
-        self.remove_evidence_button.setEnabled(True)
-        self.relink_image_button.setEnabled(True)
-        self.validate_case_action.setEnabled(True)
-        self.export_case_action.setEnabled(True)
+        self._set_case_controls_enabled(True)
 
         # Get case ID from metadata
         self.case_db_id = result.case_metadata.get("id")
@@ -1656,10 +1872,7 @@ class MainWindow(QMainWindow):
         """Load evidences with immediate data loading (legacy behavior)."""
         # Remove all evidence tabs (keep Case tab at index 0). Their sub-tabs
         # may run background work on the previous case's databases.
-        self._shutdown_all_evidence_tabs()
-        while self.main_tabs.count() > 1:
-            self.main_tabs.removeTab(1)
-        self._evidence_tabs.clear()
+        self._remove_evidence_tabs()
 
         if not self.case_data:
             return
@@ -1717,10 +1930,7 @@ class MainWindow(QMainWindow):
         """
         # Remove all evidence tabs (keep Case tab at index 0). Their sub-tabs
         # may run background work on the previous case's databases.
-        self._shutdown_all_evidence_tabs()
-        while self.main_tabs.count() > 1:
-            self.main_tabs.removeTab(1)
-        self._evidence_tabs.clear()
+        self._remove_evidence_tabs()
 
         if not self.case_data or not evidences:
             return
@@ -4647,18 +4857,40 @@ def main() -> int:
     install_stored_text_copy(app)
     window = MainWindow(base_dir)
     window.show()
-    return _end_process(app.exec())
+    return _end_process(app.exec(), window.finish_close)
 
 
-def _end_process(exit_code: int) -> int:
+def _end_process(exit_code: int, when_pool_idle: Optional[Callable[[], None]] = None) -> int:
     """
     The exit code of the application, after its event loop has ended.
+
+    ``when_pool_idle`` is called when no task of the thread pool runs any
+    more (``MainWindow.finish_close``); an error it raises is logged.
+
+    A task of the thread pool that still runs (the close of the window
+    waited for it and left its database connections open, issue #203) is
+    waited for here, without a limit: the window and the signal objects of
+    the task still exist, so the task finishes its writes as while the
+    window was open. Qt would wait for it too when the process ends, but
+    only after it has deleted those objects, and what the task emits then
+    fails.
 
     A tab worker that was told to stop and is still running (``wait_or_retire``,
     issue #185) would be destroyed while its thread runs when Python ends,
     and Qt then aborts the process. Such a process is ended here at once,
     after the log is written out, without waiting for the worker.
     """
+    pool = QThreadPool.globalInstance()
+    if not pool.waitForDone(0):
+        LOGGER.warning(
+            "Background tasks are still running at exit; the process ends when they have ended"
+        )
+        pool.waitForDone()
+    if when_pool_idle is not None:
+        try:
+            when_pool_idle()
+        except Exception:
+            LOGGER.exception("The close of the application could not be finished")
     if wait_for_retiring_threads(0):
         return exit_code
     LOGGER.warning("Tab workers are still running at exit; the process ends without waiting for them")

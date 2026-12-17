@@ -281,3 +281,69 @@ def test_cancel_keeps_the_modal_dialog_until_the_task_has_ended(qtbot, tab, phas
     )]
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT exit_code, stderr FROM process_log").fetchall() == [(1, "cancelled")]
+
+
+def _hold_the_first_image(monkeypatch):
+    """``compute_phash`` waits in its first call until the returned event is set."""
+    import core.phash
+
+    entered, release = threading.Event(), threading.Event()
+    original = core.phash.compute_phash
+
+    def held(source):
+        entered.set()
+        release.wait(TIMEOUT_MS / 1000)
+        return original(source)
+
+    monkeypatch.setattr(core.phash, "compute_phash", held)
+    return entered, release
+
+
+def test_cancel_tasks_stops_the_run_without_the_box_of_a_cancelled_run(qtbot, tab, phash_case, boxes, monkeypatch):
+    """A change of case tells the run to stop before it waits for the thread
+    pool (issue #204): as Cancel, but no box holds up the change."""
+    _data, _case_dir, db = phash_case
+    entered, release = _hold_the_first_image(monkeypatch)
+
+    tab._compute_missing_hashes()
+    task, dialog = tab._phash_task, tab._phash_progress
+    try:
+        assert entered.wait(TIMEOUT_MS / 1000)
+
+        assert tab.cancel_tasks() == ["Compute Missing Hashes"]
+
+        assert task.is_cancelled()
+        assert dialog.labelText() == "Cancelling...\nThe image that is being computed is finished first."
+        assert tab.cancel_tasks() == []  # told once
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: tab._phash_task is None, timeout=TIMEOUT_MS)
+
+    assert boxes == []
+    assert tab._phash_progress is None
+    assert tab.compute_phash_button.isEnabled()
+    assert not tab._phash_quiet
+    assert tab.cancel_tasks() == []  # no run
+    # The run finished its record as after any Cancel
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT exit_code, stderr FROM process_log").fetchall() == [(1, "cancelled")]
+
+
+def test_cancel_tasks_leaves_a_run_the_user_cancelled(qtbot, tab, boxes, monkeypatch):
+    """Its box is shown as after any Cancel."""
+    entered, release = _hold_the_first_image(monkeypatch)
+
+    tab._compute_missing_hashes()
+    dialog = tab._phash_progress
+    try:
+        assert entered.wait(TIMEOUT_MS / 1000)
+        qtbot.waitUntil(dialog.isVisible, timeout=TIMEOUT_MS)
+        dialog.findChild(QPushButton).click()
+
+        assert tab.cancel_tasks() == []
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: tab._phash_task is None, timeout=TIMEOUT_MS)
+
+    assert [(kind, title) for kind, title, _text in boxes] == [("information", "Compute Missing Hashes")]
+

@@ -69,12 +69,16 @@ class FakeTabs:
     def removeTab(self, index: int) -> None:
         del self.pages[index]
 
+    def setCurrentIndex(self, index: int) -> None:
+        pass
+
 
 def _window(urls_tabs: List[Any]) -> SimpleNamespace:
     window = SimpleNamespace(
         main_tabs=FakeTabs(urls_tabs),
         logger=SimpleNamespace(warning=lambda *a, **k: None),
         _evidence_tabs={},
+        _evidence_log_widgets={},
         case_data=None,
         case_path="/case",
         statusBar=lambda: SimpleNamespace(showMessage=lambda *a, **k: None),
@@ -83,6 +87,7 @@ def _window(urls_tabs: List[Any]) -> SimpleNamespace:
     window._shutdown_sub_tab = lambda tab: MainWindow._shutdown_sub_tab(window, tab)
     window._shutdown_evidence_tab = lambda tab: MainWindow._shutdown_evidence_tab(window, tab)
     window._shutdown_all_evidence_tabs = lambda: MainWindow._shutdown_all_evidence_tabs(window)
+    window._remove_evidence_tabs = lambda: MainWindow._remove_evidence_tabs(window)
     return window
 
 

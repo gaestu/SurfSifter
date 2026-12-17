@@ -1,5 +1,8 @@
 """Open Case, Create Case and Import Case close the open case only when no
-other thread can still use its connections (issue #185).
+other thread can still use its connections (issue #185), and so does the
+close of the application (issue #203). A change of case stops what can be
+stopped before it waits, and shows no case once the open one is closed
+(issue #204).
 
 A download task of the thread pool holds the connection of an evidence for
 the whole run: it writes its process_log row at the start and finishes it,
@@ -21,8 +24,8 @@ from types import SimpleNamespace
 from typing import List, Tuple
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QThread, Signal
-from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox, QPushButton
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QThread, Signal
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QPushButton
 
 import app.main as main_module
 import app.services.workers as workers_module
@@ -807,6 +810,84 @@ def test_closing_leaves_the_connections_of_a_worker_that_still_runs(case_window,
     DatabaseManager.close_all(manager)
 
 
+def test_closing_is_refused_while_a_write_is_open(case_window):
+    """Issue #203: the window stays, the message names the evidence, and the case works as before."""
+    window = case_window
+    case = window.case_fixture
+    manager, urls_tab = window.db_manager, _urls_tab(window)
+    first, second = case.evidence_ids
+    scope = window.case_data.stats_write_scope(second)
+    try:
+        closed = window.close()
+    finally:
+        scope.close()
+
+    assert closed is False
+    assert window.isVisible()
+    assert window.warnings == [(
+        "Application Not Closed",
+        "The open case cannot be closed while its databases are written to:\n\n"
+        f"• Evidence '{case.labels[second]}' is being extracted or ingested.\n\n"
+        "Cancel the run or wait until it has ended, then try again. The open case was not "
+        "changed and stays open.",
+    )]
+    # Nothing was stopped and no connection was closed
+    _assert_case_still_open(window, manager, urls_tab)
+    assert window.case_data.count_urls(second) == 5
+    assert window._overview_loader is not None
+
+
+def test_closing_leaves_the_connections_of_a_pool_task_that_still_runs(case_window, held_download, monkeypatch):
+    """Issue #203: a task of the thread pool that outlasts the wait keeps its
+    connection, and writes its last rows through it after the window was closed.
+    The case is recorded as closed after those writes, not before."""
+    window = case_window
+    case = window.case_fixture
+    manager = window.db_manager
+    closed = []
+    monkeypatch.setattr(manager, "close_all", lambda: closed.append(True))
+    monkeypatch.setattr(main_module, "APPLICATION_CLOSE_WAIT_MS", 100)
+    download = held_download()
+
+    assert window.close() is True
+
+    assert closed == []
+    # The audit logs are still open: the task still writes to the case
+    assert window.audit_logger.case_logger is not None
+    assert _case_closed_lines(case) == []
+    download.release.set()
+    assert window.thread_pool.waitForDone(TIMEOUT_MS)
+    assert download.finished_in_database()
+    assert download.errors == []
+
+    # What _end_process calls when the pool is idle
+    window.finish_close()
+
+    assert window.audit_logger.case_logger is None
+    assert len(_case_closed_lines(case)) == 1
+    assert closed == [True]
+    window.finish_close()  # nothing left to do
+    assert len(_case_closed_lines(case)) == 1 and closed == [True]
+    DatabaseManager.close_all(manager)
+
+
+def test_closing_closes_the_connections_when_nothing_uses_them(case_window, monkeypatch):
+    """The other side of the two tests above: an idle pool and no kept worker."""
+    window = case_window
+    manager = window.db_manager
+    closed = []
+    monkeypatch.setattr(manager, "close_all", lambda: closed.append(True))
+
+    assert window.close() is True
+
+    assert closed == [True]
+    assert window.audit_logger.case_logger is None
+    assert len(_case_closed_lines(window.case_fixture)) == 1
+    window.finish_close()  # the close left nothing undone
+    assert closed == [True]
+    DatabaseManager.close_all(manager)
+
+
 # ---------------------------------------------------------------------------
 # Tab workers that do not end in the wait of their tab
 # ---------------------------------------------------------------------------
@@ -988,6 +1069,59 @@ def test_extractors_shutdown_keeps_a_run_all_that_does_not_end(case_window, held
     assert window._open_writes_refusal() is not None
     _assert_kept_then_released(worker)
     qtbot.waitUntil(lambda: window._open_writes_refusal() is None, timeout=TIMEOUT_MS)
+
+
+class _HeldExtraction(_HeldWorker):
+    """An extraction or ingestion of the Extractors tab, held in its thread after its cancel."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+def test_extractors_shutdown_keeps_a_cancelled_extraction_that_does_not_end(
+    case_window, held_worker, qtbot, monkeypatch
+):
+    """Issue #203: it is a kept worker, so the close of the application leaves the
+    connections open and the end of the process does not destroy its thread; its
+    write scope stays open until its thread ends."""
+    import app.features.extraction.tab as extraction_module
+
+    _short_waits(monkeypatch, extraction_module)
+    window = case_window
+    manager = window.db_manager
+    extraction_tab = window.main_tabs.widget(1).property("extraction_tab")
+    worker = held_worker(_HeldExtraction)
+    # As a run of one extractor registers and starts its worker
+    extraction_tab._active_workers["held_extractor"] = worker
+    extraction_tab._open_stats_write_scope(worker, close_on_thread_end=True)
+
+    extraction_tab.shutdown()
+
+    assert worker.cancelled
+    assert _HeldWorker.terminated_calls == []
+    assert worker.isRunning()
+    assert not wait_for_retiring_threads(0)  # what _end_process asks
+    assert window._open_writes_refusal() is not None
+    # A close that gets past the refusal (no write scope, as on a tab without
+    # case data) leaves the connections to the end of the process
+    closed = []
+    monkeypatch.setattr(manager, "close_all", lambda: closed.append(True))
+    monkeypatch.setattr(main_module, "APPLICATION_CLOSE_WAIT_MS", 100)
+    with monkeypatch.context() as patch:
+        patch.setattr(window, "_open_writes_refusal", lambda **kwargs: None)
+        assert window.close() is True
+    assert closed == []
+    # No task of the pool runs: the case is recorded as closed at once
+    assert window.audit_logger.case_logger is None
+
+    _assert_kept_then_released(worker)
+    qtbot.waitUntil(lambda: window._open_writes_refusal() is None, timeout=TIMEOUT_MS)
+    extraction_tab._active_workers.clear()
+    DatabaseManager.close_all(manager)
 
 
 def _file_list_tab(window, monkeypatch):
@@ -2379,3 +2513,274 @@ def test_a_deduplication_that_ends_in_the_wait_of_a_change_of_case_shows_nothing
     assert held.url_refreshes == []
     assert _urls_tab_workers(urls_tab) == []
     assert held.terminated == []
+
+
+# ---------------------------------------------------------------------------
+# What a change of case stops before it waits (issue #204)
+# ---------------------------------------------------------------------------
+
+
+class _HeldTimelineBuild:
+    """A timeline build of the first evidence that runs until it is told to stop."""
+
+    def __init__(self, window, monkeypatch) -> None:
+        import app.features.timeline.engine as timeline_engine
+
+        case = window.case_fixture
+        self.evidence_id = case.evidence_ids[0]
+        self.label = case.labels[self.evidence_id]
+        self.db_file = _evidence_db_file(window, self.evidence_id)
+        self.tab = window.main_tabs.widget(1).property("timeline_tab")
+        self.building = threading.Event()
+        self.persisted: List[int] = []
+        # The timeline of an earlier build
+        _write(
+            self.db_file,
+            "INSERT INTO timeline(evidence_id, ts_utc, kind, ref_table, ref_id, confidence, note) "
+            "VALUES (?, '2024-01-01T00:00:00+00:00', 'url_seen', 'urls', 1, 'high', 'earlier build')",
+            [(self.evidence_id,)],
+        )
+
+        def build_timeline(conn, evidence_id, config, progress_cb=None):
+            self.building.set()
+            end = time.monotonic() + TIMEOUT_MS / 1000
+            while time.monotonic() < end:
+                # As before each source: raises once the build was told to stop
+                progress_cb(0.5, "Processing...")
+                time.sleep(0.01)
+            raise AssertionError("the build was not told to stop")
+
+        def persist_timeline(conn, events, evidence_id=None):
+            self.persisted.append(evidence_id)
+            return 0
+
+        monkeypatch.setattr(timeline_engine, "build_timeline", build_timeline)
+        monkeypatch.setattr(timeline_engine, "persist_timeline", persist_timeline)
+        self.tab._on_build_timeline()
+        self.task = self.tab._build_task
+        assert self.building.wait(TIMEOUT_MS / 1000)
+
+    def timeline_notes(self) -> list:
+        return _read(self.db_file, "SELECT note FROM timeline")
+
+
+def test_open_case_stops_a_running_timeline_build(case_window, qtbot, monkeypatch):
+    """It is not waited for until the change is refused: it is told to stop, and the other case opens."""
+    window = case_window
+    other = window.other_case
+    _patch_open_dialog(monkeypatch, other.case_db_path)
+    build = _HeldTimelineBuild(window, monkeypatch)
+    started = time.monotonic()
+
+    window._open_case_file_dialog()
+
+    # Well inside the 10 seconds of the wait
+    assert time.monotonic() - started < main_module.CASE_CHANGE_WAIT_MS / 1000 / 2
+    assert build.task.is_cancelled() and build.task.run_ended()
+    _wait_opened(qtbot, window, other)
+    assert window.warnings == []
+    # The build wrote nothing: the timeline is as it was
+    assert build.persisted == []
+    assert build.timeline_notes() == [("earlier build",)]
+
+
+def test_a_refused_change_names_the_build_it_told_to_stop(case_window, held_download, qtbot, monkeypatch):
+    """A download run is still waited for; the message says that the build was stopped, and the tab can build again."""
+    window = case_window
+    monkeypatch.setattr(main_module, "CASE_CHANGE_WAIT_MS", 500, raising=False)
+    _patch_open_dialog(monkeypatch, window.other_case.case_db_path)
+    manager, urls_tab = window.db_manager, _urls_tab(window)
+    download = held_download()
+    build = _HeldTimelineBuild(window, monkeypatch)
+
+    window._open_case_file_dialog()
+
+    assert window.warnings == [(
+        "Case Not Opened",
+        "Background work of the open case is still running and may still use its databases:\n\n"
+        f"• The download run of evidence '{download.label}'\n\n"
+        "The open case stays open. Try again when the work has ended.\n\n"
+        "These were told to stop before the wait; start them again when you go on working with the case:\n"
+        f"• The timeline build of evidence '{build.label}'",
+    )]
+    _assert_case_still_open(window, manager, urls_tab)
+    assert build.task.run_ended()
+    qtbot.waitUntil(lambda: build.tab._build_task is None, timeout=TIMEOUT_MS)
+    assert build.tab.build_button.isEnabled()
+    assert build.tab.build_button.text() == "Build Timeline"
+    assert build.timeline_notes() == [("earlier build",)]
+    download.release.set()
+    assert window.thread_pool.waitForDone(TIMEOUT_MS)
+
+
+def test_closing_the_window_stops_a_running_timeline_build(case_window, monkeypatch):
+    """Issue #203: nothing stopped it, so the connections were closed under it after the wait."""
+    window = case_window
+    manager = window.db_manager
+    closed = []
+    monkeypatch.setattr(manager, "close_all", lambda: closed.append(window.thread_pool.activeThreadCount()))
+    build = _HeldTimelineBuild(window, monkeypatch)
+
+    assert window.close() is True
+
+    assert build.task.is_cancelled() and build.task.run_ended()
+    assert closed == [0]  # closed when the pool was idle
+    assert build.persisted == []
+    DatabaseManager.close_all(manager)
+
+
+# ---------------------------------------------------------------------------
+# The window while and after the open case is closed (issue #204)
+# ---------------------------------------------------------------------------
+
+
+def test_the_window_says_that_it_waits_while_the_open_case_is_closed(case_window, qtbot, monkeypatch):
+    window = case_window
+    other = window.other_case
+    _patch_open_dialog(monkeypatch, other.case_db_path)
+    seen = []
+    real_stop = main_module.MainWindow._stop_open_case_work
+
+    def stop(self):
+        cursor = QApplication.overrideCursor()
+        seen.append((cursor.shape() if cursor is not None else None, self.statusBar().currentMessage()))
+        return real_stop(self)
+
+    monkeypatch.setattr(main_module.MainWindow, "_stop_open_case_work", stop)
+
+    window._open_case_file_dialog()
+
+    assert seen == [(Qt.WaitCursor, "Closing the open case: waiting for its background work to end…")]
+    assert QApplication.overrideCursor() is None
+    assert window.statusBar().currentMessage() == ""
+    _wait_opened(qtbot, window, other)
+
+
+def test_a_refused_change_sets_the_cursor_and_the_status_bar_back(case_window, monkeypatch):
+    window = case_window
+    _patch_open_dialog(monkeypatch, window.other_case.case_db_path)
+    scope = window.case_data.stats_write_scope(window.case_fixture.evidence_ids[0])
+    try:
+        window._open_case_file_dialog()
+    finally:
+        scope.close()
+
+    assert len(window.warnings) == 1
+    assert QApplication.overrideCursor() is None
+    assert window.statusBar().currentMessage() == ""
+
+
+def _assert_no_case_shown(window, closed_manager) -> None:
+    """The state after a start without a case; nothing of the closed case is left."""
+    assert window.main_tabs.count() == 1  # the Case tab
+    assert window._evidence_tabs == {}
+    assert window.case_data is None and window.db_manager is None and window.conn is None
+    assert window.case_path is None and window.case_db_path is None
+    assert window._overview_loader is None
+    assert window.case_label.text() == "No case open."
+    for control in (
+        window.add_evidence_button,
+        window.add_folder_button,
+        window.remove_evidence_button,
+        window.relink_image_button,
+        window.validate_case_action,
+        window.export_case_action,
+    ):
+        assert not control.isEnabled()
+    assert window.case_info_tab.get_case_data() == {
+        "case_number": None, "case_name": None, "investigator": None, "notes": None,
+    }
+    assert window.audit_logger.case_logger is None
+    assert closed_manager._conn_cache == {}
+
+
+def _case_closed_lines(case) -> list:
+    """The ``Case closed`` entries of the audit log of a case."""
+    return _read(
+        Path(case.case_db_path),
+        "SELECT action FROM case_audit_log WHERE category = 'case' AND action = 'closed'",
+    )
+
+
+@pytest.mark.parametrize("failure", ["error", "result_error"])
+def test_after_a_failed_case_load_the_window_shows_no_case_and_open_case_works(
+    case_window, qtbot, monkeypatch, failure
+):
+    """The tabs of the closed case, whose connections are closed, do not stay."""
+    window = case_window
+    case, other = window.case_fixture, window.other_case
+    manager = window.db_manager
+    boxes: List[Tuple[str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox, "critical", staticmethod(lambda parent, title, text, *a, **k: boxes.append((title, text)))
+    )
+
+    def failing_load(self):
+        if failure == "error":
+            raise RuntimeError("the case cannot be read")
+        return workers_module.CaseLoadResult(
+            case_path=self.config.case_path, db_path=Path(), db_manager=None,
+            case_metadata={}, evidences=[], error="the case cannot be read",
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workers_module.CaseLoadTask, "run_task", failing_load)
+        _patch_open_dialog(monkeypatch, other.case_db_path)
+        window._open_case_file_dialog()
+        qtbot.waitUntil(lambda: len(boxes) == 1, timeout=TIMEOUT_MS)
+        assert window.thread_pool.waitForDone(TIMEOUT_MS)
+
+    assert boxes == [("Error", "Failed to open case:\nthe case cannot be read")]
+    assert window.warnings == []
+    _assert_no_case_shown(window, manager)
+    # The closed case got its line when it was closed
+    assert len(_case_closed_lines(case)) == 1
+
+    # Open Case works, with no open case to close and nothing to refuse
+    window._open_case_file_dialog()
+    _wait_opened(qtbot, window, other)
+    assert window.warnings == []
+    assert window.add_evidence_button.isEnabled()
+    assert window.case_data.count_urls(other.evidence_ids[0]) == 3
+    # And the closed case can be opened again
+    assert window.thread_pool.waitForDone(TIMEOUT_MS)
+    _patch_open_dialog(monkeypatch, case.case_db_path)
+    window._open_case_file_dialog()
+    _wait_opened(qtbot, window, case)
+    assert window.warnings == []
+    assert window.case_data.count_urls(case.evidence_ids[0]) == 5
+
+
+def test_after_a_cancelled_case_load_the_window_shows_no_case_and_open_case_works(
+    case_window, qtbot, monkeypatch
+):
+    window = case_window
+    other = window.other_case
+    manager = window.db_manager
+    loading, release = threading.Event(), threading.Event()
+    real_run_task = workers_module.CaseLoadTask.run_task
+
+    def held_load(self):
+        loading.set()
+        release.wait(TIMEOUT_MS / 1000)
+        return real_run_task(self)
+
+    _patch_open_dialog(monkeypatch, other.case_db_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(workers_module.CaseLoadTask, "run_task", held_load)
+        window._open_case_file_dialog()
+        assert loading.wait(TIMEOUT_MS / 1000)
+        # Cancel in the dialog Opening Case (what its button emits)
+        window._case_load_progress.canceled.emit()
+        release.set()
+        assert window.thread_pool.waitForDone(TIMEOUT_MS)
+        # What the cancelled load still reports is dropped
+        QCoreApplication.sendPostedEvents(None, QEvent.MetaCall)
+
+    assert window._case_load_task is None
+    _assert_no_case_shown(window, manager)
+    assert window.warnings == []
+
+    window._open_case_file_dialog()
+    _wait_opened(qtbot, window, other)
+    assert window.warnings == []

@@ -273,14 +273,22 @@ def test_main_installs_the_copy_of_the_stored_text(monkeypatch):
         def show(self) -> None:
             pass
 
+        def finish_close(self) -> None:
+            calls.append("finish_close")
+
+    def end_process(code, when_pool_idle=None):
+        # As _end_process: what the close of the window left undone (issue #203)
+        when_pool_idle()
+        return code
+
     monkeypatch.setattr(sys, "argv", ["surfsifter"])
     monkeypatch.setattr(main_module, "QApplication", _App)
     monkeypatch.setattr(main_module, "MainWindow", _Window)
-    monkeypatch.setattr(main_module, "_end_process", lambda code: code)
+    monkeypatch.setattr(main_module, "_end_process", end_process)
     monkeypatch.setattr(main_module, "install_stored_text_copy", lambda app: calls.append(("copy", type(app))))
 
     assert main_module.main() == 0
-    assert calls == ["application", ("copy", _App), "window"]
+    assert calls == ["application", ("copy", _App), "window", "finish_close"]
 
 
 def test_a_detail_dialog_shows_the_mark(qtbot):

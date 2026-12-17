@@ -238,13 +238,24 @@ class ExtractionTab(QWidget):
         self._setup_ui()
 
     def cancel_active_extraction(self):
-        """Cancel any active extraction tasks. Called during application shutdown."""
-        for worker in self._active_workers.values():
+        """
+        Cancel the extractions and ingestions that run. Called by ``shutdown``.
+
+        A worker that has not ended 1 second after the cancel is kept until
+        it has ended (``wait_or_retire``), as Run All is (issue #203): the
+        close of the application then leaves the database connections open
+        and ends the process without destroying a thread that still runs,
+        and a change of case and Remove Evidence wait for it. Its statistics
+        write scope stays open until its thread ends, so they refuse
+        meanwhile.
+        """
+        workers = list(self._active_workers.values())
+        for worker in workers:
             if hasattr(worker, 'cancel'):
                 worker.cancel()
 
-        for worker in list(self._active_workers.values()):
-            worker.wait(1000)  # Wait up to 1 second
+        for worker in workers:
+            wait_or_retire(worker, 1000, type(worker).__name__)
 
     def shutdown(self) -> None:
         """

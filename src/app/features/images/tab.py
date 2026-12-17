@@ -320,6 +320,9 @@ class ImagesTab(QWidget):
         self._phash_task: Optional[MissingPhashTask] = None
         self._phash_progress: Optional[QProgressDialog] = None
         self._phash_cancelling = False
+        # True when a change of case told the run to stop (cancel_tasks):
+        # the box with the numbers of the cancelled run is not shown
+        self._phash_quiet = False
         self.audit_logger = None
 
         layout = QVBoxLayout()
@@ -1886,6 +1889,7 @@ class ImagesTab(QWidget):
         self._phash_task = task
         self._phash_progress = progress
         self._phash_cancelling = False
+        self._phash_quiet = False
         self.compute_phash_button.setEnabled(False)
         progress.show()
         # The pool Remove Evidence waits for (issue #175)
@@ -1899,6 +1903,31 @@ class ImagesTab(QWidget):
         self._phash_cancelling = True
         task.cancel()
         show_cancel_pending(dialog, "Cancelling...\nThe image that is being computed is finished first.")
+
+    def cancel_tasks(self) -> List[str]:
+        """
+        Tell Compute Missing Hashes to stop; the tab stays in use (a change
+        of case stops it before it waits for the thread pool, issue #204).
+
+        As Cancel in its dialog: the task stops before its next image, the
+        hashes it wrote stay, and it finishes its process_log row and its
+        log line. The box with the numbers of a cancelled run is not shown,
+        as it would hold up the change of case; the numbers are in the log
+        line. A run that the user cancelled already is left as it is.
+
+        Returns:
+            What was told to stop, for a message; empty if no run was stopped
+        """
+        task = self._phash_task
+        if task is None or self._phash_cancelling or task.run_ended():
+            return []
+        self._phash_quiet = True
+        self._phash_cancelling = True
+        task.cancel()
+        dialog = self._phash_progress
+        if dialog is not None:
+            show_cancel_pending(dialog, "Cancelling...\nThe image that is being computed is finished first.")
+        return ["Compute Missing Hashes"]
 
     def _on_missing_phash_progress(self, percent: int, message: str) -> None:
         dialog = self._phash_progress
@@ -1931,7 +1960,11 @@ class ImagesTab(QWidget):
         self._populate_filters()
 
     def _on_missing_phash_result(self, result: MissingPhashResult) -> None:
+        # Read first: what follows may handle events, also the end of the task
+        quiet = self._phash_quiet
         self._missing_phash_written()
+        if quiet and result.cancelled:
+            return  # stopped by a change of case (cancel_tasks): no box
         QMessageBox.information(self, "Compute Missing Hashes", plain_text(result.message()))
 
     def _on_missing_phash_error(self, error: str, _traceback: str) -> None:
@@ -1948,6 +1981,7 @@ class ImagesTab(QWidget):
     def _on_missing_phash_finished(self) -> None:
         self._close_missing_phash_progress()
         self._phash_task = None
+        self._phash_quiet = False
         self.compute_phash_button.setEnabled(True)
 
     def _find_similar(self) -> None:

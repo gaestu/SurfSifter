@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal, QDate, QTimer, QThreadPool
 from PySide6.QtWidgets import (
@@ -26,6 +26,9 @@ from app.common.gui_text import PlainLabel, plain_text, shown_text, stored_text
 
 from app.data.case_data import CaseDataAccess
 from app.features.timeline.models import TimelineTableModel
+from core.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -581,6 +584,9 @@ class TimelineTab(QWidget):
         self._build_task.signals.progress.connect(self._on_build_progress)
         self._build_task.signals.result.connect(self._on_build_complete)
         self._build_task.signals.error.connect(self._on_build_error)
+        # A build that was told to stop sends no result and no error (issue #204)
+        self._build_task.signals.finished.connect(self._on_build_ended)
+        logger.info("Timeline build of evidence id=%s started", self.evidence_id)
 
         # Disable build buttons during build
         self.build_button.setEnabled(False)
@@ -593,17 +599,94 @@ class TimelineTab(QWidget):
 
     def _on_build_progress(self, percent: int, message: str) -> None:
         """Update progress during timeline build."""
+        task = self._build_task
+        if task is None or task.is_cancelled():
+            return  # the buttons say that the build is stopping
         # Could update a progress bar or status label
         # For now, just update button text with percentage
         self.build_button.setText(f"Building... ({percent}%)")
         self.empty_build_button.setText(f"Building... ({percent}%)")
 
-    def _on_build_complete(self, count: int) -> None:
-        """Handle successful timeline build."""
+    def _reset_build_buttons(self) -> None:
+        """The build buttons as they are while no build runs."""
         self.build_button.setEnabled(True)
         self.build_button.setText("Build Timeline")
         self.empty_build_button.setEnabled(True)
         self.empty_build_button.setText("Build Timeline")
+
+    def _on_build_ended(self) -> None:
+        """
+        The build task has ended, in any outcome (issue #204).
+
+        A build that was told to stop sends neither a result nor an error:
+        the buttons are set back here. After a result or an error this
+        changes nothing. The end of a task that is not the build of the
+        tab any more changes nothing either.
+        """
+        task = self._build_task
+        if task is None or self.sender() is not task.signals:
+            return
+        if task.is_cancelled():
+            logger.info("Timeline build of evidence id=%s ended after it was told to stop", self.evidence_id)
+        self._build_task = None
+        self._reset_build_buttons()
+
+    def cancel_tasks(self) -> List[str]:
+        """
+        Tell a running timeline build to stop; the tab stays in use (a
+        change of case stops it before it waits for the thread pool,
+        issue #204).
+
+        The build looks for a cancel before each source and before it
+        writes, and it writes in one transaction: a build that stops leaves
+        the timeline as it was. One that is past its last look ends
+        normally and shows its result. The buttons are set back when the
+        task has ended (``_on_build_ended``).
+
+        Returns:
+            What was told to stop, for a message; empty if no build runs
+        """
+        task = self._build_task
+        if task is None or task.is_cancelled() or task.run_ended():
+            return []
+        task.cancel()
+        logger.info("Timeline build of evidence id=%s told to stop (change of case)", self.evidence_id)
+        self.build_button.setText("Stopping...")
+        self.empty_build_button.setText("Stopping...")
+        return ["The timeline build"]
+
+    def shutdown(self) -> None:
+        """
+        Stop the background work of the tab (close of the window or of the
+        evidence tab, Remove Evidence, a change of case).
+
+        A running timeline build is told to stop, as nothing else stops it
+        and it uses a connection of the evidence (issues #203, #204). Its
+        progress, result and error are no longer taken. It is a task of the
+        thread pool, which the callers wait for.
+        """
+        task, self._build_task = self._build_task, None
+        if task is None:
+            return
+        for signal in (
+            task.signals.progress,
+            task.signals.result,
+            task.signals.error,
+            task.signals.finished,
+        ):
+            try:
+                signal.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        if not task.run_ended():
+            # The build has no process_log row: this line is its only trace
+            logger.info("Timeline build of evidence id=%s told to stop (tab shut down)", self.evidence_id)
+        task.cancel()
+        self._reset_build_buttons()
+
+    def _on_build_complete(self, count: int) -> None:
+        """Handle successful timeline build."""
+        self._reset_build_buttons()
 
         # Reload timeline data
         self.refresh()
@@ -620,10 +703,7 @@ class TimelineTab(QWidget):
 
     def _on_build_error(self, error_msg: str, traceback_str: str) -> None:
         """Handle timeline build failure."""
-        self.build_button.setEnabled(True)
-        self.build_button.setText("Build Timeline")
-        self.empty_build_button.setEnabled(True)
-        self.empty_build_button.setText("Build Timeline")
+        self._reset_build_buttons()
 
         QMessageBox.critical(
             self,
