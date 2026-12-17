@@ -918,6 +918,22 @@ class TestExtractionEndings:
         assert open_fs.scanned_patterns == [] and open_fs.read_paths == []
         assert finish_status(collector) == "success"
 
+    def test_cancel_while_the_file_list_was_searched_and_no_dpapi_file_found(
+        self, evidence_db, evidence_id, open_fs, extractor, output_dir, config, collector,
+    ):
+        """A cancel during the file list query that found nothing ends cancelled (#190)."""
+        add_to_file_list(evidence_db, evidence_id, "/Data/readme.txt", 1)
+        callbacks = mock_callbacks()
+        callbacks.is_cancelled.return_value = True
+
+        extractor.run_extraction(open_fs, output_dir, config, callbacks)
+
+        manifest = read_manifest(output_dir)
+        assert manifest["status"] == "cancelled"
+        assert "Extraction cancelled by user" in manifest["notes"]
+        assert manifest["files"] == []
+        assert finish_status(collector) == "cancelled"
+
     def test_no_file_list_ends_with_error_and_uses_no_other_hives(
         self, roots, registry_output, open_fs, extractor, output_dir, config, collector,
     ):

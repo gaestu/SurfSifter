@@ -40,6 +40,7 @@ back what is not committed.
 from __future__ import annotations
 
 import json
+import queue
 import shlex
 import sqlite3
 import subprocess
@@ -59,6 +60,7 @@ LOGGER = get_logger("extractors._shared.tool_calls")
 
 __all__ = [
     "CANCELLED",
+    "CANCEL_POLL_SECONDS",
     "ERROR",
     "STDERR_LIMIT",
     "SUCCESS",
@@ -363,6 +365,32 @@ class StreamedRun:
     duration_seconds: float
 
 
+# How often run_streamed asks is_cancelled() while the program writes
+# nothing (seconds)
+CANCEL_POLL_SECONDS = 0.2
+
+# End of stdout, in the queue of the lines
+_STDOUT_END = object()
+
+
+def _end_process(process: subprocess.Popen, cancel_wait: float) -> None:
+    """Terminate ``process``, kill it if it has not ended after
+    ``cancel_wait`` seconds, and wait for it."""
+    # Popen.terminate does nothing for a program that has ended
+    try:
+        process.terminate()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=cancel_wait)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except OSError:
+            pass
+        process.wait()
+
+
 def run_streamed(
     call: ToolCall,
     *,
@@ -373,13 +401,19 @@ def run_streamed(
     """Run the program of ``call``, hand every line of its stdout to
     ``on_line``, and finish the row of the call.
 
-    stderr is read by a thread of its own, so that a program that writes
-    much of it does not block on a full pipe while stdout is read.
+    stdout and stderr are each read by a thread of their own, so that a
+    program that writes much of stderr does not block on a full pipe, and
+    so that a cancel is seen also while the program writes nothing (#190):
+    ``is_cancelled()`` is asked before every line and every
+    ``CANCEL_POLL_SECONDS`` while no line comes, also after the program
+    closed its stdout and until it has ended. ``on_line`` is called in the
+    thread of the caller.
 
     - The program cannot be started: the row ends ``error`` without an exit
       code, and the exception is raised.
-    - ``is_cancelled()`` before a line: the program is terminated (killed
-      after ``cancel_wait`` seconds), the row ends ``cancelled``.
+    - ``is_cancelled()``: the program is terminated, killed if it has not
+      ended after ``cancel_wait`` seconds, and waited for; the row ends
+      ``cancelled``. The program has ended when this returns.
     - An exception while reading (also from ``on_line``): the program is
       killed, the row ends ``error`` with what stopped it, the exception is
       raised.
@@ -407,22 +441,37 @@ def run_streamed(
         except Exception:
             pass
 
+    lines: "queue.Queue[Any]" = queue.Queue()
+    # An error of the read of stdout, raised in the thread of the caller
+    stdout_errors: List[BaseException] = []
+
+    def read_stdout() -> None:
+        try:
+            for line in process.stdout:
+                lines.put(line)
+        except Exception as exc:
+            stdout_errors.append(exc)
+        finally:
+            lines.put(_STDOUT_END)
+
     stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
     stderr_thread.start()
+    stdout_thread = threading.Thread(target=read_stdout, daemon=True)
+    stdout_thread.start()
 
     def stderr_text() -> str:
         return "".join(part for part in stderr_parts if isinstance(part, str))
 
+    def join_readers() -> None:
+        stdout_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
+
     try:
-        for line in process.stdout:
+        stdout_open = True
+        while True:
             if is_cancelled():
-                process.terminate()
-                try:
-                    process.wait(timeout=cancel_wait)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                stderr_thread.join(timeout=5)
+                _end_process(process, cancel_wait)
+                join_readers()
                 call.finish(
                     exit_code=process.returncode,
                     stderr=stderr_text() or None,
@@ -432,12 +481,28 @@ def run_streamed(
                 return StreamedRun(
                     process.returncode, stderr_text(), True, time.time() - start_time,
                 )
+            if not stdout_open:
+                # stdout is closed: wait for the end of the program
+                try:
+                    process.wait(timeout=CANCEL_POLL_SECONDS)
+                except subprocess.TimeoutExpired:
+                    continue
+                break
+            try:
+                line = lines.get(timeout=CANCEL_POLL_SECONDS)
+            except queue.Empty:
+                continue
+            if line is _STDOUT_END:
+                if stdout_errors:
+                    raise stdout_errors[0]
+                stdout_open = False
+                continue
             on_line(line)
     except BaseException as exc:
         if process.poll() is None:
             process.kill()
             process.wait()
-        stderr_thread.join(timeout=5)
+        join_readers()
         call.finish(
             exit_code=process.returncode,
             stderr=stderr_text() or None,
@@ -447,6 +512,7 @@ def run_streamed(
         raise
 
     exit_code = process.wait()
+    stdout_thread.join()
     stderr_thread.join()
     duration = time.time() - start_time
     call.finish(

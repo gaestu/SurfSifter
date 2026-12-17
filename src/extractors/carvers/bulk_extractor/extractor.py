@@ -20,6 +20,7 @@ from extractors._shared.carving.enrichment import ingest_with_enrichment
 from extractors._shared.extracted_files_audit import record_carved_files
 from extractors._shared.extracted_paths import stored_path
 from core.statistics_collector import StatisticsCollector
+from extractors._shared.output_reuse import mark_run_cancelled
 from extractors._shared.run_id import is_run_id, run_id_for
 from extractors._shared.carving.common import (
     image_manifest_tool_fields,
@@ -341,6 +342,24 @@ class BulkExtractorExtractor(BaseExtractor):
                 "notes": list(tool_calls.notes),
             })
 
+        def write_cancelled_manifest() -> None:
+            """manifest.json of a call ended after Cancel (#190): its output
+            is incomplete, so it is neither reused nor ingested.
+            run_streamed has waited for the program, so it writes no more
+            files after this. The record of the call is in
+            extraction_info.json. A failure is logged; the worker then marks
+            the output itself."""
+            try:
+                mark_run_cancelled(
+                    output_dir,
+                    "bulk_extractor was ended after Cancel; its output files are incomplete",
+                    extractor_name=self.metadata.name,
+                    run_id=run_id,
+                )
+            except OSError as exc:
+                LOGGER.warning("Failed to write the manifest of the cancelled run: %s", exc)
+                callbacks.on_log(f"The manifest of the cancelled run could not be written: {exc}", "warning")
+
         def on_line(line: str) -> None:
             if "Offset" in line and "%" in line:
                 import re
@@ -360,6 +379,7 @@ class BulkExtractorExtractor(BaseExtractor):
             record_call()
             if ended.cancelled:
                 callbacks.on_log("bulk_extractor cancelled by user", "warning")
+                write_cancelled_manifest()
                 if stats:
                     stats.complete_run(self.metadata.name, evidence_id, "cancelled")
                 return False

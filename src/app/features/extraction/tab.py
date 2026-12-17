@@ -48,7 +48,13 @@ from app.common.screen_fit import limit_to_screen
 from app.common.widgets import ExtractorRunStatusWidget, CollapsibleSection, wrap_in_scroll_area
 from app.services.query_loader import wait_or_retire
 from extractors import ExtractorRegistry
-from extractors.workers import ExtractionWorker, IngestionWorker, ingestion_run_id
+from extractors.workers import (
+    OUTPUT_MARKED_TEXT,
+    OUTPUT_UNMARKED_TEXT,
+    ExtractionWorker,
+    IngestionWorker,
+    ingestion_run_id,
+)
 from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
 from extractors._shared.output_reuse import (
     has_reusable_output,
@@ -1690,7 +1696,10 @@ class ExtractionTab(QWidget):
         display_name = extractor.metadata.display_name
         if success:
             message = f"{display_name} extraction completed successfully."
-        elif state["cancelled"] and not state["errors"] and not state["exception"]:
+        elif getattr(worker, "ended_cancelled", False) or (
+            state["cancelled"] and not state["errors"] and not state["exception"]
+        ):
+            # The worker recorded the run as cancelled (#190)
             message = f"{display_name} extraction stopped after Cancel."
         else:
             # Also a run that failed for another reason before it reached a
@@ -1931,9 +1940,26 @@ class ExtractionTab(QWidget):
         A run that failed with the errors the extractor reported (on_error,
         collected in ``run_errors``) shows them in the log panel and in one
         message box, unless the worker's exception was shown already. A run
-        that reported none (a cancel) shows no message box.
+        that reported none shows no message box, and neither does a run that
+        Cancel reached (#190): the worker recorded it as cancelled, and the
+        log panel says so.
         """
         progress.close()
+
+        if getattr(worker, "ended_cancelled", False):
+            # What the extractor reported goes to the log panel, without a box
+            for error, details in (run_errors or {}).get("reported", []):
+                reason = f"{error}: {details}" if details else str(error)
+                self.log_message.emit(self.evidence_id, f"[{extractor.metadata.name}] {reason}")
+            if getattr(worker, "output_unmarked", False):
+                outcome = OUTPUT_UNMARKED_TEXT
+            else:
+                outcome = OUTPUT_MARKED_TEXT
+            self._finish_extraction(
+                extractor, worker, False,
+                f"{extractor.metadata.display_name} extraction cancelled; {outcome}.",
+            )
+            return
 
         reasons: List[str] = []
         if not success and run_errors:

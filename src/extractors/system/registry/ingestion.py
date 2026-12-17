@@ -94,8 +94,15 @@ def run_registry_ingestion(
     # Hives, or targets of a hive, that could not be analysed
     hive_errors = 0
 
-    # Process each hive against all targets
+    # Process each hive against all targets; a cancel stops the analysis,
+    # and nothing is written (#190): the ingestion frame ends it cancelled.
+    # "is True", as the frame asks: an ingestion that writes nothing while
+    # the frame does not see a cancel would replace the earlier findings
+    cancelled = False
     for hive_info in extracted_hives:
+        if callbacks.is_cancelled() is True:
+            cancelled = True
+            break
         local_path = hive_info.get("local_path")
         if not local_path or hive_info.get("copy_status", "ok") != "ok":
             # A hive that could not be copied (it is listed in the manifest
@@ -149,6 +156,9 @@ def run_registry_ingestion(
         original_path_normalized = original_path.replace("\\", "/")
 
         for target in registry_targets:
+            if callbacks.is_cancelled() is True:
+                cancelled = True
+                break
             # Check if this hive matches any path in the target
             matches_target = False
             for path_pattern in target.get("paths", []):
@@ -210,6 +220,14 @@ def run_registry_ingestion(
                     hive_errors += 1
 
         summary["processed_hives"].append(hive_summary)
+        if cancelled:
+            break
+
+    if cancelled or callbacks.is_cancelled() is True:
+        callbacks.on_log("Registry ingestion cancelled: no findings were written", "warning")
+        summary["cancelled"] = True
+        save_ingestion_summary(output_dir, summary)
+        return {"inserted": 0, "errors": hive_errors}
 
     # Times Windows wrote in the local time of the system get their UTC
     # from the time zone rules of the same system (#187)

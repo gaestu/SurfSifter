@@ -166,6 +166,17 @@ What Cancel leaves:
 - Extractions that ended before Cancel keep their output; those this run had not yet ingested are not ingested.
 - The run log names the extractor that was cancelled, for example `❌ Extraction cancelled for … - its output is not reused or ingested`, `❌ Extraction cancelled for … - it was not started` when Cancel came before it started, or `❌ Ingestion cancelled for … - the database was not changed, the rows of an earlier ingestion stay`.
 
+## Cancel in Run Extraction
+
+**Cancel** in the dialog of **Run Extraction** stops the extraction of that one extractor. It is recorded as in **Run All** (see What Cancel leaves, above), also for an extractor that does not see the cancel and ends as if it had completed:
+
+- its run record in `process_log` has the status `cancelled` and exit code 1, with "The extraction was cancelled" in `stderr`, or the error the extractor ended with after the cancel;
+- its `manifest.json` says `cancelled` (one is written where the extractor wrote none), so its output is not reused and not ingested; the next **Run Extraction** deletes it. **Run Extraction** does not always empty the output folder before a run (File List keeps it, Chromium Cache resumes from it): when the cancelled run wrote no manifest of its own and the folder holds the manifest of an earlier run, that manifest is the record of the earlier run and is left as it is; the evidence log says that the output folder is not marked as cancelled, and the log panel says that its output could not be marked and may be reused or ingested by a later run;
+- a statistics run that the extractor started shows the `CANCELLED` badge in **Audit → Statistics**;
+- the card does not show the run as the last successful extraction.
+
+The log panel says "… extraction cancelled; its output is not reused or ingested.", after the errors the extractor reported. No message box is shown, also when the extractor ended with an error after the cancel. bulk_extractor and SwiftBeaver end their program at once (see the page Carvers).
+
 ## Run All summary
 
 When **Run All** ends, a dialog groups the extractors by how their run ended:
@@ -173,7 +184,7 @@ When **Run All** ends, a dialog groups the extractors by how their run ended:
 - **Succeeded**: extraction and ingestion ended without problems.
 - **Partial**: the run did not extract everything it found, or its ingestion ended `partial` (the run log names what was not ingested). The `manifest.json` of the run says `partial`, for example because a file could not be copied, a partition could not be read, or `fls` failed on a partition (File List). The group lists the extractor names. The run log (for the case-wide run: the evidence log) and the notes of `manifest.json` say which files or partitions are missing; **Audit → Statistics** shows the run with the `PARTIAL` badge.
 - **Skipped**: the extractor could not run (for example nothing to extract), or its ingestion was skipped.
-- **Failed**: extraction or ingestion failed. A failed ingestion changed nothing: the rows of the earlier ingestion stay. This group also lists an extractor whose check (whether it can extract, or whether it can ingest) ended on an error: "The check whether it can run failed: …" with the error, which is also in the run log and the evidence log. The run goes on with the next extractor.
+- **Failed**: extraction or ingestion failed, with the reason: for an extraction, the error the extractor reported (for example `Extraction failed: bulk_extractor not available: Tool not found in PATH`), or "The extraction returned failure" when it reported none. A failed ingestion changed nothing: the rows of the earlier ingestion stay. This group also lists an extractor whose check (whether it can extract, or whether it can ingest) ended on an error: "The check whether it can run failed: …" with the error, which is also in the run log and the evidence log. The run goes on with the next extractor.
 - **Cancelled**: Cancel reached the extraction or the ingestion of the extractor while it ran, or came while its extraction was being prepared, so it was not started (see Cancel in Run All and the case-wide run). It is not listed under **Failed** or **Skipped**.
 
 An extractor whose output was reused keeps the outcome of the run that wrote it: reused output of a partial run is listed under **Partial**. A partial run whose ingestion failed is listed under **Failed**.

@@ -270,7 +270,13 @@ class SystemMacosPlistExtractor(BaseExtractor):
                 })
 
             cancelled = False
-            if not plists:
+            if not plists and callbacks.is_cancelled():
+                # A cancel while the file list was searched (#190); with
+                # files found, the copy loop sees it before the first one
+                manifest["status"] = "cancelled"
+                manifest["notes"].append("Extraction cancelled by user")
+                callbacks.on_log("Cancelled by user", "warning")
+            elif not plists:
                 manifest["status"] = "skipped"
                 manifest["notes"].append("No macOS plist files found in the file list")
                 callbacks.on_log("No macOS plist files found in the file list", "info")

@@ -34,6 +34,7 @@ from app.data.case_data import CaseDataAccess
 from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
 from extractors._shared.run_check import check_failed_reason, error_text as _error_text
 from extractors._shared.run_id import new_run_id
+from extractors.workers import OUTPUT_MARKED_TEXT, OUTPUT_UNMARKED_TEXT, record_cancelled_output
 
 _worker_logger = get_logger("app.services.workers")
 
@@ -445,14 +446,6 @@ class _IngestionOutcome(tuple):
         outcome = super().__new__(cls, (success, message))
         outcome.result = result
         return outcome
-
-
-# Said of a cancelled run whose manifest could not be made to say
-# ``cancelled`` (#177)
-_OUTPUT_UNMARKED_TEXT = (
-    "its output could not be marked as cancelled and may be reused or ingested "
-    "by a later run as if it were complete"
-)
 
 
 class _ExtractionOutcome(tuple):
@@ -1383,7 +1376,7 @@ class ExtractAndIngestWorker(QThread):
                 # a run that had started, unless it could not be marked (#177)
                 reason = "Extraction cancelled"
                 if outcome.output_unmarked:
-                    reason += f"; {_OUTPUT_UNMARKED_TEXT}"
+                    reason += f"; {OUTPUT_UNMARKED_TEXT}"
                 cancelled_extractors.append((meta.display_name, reason))
                 self.log_message.emit(f"❌ Extraction cancelled for {meta.display_name} - {extract_msg}")
                 self.extractor_finished.emit(i, meta.name, "extract", False, extract_msg)
@@ -1836,8 +1829,9 @@ class ExtractAndIngestWorker(QThread):
 
             if success:
                 return _ExtractionOutcome(True, "")
-            else:
-                return _ExtractionOutcome(False, "Extraction returned failure")
+            # The reason, as the ingestion side names it (#155, #190): the
+            # error the extractor reported, else what its manifest says
+            return _ExtractionOutcome(False, failure_reason or "The extraction returned failure")
 
         except Exception as e:
             elapsed_sec = time.time() - start_time
@@ -1911,10 +1905,10 @@ class ExtractAndIngestWorker(QThread):
 
         The process_log row gets the status ``cancelled``. If the extractor
         was started (``started_at``), the manifest of its run says
-        ``cancelled`` (``mark_run_cancelled``; the output folder was emptied
-        before the run, so it holds only this run's output), and the
-        extraction of a statistics run it started is recorded as
-        ``cancelled`` (``StatisticsCollector.cancel_extraction``).
+        ``cancelled`` and the extraction of a statistics run it started is
+        recorded as ``cancelled`` (``record_cancelled_output``, shared with
+        the run from an extractor's own button, #190; the output folder was
+        emptied before the run, so it holds only this run's output).
 
         ``error``: the error the extractor ended with after the cancel. It
         goes to the evidence log, to ``stderr`` of the process_log row, to
@@ -1924,8 +1918,6 @@ class ExtractAndIngestWorker(QThread):
         say that the output may be reused or ingested by a later run, and
         the outcome has ``output_unmarked``.
         """
-        from extractors._shared.output_reuse import mark_run_cancelled
-
         if error:
             self._log_to_evidence(
                 meta.name, f"Extraction ended with an error after the cancel: {error}", "warning"
@@ -1970,74 +1962,23 @@ class ExtractAndIngestWorker(QThread):
         if started_at is None:
             return _ExtractionOutcome(False, "it was not started", cancelled=True)
 
-        output_unmarked = False
-        try:
-            mark = mark_run_cancelled(
-                output_dir,
-                "The run was cancelled while this extraction ran",
-                extractor_name=meta.name,
-                run_id=run_id,
-                error=error,
-            )
-        except Exception as e:
-            output_unmarked = True
-            _worker_logger.warning(
-                "Could not mark the output of %s as cancelled: %s", meta.name, e, exc_info=True
-            )
-            text = (
-                f"The output of the cancelled run could not be marked as cancelled ({e}): "
-                "it may be reused or ingested by a later run as if it were complete"
-            )
-            self._log_to_evidence(meta.name, text, "error")
-            self.log_message.emit(f"[{meta.name}] ⚠️ {text}")
-        else:
-            if mark.action == "rewritten":
-                self._log_to_evidence(
-                    meta.name,
-                    "The manifest of the cancelled run now says 'cancelled' "
-                    f"(status written by the extractor: {mark.written_status!r})",
-                    "warning",
-                )
-            elif mark.action == "replaced_unreadable":
-                self._log_to_evidence(
-                    meta.name,
-                    "The manifest of the cancelled run could not be read; it was kept as "
-                    f"{mark.unreadable_copy.name} and a manifest that says 'cancelled' "
-                    "was written in its place",
-                    "warning",
-                )
-            elif mark.action == "written":
-                self._log_to_evidence(
-                    meta.name,
-                    "The cancelled run left no manifest.json; a manifest.json that says "
-                    "'cancelled' was written to the output folder",
-                    "info",
-                )
-            if error:
-                self._log_to_evidence(
-                    meta.name,
-                    "The error was added to the notes of the manifest of the cancelled run",
-                    "info",
-                )
-
-        try:
-            from core.statistics_collector import StatisticsCollector
-            stats = StatisticsCollector.instance()
-            run_stats = stats.get_stats(self.evidence_id, meta.name) if stats else None
-            if (
-                run_stats is not None
-                and run_stats.started_at is not None
-                and run_stats.started_at >= started_at
-            ):
-                # Only a statistics run this extraction started
-                stats.cancel_extraction(self.evidence_id, meta.name)
-        except Exception as e:
-            _worker_logger.warning("Could not record the statistics of %s as cancelled: %s", meta.name, e)
+        unmarked = record_cancelled_output(
+            output_dir,
+            extractor_name=meta.name,
+            run_id=run_id,
+            evidence_id=self.evidence_id,
+            started_at=started_at,
+            log=lambda text, level: self._log_to_evidence(meta.name, text, level),
+            error=error,
+        )
+        output_unmarked = unmarked is not None
+        if output_unmarked:
+            self.log_message.emit(f"[{meta.name}] ⚠️ {unmarked}")
 
         parts = []
         if error:
             parts.append(f"it ended with an error after the cancel: {error}")
-        parts.append(_OUTPUT_UNMARKED_TEXT if output_unmarked else "its output is not reused or ingested")
+        parts.append(OUTPUT_UNMARKED_TEXT if output_unmarked else OUTPUT_MARKED_TEXT)
         return _ExtractionOutcome(
             False, "; ".join(parts), cancelled=True, output_unmarked=output_unmarked,
         )

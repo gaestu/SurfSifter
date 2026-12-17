@@ -412,6 +412,69 @@ def test_damaged_value_record_ends_the_ingestion_partial(
 
 
 # ---------------------------------------------------------------------------
+# Cancel (#190)
+# ---------------------------------------------------------------------------
+
+def test_a_cancel_before_the_analysis_writes_no_finding(tmp_path, evidence_db, case_context):
+    output_dir = tmp_path / "registry"
+    callbacks = Mock(is_cancelled=Mock(return_value=True))
+
+    result = ingest(manifest_for(output_dir, FIXTURE), evidence_db, case_context, output_dir, callbacks)
+
+    assert result == {"inserted": 0, "errors": 0}
+    assert stored_rows(evidence_db, case_context) == []
+    summary = json.loads((output_dir / "ingestion_registry.json").read_text())
+    assert (summary["cancelled"], summary["hives_processed"]) == (True, 0)
+
+
+def test_a_cancel_during_the_analysis_stops_it_and_writes_no_finding(
+    tmp_path, evidence_db, case_context, monkeypatch,
+):
+    output_dir = tmp_path / "registry"
+    callbacks = Mock(is_cancelled=Mock(return_value=False))
+    analysed: list = []
+
+    def analyse_then_cancel(hive_path, target, problems=None):
+        analysed.append(target.get("name"))
+        callbacks.is_cancelled.return_value = True
+        return process_hive_file(hive_path, target, problems=problems)
+
+    monkeypatch.setattr(ingestion, "process_hive_file", analyse_then_cancel)
+
+    result = ingest(manifest_for(output_dir, FIXTURE), evidence_db, case_context, output_dir, callbacks)
+
+    # The first matching target was analysed, no other one
+    assert len(analysed) == 1
+    assert result["inserted"] == 0
+    assert stored_rows(evidence_db, case_context) == []
+
+
+def test_a_cancelled_ingestion_ends_cancelled_and_keeps_the_earlier_findings(
+    tmp_path, evidence_db, case_context, extractor_registry,
+):
+    output_dir = tmp_path / "registry"
+    manifest = manifest_for(output_dir, FIXTURE)
+    (output_dir / "manifest.json").write_text(json.dumps(manifest))
+    config = {
+        "evidence_id": case_context.evidence_id,
+        "evidence_label": case_context.evidence_label,
+        "evidence_conn": evidence_db,
+    }
+    registry = extractor_registry.get("system_registry")
+    first = registry.run_ingestion(
+        output_dir, evidence_db, case_context.evidence_id, config, Mock(is_cancelled=Mock(return_value=False)),
+    )
+    assert first.status == "success"
+
+    result = registry.run_ingestion(
+        output_dir, evidence_db, case_context.evidence_id, config, Mock(is_cancelled=Mock(return_value=True)),
+    )
+
+    assert result.status == "cancelled"
+    assert len(stored_rows(evidence_db, case_context)) == 27
+
+
+# ---------------------------------------------------------------------------
 # Rule
 # ---------------------------------------------------------------------------
 

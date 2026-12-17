@@ -398,7 +398,9 @@ class CancelledMark:
       status, or one that is not a text) and now says ``cancelled``;
     - ``"written"``: there was no ``manifest.json``; one was written;
     - ``"replaced_unreadable"``: the manifest could not be read; its bytes
-      were kept as ``unreadable_copy`` and a new manifest was written.
+      were kept as ``unreadable_copy`` and a new manifest was written;
+    - ``"other_run"``: the manifest names another run (``expected_run_id``);
+      it was left as it is (``written_status``: its status), #190.
     """
 
     path: Path
@@ -427,7 +429,7 @@ def _free_unreadable_name(manifest_path: Path) -> Path:
 
 def mark_run_cancelled(
     output_dir: Path, note: str, *, extractor_name: str, run_id: str,
-    error: Optional[str] = None,
+    error: Optional[str] = None, expected_run_id: Optional[str] = None,
 ) -> CancelledMark:
     """
     Make the manifest of the last run in ``output_dir`` say ``cancelled`` (#177).
@@ -454,6 +456,12 @@ def mark_run_cancelled(
     ``error``: the error the extractor ended with after the cancel; a note
     with it is added in each case.
 
+    ``expected_run_id``: for a folder that may still hold the manifest of an
+    earlier run (the run from an extractor's own button does not always
+    empty it, #190). A manifest whose ``run_id`` is a text other than this
+    one is the record of another run: it is left as it is, nothing is
+    written, and the mark says ``other_run``.
+
     Returns a ``CancelledMark``. Raises ``OSError`` if the manifest cannot
     be written.
     """
@@ -468,6 +476,17 @@ def mark_run_cancelled(
             loaded = None
         manifest = loaded if isinstance(loaded, dict) else None
         unreadable = manifest is None
+        if (
+            expected_run_id is not None
+            and manifest is not None
+            and isinstance(manifest.get("run_id"), str)
+            and manifest["run_id"] != expected_run_id
+        ):
+            written = manifest.get("status")
+            return CancelledMark(
+                manifest_path, "other_run",
+                written_status=written if isinstance(written, str) else None,
+            )
     else:
         manifest_path = output_dir / MANIFEST_NAME
 

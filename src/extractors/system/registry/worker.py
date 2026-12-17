@@ -170,7 +170,13 @@ def run_registry_extraction(
     hives_dir.mkdir(parents=True, exist_ok=True)
 
     cancelled = False
-    if not hives:
+    if not hives and callbacks.is_cancelled():
+        # A cancel while the file list was searched (#190); with hives
+        # found, the copy loop sees it before the first one
+        manifest["status"] = "cancelled"
+        manifest["notes"].append("Extraction cancelled by user")
+        callbacks.on_log("Extraction cancelled by user", "warning")
+    elif not hives:
         manifest["status"] = "skipped"
         manifest["notes"].append("No registry hives found in the file list")
         callbacks.on_log("No registry hives found in the file list", "warning")

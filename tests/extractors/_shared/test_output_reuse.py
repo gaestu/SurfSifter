@@ -595,6 +595,27 @@ def test_mark_run_cancelled_keeps_the_manifest_and_names_the_status_it_had(tmp_p
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_mark_run_cancelled_leaves_the_manifest_of_another_run(tmp_path):
+    """expected_run_id (#190): the manifest of an earlier run is its record."""
+    path = write_manifest(tmp_path, "ok", run_id="r1", files=[])
+    before = path.read_text()
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r2", expected_run_id="r2")
+
+    assert mark == CancelledMark(path, "other_run", written_status="ok")
+    assert path.read_text() == before
+
+
+@pytest.mark.parametrize("manifest_run_id", ["r2", None])
+def test_mark_run_cancelled_marks_the_manifest_of_this_run_or_one_without_run_id(tmp_path, manifest_run_id):
+    path = write_manifest(tmp_path, "ok", run_id=manifest_run_id, files=[])
+
+    mark = mark_run_cancelled(tmp_path, NOTE, extractor_name="x", run_id="r2", expected_run_id="r2")
+
+    assert mark.action == "rewritten"
+    assert json.loads(path.read_text())["status"] == "cancelled"
+
+
 def test_mark_run_cancelled_names_a_missing_status(tmp_path):
     path = write_manifest(tmp_path, files=[])
 

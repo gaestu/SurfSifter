@@ -3,8 +3,9 @@ Qt worker threads for extraction and ingestion.
 """
 
 from PySide6.QtCore import QObject, Signal, QThread
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, Any, Optional, Tuple, TYPE_CHECKING
+from typing import Callable, Dict, Any, Optional, Tuple, TYPE_CHECKING
 import traceback
 import inspect
 import time
@@ -13,6 +14,9 @@ from core.logging import get_logger, one_line
 
 from .base import BaseExtractor
 from ._shared.ingestion_frame import as_ingestion_result
+# output_reuse.mark_run_cancelled is looked up when it is called (a test
+# replaces it there)
+from ._shared import output_reuse
 from ._shared.output_reuse import last_run_status
 from ._shared.run_id import new_run_id
 
@@ -41,16 +45,15 @@ def extraction_records(evidence_id: Optional[int], extractor_name: str, run_id: 
         return None
 
 
-def extraction_status(success: bool, output_dir: Path, *, cancelled: bool = False) -> str:
+def extraction_status(success: bool, output_dir: Path) -> str:
     """
     The ``status`` of an extraction's process_log row (#168): ``cancelled``
-    when the run was cancelled or its manifest says so (some extractors
-    write a cancelled manifest and still return True), ``error`` when it
-    failed or its manifest says ``error``, ``partial`` when the manifest
-    says so, else ``success``.
+    when its manifest says so (some extractors write a cancelled manifest
+    and still return True; a run that Cancel reached is recorded by the
+    workers themselves, #177, #190), ``error`` when it failed or its
+    manifest says ``error``, ``partial`` when the manifest says so, else
+    ``success``.
     """
-    if cancelled:
-        return "cancelled"
     try:
         manifest_status = last_run_status(output_dir)
     except Exception:
@@ -63,13 +66,13 @@ def extraction_status(success: bool, output_dir: Path, *, cancelled: bool = Fals
 
 
 def extraction_outcome(
-    success: bool, output_dir: Path, callbacks, *, cancelled: bool = False
+    success: bool, output_dir: Path, callbacks
 ) -> Tuple[str, Optional[str]]:
     """
     The ``status`` of an extraction's process_log row and the reason for
     its ``stderr`` (None for ``success`` and ``partial``), #168.
     """
-    status = extraction_status(success, output_dir, cancelled=cancelled)
+    status = extraction_status(success, output_dir)
     if status in ("success", "partial"):
         return status, None
     if status == "cancelled":
@@ -80,6 +83,122 @@ def extraction_outcome(
     if not success:
         return status, "The extraction returned failure"
     return status, "The manifest of the run says error"
+
+
+# Said of a cancelled run whose manifest says ``cancelled`` (#177, #190)
+OUTPUT_MARKED_TEXT = "its output is not reused or ingested"
+
+# Said of a cancelled run whose manifest could not be made to say
+# ``cancelled`` (#177, #190)
+OUTPUT_UNMARKED_TEXT = (
+    "its output could not be marked as cancelled and may be reused or ingested "
+    "by a later run as if it were complete"
+)
+
+
+def record_cancelled_output(
+    output_dir: Path,
+    *,
+    extractor_name: str,
+    run_id: str,
+    evidence_id: Optional[int],
+    started_at: datetime,
+    log: Callable[[str, str], None],
+    error: Optional[str] = None,
+    own_manifest_only: bool = False,
+) -> Optional[str]:
+    """
+    Record the output of an extraction that Cancel reached while it ran
+    (#177, #190): the run from an extractor's own button and **Run All**
+    record a cancel the same way.
+
+    - The manifest of the run says ``cancelled`` (``mark_run_cancelled``):
+      its output is neither reused nor ingested, also when the extractor did
+      not see the cancel and wrote another status, or wrote no manifest.
+      ``log(text, level)`` gets a line for the evidence log that says what
+      was done to the manifest, and one when ``error`` (the error the
+      extractor ended with after the cancel) was added to its notes.
+    - A statistics run that this extraction started (at or after
+      ``started_at``) is recorded as ``cancelled``
+      (``StatisticsCollector.cancel_extraction``).
+
+    ``own_manifest_only``: the folder was not emptied before the run (the
+    run from an extractor's own button), so the last manifest in it can be
+    that of an earlier run. Such a manifest (another ``run_id``) is left as
+    it is: it is the record of that run, not of this one. The output then
+    counts as not marked, and ``log`` says why.
+
+    Returns None when the manifest says ``cancelled``. When it could not be
+    marked, the text that says so (already given to ``log``: with the level
+    ``error`` and the traceback in processing.log for a failed write, with
+    ``warning`` for the manifest of another run).
+    """
+    logger = get_logger(__name__)
+    unmarked: Optional[str] = None
+    try:
+        mark = output_reuse.mark_run_cancelled(
+            output_dir,
+            "The run was cancelled while this extraction ran",
+            extractor_name=extractor_name,
+            run_id=run_id,
+            error=error,
+            expected_run_id=run_id if own_manifest_only else None,
+        )
+    except Exception as e:
+        logger.warning(
+            "Could not mark the output of %s as cancelled: %s", extractor_name, e, exc_info=True
+        )
+        unmarked = (
+            f"The output of the cancelled run could not be marked as cancelled ({e}): "
+            "it may be reused or ingested by a later run as if it were complete"
+        )
+        log(unmarked, "error")
+    else:
+        if mark.action == "other_run":
+            unmarked = (
+                "The cancelled run wrote no manifest of its own; the manifest of an earlier "
+                f"run in the output folder (status {mark.written_status!r}) was left as it is, "
+                "so the output folder is not marked as cancelled"
+            )
+            log(unmarked, "warning")
+        elif mark.action == "rewritten":
+            log(
+                "The manifest of the cancelled run now says 'cancelled' "
+                f"(status written by the extractor: {mark.written_status!r})",
+                "warning",
+            )
+        elif mark.action == "replaced_unreadable":
+            log(
+                "The manifest of the cancelled run could not be read; it was kept as "
+                f"{mark.unreadable_copy.name} and a manifest that says 'cancelled' "
+                "was written in its place",
+                "warning",
+            )
+        elif mark.action == "written":
+            log(
+                "The cancelled run left no manifest.json; a manifest.json that says "
+                "'cancelled' was written to the output folder",
+                "info",
+            )
+        if error and mark.action != "other_run":
+            log("The error was added to the notes of the manifest of the cancelled run", "info")
+
+    if evidence_id is not None:
+        try:
+            from core.statistics_collector import StatisticsCollector
+
+            stats = StatisticsCollector.instance()
+            run_stats = stats.get_stats(evidence_id, extractor_name) if stats else None
+            if (
+                run_stats is not None
+                and run_stats.started_at is not None
+                and run_stats.started_at >= started_at
+            ):
+                # Only a statistics run this extraction started
+                stats.cancel_extraction(evidence_id, extractor_name)
+        except Exception as e:
+            logger.warning("Could not record the statistics of %s as cancelled: %s", extractor_name, e)
+    return unmarked
 
 
 def ingestion_run_id(extractor: BaseExtractor, output_dir: Path, fallback: Optional[str] = None) -> str:
@@ -208,8 +327,16 @@ class ExtractionWorker(QThread):
     Runs extractor.run_extraction() in background thread and reports results.
 
     Signals:
-        finished(bool): success
-        error(str): error message
+        finished(bool): success; False for a run that Cancel reached
+        error(str): error message (not for an error after a cancel)
+
+    A run that Cancel reached is recorded as cancelled, whatever the
+    extractor returned (#190), as **Run All** does: the process_log row says
+    ``cancelled``, its manifest says ``cancelled`` and a statistics run it
+    started is ``cancelled``
+    (``record_cancelled_output``). ``ended_cancelled`` is True then, and
+    ``output_unmarked`` when the manifest could not be marked; both are set
+    before ``finished`` is emitted.
 
     Usage:
         worker = ExtractionWorker(extractor, evidence_fs, output_dir, config)
@@ -263,6 +390,9 @@ class ExtractionWorker(QThread):
             evidence_logger=evidence_logger,
             extractor_name=extractor.metadata.name if extractor and extractor.metadata else "unknown"
         )
+        # How the run ended after a cancel (#190); set before finished
+        self.ended_cancelled = False
+        self.output_unmarked = False
 
     def run(self):
         """Run extraction in background thread."""
@@ -286,6 +416,8 @@ class ExtractionWorker(QThread):
         config["run_id"] = run_id
         process_log_id = None
         start_time = time.time()
+        # When the extractor was started; None while it was not (#190)
+        started_at = None
 
         if self._evidence_logger:
             try:
@@ -313,6 +445,7 @@ class ExtractionWorker(QThread):
             if 'evidence_source_path' in params:
                 # Path-based extractor (bulk_extractor - works directly with E01 files)
                 logger.info(f"Calling {self.extractor.metadata.name}.run_extraction with evidence_source_path")
+                started_at = datetime.now()
                 success = self.extractor.run_extraction(
                     self.evidence_source_path,
                     self.output_dir,
@@ -337,6 +470,7 @@ class ExtractionWorker(QThread):
 
                 try:
                     logger.info(f"Calling {self.extractor.metadata.name}.run_extraction with evidence_fs")
+                    started_at = datetime.now()
                     success = self.extractor.run_extraction(
                         self.evidence_fs,
                         self.output_dir,
@@ -353,12 +487,15 @@ class ExtractionWorker(QThread):
 
             logger.info(f"Extractor {self.extractor.metadata.name} returned: {success}")
 
+            elapsed = time.time() - start_time
+            if self.callbacks.is_cancelled():
+                # Whatever the extractor returned: Cancel reached it while it ran
+                self._end_cancelled(run_id, process_log_id, elapsed, started_at)
+                return
+
             # Log extraction result with timing; the count and the status
             # are those of this run (#168)
-            elapsed = time.time() - start_time
-            status, reason = extraction_outcome(
-                success, self.output_dir, self.callbacks, cancelled=self.callbacks.is_cancelled()
-            )
+            status, reason = extraction_outcome(success, self.output_dir, self.callbacks)
             if self._evidence_logger:
                 try:
                     self._evidence_logger.log_extraction_result(
@@ -378,10 +515,24 @@ class ExtractionWorker(QThread):
 
             self.finished.emit(success)
         except Exception as e:
+            elapsed = time.time() - start_time
+            if started_at is not None and self.callbacks.is_cancelled():
+                # An extractor that ends with an error after a cancel: still
+                # cancelled; the error goes to processing.log here (with the
+                # traceback) and through _end_cancelled to the evidence log,
+                # the process_log row and the manifest
+                logger.warning(
+                    "Extraction of %s ended with an error after the cancel: %s",
+                    self.extractor.metadata.name, e, exc_info=True,
+                )
+                self._end_cancelled(
+                    run_id, process_log_id, elapsed, started_at, error=str(e) or type(e).__name__,
+                )
+                return
+
             error_msg = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
 
             # Log extraction failure
-            elapsed = time.time() - start_time
             if self._evidence_logger:
                 try:
                     self._evidence_logger.log_extraction_result(
@@ -401,6 +552,57 @@ class ExtractionWorker(QThread):
 
             self.error.emit(error_msg)
             self.finished.emit(False)
+
+    def _end_cancelled(
+        self,
+        run_id: str,
+        process_log_id: Optional[int],
+        elapsed: float,
+        started_at: datetime,
+        error: Optional[str] = None,
+    ) -> None:
+        """
+        Record a run that Cancel reached and emit ``finished(False)`` (#190).
+
+        The process_log row gets the status ``cancelled`` (exit code 1; in
+        ``stderr`` the ``error`` the extractor ended with after the cancel,
+        else "The extraction was cancelled", as since #168).
+        Its output is marked with ``record_cancelled_output`` (``started_at``:
+        when the extractor was started); the lines about it go to the
+        evidence log and the log of the run.
+        """
+        logger = get_logger(__name__)
+        name = self.extractor.metadata.name
+        if error:
+            self.callbacks.on_log(f"Extraction ended with an error after the cancel: {error}", "warning")
+        if self._evidence_logger:
+            try:
+                self._evidence_logger.log_extraction_result(
+                    extractor=name,
+                    run_id=run_id,
+                    records=extraction_records(self.evidence_id, name, run_id),
+                    errors=1,
+                    elapsed_sec=elapsed,
+                    process_log_id=process_log_id,
+                    status="cancelled",
+                    reason=error or "The extraction was cancelled",
+                )
+            except Exception as e:
+                logger.warning("Failed to log the cancelled extraction of %s: %s", name, e)
+        unmarked = record_cancelled_output(
+            self.output_dir,
+            extractor_name=name,
+            run_id=run_id,
+            evidence_id=self.evidence_id,
+            started_at=started_at,
+            log=self.callbacks.on_log,
+            error=error,
+            # The tab does not always empty the folder before a run
+            own_manifest_only=True,
+        )
+        self.output_unmarked = unmarked is not None
+        self.ended_cancelled = True
+        self.finished.emit(False)
 
     def cancel(self):
         """Request cancellation."""

@@ -282,7 +282,13 @@ def collect_dpapi_evidence(
 
     cancelled = False
     entries: List[Dict[str, Any]] = []
-    if not files:
+    if not files and callbacks.is_cancelled():
+        # A cancel while the file list was searched (#190); with files
+        # found, the copy loop sees it before the first one
+        manifest["status"] = "cancelled"
+        manifest["notes"].append("Extraction cancelled by user")
+        callbacks.on_log("Extraction cancelled by user", "warning")
+    elif not files:
         if manifest["status"] == "ok":
             manifest["status"] = "skipped"
         manifest["notes"].append("No DPAPI files found in the file list")
