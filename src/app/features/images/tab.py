@@ -1152,7 +1152,8 @@ class ImagesTab(QWidget):
             return "Unknown"
         # Added browser cache/storage source icons
         icon = {
-            # Carving tools
+            # Carving tools. Read side for a case of an earlier version:
+            # Foremost Carver and Scalpel were removed (issue #242)
             "foremost_carver": "🔨",
             "scalpel": "✂️",
             "bulk_extractor:images": "🔍",

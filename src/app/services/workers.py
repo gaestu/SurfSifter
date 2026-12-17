@@ -2355,15 +2355,12 @@ class ExtractAndIngestWorker(QThread):
             'browser_storage': 'local_storage',
             'sync_data': 'sync_data',
             'transport_security': 'hsts_entries',
-            'browser_carver': 'browser_history',
             'jump_lists': 'jump_list_entries',
             'browser_favicons': 'favicons',
             'safari': 'browser_history',
             'cache_simple': 'browser_cache_inventory',
             'registry': 'os_indicators',
             'bulk_extractor': 'urls',
-            'foremost_carver': 'images',
-            'scalpel': 'images',
             'bulk_extractor_images': 'images',
         }
 

@@ -49,28 +49,27 @@ def _column(table, column):
     return [table.item(row, column).text() for row in range(table.rowCount())]
 
 
-def test_the_tools_tab_lists_fusermount_and_not_exiftool(qtbot, tmp_path, home, search_path):
+def test_the_tools_tab_lists_the_programs_that_are_started(qtbot, tmp_path, home, search_path):
+    """Not exiftool, and since #242 not foremost, scalpel, ewfmount and
+    fusermount, also when such a program is on the search path."""
     from app.common.widgets import ToolsTab
 
-    _program(search_path, "fusermount3")
-    _program(search_path, "fusermount")
+    for name in ("swiftbeaver", "foremost", "scalpel", "ewfmount", "fusermount3", "fusermount", "exiftool"):
+        _program(search_path, name)
     custom_firejail = _program(tmp_path / "custom", "my-firejail")
-    _custom_paths(home, {"firejail": custom_firejail})
+    _custom_paths(home, {"firejail": custom_firejail, "foremost": search_path / "foremost"})
     registry = ToolRegistry()
     with patch("core.tool_registry.subprocess.run",
-               return_value=Mock(stdout="fusermount3 version: 3.14.0", stderr="", returncode=0)):
+               return_value=Mock(stdout="swiftbeaver 0.4.0", stderr="", returncode=0)):
         registry.discover_all_tools()
 
     tab = ToolsTab(registry)
     qtbot.addWidget(tab)
 
     names = _column(tab.forensic_table, 0)
-    assert names == [
-        "bulk_extractor", "swiftbeaver", "foremost", "scalpel", "firejail", "ewfmount", "fusermount",
-        "certutil", "modutil",
-    ]
+    assert names == ["bulk_extractor", "swiftbeaver", "firejail", "certutil", "modutil"]
     paths = dict(zip(names, _column(tab.forensic_table, 3)))
-    assert paths["fusermount"] == find_tool("fusermount") == str(search_path / "fusermount3")
+    assert paths["swiftbeaver"] == str(search_path / "swiftbeaver")
     assert paths["firejail"] == find_tool("firejail") == str(custom_firejail)
     assert _column(tab.python_table, 0) == ["pytsk3", "pyewf"]
 

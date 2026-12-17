@@ -1,19 +1,17 @@
 """The image preview shows why a picture has no perceptual hash (#197).
 
-A truncated JPEG is carved and ingested by Foremost into a case; the row the
+A truncated JPEG is carved and ingested by SwiftBeaver into a case; the row the
 Images tab reads (``CaseDataAccess.iter_images``) opens the preview, which
 shows the note of the picture.
 """
 from __future__ import annotations
-
-import json
 
 import pytest
 
 from app.data import CaseDataAccess, discard_case_stats_cache
 from core.database import DatabaseManager, init_db
 from tests.extractors.reingest_fixtures._base import RUN_ID, registry
-from tests.extractors.reingest_fixtures.other import carving_manifest
+from tests.extractors.reingest_fixtures.other import swiftbeaver_output
 from tests.fixtures.undecodable_pictures import REASONS, truncated_jpeg
 
 pytestmark = pytest.mark.gui_offscreen
@@ -72,17 +70,17 @@ def case_with_carved_picture(tmp_path, monkeypatch):
     case_conn.close()
     discard_case_stats_cache(case_db)
 
+    # The output folder of a SwiftBeaver run with one carved picture
     out = tmp_path / "output"
-    (out / "carved" / "jpg").mkdir(parents=True)
-    (out / "carved" / "jpg" / "truncated.jpg").write_bytes(truncated_jpeg())
-    (out / "manifest.json").write_text(json.dumps(carving_manifest("foremost")))
+    swiftbeaver_output(out, {"truncated.jpg": truncated_jpeg()}, run_id=RUN_ID)
 
     manager = DatabaseManager(case_dir, case_db_path=case_db, enable_split=True)
     conn = manager.get_evidence_conn(EV, label=LABEL)
     callbacks = _Callbacks()
-    extractor = type(registry().get("foremost_carver"))()
+    extractor = type(registry().get("swiftbeaver"))()
     result = extractor.run_ingestion(
-        out, conn, EV, {"evidence_label": LABEL, "evidence_id": EV, "run_id": RUN_ID}, callbacks
+        out, conn, EV, {"evidence_label": LABEL, "evidence_id": EV, "run_id": RUN_ID, "min_size_bytes": 1},
+        callbacks,
     )
     assert callbacks.errors == [] and result.status == "success", result
 

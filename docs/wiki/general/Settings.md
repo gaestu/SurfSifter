@@ -28,13 +28,11 @@ Supported tools:
 | --- | --- | --- |
 | bulk_extractor | 1.6.0 | URL/email/crypto/domain bulk extraction |
 | swiftbeaver | 0.4.0 | Image carving and URL extraction |
-| foremost | 1.5.0 | File carving (images, documents) |
-| scalpel | 1.0.0 | File carving (alternative to foremost) |
 | firejail | 0.9.60 | Sandboxed browser preview |
-| ewfmount | 20140608 | E01 image mounting (carving fallback) |
-| fusermount | — | Unmounts the E01 image mounted by ewfmount (`fusermount3`, then `fusermount`) |
 | certutil | — | Firefox as external browser trusts the CA store of the system (Linux) |
 | modutil | — | Firefox as external browser trusts the CA store of the system (Linux) |
+
+`foremost`, `scalpel`, `ewfmount` and `fusermount` are no longer listed: the extractors that started them were removed after version 0.5.1-beta (see [[general/external-tools|External Tools]]). A settings file or `tool_paths.json` that still has a path for one of them loads as before; the entry is not used.
 
 A tool whose version is below the minimum is shown with the status Error. A custom path is used if it is an absolute path that exists; otherwise the tool is looked up on `PATH`. The path shown is found by the same rule as the path the tool is started with.
 

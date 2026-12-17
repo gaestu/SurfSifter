@@ -13,6 +13,8 @@ IMAGE_SOURCE_SUBDIRS: Mapping[str, Optional[str]] = {
     "bulk_extractor": "bulk_extractor",
     "bulk_extractor:images": "bulk_extractor",
     "bulk_extractor_images": "bulk_extractor",
+    # Read side for a case of an earlier version: Foremost Carver and Scalpel
+    # were removed (issue #242); their rows and output folders stay
     "foremost_carver": "foremost_carver",
     "scalpel": "scalpel",
     "swiftbeaver": "swiftbeaver",

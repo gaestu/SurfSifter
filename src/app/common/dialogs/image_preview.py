@@ -464,7 +464,8 @@ class ImagePreviewDialog(QDialog):
             return "❓"
         # Added browser cache/storage icons
         return {
-            # Carving tools
+            # Carving tools. Read side for a case of an earlier version:
+            # Foremost Carver and Scalpel were removed (issue #242)
             "foremost_carver": "🔨",
             "scalpel": "✂️",
             "bulk_extractor:images": "🔍",

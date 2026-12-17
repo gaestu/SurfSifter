@@ -10,8 +10,8 @@ Each extractor is a self-contained module with:
 Folder Structure:
 - browser/         Browser family extractors (chromium/, firefox/, safari/)
 - system/          Windows system artifacts (registry, jump_lists, file_list)
-- media/           Image carving (filesystem_images, foremost_carver, scalpel)
-- carvers/         Forensic carving tools (bulk_extractor, browser_carver)
+- media/           Pictures of the file system (filesystem_images)
+- carvers/         Forensic carving tools (bulk_extractor, swiftbeaver)
 - _shared/         Shared utilities (timestamps, sqlite_helpers, path_utils)
 """
 

@@ -11,9 +11,8 @@ import hashlib
 import io
 import json
 import random
-import sqlite3
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from ._base import ALL_MODES, RUN_ID, TIMESTAMP, ReingestFixture, write_manifest
 
@@ -34,40 +33,6 @@ def _hashes(data: bytes):
     return hashlib.md5(data).hexdigest(), hashlib.sha256(data).hexdigest()
 
 
-# ---------------------------------------------------------------- Browser Carver
-def browser_carver(out: Path, mp):
-    history = out / "carved_history.sqlite"
-    conn = sqlite3.connect(history)
-    conn.execute("CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER,"
-                 " typed_count INTEGER, last_visit_time INTEGER)")
-    conn.executemany("INSERT INTO urls (url,title,visit_count,typed_count,last_visit_time) VALUES (?,?,?,?,?)",
-                     [("https://a.example/", "A", 2, 1, 1), ("https://b.example/", "B", 1, 0, 2)])
-    conn.commit()
-    conn.close()
-    cookies = out / "carved_cookies.sqlite"
-    conn = sqlite3.connect(cookies)
-    conn.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, path TEXT, is_secure INTEGER,"
-                 " is_httponly INTEGER)")
-    conn.executemany("INSERT INTO cookies VALUES (?,?,?,?,?,?)",
-                     [("a.example", "sid", "v1", "/", 1, 0), ("b.example", "x", "v2", "/", 0, 1)])
-    conn.commit()
-    conn.close()
-    places = out / "carved_places.sqlite"
-    conn = sqlite3.connect(places)
-    conn.execute("CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER)")
-    conn.execute("INSERT INTO moz_places (url,title,visit_count) VALUES ('https://ff.example/','F',3)")
-    conn.commit()
-    conn.close()
-    files = []
-    for path, db_type in ((history, "history"), (cookies, "cookies"), (places, "places")):
-        md5, sha256 = _hashes(path.read_bytes())
-        files.append({"filename": path.name, "path": str(path), "db_type": db_type,
-                      "size_bytes": path.stat().st_size, "md5": md5, "sha256": sha256})
-    # URLs found by the raw scan, written as browser_carver:raw_scan:<run id>
-    (out / "raw_urls.txt").write_text("https://raw1.example/x\nhttps://raw2.example/y\n")
-    write_manifest(out, [], browser_files=files)
-
-
 # ---------------------------------------------------------------- Bulk Extractor
 def bulk_extractor(out: Path, mp):
     (out / "url.txt").write_text("# comment\n100\thttp://bulk1.example/a\tctx\n200\thttp://bulk2.example/b\tctx\n")
@@ -81,50 +46,43 @@ def bulk_extractor(out: Path, mp):
 
 
 # ---------------------------------------------------------------- Swiftbeaver
-def swiftbeaver(out: Path, mp, *, run_id: Optional[str] = None):
-    """A run whose extraction_info.json has no run id (the default), so each
-    ingestion takes a new one."""
+def swiftbeaver_output(out: Path, pictures: Dict[str, bytes], *, run_id: Optional[str] = None) -> Path:
+    """Write the output folder of a SwiftBeaver run that carved ``pictures``
+    (file name -> content): the carved files, the list SwiftBeaver writes of
+    them with the hashes it computed, and ``extraction_info.json`` (with the
+    run id, if one is given). Returns the run folder."""
     run_dir = out / "20260101_000000_abcd1234"
     (run_dir / "metadata").mkdir(parents=True)
-    (run_dir / "carved" / "jpeg").mkdir(parents=True)
-    data = jpeg_bytes(2)
-    (run_dir / "carved" / "jpeg" / "img1.jpg").write_bytes(data)
-    md5, sha256 = _hashes(data)
-    carved = {"file_path": "jpeg/img1.jpg", "file_type": "jpeg", "size": len(data), "md5": md5, "sha256": sha256,
-              "global_start": 1024, "global_end": 1024 + len(data), "validated": True}
-    (run_dir / "metadata" / "carved_files.jsonl").write_text(json.dumps(carved) + "\n")
-    (run_dir / "metadata" / "string_artefacts.jsonl").write_text(
-        json.dumps({"artefact_kind": "url", "content": "http://sb1.example/a", "global_start": 10}) + "\n"
-        + json.dumps({"artefact_kind": "url", "content": "http://sb2.example/b", "global_start": 20}) + "\n"
-    )
+    lines = []
+    for index, (name, data) in enumerate(sorted(pictures.items()), start=1):
+        suffix = Path(name).suffix.lstrip(".").lower()
+        file_type = "jpeg" if suffix == "jpg" else suffix
+        (run_dir / "carved" / file_type).mkdir(parents=True, exist_ok=True)
+        (run_dir / "carved" / file_type / name).write_bytes(data)
+        md5, sha256 = _hashes(data)
+        lines.append(json.dumps({
+            "file_path": f"{file_type}/{name}", "file_type": file_type, "size": len(data), "md5": md5,
+            "sha256": sha256, "global_start": 1024 * index, "global_end": 1024 * index + len(data),
+            "validated": True,
+        }))
+    (run_dir / "metadata" / "carved_files.jsonl").write_text("\n".join(lines) + "\n")
     info = {"command": ["swiftbeaver"], "exit_code": 0, "duration_secs": 1.0, "started_at": TIMESTAMP,
             "finished_at": TIMESTAMP, "evidence_source": "x.E01"}
     if run_id:
         info["run_id"] = run_id
     (out / "extraction_info.json").write_text(json.dumps(info))
+    return run_dir
+
+
+def swiftbeaver(out: Path, mp, *, run_id: Optional[str] = None):
+    """A run whose extraction_info.json has no run id (the default), so each
+    ingestion takes a new one."""
+    run_dir = swiftbeaver_output(out, {"img1.jpg": jpeg_bytes(2)}, run_id=run_id)
+    (run_dir / "metadata" / "string_artefacts.jsonl").write_text(
+        json.dumps({"artefact_kind": "url", "content": "http://sb1.example/a", "global_start": 10}) + "\n"
+        + json.dumps({"artefact_kind": "url", "content": "http://sb2.example/b", "global_start": 20}) + "\n"
+    )
     return {"config": {"min_size_bytes": 1}}
-
-
-# ---------------------------------------------------------------- Foremost / Scalpel
-def carving_manifest(tool: str) -> dict:
-    return {
-        "schema_version": "1.0.0", "run_id": RUN_ID, "tool": {"name": tool},
-        "started_at": TIMESTAMP, "completed_at": TIMESTAMP,
-        "input": {"source": "/e01", "source_type": "ewf", "evidence_id": 1, "context": {}},
-        "output": {"root": ".", "carved_dir": "carved", "manifest_path": ""},
-        "stats": {"carved_total": 2}, "carved_files": [],
-    }
-
-
-def carved_images(tool: str):
-    def build(out: Path, mp):
-        carved = out / "carved" / "jpg"
-        carved.mkdir(parents=True)
-        (carved / "00000001.jpg").write_bytes(jpeg_bytes(3))
-        (carved / "00000002.jpg").write_bytes(jpeg_bytes(4))
-        (out / "manifest.json").write_text(json.dumps(carving_manifest(tool)))
-        return {"config": {"enable_parallel": False}}
-    return build
 
 
 # ---------------------------------------------------------------- Filesystem Images
@@ -234,7 +192,6 @@ def dpapi_decrypt(out: Path, mp):
 
 
 FIXTURES = {
-    "browser_carver": ReingestFixture(browser_carver, ("browser_history", "cookies", "urls")),
     # Takes the config run id, or a new one when the config has none
     "bulk_extractor": ReingestFixture(
         bulk_extractor, ("urls", "emails", "domains", "image_discoveries", "extracted_files"),
@@ -244,8 +201,6 @@ FIXTURES = {
     "swiftbeaver": ReingestFixture(
         swiftbeaver, ("urls", "image_discoveries", "extracted_files"), run_id_changes_in=ALL_MODES,
     ),
-    "foremost_carver": ReingestFixture(carved_images("foremost"), ("image_discoveries",)),
-    "scalpel": ReingestFixture(carved_images("scalpel"), ("image_discoveries",)),
     "filesystem_images": ReingestFixture(filesystem_images, ("image_discoveries",)),
     "file_list": ReingestFixture(
         file_list, writes_nothing="File List writes its rows during extraction; its ingestion does nothing",

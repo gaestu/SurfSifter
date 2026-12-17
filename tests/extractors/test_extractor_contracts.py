@@ -62,32 +62,11 @@ CONTRACTS = [
         stats_module="extractors.media.filesystem_images.extractor",
     ),
     ExtractorContract(
-        module="extractors.media.foremost_carver",
-        class_name="ForemostCarverExtractor",
-        name="foremost_carver",
-        category="media",
-        stats_module="extractors.media.foremost_carver.extractor",
-    ),
-    ExtractorContract(
-        module="extractors.media.scalpel",
-        class_name="ScalpelExtractor",
-        name="scalpel",
-        category="media",
-        stats_module="extractors.media.scalpel.extractor",
-    ),
-    ExtractorContract(
         module="extractors.carvers.bulk_extractor",
         class_name="BulkExtractorExtractor",
         name="bulk_extractor",
         category="forensic",
         stats_module="extractors.carvers.bulk_extractor.extractor",
-    ),
-    ExtractorContract(
-        module="extractors.carvers.browser_carver",
-        class_name="BrowserCarverExtractor",
-        name="browser_carver",
-        category="forensic_tools",
-        stats_module="extractors.carvers.browser_carver.extractor",
     ),
 ]
 

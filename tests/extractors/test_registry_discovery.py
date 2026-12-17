@@ -29,7 +29,6 @@ from extractors.carvers.bulk_extractor import BulkExtractorExtractor
 
 EXPECTED_NAMES = {
     "bulk_extractor",
-    "browser_carver",
     "cache_simple",
     "cache_firefox",
     "chromium_history",
@@ -37,8 +36,6 @@ EXPECTED_NAMES = {
     "safari_history",
     "file_list",
     "filesystem_images",
-    "foremost_carver",
-    "scalpel",
     "swiftbeaver",
     "system_registry",
     "system_jump_lists",

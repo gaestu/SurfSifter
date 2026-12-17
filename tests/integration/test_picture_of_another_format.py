@@ -36,7 +36,6 @@ from core.image_codecs import (
     thumbnail_to_jpeg_bytes,
 )
 from core.phash import compute_phash
-from extractors._shared.carving.common import verify_image
 from extractors._shared.carving.exif import extract_exif, generate_thumbnail
 from extractors._shared.carving.processor import (
     process_image_worker,
@@ -127,8 +126,6 @@ def test_every_opener_starts_no_program_for_eps_content(
     assert compute_phash(eps_named_jpg) is None
     assert extract_exif(eps_named_jpg) == {}
     assert generate_thumbnail(eps_named_jpg, tmp_path / "thumb.jpg") is None
-    valid, error = verify_image(eps_named_jpg)
-    assert valid is False and error.startswith("UnidentifiedImageError")
     with pytest.raises(UnidentifiedImageError):
         safe_probe_image(eps_named_jpg)
     assert thumbnail_to_jpeg_bytes(eps_named_jpg) is None
@@ -139,10 +136,10 @@ def test_every_opener_starts_no_program_for_eps_content(
     assert _parse_raster_dimensions(EPS_CONTENT) == (None, None)
 
     assert program_starts == []
-    # one Image.open for each of the nine functions above, each with the
-    # formats of the list (the tenth place, the post-processing of downloaded
+    # one Image.open for each of the eight functions above, each with the
+    # formats of the list (the ninth place, the post-processing of downloaded
     # pictures in app.services.workers, is covered by the source scan)
-    assert len(formats_passed) == 9
+    assert len(formats_passed) == 8
     assert all(formats == picture_formats() for formats in formats_passed)
 
 

@@ -81,9 +81,6 @@ EARLIER_RUN_STAYS_LAST: dict[str, str] = {}
 NO_DISCOVERY = {
     "file_list": "generates the file list; it finds no files through it",
     "bulk_extractor": "runs bulk_extractor over the whole image; nothing is discovered",
-    "browser_carver": "carves the whole image with an external tool; nothing is discovered",
-    "foremost_carver": "carves the whole image with foremost; nothing is discovered",
-    "scalpel": "carves the whole image with scalpel; nothing is discovered",
     "swiftbeaver": "runs SwiftBeaver over the whole image; nothing is discovered",
 }
 

@@ -143,8 +143,6 @@ class PreferencesDialog(QDialog):
         form = QFormLayout()
 
         self.bulk_edit = self._create_path_row("bulk_extractor", settings.tools.bulk_extractor, form)
-        self.foremost_edit = self._create_path_row("foremost / scalpel", settings.tools.foremost, form)
-        self.ewfmount_edit = self._create_path_row("ewfmount", settings.tools.ewfmount, form)
 
         widget.setLayout(form)
         self._add_page(widget, "Tools")
@@ -1435,15 +1433,9 @@ class PreferencesDialog(QDialog):
 
         # Only validate legacy tool paths if not using enhanced tools tab
         if not self._tool_registry:
-            for name, widget in [
-                ("bulk_extractor", self.bulk_edit),
-                ("foremost / scalpel", self.foremost_edit),
-                ("ewfmount", self.ewfmount_edit),
-            ]:
-                path = widget.text().strip()
-                if path and not Path(path).exists():
-                    errors.append("{tool} path not found.".format(tool=name.title()))
-                    break
+            path = self.bulk_edit.text().strip()
+            if path and not Path(path).exists():
+                errors.append("Bulk_Extractor path not found.")
 
         if errors:
             self.error_label.setText(errors[0])
@@ -1469,14 +1461,10 @@ class PreferencesDialog(QDialog):
         if self._tool_registry:
             tools = ToolPaths(
                 bulk_extractor="",
-                foremost="",
-                ewfmount="",
             )
         else:
             tools = ToolPaths(
                 bulk_extractor=self.bulk_edit.text().strip(),
-                foremost=self.foremost_edit.text().strip(),
-                ewfmount=self.ewfmount_edit.text().strip(),
             )
 
         network = NetworkSettings(

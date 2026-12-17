@@ -72,8 +72,6 @@ CASES: Dict[str, Tuple[bool, int, int]] = {
     "safari_cookies": (True, 2, 1),
     "safari_bookmarks": (True, 2, 1),
     "safari_downloads": (True, 2, 1),
-    # Carvers
-    "browser_carver": (False, 1, 2),        # history rows, then the inventory update
 }
 
 

@@ -40,22 +40,11 @@ class TestMediaFolder:
         from extractors.media import FilesystemImagesExtractor
         assert hasattr(FilesystemImagesExtractor, 'metadata')
 
-    def test_foremost_carver_extractor_import(self):
-        """ForemostCarverExtractor can be imported from media/."""
-        from extractors.media import ForemostCarverExtractor
-        assert hasattr(ForemostCarverExtractor, 'metadata')
-
-    def test_scalpel_extractor_import(self):
-        """ScalpelExtractor can be imported from media/."""
-        from extractors.media import ScalpelExtractor
-        assert hasattr(ScalpelExtractor, 'metadata')
-
     def test_media_all_exports(self):
         """media/ __all__ contains expected exports."""
         from extractors import media
-        assert 'FilesystemImagesExtractor' in media.__all__
-        assert 'ForemostCarverExtractor' in media.__all__
-        assert 'ScalpelExtractor' in media.__all__
+        # Foremost Carver and Scalpel were removed (#242)
+        assert media.__all__ == ['FilesystemImagesExtractor']
 
 
 class TestCarversFolder:
@@ -66,16 +55,11 @@ class TestCarversFolder:
         from extractors.carvers import BulkExtractorExtractor
         assert hasattr(BulkExtractorExtractor, 'metadata')
 
-    def test_browser_carver_extractor_import(self):
-        """BrowserCarverExtractor can be imported from carvers/."""
-        from extractors.carvers import BrowserCarverExtractor
-        assert hasattr(BrowserCarverExtractor, 'metadata')
-
     def test_carvers_all_exports(self):
         """carvers/ __all__ contains expected exports."""
         from extractors import carvers
-        assert 'BulkExtractorExtractor' in carvers.__all__
-        assert 'BrowserCarverExtractor' in carvers.__all__
+        # Browser Carver was removed (#242)
+        assert carvers.__all__ == ['BulkExtractorExtractor', 'SwiftbeaverExtractor']
 
 
 # NOTE: TestCacheFolder removed - cache/ facade was deleted in cleanup refactoring
@@ -144,14 +128,15 @@ class TestMainExtractorsModuleExports:
         """media module is exported from extractors."""
         from extractors import media
         assert hasattr(media, 'FilesystemImagesExtractor')
-        assert hasattr(media, 'ForemostCarverExtractor')
-        assert hasattr(media, 'ScalpelExtractor')
+        assert not hasattr(media, 'ForemostCarverExtractor')
+        assert not hasattr(media, 'ScalpelExtractor')
 
     def test_carvers_module_exported(self):
         """carvers module is exported from extractors."""
         from extractors import carvers
         assert hasattr(carvers, 'BulkExtractorExtractor')
-        assert hasattr(carvers, 'BrowserCarverExtractor')
+        assert hasattr(carvers, 'SwiftbeaverExtractor')
+        assert not hasattr(carvers, 'BrowserCarverExtractor')
 
     # NOTE: test_cache_module_exported removed - cache/ facade was deleted
     # NOTE: test_importers_module_exported removed - importers/ folder was deleted,

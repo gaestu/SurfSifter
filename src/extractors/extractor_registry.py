@@ -20,16 +20,14 @@ SKIP_DIRECTORIES: Set[str] = {
     'workers',
     # Shared utilities (not extractors)
     '_shared',
-    # Legacy/renamed modules
-    'image_carving',
 }
 
 # Group directories that contain nested extractors
 GROUP_DIRECTORIES: Set[str] = {
     'browser',  # browser/chromium/, browser/firefox/, browser/safari/
     'system',   # system/registry/, system/jump_lists/, system/file_list/
-    'media',    # media/foremost/, media/scalpel/
-    'carvers',  # carvers/bulk_extractor/, carvers/browser_carver/
+    'media',    # media/filesystem_images/
+    'carvers',  # carvers/bulk_extractor/, carvers/swiftbeaver/
     'cache',    # cache/cache_simple/, cache/cache_firefox/
 }
 

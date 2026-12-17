@@ -25,7 +25,6 @@ pytestmark = pytest.mark.gui_offscreen
 # The extractors with a configuration (#162); the others run with the maximum
 CONFIGURABLE = {
     "filesystem_images",
-    "browser_carver",
     "bulk_extractor",
     "swiftbeaver",
     "system_dpapi_decrypt",

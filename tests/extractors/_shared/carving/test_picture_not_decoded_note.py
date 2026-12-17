@@ -1,7 +1,7 @@
 """A picture that cannot be decoded keeps its hashes and gets a note (#197).
 
-The shared image processing (Filesystem Images, Foremost, Scalpel,
-bulk_extractor, SwiftBeaver) gives every picture that cannot be decoded its
+The shared image processing (Filesystem Images, bulk_extractor,
+SwiftBeaver) gives every picture that cannot be decoded its
 MD5 and SHA-256, no perceptual hash and a note that names the reason, and
 the sequential path gives up a picture on which a decoder does not return.
 """
@@ -59,7 +59,7 @@ def test_picture_that_cannot_be_decoded_keeps_hashes_and_gets_note(pictures, ena
         assert result.phash is None, name
         assert result.notes is not None and result.notes.startswith(reason), (name, result.notes)
         assert "\n" not in result.notes
-        record = result.to_db_record("foremost_carver")
+        record = result.to_db_record("swiftbeaver")
         assert record["notes"] == result.notes and record["sha256"] == result.sha256
 
     good = by_name["good.jpg"]

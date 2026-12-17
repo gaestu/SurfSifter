@@ -586,7 +586,7 @@ def test_configuration_dialogs_from_the_extractors_tab(qtbot, shown_dialogs):
     for extractor in extractors:
         tab._show_config_dialog(extractor)
     # Only the extractors with a configuration have a dialog (#162)
-    assert len(shown_dialogs) == len([e for e in extractors if e.has_configuration]) == 5
+    assert len(shown_dialogs) == len([e for e in extractors if e.has_configuration]) == 4
     assert len(set(shown_dialogs)) == len(shown_dialogs)
 
 
@@ -596,7 +596,7 @@ def test_configuration_dialogs_from_the_case_wide_dialog(qtbot, shown_dialogs):
     for row in range(dialog.extractor_list.count()):
         dialog.extractor_list.setCurrentRow(row)
         dialog._configure_selected_extractor()
-    assert len(shown_dialogs) == 5  # the extractors with a configuration (#162)
+    assert len(shown_dialogs) == 4  # the extractors with a configuration (#162; Browser Carver went with #242)
 
 
 def test_configuration_is_read_after_ok(qtbot, monkeypatch):
@@ -1089,6 +1089,6 @@ def test_wheel_does_not_change_extractor_configuration(qtbot, monkeypatch):
 
     monkeypatch.setattr(QDialog, "exec", fake_exec)
     # File List has no configuration since #103, Chromium Cache since #162
-    for name in ("filesystem_images", "swiftbeaver", "bulk_extractor", "browser_carver"):
+    for name in ("filesystem_images", "swiftbeaver", "bulk_extractor"):
         tab._show_config_dialog(ExtractorRegistry().get(name))
-    assert len(wheeled) == 4 and all(wheeled)
+    assert len(wheeled) == 3 and all(wheeled)

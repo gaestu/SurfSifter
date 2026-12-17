@@ -430,7 +430,7 @@ def insert_image_discovery(
         conn: Database connection
         evidence_id: Evidence ID
         image_id: Image ID (FK to images.id)
-        discovered_by: Extractor name (e.g., "filesystem_images", "foremost_carver")
+        discovered_by: Extractor name (e.g., "filesystem_images", "swiftbeaver")
         run_id: Extraction run identifier
         extractor_version: Optional extractor version string
         fs_path: Original filesystem path (for filesystem_images)

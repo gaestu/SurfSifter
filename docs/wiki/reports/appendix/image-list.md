@@ -14,7 +14,7 @@ Shows a grid of images as appendix content with tag and hash match filters.
 - Tags: Multi-select tag filter.
 - Hash Matches: Multi-select match list filter.
 - Filter Mode: OR (any tag or match) or AND (must have both).
-- Include File Path: Show the path of the copy in the case folder under each thumbnail, as `Copy: foremost/jpg/00123456.jpg`.
+- Include File Path: Show the path of the copy in the case folder under each thumbnail, as `Copy: 20260301_100000/carved/jpeg/00123456.jpg`.
 - Include URL: Show source URLs under each thumbnail.
 - Include Cache Key: Show browser cache keys under each thumbnail.
 - Sort By: Order by date or by the name shown in the Images tab (see the Name shown section of the [[features/images/Overview|Images tab]]). The date is the time of the picture (see the Time section of the Images tab); images without a time come last when the newest are first, and first otherwise. Images with the same date are ordered by the name shown, and images with the same name by SHA-256.

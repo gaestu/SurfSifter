@@ -12,14 +12,8 @@ from __future__ import annotations
 import json
 import shlex
 import sqlite3
-import stat
-import sys
-from pathlib import Path
-
-import pytest
 
 from core.process_log_service import get_last_successful_extraction
-from core.tool_registry import tool_version
 from extractors._shared.tool_calls import (
     CANCELLED,
     ERROR,
@@ -236,14 +230,3 @@ def test_the_evidence_connection_of_the_config_is_used_and_kept_open(evidence_db
 
     assert source() == (evidence_db, False)
     assert evidence_connection_source({})() == (None, False)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="the program is a shell script")
-def test_tool_version_runs_the_version_command_of_the_registry(tmp_path):
-    program = tmp_path / "ewfmount"
-    program.write_text('#!/bin/sh\n[ "$1" = "-V" ] && echo "ewfmount 20140816" && exit 0\nexit 1\n')
-    program.chmod(program.stat().st_mode | stat.S_IXUSR)
-
-    assert tool_version("ewfmount", program) == "20140816"
-    assert tool_version("not-a-tool", program) is None
-    assert tool_version("ewfmount", tmp_path / "missing") is None

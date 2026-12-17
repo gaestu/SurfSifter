@@ -1,9 +1,8 @@
 """
 process_log rows of the external programs an extraction starts (issue #126).
 
-Every call of an external program (fls, bulk_extractor, SwiftBeaver,
-foremost, scalpel, ewfmount, fusermount) gets one ``process_log`` row, in
-the form of the icat row of Firefox Cache (#120):
+Every call of an external program (fls, bulk_extractor, SwiftBeaver) gets
+one ``process_log`` row, in the form of the icat row of Firefox Cache (#120):
 
 - ``task``: the tool; ``command``: the argument list as one shell line
   (``shlex.join``); ``run_id``: the run id of the extractor run;
@@ -14,8 +13,9 @@ the form of the icat row of Firefox Cache (#120):
 - ``exit_code`` and ``stderr`` of the program; ``exit_code`` is NULL for a
   program that could not be started or did not end (a timeout), negative
   for a program ended by a signal (a terminate after Cancel);
-- ``status``: ``success`` (exit code 0), ``error``, ``cancelled`` (stopped
-  after Cancel) or ``partial`` (stopped by a limit of the run);
+- ``status``: ``success`` (exit code 0), ``error`` or ``cancelled`` (stopped
+  after Cancel); a row of an earlier version can also say ``partial``
+  (stopped by a limit of the run);
 - ``warnings_json``: the tool record: tool, path, version, the argument
   list, and the details the extractor adds.
 
@@ -60,7 +60,6 @@ LOGGER = get_logger("extractors._shared.tool_calls")
 __all__ = [
     "CANCELLED",
     "ERROR",
-    "PARTIAL",
     "STDERR_LIMIT",
     "SUCCESS",
     "ConnectionSource",
@@ -76,7 +75,6 @@ __all__ = [
 SUCCESS = "success"
 ERROR = "error"
 CANCELLED = "cancelled"
-PARTIAL = "partial"
 
 # Characters of stderr kept in the process_log row and in the manifest
 # record of a call: a damaged image can make a program write millions of

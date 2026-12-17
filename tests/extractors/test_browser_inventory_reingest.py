@@ -110,7 +110,6 @@ MANIFESTS: dict[str, dict] = {
         "entry": {"browser": "safari", "storage_type": "local_storage", "origin": "https://a.example"},
     },
     "safari.top_sites": {"entry": {"browser": "safari", "artifact_type": "top_sites_plist"}},
-    "browser_carver": {"files_key": "browser_files"},
 }
 
 

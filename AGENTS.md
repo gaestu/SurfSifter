@@ -152,8 +152,8 @@ src/
     _shared/               # Shared utilities (import core, never app)
     browser/{family}/{artifact}/   # 3-level: chromium, firefox, ie_legacy, safari, tor
     system/                # registry, jump_lists, file_list
-    media/                 # filesystem_images, foremost_carver, scalpel
-    carvers/               # bulk_extractor, browser_carver
+    media/                 # filesystem_images
+    carvers/               # bulk_extractor, swiftbeaver
   reports/                 # PDF generation (Jinja2 + WeasyPrint)
 reference_lists/           # YAML matching lists (urllists, hashlists, filelists)
 tests/                     # Mirrors src/ — app, core, extractors, gui,

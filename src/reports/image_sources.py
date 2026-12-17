@@ -109,6 +109,8 @@ EXTRACTOR_DISPLAY_NAMES: Dict[str, str] = {
     "bulk_extractor": "Bulk Extractor",
     "bulk_extractor:images": "Bulk Extractor",
     "bulk_extractor_images": "Bulk Extractor",
+    # Read side for a case of an earlier version: Foremost Carver and Scalpel
+    # were removed (issue #242); their rows keep their names in a report
     "foremost_carver": "Foremost Carver",
     "scalpel": "Scalpel",
     "swiftbeaver": "SwiftBeaver",

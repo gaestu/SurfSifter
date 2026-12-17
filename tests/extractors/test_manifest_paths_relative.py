@@ -45,9 +45,6 @@ NOT_RUN_HERE = {
     "file_list": "copies no file; the manifest of its folder walk is checked in every run here",
     "filesystem_images": "needs a file system image; manifest paths: tests/extractors/media",
     "bulk_extractor": "runs an external tool; manifest paths: tests/extractors/carvers",
-    "browser_carver": "runs an external tool; manifest paths: tests/extractors/carvers",
-    "foremost_carver": "runs an external tool; manifest paths: tests/extractors/carvers",
-    "scalpel": "runs an external tool; manifest paths: tests/extractors/carvers",
     "swiftbeaver": "runs an external tool; manifest paths: tests/extractors/carvers",
 }
 

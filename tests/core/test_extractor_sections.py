@@ -50,8 +50,6 @@ def test_carvers_grouped_once_with_all_carver_extractors():
     carvers = [
         _fake_extractor("swiftbeaver"),
         _fake_extractor("bulk_extractor"),
-        _fake_extractor("foremost_carver"),
-        _fake_extractor("scalpel"),
     ]
 
     grouped = group_extractors_by_section(carvers)
@@ -60,6 +58,4 @@ def test_carvers_grouped_once_with_all_carver_extractors():
     assert [extractor.metadata.name for extractor in grouped["Carvers"]] == [
         "swiftbeaver",
         "bulk_extractor",
-        "foremost_carver",
-        "scalpel",
     ]

@@ -151,8 +151,6 @@ EXTRACTOR_SECTIONS: List[ExtractorSection] = [
         "extractors": [
             "swiftbeaver",
             "bulk_extractor",
-            "foremost_carver",
-            "scalpel",
         ],
         "collapsed": True,
         "auto_populate": False,
@@ -161,7 +159,6 @@ EXTRACTOR_SECTIONS: List[ExtractorSection] = [
         "name": "Advanced Forensics (Experimental)",
         "icon": "🧪",
         "extractors": [
-            "browser_carver",
             "system_dpapi_decrypt",
         ],
         "collapsed": True,

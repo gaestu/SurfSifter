@@ -71,7 +71,6 @@ WAL_MAGIC = (bytes.fromhex("377f0682"), bytes.fromhex("377f0683"))
 # Extractors whose source opens an SQLite file that is not a database of the
 # evidence, and why
 NOT_EVIDENCE_DATABASES = {
-    "browser_carver": "reads carved SQLite files; a carved file has no companion files",
     "cache_simple": (
         "its Application Cache ingestion opens an `Index` database of the output, but the "
         "extraction copies cache folders only and never the `Application Cache/Index` file"

@@ -23,8 +23,6 @@
     "default_org_name": ""
   },
   "tools": {
-    "bulk_extractor": "",
-    "ewfmount": "",
-    "foremost": ""
+    "bulk_extractor": ""
   }
 }

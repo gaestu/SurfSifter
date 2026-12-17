@@ -9,8 +9,8 @@ This section documents all extractors under `src/extractors/`.
 - IE Legacy (`ie-legacy.md`) — 12 extractors for Internet Explorer and Legacy Edge
 
 ## Other Extractor Groups
-- Carvers (`carvers.md`) — bulk_extractor, SwiftBeaver, and browser carver
-- Media (`media.md`) — filesystem image extraction and file carving (Foremost, Scalpel)
+- Carvers (`carvers.md`) — bulk_extractor and SwiftBeaver
+- Media (`media.md`) — filesystem image extraction
 - System (`system.md`) — registry, Jump Lists, file list enumeration, DPAPI decryption, and macOS plist parsing
 
 ## Conventions

@@ -1,5 +1,5 @@
-"""The tool calls of bulk_extractor, SwiftBeaver and Browser Carver have
-process_log rows (issue #126).
+"""The tool calls of bulk_extractor and SwiftBeaver have process_log rows
+(issue #126).
 
 Each extraction writes one row for its program call before the program
 starts: task = the tool, the exact command, the run id,
@@ -7,9 +7,7 @@ starts: task = the tool, the exact command, the run id,
 path and version of the program in ``warnings_json``. bulk_extractor and
 SwiftBeaver keep the record of the call in ``extraction_info.json``; the
 image manifest made at ingestion takes ``tool`` and ``process`` from it
-(no hard-coded values). Browser Carver names the call in manifest.json,
-which is now also written when the run config holds the database
-connection.
+(no hard-coded values).
 
 The programs are shell scripts; no real tool runs.
 """
@@ -70,23 +68,6 @@ echo '{"message": "done", "level": "info"}'
 if [ -f "$dir/exit" ]; then exit "$(cat "$dir/exit")"; fi
 exit 0
 """
-
-FAKE_FOREMOST = """#!/bin/sh
-dir="$(dirname "$0")"
-out=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o) out="$2"; shift ;;
-  esac
-  shift
-done
-if [ -f "$dir/write_file" ]; then mkdir -p "$out/sqlite"; printf 'x' > "$out/sqlite/00000001.sqlite"; fi
-if [ -f "$dir/sleep" ]; then sleep "$(cat "$dir/sleep")"; fi
-echo "foremost: no files carved" >&2
-if [ -f "$dir/exit" ]; then exit "$(cat "$dir/exit")"; fi
-exit 0
-"""
-
 
 def _program(folder: Path, name: str, script: str) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
@@ -502,144 +483,3 @@ def test_swiftbeaver_image_manifest_takes_tool_and_process_from_the_record(swift
     assert manifest["process"] == {"command": tool_call["arguments"], "returncode": 0, "stderr": ""}
     assert manifest["tool_calls"] == [tool_call]
     assert "process" not in old and old["tool"]["path"] is None and old["notes"]
-
-
-# -- Browser Carver ----------------------------------------------------------
-
-def test_browser_carver_records_its_tool_call_and_writes_its_manifest(
-    monkeypatch, case_context, evidence_db, tmp_path
-):
-    from extractors.carvers.browser_carver import extractor as module
-
-    program = _program(tmp_path / "tools", "foremost", FAKE_FOREMOST)
-    monkeypatch.setattr(module, "discover_tools", lambda **kwargs: {
-        "foremost": ToolInfo(name="foremost", path=program, version="foremost 1.5.7"),
-    })
-    image = tmp_path / "image.dd"
-    image.write_bytes(b"\0" * 512)
-    evidence_fs = MagicMock(source_path=image)
-    output_dir = tmp_path / "case" / "browser_carver"
-    extractor = module.BrowserCarverExtractor()
-    # The config of a run in the application holds the database connection
-    # and the database manager: the manifest was never written with them
-    config = _config(case_context, evidence_db, db_manager=case_context.manager, raw_url_scan=False)
-
-    ok = extractor.run_extraction(evidence_fs, output_dir, config, _callbacks())
-
-    assert ok is True
-    (row,) = _rows(evidence_db, "foremost")
-    assert shlex.split(row["command"])[:3] == [str(program), "-i", str(image)]
-    assert row["extractor_name"] == "browser_carver:foremost"
-    assert (row["run_id"], row["exit_code"], row["status"]) == (RUN_ID, 0, "success")
-    assert row["stderr"] == "foremost: no files carved\n"
-    assert json.loads(row["warnings_json"])["version"] == "foremost 1.5.7"
-
-    manifest = json.loads((output_dir / "manifest.json").read_text())
-    assert [call["process_log_id"] for call in manifest["tool_calls"]] == [row["id"]]
-    assert "evidence_conn" not in manifest["config"]
-    assert "db_manager" not in manifest["config"]
-    assert manifest["config"]["raw_url_scan"] is False
-    assert manifest["config"]["run_id"] == RUN_ID
-
-
-# Browser Carver: the call itself (_run_carving_tool)
-
-@pytest.fixture
-def browser_carver(monkeypatch, tmp_path):
-    from extractors.carvers.browser_carver import extractor as module
-
-    program = _program(tmp_path / "tools", "foremost", FAKE_FOREMOST)
-    monkeypatch.setattr(module, "discover_tools", lambda **kwargs: {
-        "foremost": ToolInfo(name="foremost", path=program, version="foremost 1.5.7"),
-    })
-    image = tmp_path / "image.dd"
-    image.write_bytes(b"\0" * 512)
-    return module.BrowserCarverExtractor(), program, image
-
-
-def _carve_browser(extractor, image, output_dir, conn, callbacks, max_files=50000):
-    from extractors._shared.tool_calls import ToolCallLog
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    log = ToolCallLog(
-        lambda: (conn, False), evidence_id=1, run_id=RUN_ID, extractor_name="browser_carver",
-        extractor_version="1", run_dir=output_dir,
-    )
-    outcome = extractor._run_carving_tool(
-        "foremost", image, output_dir, {}, callbacks,
-        max_size_mb=10000, max_files=max_files, tool_calls=log,
-    )
-    return outcome, log
-
-
-def test_browser_carver_failed_tool_has_its_exit_code_in_the_row(browser_carver, evidence_db, tmp_path):
-    extractor, program, image = browser_carver
-    (program.parent / "exit").write_text("1\n")
-
-    (success, _files, _notes), _log = _carve_browser(extractor, image, tmp_path / "out", evidence_db, _callbacks())
-
-    assert success is False
-    (row,) = _rows(evidence_db, "foremost")
-    assert (row["exit_code"], row["status"]) == (1, "error")
-    assert row["stderr"] == "foremost: no files carved\n"
-
-
-def test_browser_carver_cancel_finishes_the_row_as_cancelled(browser_carver, evidence_db, tmp_path):
-    extractor, program, image = browser_carver
-    (program.parent / "sleep").write_text("30\n")
-
-    _outcome, _log = _carve_browser(
-        extractor, image, tmp_path / "out", evidence_db, _callbacks(cancelled=True)
-    )
-
-    (row,) = _rows(evidence_db, "foremost")
-    assert row["status"] == "cancelled"
-    assert json.loads(row["warnings_json"])["stopped"] == "terminated after Cancel"
-
-
-def test_browser_carver_tool_stopped_by_a_limit_has_a_partial_row(browser_carver, evidence_db, tmp_path):
-    extractor, program, image = browser_carver
-    (program.parent / "write_file").write_text("")
-    (program.parent / "sleep").write_text("30\n")
-
-    (success, _files, notes), _log = _carve_browser(
-        extractor, image, tmp_path / "out", evidence_db, _callbacks(), max_files=0
-    )
-
-    assert success is False
-    (row,) = _rows(evidence_db, "foremost")
-    assert row["status"] == "partial"
-    assert json.loads(row["warnings_json"])["stopped"].startswith("terminated: File count (1) exceeded")
-    assert any(note.startswith("Carving terminated:") for note in notes)
-
-
-def test_browser_carver_tool_that_cannot_be_started_has_a_row(browser_carver, evidence_db, tmp_path):
-    extractor, program, image = browser_carver
-    program.chmod(0o644)
-
-    (success, _files, _notes), _log = _carve_browser(extractor, image, tmp_path / "out", evidence_db, _callbacks())
-
-    assert success is False
-    (row,) = _rows(evidence_db, "foremost")
-    assert (row["exit_code"], row["status"]) == (None, "error")
-    assert row["stderr"].startswith("PermissionError")
-
-
-def test_browser_carver_error_while_the_tool_runs_stops_it(browser_carver, evidence_db, tmp_path, monkeypatch):
-    extractor, program, image = browser_carver
-    (program.parent / "sleep").write_text("30\n")
-
-    def broken_check(*args, **kwargs):
-        raise OSError("output folder gone")
-
-    monkeypatch.setattr(extractor, "_check_carve_limits", broken_check)
-
-    (success, _files, _notes), _log = _carve_browser(extractor, image, tmp_path / "out", evidence_db, _callbacks())
-
-    assert success is False
-    (row,) = _rows(evidence_db, "foremost")
-    assert row["status"] == "error"
-    assert row["exit_code"] is not None  # the program was ended, not left running
-    assert json.loads(row["warnings_json"])["stopped"] == (
-        "terminated after an error (OSError: output folder gone)"
-    )

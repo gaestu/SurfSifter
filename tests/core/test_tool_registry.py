@@ -34,9 +34,12 @@ def test_tool_registry_initialization(temp_config):
     assert len(registry._custom_paths) == 0
 
 
-def test_known_tools_include_ewfmount():
-    """Ensure ewfmount is tracked in the centralized registry."""
-    assert "ewfmount" in ToolRegistry.KNOWN_TOOLS
+def test_known_tools_are_the_programs_that_are_started():
+    """foremost, scalpel, ewfmount and fusermount left the registry with the
+    extractors that started them (#242)."""
+    assert set(ToolRegistry.KNOWN_TOOLS) == {
+        "bulk_extractor", "swiftbeaver", "firejail", "certutil", "modutil", "pytsk3", "pyewf",
+    }
 
 
 def test_discover_all_tools(registry):
@@ -79,9 +82,9 @@ def test_discover_executable_tool_found(registry):
 def test_discover_executable_tool_missing(registry):
     """Test discovering executable tool that doesn't exist."""
     with patch('core.executable_lookup.find_executable', return_value=None):
-        tool_info = registry.discover_tool("foremost")
+        tool_info = registry.discover_tool("swiftbeaver")
 
-        assert tool_info.name == "foremost"
+        assert tool_info.name == "swiftbeaver"
         assert tool_info.path is None
         assert tool_info.status == "missing"
         assert "Not found on PATH" in tool_info.error_message

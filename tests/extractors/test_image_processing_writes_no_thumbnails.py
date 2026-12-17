@@ -18,7 +18,7 @@ from tests.extractors.test_extracted_paths_all_extractors import (  # noqa: F401
 )
 
 # The extractors whose ingestion runs the shared image processing
-IMAGE_PROCESSING = ("bulk_extractor", "swiftbeaver", "foremost_carver", "scalpel", "filesystem_images")
+IMAGE_PROCESSING = ("bulk_extractor", "swiftbeaver", "filesystem_images")
 
 
 @pytest.mark.parametrize("name", IMAGE_PROCESSING)

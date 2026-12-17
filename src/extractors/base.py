@@ -23,7 +23,7 @@ class ExtractorMetadata:
         description: Short description for UI
         category: Category for grouping ("forensic_tools" | "browser" | "system")
         version: Module version string
-        requires_tools: External tools needed (e.g., ["bulk_extractor", "foremost"])
+        requires_tools: External tools needed (e.g., ["bulk_extractor"])
         can_extract: Whether module has extraction phase
         can_ingest: Whether module has ingestion phase
     """
@@ -289,9 +289,6 @@ class BaseExtractor(ABC):
 
         Convention:
             {case_root}/evidences/{evidence_label}/{extractor_name}/
-
-        Some extractors support custom extractor names via config to differentiate
-        between multiple runs (e.g., image_carving_foremost, image_carving_scalpel).
 
         Args:
             case_root: Root directory of case workspace

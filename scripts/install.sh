@@ -230,8 +230,7 @@ ubuntu_runtime_packages() {
 }
 
 ubuntu_tool_packages() {
-  # fuse3: fusermount3 (and fusermount), unmounts what ewfmount mounted
-  echo "foremost scalpel firejail ewf-tools fuse3 sleuthkit"
+  echo "firejail sleuthkit"
 }
 
 fedora_runtime_packages() {
@@ -239,8 +238,7 @@ fedora_runtime_packages() {
 }
 
 fedora_tool_packages() {
-  # fuse3: fusermount3, unmounts what ewfmount mounted
-  echo "foremost scalpel firejail ewftools fuse3 sleuthkit"
+  echo "firejail sleuthkit"
 }
 
 install_runtime_deps() {
@@ -871,7 +869,7 @@ except Exception:
 
 registry = ToolRegistry()
 tools = registry.discover_all_tools()
-for key in ("bulk_extractor", "foremost", "scalpel", "firejail", "ewfmount", "fusermount", "swiftbeaver"):
+for key in ("bulk_extractor", "firejail", "swiftbeaver"):
     info = tools.get(key)
     if info is None:
         print(f"{key}: missing")
@@ -896,7 +894,7 @@ verify_tools() {
       esac
     done <<< "${output}"
   else
-    local tools=(bulk_extractor foremost scalpel firejail ewfmount swiftbeaver)
+    local tools=(bulk_extractor firejail swiftbeaver)
     local t
     for t in "${tools[@]}"; do
       if have_cmd "${t}"; then
@@ -906,15 +904,6 @@ verify_tools() {
         missing=$((missing + 1))
       fi
     done
-    # The application tries fusermount3 first, then fusermount
-    if have_cmd fusermount3; then
-      printf '  fusermount: found (%s)\n' "$(command -v fusermount3)"
-    elif have_cmd fusermount; then
-      printf '  fusermount: found (%s)\n' "$(command -v fusermount)"
-    else
-      printf '  fusermount: missing\n'
-      missing=$((missing + 1))
-    fi
   fi
 
   local sk

@@ -980,11 +980,6 @@ class ExtractionTab(QWidget):
             import_btn.setMaximumWidth(140)
             import_btn.clicked.connect(lambda: self._import_bulk_extractor_data(extractor))
             btn_layout.addWidget(import_btn)
-        elif meta.name == "image_carving":
-            import_btn = QPushButton("📂 Import Carved")
-            import_btn.setMaximumWidth(140)
-            import_btn.clicked.connect(lambda: self._import_carved_images(extractor))
-            btn_layout.addWidget(import_btn)
 
         # Run Extraction button (if can_extract)
         if meta.can_extract:
@@ -2263,14 +2258,6 @@ class ExtractionTab(QWidget):
                 plain_text(f"Failed to import files:\n\n{e}")
             )
             self.log_message.emit(self.evidence_id, f"Import failed: {e}")
-
-    def _import_carved_images(self, extractor: BaseExtractor):
-        """Legacy import handler removed (replaced by dedicated Foremost/Scalpel ingest)."""
-        QMessageBox.information(
-            self,
-            "Importer Removed",
-            "Legacy image carving importer has been replaced by dedicated Foremost and Scalpel extractors."
-        )
 
     def _refresh_ui(self):
         """Refresh the UI to update run status widgets with current context."""

@@ -1,14 +1,12 @@
 """Pictures that cannot be decoded are written with hashes and a note (#197).
 
 A truncated JPEG, a truncated HEIC and a PNG with damaged picture data go
-through the ingestion of Filesystem Images and of a carver (Foremost, which
-uses the shared carving ingestion as Scalpel does) into a real evidence
-database. Each row has its MD5 and SHA-256, no perceptual hash and a note
+through the ingestion of Filesystem Images and of a carver (SwiftBeaver)
+into a real evidence database. Each row has its MD5 and SHA-256, no perceptual hash and a note
 that names the reason; a picture that can be decoded has its hash and no note.
 """
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
 
@@ -16,7 +14,7 @@ import pytest
 
 from core.database import DatabaseManager
 from tests.extractors.reingest_fixtures._base import RUN_ID, registry, write_manifest
-from tests.extractors.reingest_fixtures.other import carving_manifest
+from tests.extractors.reingest_fixtures.other import swiftbeaver_output
 from tests.fixtures.undecodable_pictures import REASONS, md5_sha256, write_pictures
 
 EVIDENCE_ID = 1
@@ -68,6 +66,17 @@ def evidence_conn(tmp_path):
     conn.close()
 
 
+# SwiftBeaver skips a picture below its smallest size (4 KB by default)
+CONFIGS = {"filesystem_images": {}, "swiftbeaver": {"min_size_bytes": 1}}
+
+
+def _swiftbeaver_output(out: Path):
+    """The output folder of a SwiftBeaver run that carved the pictures."""
+    written = write_pictures(out.parent / "pictures")
+    swiftbeaver_output(out, written, run_id=RUN_ID)
+    return written
+
+
 def _filesystem_images_output(out: Path):
     written = write_pictures(out / "extracted" / "partition_1")
     files = []
@@ -80,17 +89,13 @@ def _filesystem_images_output(out: Path):
     return written
 
 
-def _foremost_output(out: Path):
-    written = write_pictures(out / "carved" / "img")
-    (out / "manifest.json").write_text(json.dumps(carving_manifest("foremost")))
-    return written
-
-
-@pytest.mark.parametrize("name, build", [
-    ("filesystem_images", _filesystem_images_output),
-    ("foremost_carver", _foremost_output),
-])
-@pytest.mark.parametrize("parallel", ["0", "1"], ids=["sequential", "parallel"])
+# Filesystem Images takes the setting VMGO_PARALLEL_IMAGES; SwiftBeaver always
+# processes in parallel
+@pytest.mark.parametrize("name, build, parallel", [
+    ("filesystem_images", _filesystem_images_output, "0"),
+    ("filesystem_images", _filesystem_images_output, "1"),
+    ("swiftbeaver", _swiftbeaver_output, "1"),
+], ids=["filesystem_images-sequential", "filesystem_images-parallel", "swiftbeaver"])
 def test_picture_that_cannot_be_decoded_is_written_with_hashes_and_note(
     name, build, parallel, tmp_path, evidence_conn, monkeypatch
 ):
@@ -100,7 +105,7 @@ def test_picture_that_cannot_be_decoded_is_written_with_hashes_and_note(
 
     callbacks = Callbacks()
     extractor = type(registry().get(name))()
-    config = {"evidence_label": "evidence", "evidence_id": EVIDENCE_ID, "run_id": RUN_ID}
+    config = {"evidence_label": "evidence", "evidence_id": EVIDENCE_ID, "run_id": RUN_ID, **CONFIGS[name]}
     result = extractor.run_ingestion(out, evidence_conn, EVIDENCE_ID, config, callbacks)
     assert callbacks.errors == []
     assert result.status == "success", result
@@ -127,7 +132,7 @@ def test_picture_that_cannot_be_decoded_is_written_with_hashes_and_note(
 def _ingest(name, out, evidence_conn):
     callbacks = Callbacks()
     extractor = type(registry().get(name))()
-    config = {"evidence_label": "evidence", "evidence_id": EVIDENCE_ID, "run_id": RUN_ID}
+    config = {"evidence_label": "evidence", "evidence_id": EVIDENCE_ID, "run_id": RUN_ID, **CONFIGS[name]}
     result = extractor.run_ingestion(out, evidence_conn, EVIDENCE_ID, config, callbacks)
     return result, callbacks
 
@@ -155,14 +160,13 @@ def test_filesystem_images_note_has_no_path_of_the_case_folder(tmp_path, evidenc
 
 def test_carver_reports_a_given_up_picture_in_the_log_of_the_run(tmp_path, evidence_conn, monkeypatch):
     """The sequential path gives up a picture whose decoder does not return;
-    the carving ingestion writes it with its hashes and the note, and warns
-    in the log of the run."""
+    the ingestion of a carver (SwiftBeaver) writes it with its hashes and the
+    note, and warns in the log of the run."""
     import threading
 
-    import extractors._shared.carving.ingestion as ingestion
     import extractors._shared.carving.processor as processor
+    import extractors.carvers.swiftbeaver.extractor as swiftbeaver
 
-    monkeypatch.setenv("VMGO_PARALLEL_IMAGES", "0")
     release = threading.Event()
     real = processor.compute_phash_result
 
@@ -172,14 +176,17 @@ def test_carver_reports_a_given_up_picture_in_the_log_of_the_run(tmp_path, evide
         return real(path)
 
     monkeypatch.setattr(processor, "compute_phash_result", stand_in)
+    # SwiftBeaver processes in parallel; here the sequential path with a short limit
     monkeypatch.setattr(
-        ingestion, "ParallelImageProcessor",
-        lambda **kwargs: processor.ParallelImageProcessor(**{**kwargs, "timeout_per_image": 0.5}),
+        swiftbeaver, "ParallelImageProcessor",
+        lambda **kwargs: processor.ParallelImageProcessor(
+            **{**kwargs, "enable_parallel": False, "timeout_per_image": 0.5}
+        ),
     )
     out = tmp_path / "output"
-    written = _foremost_output(out)
+    written = _swiftbeaver_output(out)
     try:
-        result, callbacks = _ingest("foremost_carver", out, evidence_conn)
+        result, callbacks = _ingest("swiftbeaver", out, evidence_conn)
     finally:
         release.set()
 

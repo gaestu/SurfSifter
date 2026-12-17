@@ -53,8 +53,9 @@ def test_discover_tools_explicit_overrides_take_precedence(tmp_path, monkeypatch
 
 
 def test_tool_candidates_are_the_tools_of_the_carvers():
-    """firejail, ewfmount and fusermount are found with tool_registry.find_tool (#169)."""
-    assert set(TOOL_CANDIDATES) == {"bulk_extractor", "swiftbeaver", "foremost", "scalpel"}
+    """firejail is found with tool_registry.find_tool (#169); foremost and
+    scalpel are no longer started (#242)."""
+    assert set(TOOL_CANDIDATES) == {"bulk_extractor", "swiftbeaver"}
 
 
 

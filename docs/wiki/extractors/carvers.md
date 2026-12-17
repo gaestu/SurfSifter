@@ -3,9 +3,9 @@
 Source: `src/extractors/carvers/`
 
 ## Overview
-- Scope: External carving utilities (bulk_extractor; browser carver via foremost/scalpel).
+- Scope: External carving utilities (bulk_extractor, SwiftBeaver). Pictures in unallocated space are carved by SwiftBeaver and, for JPEG, by bulk_extractor.
 - Extraction: Run carving tools on evidence sources or disk images to produce tool output files and manifests.
-- Ingestion: Parse tool outputs into evidence DB records (URLs/emails/domains/IPs/phones/crypto; carved browser history/cookies; raw URL hits).
+- Ingestion: Parse tool outputs into evidence DB records (URLs/emails/domains/IPs/phones/crypto; carved pictures).
 - Carved pictures (bulk_extractor, SwiftBeaver): a picture that cannot be decoded keeps its MD5 and SHA-256 and gets a note that says why it has no perceptual hash (`No perceptual hash: …`, `PIL decode failed: …`, `Given up after 30 s: the decoder did not return`; #197; see "Images without a perceptual hash" on the [[features/images/Overview|Images tab]] page).
 
 ## Extractors
@@ -27,14 +27,9 @@ Source: `src/extractors/carvers/`
 - Records: the SwiftBeaver call has a `process_log` row (task `swiftbeaver`, extractor name `swiftbeaver:swiftbeaver`) written at the extraction, also for a call that fails or is cancelled; an ingestion does not record the call again. `extraction_info.json` is written for every outcome of the call: the latest call at the top, and under `runs` one record per run folder with the run id and the record of the call that made it. The ingestion and the image manifest take both only from the record of the run folder they read, so a later call, also one that fails before SwiftBeaver makes a folder, never gives its run id or its record to the output of another call. For output of an earlier version, the run id in the file stays with the run folder that was the newest when the file was first rewritten. Output of an earlier version gets the row of its call at ingestion, as before (`swiftbeaver:tool`).
 - Notes: Requires `swiftbeaver` tool (installed via `install.sh --with-recommended-tools`); CPU-only Phase 1 (GPU toggle planned for future phase); forensic offsets preserved via `global_start` field.
 
-### BrowserCarverExtractor
-- Purpose: Deep-scan unallocated space for carved browser artifacts using foremost/scalpel.
-- Extraction (source): Evidence filesystem image path (`source_path`/`image_path`); output under `{case_root}/evidences/{evidence_label}/browser_carver/`.
-- Extraction (process): Carves SQLite files via foremost/scalpel + browser_artifacts.conf (if present), validates SQLite headers, identifies browser DB types, optionally scans carved files for raw URLs, and prunes non-ingested file types under safety caps.
-- Ingestion (transform + store): Inserts carved DB inventory rows, parses history/cookies/places via best-effort SQLite parsing, and inserts raw URLs into `urls` with `discovered_by` run identifiers.
-- Outputs: `manifest.json` (with the settings of the run under `config`, and under `tool_calls` the foremost or scalpel call: command, path, version, exit code, error output and the id of its `process_log` row); optional `raw_urls.txt`; carved output directory contents. Before, the run wrote the whole run configuration into the manifest, which in the application holds the database connection, so the extraction stopped with an error before the manifest was written.
-- Records: the foremost or scalpel call has a `process_log` row (extractor name `browser_carver:foremost` or `browser_carver:scalpel`); a call stopped by the size or file limit ends `partial`.
-- Notes: Requires foremost or scalpel; future expansion not implemented for Chrome cache block files, LevelDB, OLE compound files, and compressed artifacts.
+## Removed extractors
+
+**Browser Carver** (carved SQLite databases of browsers from unallocated space with foremost or scalpel) was removed after version 0.5.1-beta, together with **Foremost Carver** and **Scalpel** (see [[extractors/media|Media]]). A case made by an earlier version keeps what Browser Carver wrote: its rows in `browser_cache_inventory`, `urls`, `browser_history` and `cookies` (source `browser_carver:…`), its `process_log` rows, its statistics under **Audit → Statistics** and its output folder `browser_carver/` in the case. The rows are shown as before; the output folder can no longer be ingested again.
 
 ## Patterns
-- File/path patterns: bulk_extractor emits named `*.txt` outputs (url.txt, email.txt, domain.txt, ip.txt, telephone.txt, ccn.txt, bitcoin.txt, ether.txt) and image dirs (`jpeg_carved/`, `jpeg/`, `images/`); browser_carver writes `manifest.json` and optional `raw_urls.txt`; SwiftBeaver writes JSONL metadata under `metadata/` and carved files under `carved/`.
+- File/path patterns: bulk_extractor emits named `*.txt` outputs (url.txt, email.txt, domain.txt, ip.txt, telephone.txt, ccn.txt, bitcoin.txt, ether.txt) and image dirs (`jpeg_carved/`, `jpeg/`, `images/`); SwiftBeaver writes JSONL metadata under `metadata/` and carved files under `carved/`.

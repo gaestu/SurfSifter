@@ -195,14 +195,14 @@ def record_carved_files(
     """
     Record carved files to extracted_files audit table.
 
-    This handles carving tools like foremost, scalpel that produce
+    This handles carving tools (bulk_extractor, SwiftBeaver) that produce
     files with byte offsets but no source paths.
 
     Args:
         evidence_conn: Evidence database connection (can be None)
         evidence_id: Evidence ID
         run_id: Unique run ID for this extraction
-        extractor_name: Name of the extractor (e.g., "foremost_carver")
+        extractor_name: Name of the extractor (e.g., "swiftbeaver")
         extractor_version: Version string for the extractor
         manifest_data: Manifest data dict with carved_files list
         callbacks: ExtractorCallbacks for logging

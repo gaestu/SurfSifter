@@ -53,16 +53,6 @@ _add_if_exists(
 )
 _add_if_exists(
     additional_dirs,
-    source_dir / "extractors" / "media" / "scalpel" / "default.conf",
-    "extractors/media/scalpel",
-)
-_add_if_exists(
-    additional_dirs,
-    source_dir / "extractors" / "carvers" / "browser_carver" / "browser_artifacts.conf",
-    "extractors/carvers/browser_carver",
-)
-_add_if_exists(
-    additional_dirs,
     project_root / "vendor" / "sleuthkit" / "win64",
     "vendor/sleuthkit/win64",
 )

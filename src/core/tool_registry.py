@@ -74,57 +74,6 @@ class ToolRegistry:
             ],
             "required_by": ["swiftbeaver extractor"],
         },
-        "foremost": {
-            "executable": "foremost",
-            "min_version": "1.5.0",
-            "version_command": ["-V"],
-            "version_parser": lambda out: out.split()[1] if "version" in out.lower() and len(out.split()) > 1 else out.split()[0],
-            "capabilities": [
-                "file_carving",
-                "jpg_recovery",
-                "png_recovery",
-                "gif_recovery",
-                "bmp_recovery",
-            ],
-            "required_by": ["foremost_carver extractor"],
-        },
-        "scalpel": {
-            "executable": "scalpel",
-            "min_version": "1.0.0",
-            "version_command": ["-V"],
-            # scalpel -V outputs "Scalpel version 1.60\n..." — version is word at index 2
-            "version_parser": lambda out: out.split()[2] if len(out.split()) > 2 else None,
-            "capabilities": [
-                "file_carving",
-                "jpg_recovery",
-                "png_recovery",
-                "gif_recovery",
-                "advanced_carving",
-            ],
-            "required_by": ["foremost_carver extractor (alternative to foremost)"],
-        },
-        "ewfmount": {
-            "executable": "ewfmount",
-            "min_version": "20140608",
-            "version_command": ["-V"],
-            "version_parser": lambda out: out.split()[1] if len(out.split()) > 1 else out.strip(),
-            "capabilities": [
-                "ewf_mount",
-                "mounted_fs",
-            ],
-            "required_by": ["image carving worker (E01 mount fallback)"],
-        },
-        "fusermount": {
-            # Tried in this order: a system with FUSE 3 may have only fusermount3
-            "executables": ("fusermount3", "fusermount"),
-            "version_command": ["-V"],
-            # "fusermount3 version: 3.14.0"
-            "version_parser": lambda out: out.split()[-1] if out.split() else None,
-            "capabilities": [
-                "fuse_unmount",
-            ],
-            "required_by": ["image carving worker (unmounts the E01 mounted by ewfmount)"],
-        },
         "pytsk3": {
             "import_check": "pytsk3",
             "min_version": "20140506",
@@ -274,9 +223,9 @@ class ToolRegistry:
 
         The custom path of the tool is used if it is an absolute path that
         exists. Otherwise the program names of the tool are looked up with
-        ``executable_lookup.find_executable``, in their order (fusermount:
-        ``fusermount3``, then ``fusermount``). Nothing is started here, so
-        no version is checked. None for an unknown tool and for a Python
+        ``executable_lookup.find_executable``, in their order (a tool can
+        name several with ``executables``). Nothing is started here, so no
+        version is checked. None for an unknown tool and for a Python
         module.
         """
         tool_spec = self.KNOWN_TOOLS.get(tool_name)
@@ -311,11 +260,7 @@ class ToolRegistry:
 
     @classmethod
     def _check_tool_version(cls, tool_name: str, tool_path: Path, tool_spec: dict) -> ToolInfo:
-        """Check tool version and validate against minimum version.
-
-        Uses no state of a registry (no custom paths), so ``tool_version``
-        can ask it without building one.
-        """
+        """Check tool version and validate against minimum version."""
         try:
             # Run version command
             version_cmd = [str(tool_path)] + tool_spec.get("version_command", ["--version"])
@@ -568,7 +513,7 @@ def find_tool(tool_name: str) -> Optional[str]:
     """Return the full path of the program of a tool of ``KNOWN_TOOLS``, or None.
 
     For code that starts a tool outside the tool discovery of the carvers
-    (firejail, ewfmount, fusermount, certutil, modutil). The custom path saved in
+    (firejail, certutil, modutil). The custom path saved in
     ``tool_paths.json`` is used as described in ``ToolRegistry.find_path``,
     the code that also gives the path shown in the Tools tab of Preferences.
     ``tool_paths.json`` is read on each call; no program is started.
@@ -585,25 +530,3 @@ def find_tool(tool_name: str) -> Optional[str]:
         LOGGER.warning("Custom path of %s not read (%s); looking it up on PATH", tool_name, exc)
         tool_path = ToolRegistry.find_on_search_path(tool_name)
     return str(tool_path) if tool_path is not None else None
-
-
-def tool_version(tool_name: str, tool_path: "str | Path") -> Optional[str]:
-    """Return the version of the program ``tool_path`` of a tool of ``KNOWN_TOOLS``.
-
-    Runs the version command of the tool (ewfmount and fusermount: ``-V``)
-    and reads the version with its parser, as the Tools tab does. For a
-    tool whose version is recorded with a run (issue #126): the program
-    that is started is the one asked. None when the tool is unknown, the
-    program does not answer or gives no version. No exception is raised.
-    """
-    tool_spec = ToolRegistry.KNOWN_TOOLS.get(tool_name)
-    if tool_spec is None or "import_check" in tool_spec:
-        return None
-    try:
-        info = ToolRegistry._check_tool_version(tool_name, Path(tool_path), tool_spec)
-    except Exception as exc:
-        LOGGER.warning("Version of %s not read (%s): %s", tool_name, tool_path, exc)
-        return None
-    if info.version in (None, "", "unknown"):
-        return None
-    return info.version

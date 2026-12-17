@@ -79,8 +79,7 @@ sudo apt-get install libewf-dev libtsk-dev build-essential python3-dev \
 
 ### Linux distro notes
 - `bulk_extractor` is not available in default Ubuntu 24.04 and Fedora 42 repositories.
-- On Ubuntu/Debian, `ewfmount` is provided by `ewf-tools`; on Fedora it is `ewftools`.
-- `fusermount3`, which unmounts the image that `ewfmount` mounted, is provided by `fuse3` on Ubuntu/Debian and on Fedora; on Ubuntu/Debian `fuse3` also installs `fusermount`. The installer script installs `fuse3` with the recommended tools, and its verification reports `fusermount` as found (`fusermount3` or `fusermount`), missing, or as an error, as it does the other tools. For `fusermount` an error is reported only when the script runs from a source checkout and checks with the tool registry of the application, and the version check of the program could not be run or did not end within 5 seconds. Its count of missing tools includes an error.
+- The installer script no longer installs `foremost`, `scalpel`, `ewf-tools` (Fedora: `ewftools`) and `fuse3`, and its verification no longer reports `foremost`, `scalpel`, `ewfmount` and `fusermount`: nothing in the application starts them any more (see [[general/external-tools|External Tools]]). Packages installed by an earlier run of the script stay installed.
 - If a packaged binary fails to start on a minimal host, validate Qt/XCB runtime libraries (`libxcb-*`, `libxkbcommon`, EGL/GL equivalents).
 
 ### Python requirements

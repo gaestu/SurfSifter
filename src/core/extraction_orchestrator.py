@@ -25,8 +25,6 @@ LOGGER = get_logger("core.extraction_orchestrator")
 EXTRACTOR_TOOL_REQUIREMENTS: Dict[str, List[str]] = {
     # Forensic Tools (require external binaries)
     "bulk_extractor": ["bulk_extractor"],
-    "foremost_carver": ["foremost"],
-    "scalpel": ["scalpel"],
     "swiftbeaver": ["swiftbeaver"],
 
     # Python-based Extractors (no external tools)
@@ -48,7 +46,7 @@ def get_extractor_tool_requirements(extractor: str) -> List[str]:
     Get list of required external tools for an extractor.
 
     Args:
-        extractor: Extractor name (e.g., "bulk_extractor", "foremost_carver")
+        extractor: Extractor name (e.g., "bulk_extractor", "swiftbeaver")
 
     Returns:
         List of tool names required (empty if Python-only)

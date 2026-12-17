@@ -23,13 +23,13 @@ def test_forensic_tools_have_requirements():
     assert "bulk_extractor" in EXTRACTOR_TOOL_REQUIREMENTS
     assert EXTRACTOR_TOOL_REQUIREMENTS["bulk_extractor"] == ["bulk_extractor"]
 
-    # foremost_carver should require foremost tool
-    assert "foremost_carver" in EXTRACTOR_TOOL_REQUIREMENTS
-    assert EXTRACTOR_TOOL_REQUIREMENTS["foremost_carver"] == ["foremost"]
+    # swiftbeaver should require swiftbeaver tool
+    assert "swiftbeaver" in EXTRACTOR_TOOL_REQUIREMENTS
+    assert EXTRACTOR_TOOL_REQUIREMENTS["swiftbeaver"] == ["swiftbeaver"]
 
-    # scalpel should require scalpel tool
-    assert "scalpel" in EXTRACTOR_TOOL_REQUIREMENTS
-    assert EXTRACTOR_TOOL_REQUIREMENTS["scalpel"] == ["scalpel"]
+    # Foremost Carver and Scalpel were removed (#242)
+    assert "foremost_carver" not in EXTRACTOR_TOOL_REQUIREMENTS
+    assert "scalpel" not in EXTRACTOR_TOOL_REQUIREMENTS
 
 
 def test_python_extractors_have_no_requirements():
@@ -54,13 +54,13 @@ def test_get_extractor_tool_requirements_forensic():
     requirements = get_extractor_tool_requirements("bulk_extractor")
     assert requirements == ["bulk_extractor"]
 
-    # foremost_carver
-    requirements = get_extractor_tool_requirements("foremost_carver")
-    assert requirements == ["foremost"]
+    # swiftbeaver
+    requirements = get_extractor_tool_requirements("swiftbeaver")
+    assert requirements == ["swiftbeaver"]
 
-    # scalpel
-    requirements = get_extractor_tool_requirements("scalpel")
-    assert requirements == ["scalpel"]
+    # A removed extractor (#242) has none
+    assert get_extractor_tool_requirements("foremost_carver") == []
+    assert get_extractor_tool_requirements("scalpel") == []
 
 
 def test_get_extractor_tool_requirements_python():
@@ -84,8 +84,7 @@ def test_core_extractors_have_requirements_defined():
     """Test that core extractors have requirements defined."""
     core_extractors = [
         "bulk_extractor",
-        "foremost_carver",
-        "scalpel",
+        "swiftbeaver",
         "sqlite_browser_history",
         "cache_simple",
         "cache_indexed",

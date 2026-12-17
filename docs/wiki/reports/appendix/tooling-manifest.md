@@ -8,7 +8,7 @@ Records the tools and the software a report was made with, so that a reader can 
 - Identify the software bill of materials (SBOM) and the license list of the build by their SHA-256.
 
 ## Inputs
-- The `process_log` of the evidence: the rows of external program calls. Since #126 every call of `fls`, `bulk_extractor`, `swiftbeaver`, `foremost`, `scalpel`, `ewfmount` and `fusermount` has one; Firefox Cache has one row per run for its `icat` calls (#120).
+- The `process_log` of the evidence: the rows of external program calls. Since #126 every call of `fls`, `bulk_extractor` and `swiftbeaver` has one, and in a case made by an earlier version also every call of `foremost`, `scalpel`, `ewfmount` and `fusermount` (the programs of the removed extractors Foremost Carver, Scalpel and Browser Carver), which the appendix lists as before; Firefox Cache has one row per run for its `icat` calls (#120).
 - The files shipped with the application: `pyproject.toml`, `dist/sbom.json`, `dist/THIRD_PARTY_LICENSES.md` and `vendor/`. In a release build these are inside the executable; from source, `dist/` exists after `bash scripts/gen-sbom.sh`.
 
 Nothing is fetched from the network and no program is started while the report is made.
@@ -27,7 +27,7 @@ Nothing is fetched from the network and no program is started while the report i
   - the number of calls (the `icat` row of Firefox Cache counts every call of its run);
   - how the last call ended: its status and exit code, or *not finished* for a call that never ended;
   - the time of the last call, in UTC;
-  - under the path, the extractors that started the program, with their versions (*Started by*). For most extractors that is the SurfSifter version of the run, which can differ from the version that made the report; Foremost Carver and Scalpel have a version of their own.
+  - under the path, the extractors that started the program, with their versions (*Started by*). For most extractors that is the SurfSifter version of the run, which can differ from the version that made the report; the removed extractors Foremost Carver and Scalpel, in a case made by an earlier version, have a version of their own.
 
   A row that was never finished and has no tool record (such as the `icat` row of a run that did not end) may stand for more calls than it can tell; its count is shown as *≥ N*.
 

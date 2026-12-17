@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://surfsifter.local/schemas/image_carving_manifest.schema.json",
   "title": "Image Carving Manifest",
-  "description": "Normalized manifest emitted by carving extractors (foremost, scalpel, bulk_extractor image mode).",
+  "description": "Normalized manifest emitted by carving extractors (bulk_extractor image mode, SwiftBeaver; in a case made by an earlier version also Foremost Carver and Scalpel).",
   "type": "object",
   "required": [
     "schema_version",
@@ -235,7 +235,7 @@
     },
     "tool_calls": {
       "type": "array",
-      "description": "Every call of an external program of the run (the carver, ewfmount, fusermount), in the order of the calls, with the id of its process_log row (issue #126).",
+      "description": "Every call of an external program of the run (the carver; in a manifest of an earlier version also ewfmount and fusermount), in the order of the calls, with the id of its process_log row (issue #126).",
       "items": {
         "type": "object",
         "required": [

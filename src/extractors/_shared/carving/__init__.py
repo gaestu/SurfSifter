@@ -1,22 +1,17 @@
 """
-Image Carving Extractor
+Shared code of the extractors that ingest pictures (Filesystem Images,
+bulk_extractor, SwiftBeaver).
 
-Extracts and ingests carved images from unallocated space using foremost/scalpel
-with perceptual hashing and EXIF metadata extraction.
-
-Features:
-- Forensic file carving (foremost/scalpel)
-- Perceptual hash clustering (phash, dhash, average)
-- EXIF metadata extraction
-- Parallel processing for CPU-bound operations
-- Order-independent enrichment via image_discoveries table
+- ``processor``: hashes, perceptual hash and EXIF of each picture, in
+  parallel processes
+- ``exif``: EXIF metadata
+- ``enrichment``: order-independent enrichment via the image_discoveries table
+- ``common``: ``extraction_info.json`` of an output folder and the tool
+  fields of an image manifest
 """
 
-from .extractor import ImageCarvingExtractor
-from .enrichment import ingest_with_enrichment, parse_foremost_audit_with_bytes
+from .enrichment import ingest_with_enrichment
 
 __all__ = [
-    'ImageCarvingExtractor',
     'ingest_with_enrichment',
-    'parse_foremost_audit_with_bytes',
 ]

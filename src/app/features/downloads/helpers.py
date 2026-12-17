@@ -48,7 +48,7 @@ def get_downloads_folder(
     Get the downloads folder for an evidence.
 
     Uses evidences/{slug}/_downloads/ path structure to align with
-    other extractors (foremost, scalpel, bulk_extractor, etc.).
+    other extractors (bulk_extractor, swiftbeaver, etc.).
 
     Args:
         case_folder: Path to the case folder

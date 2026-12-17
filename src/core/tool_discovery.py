@@ -13,14 +13,12 @@ from .subprocess_env import clean_subprocess_env
 
 LOGGER = get_logger("core.tool_discovery")
 
-# The carving programs (bulk_extractor, swiftbeaver, foremost, scalpel).
-# firejail, ewfmount and fusermount are found with
-# core.tool_registry.find_tool by the code that starts them.
+# The carving programs (bulk_extractor, swiftbeaver). firejail, certutil and
+# modutil are found with core.tool_registry.find_tool by the code that
+# starts them.
 TOOL_CANDIDATES: Dict[str, Iterable[str]] = {
     "bulk_extractor": ("bulk_extractor",),
     "swiftbeaver": ("swiftbeaver",),
-    "foremost": ("foremost",),
-    "scalpel": ("scalpel",),
 }
 
 
