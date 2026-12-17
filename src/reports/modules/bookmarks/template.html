@@ -15,7 +15,7 @@
                 <th class="col-browser">{{ t.bookmark_browser | default('Browser') }}</th>
                 {% endif %}
                 {% if show_date_added %}
-                <th class="col-date-added">{{ t.bookmark_date_added | default('Date Added') }}</th>
+                <th class="col-date-added">{{ t.bookmark_date_added | default('Date Added (UTC)') }}</th>
                 {% endif %}
             </tr>
         </thead>

@@ -27,7 +27,7 @@
                 <th class="col-engine">{{ t.search_engine | default('Search Engine') }}</th>
                 {% endif %}
                 {% if show_timestamp %}
-                <th class="col-time">{{ t.search_time | default('Search Time') }}</th>
+                <th class="col-time">{{ t.search_time | default('Search Time (UTC)') }}</th>
                 {% endif %}
                 {% if show_profile %}
                 <th class="col-profile">{{ t.search_profile | default('Profile') }}</th>

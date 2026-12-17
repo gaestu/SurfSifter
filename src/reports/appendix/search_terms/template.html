@@ -51,7 +51,7 @@
                 {% if show_url %}<th>{{ t.url | default('URL') }}</th>{% endif %}
                 {% if show_browser %}<th>{{ t.search_browser | default('Browser') }}</th>{% endif %}
                 {% if show_engine %}<th>{{ t.search_engine | default('Search Engine') }}</th>{% endif %}
-                {% if show_timestamp %}<th>{{ t.search_time | default('Search Time') }}</th>{% endif %}
+                {% if show_timestamp %}<th>{{ t.search_time | default('Search Time (UTC)') }}</th>{% endif %}
                 {% if show_profile %}<th>{{ t.search_profile | default('Profile') }}</th>{% endif %}
             </tr>
         </thead>

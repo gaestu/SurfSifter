@@ -27,9 +27,9 @@
             <table class="uvt-summary">
                 <tbody>
                     <tr>
-                        <th>{{ t.first_seen | default('First Seen') }}</th>
+                        <th>{{ t.first_seen | default('First Seen (UTC)') }}</th>
                         <td class="uvt-time">{{ block.first_seen or '—' }}</td>
-                        <th>{{ t.last_seen | default('Last Seen') }}</th>
+                        <th>{{ t.last_seen | default('Last Seen (UTC)') }}</th>
                         <td class="uvt-time">{{ block.last_seen or '—' }}</td>
                     </tr>
                     <tr>
@@ -61,8 +61,8 @@
             <table class="uvt-periods-table">
                 <thead>
                     <tr>
-                        <th class="uvt-time">{{ t.url_visit_timeline_period_from | default('From') }}</th>
-                        <th class="uvt-time">{{ t.url_visit_timeline_period_to | default('To') }}</th>
+                        <th class="uvt-time">{{ t.url_visit_timeline_period_from | default('From (UTC)') }}</th>
+                        <th class="uvt-time">{{ t.url_visit_timeline_period_to | default('To (UTC)') }}</th>
                         <th class="uvt-num">{{ t.url_visit_timeline_period_records | default('Records') }}</th>
                         <th class="uvt-num">{{ t.url_visit_timeline_visits | default('Visits') }}</th>
                         <th class="uvt-num">{{ t.url_visit_timeline_period_days | default('Days with records') }}</th>

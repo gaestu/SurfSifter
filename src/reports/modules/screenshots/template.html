@@ -30,7 +30,7 @@
                         </div>
                         {% endif %}
                         <div class="screenshot-timestamp">
-                            {{ t.screenshot_captured | default('Captured') }}: {{ screenshot.captured_at }}
+                            <span class="captured-label">{{ t.screenshot_captured | default('Captured (UTC)') }}:</span> {{ screenshot.captured_at }}
                             {% if screenshot.source == 'upload' %}
                             <span class="source-badge">({{ t.screenshot_uploaded | default('Uploaded') }})</span>
                             {% endif %}
@@ -77,7 +77,7 @@
                         </div>
                         {% endif %}
                         <div class="screenshot-timestamp">
-                            {{ t.screenshot_captured | default('Captured') }}: {{ screenshot.captured_at }}
+                            <span class="captured-label">{{ t.screenshot_captured | default('Captured (UTC)') }}:</span> {{ screenshot.captured_at }}
                             {% if screenshot.source == 'upload' %}
                             <span class="source-badge">({{ t.screenshot_uploaded | default('Uploaded') }})</span>
                             {% endif %}

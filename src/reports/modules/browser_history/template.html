@@ -14,7 +14,7 @@
         <thead>
             <tr>
                 <th class="col-title">{{ t.browser_history_title | default('Title') }}</th>
-                <th class="col-visit-time">{{ t.browser_history_visit_time | default('Visit Time') }}</th>
+                <th class="col-visit-time">{{ t.browser_history_visit_time | default('Visit Time (UTC)') }}</th>
                 {% if show_browser %}
                 <th class="col-browser">{{ t.browser | default('Browser') }}</th>
                 {% endif %}

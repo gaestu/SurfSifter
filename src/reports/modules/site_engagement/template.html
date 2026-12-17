@@ -28,7 +28,7 @@
                 <th class="col-profile">{{ t.profile | default('Profile') }}</th>
                 {% endif %}
                 {% if show_last_engagement %}
-                <th class="col-last-engagement">{{ t.site_engagement_last_engagement | default('Last Engagement') }}</th>
+                <th class="col-last-engagement">{{ t.site_engagement_last_engagement | default('Last Engagement (UTC)') }}</th>
                 {% endif %}
             </tr>
         </thead>

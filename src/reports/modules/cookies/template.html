@@ -40,13 +40,13 @@
                 <th class="col-samesite">{{ t.samesite | default('SameSite') }}</th>
                 {% endif %}
                 {% if show_expires %}
-                <th class="col-expires">{{ t.expires | default('Expires') }}</th>
+                <th class="col-expires">{{ t.cookie_expires | default('Expires (UTC)') }}</th>
                 {% endif %}
                 {% if show_created %}
-                <th class="col-created">{{ t.created | default('Created') }}</th>
+                <th class="col-created">{{ t.cookie_creation | default('Created (UTC)') }}</th>
                 {% endif %}
                 {% if show_last_access %}
-                <th class="col-last-access">{{ t.last_access | default('Last Access') }}</th>
+                <th class="col-last-access">{{ t.cookie_last_access | default('Last Access (UTC)') }}</th>
                 {% endif %}
             </tr>
         </thead>

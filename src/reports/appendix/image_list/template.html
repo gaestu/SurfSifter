@@ -250,7 +250,7 @@
                 {% endif %}
                 {% if image.timestamp %}
                 <div class="appendix-image-timestamp">
-                    <span class="appendix-hash-label">{{ image.timestamp_label | default(t.source_date | default('Source Date')) }}:</span>
+                    <span class="appendix-hash-label">{{ image.timestamp_label | default(t.source_date | default('Source Date (UTC)')) }}:</span>
                     {{ image.timestamp }}
                 </div>
                 {% endif %}

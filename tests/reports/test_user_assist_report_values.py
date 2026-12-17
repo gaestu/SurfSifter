@@ -217,15 +217,16 @@ def test_missing_values_show_a_dash_in_both_modules(evidence_db):
         assert last_run == [MISSING]
 
 
-def test_zero_focus_time_shows_a_dash_in_both_modules(evidence_db):
-    """A focus time of 0 ms is shown as "—" by both modules."""
+def test_zero_focus_time_shows_0s_in_both_modules(evidence_db):
+    """A focus time of 0 ms is shown as "0s" by both modules (#194): the
+    program ran and never had the focus; only a missing value is "—"."""
     _store_registry_reader_row(evidence_db, _v5_data(0, LAST_RUN_FILETIME))
 
     for focus, last_run, _ in (
         _system_summary_cells(evidence_db),
         _application_execution_cells(evidence_db),
     ):
-        assert focus == [MISSING]
+        assert focus == ["0s"]
         assert last_run == [EXPECTED_LAST_RUN["eu"]]
 
 

@@ -56,10 +56,10 @@
     <th style="width: 12%;">{{ t.profile | default('Profile') }}</th>
     {% endif %}
     {% if show_granted_at %}
-    <th class="sp-time" style="width: 16%;">{{ t.site_permissions_granted_at | default('Granted At') }}</th>
+    <th class="sp-time" style="width: 16%;">{{ t.site_permissions_granted_at | default('Granted At (UTC)') }}</th>
     {% endif %}
     {% if show_expires_at %}
-    <th class="sp-time" style="width: 16%;">{{ t.site_permissions_expires_at | default('Expires At') }}</th>
+    <th class="sp-time" style="width: 16%;">{{ t.site_permissions_expires_at | default('Expires At (UTC)') }}</th>
     {% endif %}
 </tr>
 {%- endmacro %}

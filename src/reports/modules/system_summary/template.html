@@ -112,7 +112,7 @@
                 <tr>
                     <th class="col-software-name">{{ t.software_name | default('Software Name') }}</th>
                     <th class="col-version">{{ t.version | default('Version') }}</th>
-                    <th class="col-install-date">{{ t.install_date | default('Install Date') }}</th>
+                    <th class="col-install-date">{{ t.install_date | default('Install Date (local date)') }}</th>
                     <th class="col-publisher">{{ t.publisher | default('Publisher') }}</th>
                     {% if show_paths %}<th class="col-path">{{ t.registry_path | default('Registry Path') }}</th>{% endif %}
                 </tr>
@@ -270,7 +270,7 @@
                     <th class="col-network-type">{{ t.network_type | default('Type') }}</th>
                     <th class="col-category">{{ t.category | default('Category') }}</th>
                     <th class="col-last-connected">{{ t.last_connected | default('Last Connected') }}</th>
-                    <th class="col-created">{{ t.created | default('Created') }}</th>
+                    <th class="col-created">{{ t.profile_created | default('Created') }}</th>
                 </tr>
                 {% if show_paths %}
                 <tr class="profile-path-row">
@@ -616,7 +616,7 @@
                     <th class="col-run-count">{{ t.run_count | default('Run Count') }}</th>
                     <th class="col-focus-count">{{ t.focus_count | default('Focus Count') }}</th>
                     <th class="col-focus-time">{{ t.focus_time | default('Focus Time') }}</th>
-                    <th class="col-last-run">{{ t.last_run | default('Last Run') }}</th>
+                    <th class="col-last-run">{{ t.last_run | default('Last Run (UTC)') }}</th>
                     {% if show_paths %}<th class="col-path">{{ t.registry_path | default('Registry Path') }}</th>{% endif %}
                 </tr>
             </thead>

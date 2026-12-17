@@ -120,7 +120,7 @@
     <table class="appendix-audit-table">
         <thead>
             <tr>
-                <th>{{ t.audit_timestamp | default('Timestamp') }}</th>
+                <th>{{ t.audit_timestamp | default('Timestamp (UTC)') }}</th>
                 <th>{{ t.audit_method | default('Method') }}</th>
                 <th>{{ t.audit_outcome | default('Outcome') }}</th>
                 <th>{{ t.audit_status_code | default('Status') }}</th>

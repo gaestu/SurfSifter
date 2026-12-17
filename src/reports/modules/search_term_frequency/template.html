@@ -25,10 +25,10 @@
                 <th class="col-engines">{{ t.search_engines | default('Search Engines') }}</th>
                 {% endif %}
                 {% if show_first_seen %}
-                <th class="col-first-seen">{{ t.search_first_seen | default('First Seen') }}</th>
+                <th class="col-first-seen">{{ t.search_first_seen | default('First Seen (UTC)') }}</th>
                 {% endif %}
                 {% if show_last_seen %}
-                <th class="col-last-seen">{{ t.search_last_seen | default('Last Seen') }}</th>
+                <th class="col-last-seen">{{ t.search_last_seen | default('Last Seen (UTC)') }}</th>
                 {% endif %}
                 {% if show_profiles %}
                 <th class="col-profiles">{{ t.search_profiles | default('Profiles') }}</th>

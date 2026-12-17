@@ -26,10 +26,10 @@
                 <th class="col-path">{{ t.jl_target_path | default('Target Path') }}</th>
                 {% endif %}
                 {% if show_access_time %}
-                <th class="col-access-time">{{ t.jl_access_time | default('Access Time') }}</th>
+                <th class="col-access-time">{{ t.jl_access_time | default('Access Time (UTC)') }}</th>
                 {% endif %}
                 {% if show_creation_time %}
-                <th class="col-creation-time">{{ t.jl_creation_time | default('Creation Time') }}</th>
+                <th class="col-creation-time">{{ t.jl_creation_time | default('Creation Time (UTC)') }}</th>
                 {% endif %}
                 {% if show_access_count %}
                 <th class="col-access-count">{{ t.jl_access_count | default('Access Count') }}</th>

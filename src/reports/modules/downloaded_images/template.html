@@ -53,7 +53,7 @@
                 
                 {% if image.downloaded_at %}
                 <div class="download-timestamp">
-                    <span class="info-label">{{ t.downloaded | default('Downloaded') }}:</span>
+                    <span class="info-label">{{ t.downloaded | default('Downloaded (UTC)') }}:</span>
                     <span class="timestamp-value">{{ image.downloaded_at }}</span>
                 </div>
                 {% endif %}

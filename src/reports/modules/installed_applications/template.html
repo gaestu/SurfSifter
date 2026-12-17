@@ -18,7 +18,7 @@
                 <th class="col-version">{{ t.version | default('Version') }}</th>
                 {% endif %}
                 {% if show_install_date %}
-                <th class="col-install-date">{{ t.install_date | default('Install Date') }}</th>
+                <th class="col-install-date">{{ t.install_date | default('Install Date (local date)') }}</th>
                 {% endif %}
                 {% if show_size %}
                 <th class="col-size">{{ t.size | default('Size') }}</th>

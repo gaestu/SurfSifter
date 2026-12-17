@@ -19,7 +19,7 @@
         <table class="data-table summary-table">
             <tbody>
                 <tr>
-                    <th>{{ t.activity_period | default('Activity Period') }}</th>
+                    <th>{{ t.activity_period | default('Activity Period (UTC)') }}</th>
                     <td>{{ summary.earliest }} &rarr; {{ summary.latest }}</td>
                 </tr>
                 <tr>
@@ -61,8 +61,8 @@
                 <tr>
                     <th class="col-domain">{{ t.domain | default('Domain') }}</th>
                     <th class="col-count">{{ t.events | default('Events') }}</th>
-                    <th class="col-first">{{ t.first_seen | default('First Seen') }}</th>
-                    <th class="col-last">{{ t.last_seen | default('Last Seen') }}</th>
+                    <th class="col-first">{{ t.first_seen | default('First Seen (UTC)') }}</th>
+                    <th class="col-last">{{ t.last_seen | default('Last Seen (UTC)') }}</th>
                     {% if mini %}
                     <th class="col-distribution">{{ t.url_activity_distribution | default('Distribution') }}</th>
                     {% endif %}

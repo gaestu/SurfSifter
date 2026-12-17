@@ -30,10 +30,11 @@ def _milliseconds_or_none(value: Any) -> Optional[int]:
 def format_focus_time(milliseconds: Optional[int]) -> str:
     """Return a focus time in milliseconds as "45s", "2m 5s" or "1h 3m".
 
-    The text is cut to whole seconds (whole minutes from one hour on). None,
-    0 and a negative number give "".
+    The text is cut to whole seconds (whole minutes from one hour on). 0 gives
+    "0s": a program that ran and never had the focus. None and a negative
+    number give "".
     """
-    if milliseconds is None or milliseconds <= 0:
+    if milliseconds is None or milliseconds < 0:
         return ""
 
     seconds = milliseconds // 1000
@@ -55,8 +56,8 @@ def user_assist_times(extra: Any, date_format: str = "eu") -> Tuple[str, str]:
 
     ``extra`` is the parsed ``extra_json`` of the row (a dict); anything that
     is not a mapping gives two empty texts. An empty text means the value is
-    missing, could not be read, or (focus time) is 0 or negative; the report
-    templates show "—" for it.
+    missing, could not be read, or (focus time) is negative; the report
+    templates show "—" for it. A focus time of 0 is "0s".
 
     - Focus time: ``focus_time_ms`` as formatted by ``format_focus_time``. When
       that gives no text, the value of the older key ``focus_time`` is shown

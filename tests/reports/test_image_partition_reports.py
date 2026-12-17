@@ -223,7 +223,7 @@ class TestImageListAppendix:
 
         html = render_appendix(evidence_db, ev)
 
-        assert "File modified time:" in html
+        assert "File modified time (UTC):" in html
         assert "2011" in html
         assert "2020" not in html and "2022" not in html and "2023" not in html
         assert "Creation Date" not in html

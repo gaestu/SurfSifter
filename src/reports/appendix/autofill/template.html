@@ -65,10 +65,10 @@
     <th class="af-count" style="width: 9%;">{{ t.use_count | default('Use Count') }}</th>
     {% endif %}
     {% if show_first_used %}
-    <th class="af-time" style="width: 16%;">{{ t.first_used | default('First Used') }}</th>
+    <th class="af-time" style="width: 16%;">{{ t.first_used | default('First Used (UTC)') }}</th>
     {% endif %}
     {% if show_last_used %}
-    <th class="af-time" style="width: 16%;">{{ t.last_used | default('Last Used') }}</th>
+    <th class="af-time" style="width: 16%;">{{ t.last_used | default('Last Used (UTC)') }}</th>
     {% endif %}
 </tr>
 {%- endmacro %}

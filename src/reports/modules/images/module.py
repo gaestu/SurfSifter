@@ -619,9 +619,15 @@ class ImagesModule(BaseReportModule):
 
     @staticmethod
     def _time_label(kind: Optional[str], t: Dict[str, str]) -> str:
-        """The translated label of the kind of the time of a picture (#193)."""
+        """The translated label of the kind of the time of a picture (#193).
+
+        A database without ``image_discoveries`` gives the stored time, of
+        no known kind: it is labelled "Source Date (UTC)", as in the Image
+        List appendix, so that the time still says its zone (#194). The
+        label is printed only with a time.
+        """
         if not kind:
-            return ""
+            return t.get("source_date", "Source Date (UTC)")
         return t.get(f"image_time_{kind}") or image_time_label(kind)
 
     # ── Chunked batch query helpers ───────────────────────────────────

@@ -42,13 +42,13 @@
             <tr class="date-row">
                 <td colspan="{{ col_count }}" class="col-dates">
                     {% if entry.date_created %}
-                    <span class="date-label">{{ t.first_used | default('First Used') }}:</span> {{ entry.date_created }}
+                    <span class="date-label">{{ t.first_used | default('First Used (UTC)') }}:</span> {{ entry.date_created }}
                     {% endif %}
                     {% if entry.date_created and entry.date_last_used %}
                     <span class="date-separator">&mdash;</span>
                     {% endif %}
                     {% if entry.date_last_used %}
-                    <span class="date-label">{{ t.last_used | default('Last Used') }}:</span> {{ entry.date_last_used }}
+                    <span class="date-label">{{ t.last_used | default('Last Used (UTC)') }}:</span> {{ entry.date_last_used }}
                     {% endif %}
                 </td>
             </tr>

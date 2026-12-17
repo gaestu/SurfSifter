@@ -13,8 +13,8 @@
                 <th class="col-url-count">{{ t.urls | default('URLs') }}</th>
                 <th class="col-occurrences">{{ t.occurrences | default('Occurrences') }}</th>
                 {% if show_dates %}
-                <th class="col-first-seen">{{ t.first_seen | default('First Seen') }}</th>
-                <th class="col-last-seen">{{ t.last_seen | default('Last Seen') }}</th>
+                <th class="col-first-seen">{{ t.first_seen | default('First Seen (UTC)') }}</th>
+                <th class="col-last-seen">{{ t.last_seen | default('Last Seen (UTC)') }}</th>
                 {% endif %}
             </tr>
         </thead>
@@ -67,8 +67,8 @@
                 <th class="col-url">{{ t.url | default('URL') }}</th>
                 <th class="col-occurrences">{{ t.occurrences | default('Occurrences') }}</th>
                 {% if show_dates %}
-                <th class="col-first-seen">{{ t.first_seen | default('First Seen') }}</th>
-                <th class="col-last-seen">{{ t.last_seen | default('Last Seen') }}</th>
+                <th class="col-first-seen">{{ t.first_seen | default('First Seen (UTC)') }}</th>
+                <th class="col-last-seen">{{ t.last_seen | default('Last Seen (UTC)') }}</th>
                 {% endif %}
             </tr>
         </thead>

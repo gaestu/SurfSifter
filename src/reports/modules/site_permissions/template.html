@@ -26,10 +26,10 @@
                 <th class="col-profile">{{ t.profile | default('Profile') }}</th>
                 {% endif %}
                 {% if show_granted_at %}
-                <th class="col-granted">{{ t.site_permissions_granted_at | default('Granted At') }}</th>
+                <th class="col-granted">{{ t.site_permissions_granted_at | default('Granted At (UTC)') }}</th>
                 {% endif %}
                 {% if show_expires_at %}
-                <th class="col-expires">{{ t.site_permissions_expires_at | default('Expires At') }}</th>
+                <th class="col-expires">{{ t.site_permissions_expires_at | default('Expires At (UTC)') }}</th>
                 {% endif %}
             </tr>
         </thead>

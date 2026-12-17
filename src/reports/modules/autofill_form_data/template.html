@@ -28,10 +28,10 @@
                     <th class="col-name">{{ t.field_name | default('Name') }}</th>
                     <th class="col-value">{{ t.value | default('Value') }}</th>
                     {% if show_first_used %}
-                    <th class="col-first-used">{{ t.first_used | default('First Used') }}</th>
+                    <th class="col-first-used">{{ t.first_used | default('First Used (UTC)') }}</th>
                     {% endif %}
                     {% if show_last_used %}
-                    <th class="col-last-used">{{ t.last_used | default('Last Used') }}</th>
+                    <th class="col-last-used">{{ t.last_used | default('Last Used (UTC)') }}</th>
                     {% endif %}
                 </tr>
             </thead>

@@ -25,7 +25,7 @@ Summarizes Windows system information extracted from registry artifacts.
 - Execution history (optional): the UserAssist entries of Registry Reader with program path, run count, focus count, focus time and last run, the entry with the highest run count first.
   - Focus time: in the form `45s`, `2m 5s` or `1h 3m`, cut to whole seconds (from one hour on, to whole minutes).
   - Last run: the UTC time Registry Reader recorded, in the date format of the report, to the minute.
-  - A focus time that is missing, 0 or negative, or that cannot be read as a whole number of milliseconds, and a missing or empty last run are shown as "—" (an entry stored under an older key shows that value instead: `focus_time` as its text, `last_run` formatted like the last run). A last run that cannot be read as a time is shown as stored.
+  - A focus time of 0 is shown as `0s`: the program ran and never had the focus. A focus time that is missing or negative, or that cannot be read as a whole number of milliseconds, and a missing or empty last run are shown as "—" (an entry stored under an older key shows that value instead: `focus_time` as its text, `last_run` formatted like the last run). A last run that cannot be read as a time is shown as stored.
   - Focus time and last run are read and formatted by the same code as in the **Application Execution** report module, so both modules show the same text for the same entry.
 
 ## Partitions

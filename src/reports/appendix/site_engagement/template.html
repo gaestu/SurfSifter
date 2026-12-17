@@ -61,10 +61,10 @@
         <th style="width: 8%;">{{ t.site_engagement_points_today | default('Points Today') }}</th>
         {% endif %}
         {% if show_last_engagement %}
-        <th style="width: 14%;">{{ t.site_engagement_last_engagement | default('Last Engagement') }}</th>
+        <th style="width: 14%;">{{ t.site_engagement_last_engagement | default('Last Engagement (UTC)') }}</th>
         {% endif %}
         {% if show_last_shortcut %}
-        <th style="width: 14%;">{{ t.site_engagement_last_shortcut | default('Last Shortcut Launch') }}</th>
+        <th style="width: 14%;">{{ t.site_engagement_last_shortcut | default('Last Shortcut Launch (UTC)') }}</th>
         {% endif %}
     {% else %}
         {% if show_visits %}
@@ -74,7 +74,7 @@
         <th style="width: 8%;">{{ t.site_engagement_playbacks | default('Playbacks') }}</th>
         {% endif %}
         {% if show_last_playback %}
-        <th style="width: 14%;">{{ t.site_engagement_last_playback | default('Last Playback') }}</th>
+        <th style="width: 14%;">{{ t.site_engagement_last_playback | default('Last Playback (UTC)') }}</th>
         {% endif %}
     {% endif %}
     {% if show_browser and group_by != group_browser %}

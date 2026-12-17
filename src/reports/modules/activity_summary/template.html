@@ -19,7 +19,7 @@
         <table class="data-table stats-table">
             <tbody>
                 <tr>
-                    <th>{{ t.activity_period | default('Activity Period') }}</th>
+                    <th>{{ t.activity_period | default('Activity Period (UTC)') }}</th>
                     <td>{{ stats.earliest }} &rarr; {{ stats.latest }}</td>
                 </tr>
                 <tr>
@@ -76,7 +76,7 @@
     {# ===== DAILY ACTIVITY BREAKDOWN ===== #}
     {% if show_daily and daily_counts %}
     <div class="daily-breakdown-section">
-        <h4 class="section-title">{{ t.daily_activity | default('Daily Activity') }}</h4>
+        <h4 class="section-title">{{ t.daily_activity | default('Daily Activity (UTC days)') }}</h4>
         <p class="section-description">{{ t.daily_activity_desc | default('Visual overview of system activity intensity per day. Longer bars indicate higher activity.') }}</p>
         <div class="daily-chart">
             <div class="chart-container">
@@ -104,8 +104,8 @@
         <table class="gaps-table">
             <thead>
                 <tr>
-                    <th>{{ t.from | default('From') }}</th>
-                    <th>{{ t.to | default('To') }}</th>
+                    <th>{{ t.from | default('From (UTC)') }}</th>
+                    <th>{{ t.to | default('To (UTC)') }}</th>
                     <th>{{ t.duration | default('Duration') }}</th>
                 </tr>
             </thead>

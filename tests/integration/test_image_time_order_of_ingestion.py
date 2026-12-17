@@ -265,8 +265,8 @@ def test_the_time_of_a_picture_does_not_depend_on_the_order_of_the_ingestions(in
     assert positions == sorted(positions)
     times = card_times(html, "image-timestamp")
     assert len(times) == 2
-    assert times[0].startswith("Cache entry time: ") and "2024" in times[0]
-    assert times[1].startswith("File modified time: ") and "2022" in times[1]
+    assert times[0].startswith("Cache entry time (UTC): ") and "2024" in times[0]
+    assert times[1].startswith("File modified time (UTC): ") and "2022" in times[1]
     assert "2030" not in html and "2020" not in "".join(times)
 
     # The Image List appendix, by date
@@ -275,8 +275,8 @@ def test_the_time_of_a_picture_does_not_depend_on_the_order_of_the_ingestions(in
     assert positions == sorted(positions)
     times = card_times(html, "appendix-image-timestamp")
     assert len(times) == 2
-    assert times[0].startswith("Cache entry time: ") and "2024" in times[0]
-    assert times[1].startswith("File modified time: ") and "2022" in times[1]
+    assert times[0].startswith("Cache entry time (UTC): ") and "2024" in times[0]
+    assert times[1].startswith("File modified time (UTC): ") and "2022" in times[1]
     assert "2030" not in html
 
 

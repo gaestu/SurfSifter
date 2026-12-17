@@ -246,7 +246,7 @@
                 
                 {% if image.downloaded_at %}
                 <div class="appendix-download-timestamp">
-                    <span class="appendix-info-label">{{ t.downloaded | default('Downloaded') }}:</span>
+                    <span class="appendix-info-label">{{ t.downloaded | default('Downloaded (UTC)') }}:</span>
                     <span class="appendix-timestamp-value">{{ image.downloaded_at }}</span>
                 </div>
                 {% endif %}

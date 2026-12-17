@@ -73,10 +73,10 @@
     <th>{{ t.jl_url | default('URL') }}</th>
     {% endif %}
     {% if show_access_time %}
-    <th class="jl-time" style="width: 16%;">{{ t.jl_access_time | default('Access Time') }}</th>
+    <th class="jl-time" style="width: 16%;">{{ t.jl_access_time | default('Access Time (UTC)') }}</th>
     {% endif %}
     {% if show_creation_time %}
-    <th class="jl-time" style="width: 16%;">{{ t.jl_creation_time | default('Creation Time') }}</th>
+    <th class="jl-time" style="width: 16%;">{{ t.jl_creation_time | default('Creation Time (UTC)') }}</th>
     {% endif %}
     {% if show_appid %}
     <th>{{ t.jl_appid | default('App ID') }}</th>

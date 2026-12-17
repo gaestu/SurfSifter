@@ -62,13 +62,13 @@
     <th>{{ t.cookie_value | default('Value') }}</th>
     {% endif %}
     {% if show_expires %}
-    <th class="ck-time" style="width: 14%;">{{ t.cookie_expires | default('Expires') }}</th>
+    <th class="ck-time" style="width: 14%;">{{ t.cookie_expires | default('Expires (UTC)') }}</th>
     {% endif %}
     {% if show_last_access %}
-    <th class="ck-time" style="width: 14%;">{{ t.cookie_last_access | default('Last Access') }}</th>
+    <th class="ck-time" style="width: 14%;">{{ t.cookie_last_access | default('Last Access (UTC)') }}</th>
     {% endif %}
     {% if show_creation %}
-    <th class="ck-time" style="width: 14%;">{{ t.cookie_creation | default('Created') }}</th>
+    <th class="ck-time" style="width: 14%;">{{ t.cookie_creation | default('Created (UTC)') }}</th>
     {% endif %}
     {% if show_flags %}
     <th>{{ t.cookie_flags | default('Flags') }}</th>

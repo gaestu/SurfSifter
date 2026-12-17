@@ -21,6 +21,7 @@ Displays Windows application execution artifacts from UserAssist registry data.
 
 ## Output
 - Table of application execution records with application path, last run time, run count, focus time, focus count, and source hive.
+- The column **Last Run (UTC)** is in UTC. A focus time of 0 is shown as `0s` (the program ran and never had the focus); a missing focus time as "—".
 
 ## Notes
 - Windows-only; requires registry extraction with UserAssist data.

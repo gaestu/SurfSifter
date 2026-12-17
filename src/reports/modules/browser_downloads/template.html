@@ -19,9 +19,9 @@
                 {% if show_size %}
                 <th class="col-size">{{ t.size | default('Size') }}</th>
                 {% endif %}
-                <th class="col-start-time">{{ t.start_time | default('Start Time') }}</th>
+                <th class="col-start-time">{{ t.start_time | default('Start Time (UTC)') }}</th>
                 {% if show_end_time %}
-                <th class="col-end-time">{{ t.end_time | default('End Time') }}</th>
+                <th class="col-end-time">{{ t.end_time | default('End Time (UTC)') }}</th>
                 {% endif %}
             </tr>
         </thead>

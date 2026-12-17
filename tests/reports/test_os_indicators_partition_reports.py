@@ -655,7 +655,7 @@ class TestInstalledApplicationsPartitions:
         html = apps.render(conn, 1, {})
 
         assert header_cells(html) == [
-            "Partition", "Software Name", "Publisher", "Version", "Install Date", "Size",
+            "Partition", "Software Name", "Publisher", "Version", "Install Date (local date)", "Size",
         ]
         # Partition by partition, by name inside a partition (as before)
         assert app_rows(html) == [
@@ -854,7 +854,7 @@ class TestApplicationExecutionPartitions:
 
         html = executions.render(conn, 1, {})
 
-        assert header_cells(html) == ["Partition", "Application Path", "Last Run"]
+        assert header_cells(html) == ["Partition", "Application Path", "Last Run (UTC)"]
         # Partition by partition, newest run first inside a partition (as before)
         assert exec_rows(html) == [
             ("1", "C:\\new-late.exe"), ("1", "C:\\new-early.exe"),
@@ -956,7 +956,7 @@ class TestApplicationExecutionPartitions:
                                            "show_focus_count": True, "show_source": True})
 
         assert header_cells(html) == [
-            "Partition", "Application Path", "Run Count", "Last Run",
+            "Partition", "Application Path", "Run Count", "Last Run (UTC)",
             "Focus Time", "Focus Count", "Source",
         ]
         assert html.count('<td class="col-source">NTUSER.DAT</td>') == 2

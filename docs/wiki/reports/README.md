@@ -38,6 +38,13 @@ Reports let you assemble a final, shareable document from case data. You can mix
 ## Localization and dates
 - Report language and date format are configurable per evidence.
 - Supported locales: English and German.
+- Times are printed as stored, in UTC; they are not converted to the time zone of the evidence or of the workstation. The header or label of every time column of every report module and appendix module says so: **Last Run (UTC)**, **Visit Time (UTC)**, **Downloaded (UTC):** (German: **Letzte Ausführung (UTC)**, …). This also holds for a column of dates only (**Activity Period (UTC)**, **From (UTC)**, **To (UTC)**): a day in UTC can differ from the local day of the system.
+- A value that is not UTC says what it is instead:
+  - **Install Date (local date)** / **Installationsdatum (Ortsdatum)** of the installed software (Installed Applications, System Summary software table): installers write this date in the local date of the system. The **Install Date (UTC)** of the System Information table is the install time of Windows, which is UTC.
+  - **Created** and **Last Connected** of the network profiles (System Summary): Windows writes them in the local time of the system; each line of the cell says whether it is UTC or local time (see [[reports/modules/system-summary|System Summary]]).
+  - Durations (**Focus Time**, **Duration**) are no points in time and have no mark.
+  - The report date (title page, footer, Report Created By, **Report date** of the Tooling Manifest) is the date you gave the report, not a time of the evidence, and has no mark.
+- On a FAT or exFAT file system the file times of the File List are not reliably UTC (#238); the File List appendix, the Tagged File List and the timeline modules print them under the same "(UTC)" header.
 
 ## Related pages
 - [[reports/modules|Report Modules]]

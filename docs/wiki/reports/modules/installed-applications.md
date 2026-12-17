@@ -22,6 +22,7 @@ Displays installed applications discovered from OS artifacts.
 
 ## Output
 - Table of installed applications with name, publisher, version, install date, and size.
+- The column **Install Date (local date)** / **Installationsdatum (Ortsdatum)** shows the `InstallDate` of the Uninstall key, a date that the installer writes in the local date of the system, not in UTC.
 
 ## Notes
 - Requires registry extraction to have run on the evidence.

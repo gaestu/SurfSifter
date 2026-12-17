@@ -570,7 +570,7 @@ class AppendixImageListModule(BaseAppendixModule):
         kind = row.get("ts_kind")
         if kind:
             return t.get(f"image_time_{kind}") or image_time_label(kind)
-        return t.get("source_date", "Source Date")
+        return t.get("source_date", "Source Date (UTC)")
 
     # ── Thumbnail generation (parallel + cached) ──────────────────────
 

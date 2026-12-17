@@ -19,6 +19,7 @@ Lists the site engagement and media engagement entries of Chromium browsers.
 - Columns of the site engagement table: Score, Last Engagement (shown by default), Points Added Today, Last Shortcut Launch (hidden by default).
 - Columns of the media engagement table: Visits, Playbacks, Last Playback (shown by default).
 - Columns of both tables: Browser (shown by default), Profile, Source Path (hidden by default). Source Path is the path of the `Preferences` file on the evidence.
+- The headers of the time columns say that the times are UTC: **Last Engagement (UTC)**, **Last Shortcut Launch (UTC)**, **Last Playback (UTC)**.
 - Sort By: Score / Visits, Last Engagement / Playback (each highest or newest first, or the reverse), or Origin (A-Z, Z-A). The site engagement table sorts by score and last engagement, the media engagement table by visits and last playback. Entries with the same value are ordered by origin, browser and profile.
 
 ## Output

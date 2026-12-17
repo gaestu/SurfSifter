@@ -20,7 +20,7 @@
                 {% if show_run_count %}
                 <th class="col-run-count">{{ t.run_count | default('Run Count') }}</th>
                 {% endif %}
-                <th class="col-last-run">{{ t.last_run | default('Last Run') }}</th>
+                <th class="col-last-run">{{ t.last_run | default('Last Run (UTC)') }}</th>
                 {% if show_focus_time %}
                 <th class="col-focus-time">{{ t.focus_time | default('Focus Time') }}</th>
                 {% endif %}
