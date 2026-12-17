@@ -7,9 +7,18 @@ with 5-step validation, collision detection, and three collision strategies.
 Validation Steps:
     1. ZIP integrity check (can be opened without errors)
     2. Manifest presence (export_manifest.json exists)
-    3. File presence (all files listed in manifest exist in ZIP)
-    4. Checksum verification (SHA256 matches manifest)
+    3. Entry names and file presence: no entry name twice, no two names
+       that differ only in case (#205), all files listed in manifest exist
+       in ZIP
+    4. Checksum verification (SHA256 of every imported file matches the
+       manifest; each file is read once, in chunks, which also checks its
+       CRC-32)
     5. Schema compatibility (exported schema version supported)
+
+The import itself checks the entry names again before it writes anything,
+and compares every file with its SHA256 of the manifest while it extracts
+it. Entries under ``evidence_sources/`` (image files of a package written
+before #196) are not imported: of them only the presence is checked.
 
 Collision Strategies:
     - CANCEL: Abort import if case already exists
@@ -31,6 +40,7 @@ Example:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -38,15 +48,17 @@ import sqlite3
 import tempfile
 import time
 import zipfile
+import zlib
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Iterable, List, Optional
 
 from core.database import DatabaseManager
 from core.export import EXPORT_FORMAT_VERSION, FileEntry, _calculate_file_sha256
-from core.output_paths import contained_path, safe_name
+from core.output_paths import contained_path, name_key, safe_name
 from core.logging import get_logger
 
 LOGGER = get_logger(__name__)
@@ -61,9 +73,20 @@ MAX_SCHEMA_VERSION = 3
 
 # Packages written before #196 can hold the image files of an evidence under
 # this folder ("Source evidence files"). A case never holds its image, so the
-# import does not write them (they are checked by the validation as every
-# entry of the manifest).
+# import does not write them; the validation checks only that they are there
+# (#205: no checksum, and the name rules do not apply to them).
 SOURCE_FILES_FOLDER = "evidence_sources"
+
+# Size of the pieces in which an entry of a package is read for its checksum
+# (the size of shutil.copyfileobj; larger reads of a ZipExtFile are slower)
+READ_CHUNK_SIZE = 64 * 1024
+
+# A message names at most this many entries of one kind
+_NAMES_IN_MESSAGE = 10
+
+# What the read of a damaged entry raises: a bad CRC-32 or local header
+# (BadZipFile), damaged deflate data (zlib.error), data cut short (EOFError)
+_DAMAGED_ENTRY_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError)
 
 # OVERWRITE keeps the case it replaces: its folder is renamed to
 # ``<case folder>.replaced-<UTC time>`` (``-2``, ``-3``, ... if that is taken)
@@ -144,8 +167,10 @@ def validate_export_package(
     Performs comprehensive validation without extracting files:
     1. ZIP integrity (can be opened)
     2. Manifest presence (export_manifest.json exists)
-    3. File presence (all manifest files exist in ZIP)
-    4. Checksum verification (SHA256 matches manifest)
+    3. Entry names (no name twice, none that differ only in case) and file
+       presence (all manifest files exist in ZIP)
+    4. Checksum verification (SHA256 of every file that is imported matches
+       the manifest; read in chunks, never a whole entry into memory)
     5. Schema compatibility (schema version supported)
 
     Args:
@@ -172,12 +197,11 @@ def validate_export_package(
         progress_callback(1, total_steps, "Checking ZIP integrity")
 
     try:
+        # The central directory is read here. The data of an entry is
+        # checked (CRC-32) when step 4 reads it for its checksum, so that
+        # every file is read once: no testzip(), which read every entry, the
+        # image files of an old package as well (#205)
         zipf = zipfile.ZipFile(zip_path, "r")
-        # Test ZIP integrity
-        if zipf.testzip() is not None:
-            result.error_message = "ZIP file is corrupted"
-            LOGGER.error("ZIP integrity check failed: %s", zip_path)
-            return result
         result.zip_valid = True
     except zipfile.BadZipFile as exc:
         result.error_message = f"Invalid ZIP file: {exc}"
@@ -213,8 +237,17 @@ def validate_export_package(
         progress_callback(3, total_steps, "Checking file presence")
 
     try:
-        zip_members = set(zipf.namelist())
+        zip_names = zipf.namelist()
         file_list = manifest.get("file_list", [])
+
+        name_fault = check_package_entry_names(zip_names, _manifest_names(file_list))
+        if name_fault:
+            result.error_message = name_fault
+            LOGGER.error("Entry names of %s refused: %s", zip_path, name_fault)
+            zipf.close()
+            return result
+
+        zip_members = set(zip_names)
 
         missing_files = []
         for file_entry in file_list:
@@ -235,33 +268,23 @@ def validate_export_package(
         zipf.close()
         return result
 
-    # Step 4: Checksum verification (sample 10% of files for performance)
+    # Step 4: Checksum verification of every file that is imported (#205);
+    # the image files of an old package are not imported and not read
     if progress_callback:
         progress_callback(4, total_steps, "Verifying checksums")
 
     try:
         file_list = manifest.get("file_list", [])
 
-        # Sample files for checksum verification (every 10th file, minimum 3)
-        if len(file_list) <= 10:
-            files_to_check = file_list
-        else:
-            step = max(1, len(file_list) // 10)
-            files_to_check = file_list[::step][:10]
-
         checksum_failures = []
-        for file_entry in files_to_check:
+        for file_entry in file_list:
             rel_path = file_entry["rel_path"]
+            if is_source_file_entry(rel_path):
+                continue
             expected_sha256 = file_entry["sha256"]
+            actual_sha256 = _zip_entry_sha256(zipf, rel_path)
 
-            # Read file data from ZIP
-            file_data = zipf.read(rel_path)
-
-            # Calculate SHA256 of extracted data
-            import hashlib
-            actual_sha256 = hashlib.sha256(file_data).hexdigest()
-
-            if actual_sha256 != expected_sha256:
+            if not _checksum_matches(actual_sha256, expected_sha256):
                 checksum_failures.append(rel_path)
                 LOGGER.warning(
                     "Checksum mismatch for %s: expected %s, got %s",
@@ -269,18 +292,22 @@ def validate_export_package(
                 )
 
         if checksum_failures:
-            result.error_message = f"Checksum mismatch for {len(checksum_failures)} file(s)"
+            result.error_message = (
+                f"Checksum mismatch for {len(checksum_failures):d} file(s): "
+                f"{_name_list(checksum_failures)}"
+            )
             LOGGER.error("Checksum verification failed for: %s", checksum_failures)
             zipf.close()
             return result
 
         result.checksums_valid = True
-
-        # Add warning if we only sampled files
-        if len(files_to_check) < len(file_list):
-            result.warnings.append(
-                f"Checksums verified for {len(files_to_check)}/{len(file_list)} files (sampling)"
-            )
+    except _PackageFileDamaged as exc:
+        # Damaged data of an entry (a bad CRC-32, damaged compressed data),
+        # found while it was read to its end
+        result.error_message = f"ZIP file is corrupted: the file {exc.rel_path} {exc.reason}"
+        LOGGER.error("ZIP integrity check failed: %s: %s", zip_path, result.error_message)
+        zipf.close()
+        return result
     except Exception as exc:
         result.error_message = f"Failed to verify checksums: {exc}"
         LOGGER.error("Checksum verification failed: %s", exc)
@@ -346,6 +373,86 @@ def is_source_file_entry(rel_path: str) -> bool:
     Case does not write these files into the case.
     """
     return rel_path.split("/", 1)[0] == SOURCE_FILES_FOLDER
+
+
+def _manifest_names(file_list: object) -> List[str]:
+    """The ``rel_path`` of every entry of the manifest that has one."""
+    if not isinstance(file_list, list):
+        return []
+    return [
+        entry["rel_path"] for entry in file_list
+        if isinstance(entry, dict) and isinstance(entry.get("rel_path"), str)
+    ]
+
+
+def _name_list(names: List[str], separator: str = ", ") -> str:
+    """The names for a message: at most _NAMES_IN_MESSAGE, then how many more."""
+    shown = separator.join(names[:_NAMES_IN_MESSAGE])
+    if len(names) > _NAMES_IN_MESSAGE:
+        shown += f" and {len(names) - _NAMES_IN_MESSAGE:d} more"
+    return shown
+
+
+def _names_twice(names: List[str]) -> List[str]:
+    return sorted(name for name, count in Counter(names).items() if count > 1)
+
+
+def _names_differing_in_case(names: Iterable[str]) -> List[str]:
+    """Each group of names that differ only in case, as ``a / A``."""
+    groups: dict = {}
+    for name in set(names):
+        groups.setdefault(name_key(name), []).append(name)
+    return sorted(" / ".join(sorted(group)) for group in groups.values() if len(group) > 1)
+
+
+def check_package_entry_names(zip_names: Iterable[str], manifest_names: Iterable[str]) -> Optional[str]:
+    """Check the entry names of a package (#205); a message naming the
+    entries if it is refused, else None.
+
+    Refused: an entry name that occurs twice in the ZIP file (only one of
+    the entries could be written, the other would be lost unseen), a name
+    that the manifest lists twice, and two names that differ only in case
+    (unpacked on a file system that ignores case, one file would be written
+    over the other). Names are compared as the output names of the
+    extractors (``core.output_paths.name_key``: one Unicode form, ``a`` and
+    ``A`` equal, ``ß`` and ``ss`` not). Names under ``evidence_sources/``
+    are left out: these image files of an old package are not written into
+    the case.
+    """
+    zip_names = [name for name in zip_names if not is_source_file_entry(name)]
+    manifest_names = [name for name in manifest_names if not is_source_file_entry(name)]
+    faults = []
+    twice_in_zip = _names_twice(zip_names)
+    if twice_in_zip:
+        faults.append(f"entry names that occur twice in the ZIP file: {_name_list(twice_in_zip)}")
+    twice_in_manifest = _names_twice(manifest_names)
+    if twice_in_manifest:
+        faults.append(f"names that the manifest lists twice: {_name_list(twice_in_manifest)}")
+    in_case = _names_differing_in_case(zip_names + manifest_names)
+    if in_case:
+        faults.append(f"names that differ only in case: {_name_list(in_case, '; ')}")
+    if not faults:
+        return None
+    return "The package holds " + "; and ".join(faults) + "."
+
+
+def _checksum_matches(actual_sha256: str, expected_sha256: object) -> bool:
+    return isinstance(expected_sha256, str) and actual_sha256 == expected_sha256.lower()
+
+
+def _zip_entry_sha256(zipf: zipfile.ZipFile, rel_path: str) -> str:
+    """SHA256 of an entry, read in chunks to its end (which checks its CRC-32).
+
+    Raises _PackageFileDamaged, naming the entry, if its data is damaged.
+    """
+    digest = hashlib.sha256()
+    try:
+        with zipf.open(rel_path) as source:
+            while chunk := source.read(READ_CHUNK_SIZE):
+                digest.update(chunk)
+    except _DAMAGED_ENTRY_ERRORS as exc:
+        raise _PackageFileDamaged.unreadable(rel_path, exc) from exc
+    return digest.hexdigest()
 
 
 def case_folder_name(case_id: object) -> str:
@@ -456,6 +563,27 @@ class _ImportCancelled(Exception):
     Not exposed to callers; converted to ImportResult with error_message.
     """
     pass
+
+
+class _PackageFileDamaged(Exception):
+    """A file of the package does not match its SHA256 of the manifest, or
+    its data in the ZIP file cannot be read."""
+
+    def __init__(self, rel_path: str, reason: str) -> None:
+        super().__init__(f"the file {rel_path} of the package {reason}. Nothing was imported.")
+        self.rel_path = rel_path
+        self.reason = reason
+
+    @classmethod
+    def mismatch(cls, rel_path: str, expected_sha256: object, actual_sha256: str) -> "_PackageFileDamaged":
+        return cls(
+            rel_path,
+            f"does not match its SHA-256 of the manifest (expected {expected_sha256}, got {actual_sha256})",
+        )
+
+    @classmethod
+    def unreadable(cls, rel_path: str, exc: BaseException) -> "_PackageFileDamaged":
+        return cls(rel_path, f"cannot be read: its data in the ZIP file is damaged ({exc})")
 
 
 class _ImportNotPlaced(Exception):
@@ -586,6 +714,14 @@ def import_case(
     can hold (``evidence_sources/``) are not extracted
     (``ImportResult.skipped_source_files``).
 
+    Integrity (#205):
+        - Refuses a package with an entry name twice or with two names that
+          differ only in case before anything is written (the cases folder
+          is not even created)
+        - Compares every file with its SHA256 of the manifest while it is
+          extracted; a mismatch ends the import with the name of the file,
+          and nothing is moved into place (a case that is there stays)
+
     Security:
         - Validates all paths against zip slip attacks
         - Extracts to temp directory first, then moves it into place by a
@@ -631,6 +767,25 @@ def import_case(
         return ImportResult(success=False, error_message=error_msg)
 
     try:
+        # Open ZIP and read manifest
+        zipf = zipfile.ZipFile(zip_path, "r")
+        manifest_data = zipf.read("export_manifest.json")
+        manifest = json.loads(manifest_data.decode("utf-8"))
+
+        # Entry names (#205), checked before anything is written
+        name_fault = check_package_entry_names(
+            zipf.namelist(), _manifest_names(manifest.get("file_list", []))
+        )
+        if name_fault:
+            LOGGER.error("Import refused: %s", name_fault)
+            zipf.close()
+            zipf = None
+            return ImportResult(
+                success=False,
+                error_message=f"Import failed: {name_fault} Nothing was imported.",
+                duration_seconds=time.time() - start_time,
+            )
+
         # Ensure destination directory exists
         if not dest_cases_dir.exists():
             LOGGER.info("Creating destination directory: %s", dest_cases_dir)
@@ -640,12 +795,9 @@ def import_case(
         if not os.access(dest_cases_dir, os.W_OK):
             error_msg = f"Destination directory not writable: {dest_cases_dir}"
             LOGGER.error(error_msg)
+            zipf.close()
+            zipf = None
             return ImportResult(success=False, error_message=error_msg)
-
-        # Open ZIP and read manifest
-        zipf = zipfile.ZipFile(zip_path, "r")
-        manifest_data = zipf.read("export_manifest.json")
-        manifest = json.loads(manifest_data.decode("utf-8"))
 
         original_case_id = manifest["case_id"]
         # The image files of a package written before #196 are not imported
@@ -753,11 +905,24 @@ def import_case(
                     LOGGER.error(error_msg)
                     raise ValueError(error_msg)
 
-                # Extract file
+                # Extract file, compared with its SHA256 of the manifest
+                # while it is written (#205): nothing is moved into place
+                # unless every file matches
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
 
-                with zipf.open(rel_path) as source, dest_file.open("wb") as dest:
-                    shutil.copyfileobj(source, dest)
+                expected_sha256 = file_entry["sha256"]
+                digest = hashlib.sha256()
+                with dest_file.open("wb") as dest:
+                    try:
+                        with zipf.open(rel_path) as source:
+                            while chunk := source.read(READ_CHUNK_SIZE):
+                                digest.update(chunk)
+                                dest.write(chunk)
+                    except _DAMAGED_ENTRY_ERRORS as exc:
+                        raise _PackageFileDamaged.unreadable(rel_path, exc) from exc
+                actual_sha256 = digest.hexdigest()
+                if not _checksum_matches(actual_sha256, expected_sha256):
+                    raise _PackageFileDamaged.mismatch(rel_path, expected_sha256, actual_sha256)
                 current_bytes += size_bytes
 
                 if progress_callback:
@@ -927,7 +1092,10 @@ def import_case(
                 LOGGER.error("Failed to clean up temp dir: %s", cleanup_exc)
 
         error_msg = f"Import failed: {exc}"
-        LOGGER.exception("Import failed")
+        if isinstance(exc, _PackageFileDamaged):
+            LOGGER.error(error_msg)
+        else:
+            LOGGER.exception("Import failed")
 
         return ImportResult(
             success=False,

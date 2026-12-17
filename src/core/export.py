@@ -25,6 +25,7 @@ from typing import Callable, List, Optional
 
 from .database import DatabaseManager
 from .logging import get_logger
+from .output_paths import name_key
 
 LOGGER = get_logger("core.export")
 
@@ -100,17 +101,23 @@ MANIFEST_NAME = "export_manifest.json"
 
 
 class DuplicateEntryNameError(Exception):
-    """Two files of the export would get the same entry name in the package."""
+    """Two files of the export would get the same entry name in the package,
+    or names that differ only in case."""
 
 
 def _check_entry_names_unique(files_to_export: List[tuple]) -> None:
-    """Raise DuplicateEntryNameError if two files would get one entry name.
+    """Raise DuplicateEntryNameError if two files would get one entry name,
+    or two names that differ only in case.
 
     Compares the entry names of all files of the export with each other and
     with the name of the manifest; the writers call it before the ZIP file
-    is opened.
+    is opened. Import Case refuses a package with names that differ only in
+    case (#205): unpacked on a file system that ignores case, one file would
+    be written over the other. Names are compared as the output names of
+    the extractors (``core.output_paths.name_key``, the whole path).
     """
     seen = {MANIFEST_NAME: "the manifest of the package"}
+    seen_key = {name_key(MANIFEST_NAME): (MANIFEST_NAME, "the manifest of the package")}
     for path, arcname, _category in files_to_export:
         first = seen.get(arcname)
         if first is not None:
@@ -118,7 +125,16 @@ def _check_entry_names_unique(files_to_export: List[tuple]) -> None:
                 f"two files would get the name {arcname} in the package ({first} and {path}). "
                 "No package was written."
             )
+        other = seen_key.get(name_key(arcname))
+        if other is not None:
+            other_name, other_path = other
+            raise DuplicateEntryNameError(
+                f"two files would get names that differ only in case in the package: "
+                f"{other_name} ({other_path}) and {arcname} ({path}). "
+                "No package was written."
+            )
         seen[arcname] = str(path)
+        seen_key[name_key(arcname)] = (arcname, str(path))
 
 
 @dataclass
@@ -630,7 +646,8 @@ def create_export_package(
                     arcname = f"logs/{log_file.name}"
                     files_to_export.append((log_file, arcname, "log"))
 
-        # No entry name twice in the package; checked before the ZIP file is opened
+        # No entry name twice in the package, no two names that differ only
+        # in case; checked before the ZIP file is opened
         _check_entry_names_unique(files_to_export)
 
         # Calculate total size for progress tracking
@@ -815,7 +832,8 @@ def create_export_package_cancellable(
                 for log_file in logs_dir.glob("evidence_*.log*"):
                     files_to_export.append((log_file, f"logs/{log_file.name}", "log"))
 
-        # No entry name twice in the package; checked before the ZIP file is opened
+        # No entry name twice in the package, no two names that differ only
+        # in case; checked before the ZIP file is opened
         _check_entry_names_unique(files_to_export)
 
         total_bytes = sum(f[0].stat().st_size for f in files_to_export if f[0].is_file())
